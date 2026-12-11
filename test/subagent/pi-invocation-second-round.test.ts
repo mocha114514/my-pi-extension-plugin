@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+// Use ESM resolution from this file without jiti rewriting import.meta.resolve.
+import { resolve as resolveModule } from "import-meta-resolve";
 import { getPiInvocation, hostRpcArguments } from "../../mpep/subagent/pi-invocation.ts";
 
 test("an asset override and an absent application script do not change the selected SDK executable", t => {
@@ -20,7 +22,7 @@ test("an asset override and an absent application script do not change the selec
 	process.env.PI_PACKAGE_DIR = assets;
 	const invocation = getPiInvocation(["--no-session"]);
 	assert.equal(invocation.command, process.execPath);
-	assert.ok(invocation.args.includes(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"))));
+	assert.ok(invocation.args.includes(fileURLToPath(resolveModule("@earendil-works/pi-coding-agent/rpc-entry", import.meta.url))));
 	assert.equal(process.env.PI_PACKAGE_DIR, assets);
 });
 

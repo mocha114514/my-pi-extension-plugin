@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+// Use ESM resolution from this file without jiti rewriting import.meta.resolve.
+import { resolve as resolveModule } from "import-meta-resolve";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import { readPosixProcessTable } from "../../mpep/christina-mode/process-posix-table.mjs";
@@ -158,7 +160,7 @@ test("SDK host flags cannot affect worker trust, tools, resource discovery, or c
 
 test("the host Pi resolver honors a pinned slash-bearing provider and a literal thinking-like ID", async () => {
 	const { resolveCliModel } = await import(new URL(
-		"./core/model-resolver.js", import.meta.resolve("@earendil-works/pi-coding-agent"),
+		"./core/model-resolver.js", resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 	).href);
 	const { args } = launchArgs("example/nested", "vendor/first:high");
 	const selection = resolveCliModel({
@@ -172,7 +174,7 @@ test("the host Pi resolver honors a pinned slash-bearing provider and a literal 
 
 test("user or legacy raw references let child Pi resolve provider ambiguity without an inline key", async () => {
 	const { resolveCliModel } = await import(new URL(
-		"./core/model-resolver.js", import.meta.resolve("@earendil-works/pi-coding-agent"),
+		"./core/model-resolver.js", resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 	).href);
 	const model = "vendor/model";
 	const named = { provider: "vendor", id: "model", authenticated: false };
@@ -205,7 +207,7 @@ test("user or legacy raw references let child Pi resolve provider ambiguity with
 
 test("a gateway's literal ID never forces inherited thinking onto a raw model reference", async () => {
 	const { resolveCliModel } = await import(new URL(
-		"./core/model-resolver.js", import.meta.resolve("@earendil-works/pi-coding-agent"),
+		"./core/model-resolver.js", resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 	).href);
 	const model = "vendor/model:high";
 	const named = { provider: "vendor", id: "model", authenticated: true };
@@ -248,7 +250,7 @@ test("a gateway's literal ID never forces inherited thinking onto a raw model re
 
 test("a short foreground provider's literal ID cannot override the longer child provider's raw thinking", async () => {
 	const { resolveCliModel } = await import(new URL(
-		"./core/model-resolver.js", import.meta.resolve("@earendil-works/pi-coding-agent"),
+		"./core/model-resolver.js", resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 	).href);
 	const model = "vendor/tenant/custom:high";
 	const short = { provider: "vendor", id: "tenant/custom:high" };

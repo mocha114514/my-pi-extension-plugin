@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import { createJiti } from "jiti";
 import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/christina-mode/paths.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
@@ -482,7 +483,23 @@ test("reload transfers v2 pending releases without dropping their safety predica
 		if (previous) globals[mark] = previous;
 		else delete globals[mark];
 	});
-	await import(new URL("../../mpep/christina-mode/roster-store.ts?v2-lock-reload", import.meta.url).href);
+	const jiti = createJiti(import.meta.url);
+	const specifier = "../../mpep/christina-mode/roster-store.ts";
+	const filename = jiti.resolve(specifier);
+	const previousModule = jiti.cache[filename];
+	assert.ok(previousModule);
+	assert.equal(previousModule.exports.ChristinaRosterStore, ChristinaRosterStore);
+
+	// Pi reloads extensions with a fresh jiti evaluation. Evict just this
+	// module: jiti drops URL queries, and disabling the whole module cache
+	// would also re-evaluate dependencies that this fixture already uses.
+	delete jiti.cache[filename];
+	try {
+		const reloaded = await jiti.import<typeof import("../../mpep/christina-mode/roster-store.ts")>(specifier);
+		assert.notEqual(reloaded.ChristinaRosterStore, ChristinaRosterStore);
+	} finally {
+		jiti.cache[filename] = previousModule;
+	}
 	assert.equal(oldQueue.has(guard), false);
 	assert.ok(guard.verifyCurrentOwnership().ok);
 	safe = true;

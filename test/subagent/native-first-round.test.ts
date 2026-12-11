@@ -7,6 +7,8 @@ import * as path from "node:path";
 import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+// Use ESM resolution from this file without jiti rewriting import.meta.resolve.
+import { resolve as resolveModule } from "import-meta-resolve";
 import { getPiInvocation, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess } from "../../mpep/subagent/client.ts";
 import { CHILD_CAPABILITY_ENV } from "../../mpep/subagent/extension-guard.ts";
 import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
@@ -164,7 +166,7 @@ test("macOS Node, Bun script and standalone Pi select the per-session adapter, n
 		fs.rmSync(root, { recursive: true, force: true });
 	});
 	const extra = ["--mode", "rpc", "--no-extensions"];
-	const rpcEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"));
+	const rpcEntry = fileURLToPath(resolveModule("@earendil-works/pi-coding-agent/rpc-entry", import.meta.url));
 	const adapter = fileURLToPath(new URL("../../mpep/subagent/macos-bash-extension.ts", import.meta.url));
 	assert.deepEqual(getPiInvocation(extra), {
 		command: process.execPath, args: [rpcEntry, "-e", adapter, ...extra], requiresBashAdapter: true,
@@ -189,7 +191,7 @@ test("macOS Node, Bun script and standalone Pi select the per-session adapter, n
 test("Pi retires before serving RPC when its local Bash adapter has no executable helper", { timeout: 15_000 }, async t => {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-adapter-test-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"));
+	const entry = fileURLToPath(resolveModule("@earendil-works/pi-coding-agent/rpc-entry", import.meta.url));
 	const adapter = fileURLToPath(new URL("../../mpep/subagent/macos-bash-extension.ts", import.meta.url));
 	const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
 	const { finalGuard } = await resolveSpawnExtensions([], { cwd: root, projectTrusted: false, instanceDir: root, guard });

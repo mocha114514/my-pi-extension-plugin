@@ -8,13 +8,21 @@ import { delimiter, dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { preflightHostModules } from "../../mpep/subagent/extension-preflight-host.ts";
-import { preflightJobLines } from "../../mpep/subagent/extension-preflight-output.ts";
-import { preflightRemoteExtension, UnconfirmedPreflightStop } from "../../mpep/subagent/extension-preflight.ts";
-import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
-import { OwnedProcessReaper } from "../../mpep/subagent/process-reaper.ts";
-import { trackStartupArtifacts } from "../../mpep/subagent/startup-artifacts.ts";
-import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
+import { createJiti } from "jiti";
+
+// The register hook gives native ESM only a default wrapper for TypeScript.
+// Use jiti directly so these imports share the actual exports and module cache.
+const jiti = createJiti(import.meta.url);
+const { preflightHostModules } = await jiti.import("../../mpep/subagent/extension-preflight-host.ts");
+const { preflightJobLines } = await jiti.import("../../mpep/subagent/extension-preflight-output.ts");
+const {
+	preflightRemoteExtension,
+	UnconfirmedPreflightStop,
+} = await jiti.import("../../mpep/subagent/extension-preflight.ts");
+const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/extensions.ts");
+const { OwnedProcessReaper } = await jiti.import("../../mpep/subagent/process-reaper.ts");
+const { trackStartupArtifacts } = await jiti.import("../../mpep/subagent/startup-artifacts.ts");
+const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup-directory.ts");
 
 const installed = fs.realpathSync.native(fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent"))));
 const sdkLoader = new URL("./helpers/preflight-host-loader.mjs", import.meta.url).href;
@@ -356,7 +364,7 @@ else if (action !== 'for-each-ref') throw new Error('Unexpected Git command: ' +
 });
 
 test("multiple sources preserve exact fresh rollback evidence but not unknown prefix matches", { timeout: 30_000 }, async (t) => {
-	const { initialMailboxProof, metaText } = await import("../../mpep/subagent/pool-mailbox.ts");
+	const { initialMailboxProof, metaText } = await jiti.import("../../mpep/subagent/pool-mailbox.ts");
 	const { root, cwd, agentDir, instanceDir } = sandbox(t);
 	const guard = join(root, "guard.ts");
 	fs.writeFileSync(guard, "export default () => {};");

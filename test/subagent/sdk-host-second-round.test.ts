@@ -3,10 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+// Use ESM resolution from this file without jiti rewriting import.meta.resolve.
+import { resolve as resolveModule } from "import-meta-resolve";
 
-const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
+const piRoot = fileURLToPath(new URL("../", resolveModule("@earendil-works/pi-coding-agent", import.meta.url)));
 
-test("Pi 1.8 handles a command in the supervised child, then continues the same warm session", { timeout: 35_000 }, async t => {
+// This investigation measured 17.25 s in isolation and 41.24 s / 43.59 s in
+// the full parallel suite. The 135 s budget leaves more than twice the slowest
+// observed runtime as headroom for slower runs.
+test("Pi 1.8 handles a command in the supervised child, then continues the same warm session", { timeout: 135_000 }, async t => {
 	const { sandbox } = await import("./helpers/lifecycle-runner.ts");
 	const { agentsDir } = await import("../../mpep/subagent/paths.ts");
 	const { InstancePool } = await import("../../mpep/subagent/pool.ts");

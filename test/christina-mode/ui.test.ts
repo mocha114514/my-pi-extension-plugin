@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+// Use ESM resolution from this file without jiti rewriting import.meta.resolve.
+import { resolve as resolveModule } from "import-meta-resolve";
 import type { ExtensionContext, KeybindingsManager as AppKeys } from "@earendil-works/pi-coding-agent";
 import {
 	Container,
@@ -31,7 +33,7 @@ process.env.LC_ALL = "en_US.UTF-8";
 const { CustomEditor, getAgentDir } = await import("@earendil-works/pi-coding-agent");
 const { createChatViewport } = await import(new URL(
 	"./modes/interactive/chat-viewport.js",
-	import.meta.resolve("@earendil-works/pi-coding-agent"),
+	resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 ).href);
 assert.equal(getAgentDir(), isolatedAgentDir);
 const { createEditorBorder } = await import("../../mpep/shared/editor-border.ts");

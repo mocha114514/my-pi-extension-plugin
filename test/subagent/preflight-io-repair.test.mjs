@@ -5,11 +5,22 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { identifyPreflightDirectory, removePreflightDirectory } from "../../mpep/subagent/extension-preflight-assets.ts";
-import { preflightRemoteExtension, UnconfirmedPreflightStop } from "../../mpep/subagent/extension-preflight.ts";
-import { claimInstanceLease } from "../../mpep/subagent/lease.ts";
-import { instanceDir, instanceLeaseDir } from "../../mpep/subagent/paths.ts";
-import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
+import { createJiti } from "jiti";
+
+// The register hook gives native ESM only a default wrapper for TypeScript.
+// Use jiti directly so these imports share the actual exports and module cache.
+const jiti = createJiti(import.meta.url);
+const {
+	identifyPreflightDirectory,
+	removePreflightDirectory,
+} = await jiti.import("../../mpep/subagent/extension-preflight-assets.ts");
+const {
+	preflightRemoteExtension,
+	UnconfirmedPreflightStop,
+} = await jiti.import("../../mpep/subagent/extension-preflight.ts");
+const { claimInstanceLease } = await jiti.import("../../mpep/subagent/lease.ts");
+const { instanceDir, instanceLeaseDir } = await jiti.import("../../mpep/subagent/paths.ts");
+const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup-directory.ts");
 
 const nativeFs = createRequire(import.meta.url)("node:fs");
 const windows = process.platform === "win32";

@@ -8,9 +8,14 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { preflightRemoteExtension } from "../../mpep/subagent/extension-preflight.ts";
-import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
-import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
+import { createJiti } from "jiti";
+
+// The register hook gives native ESM only a default wrapper for TypeScript.
+// Use jiti directly so these imports share the actual exports and module cache.
+const jiti = createJiti(import.meta.url);
+const { preflightRemoteExtension } = await jiti.import("../../mpep/subagent/extension-preflight.ts");
+const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/extensions.ts");
+const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup-directory.ts");
 
 const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));

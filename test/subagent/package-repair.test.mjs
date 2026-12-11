@@ -6,13 +6,18 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { isOwnedPreflightAsset } from "../../mpep/subagent/extension-preflight-assets.ts";
-import { FixedPreflightCache } from "../../mpep/subagent/extension-preflight-cache.ts";
 import { resolveToFile } from "../../mpep/subagent/extension-preflight-resolver.mjs";
-import { preflightRemoteExtension } from "../../mpep/subagent/extension-preflight.ts";
-import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
-import { buildSpawn } from "../../mpep/subagent/spawn-policy.ts";
-import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
+import { createJiti } from "jiti";
+
+// The register hook gives native ESM only a default wrapper for TypeScript.
+// Use jiti directly so these imports share the actual exports and module cache.
+const jiti = createJiti(import.meta.url);
+const { isOwnedPreflightAsset } = await jiti.import("../../mpep/subagent/extension-preflight-assets.ts");
+const { FixedPreflightCache } = await jiti.import("../../mpep/subagent/extension-preflight-cache.ts");
+const { preflightRemoteExtension } = await jiti.import("../../mpep/subagent/extension-preflight.ts");
+const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/extensions.ts");
+const { buildSpawn } = await jiti.import("../../mpep/subagent/spawn-policy.ts");
+const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup-directory.ts");
 
 function env(t, name, value) {
 	const original = process.env[name];

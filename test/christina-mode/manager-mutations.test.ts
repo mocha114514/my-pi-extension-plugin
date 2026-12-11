@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { createJiti } from "jiti";
 import {
 	attachWorkerId,
 	type ChristinaNoticeEvent,
@@ -913,14 +914,27 @@ test("overlapping run events cannot clear waiting while the approval broker hold
 });
 
 test("loading a new MCP observer module does not wrap native spawn again", async () => {
-	const source = new URL("../../mpep/christina-mode/worker/release-mcp.ts", import.meta.url);
-	const first = await import(source.href);
+	const jiti = createJiti(import.meta.url);
+	const specifier = "../../mpep/christina-mode/worker/release-mcp.ts";
+	type ObserverModule = typeof import("../../mpep/christina-mode/worker/release-mcp.ts");
+	const first = await jiti.import<ObserverModule>(specifier);
 	first.installMcpOwnership(process.cwd());
 	const installed = ChildProcess.prototype as ChildProcess & { spawn: unknown };
 	const wrapper = installed.spawn;
-	source.searchParams.set("reload", "second-module");
-	const second = await import(source.href);
-	assert.notEqual(first, second);
-	assert.equal(second.installMcpOwnership(process.cwd())(process.pid), false);
-	assert.equal(installed.spawn, wrapper);
+
+	// Reload just the observer while retaining the existing dependency graph.
+	// jiti drops URL queries, and a new wrapper object alone proves nothing.
+	const filename = jiti.resolve(specifier);
+	const previousModule = jiti.cache[filename];
+	assert.ok(previousModule);
+	delete jiti.cache[filename];
+	try {
+		const second = await jiti.import<ObserverModule>(specifier);
+		assert.notEqual(first, second);
+		assert.notEqual(first.installMcpOwnership, second.installMcpOwnership);
+		assert.equal(second.installMcpOwnership(process.cwd())(process.pid), false);
+		assert.equal(installed.spawn, wrapper);
+	} finally {
+		jiti.cache[filename] = previousModule;
+	}
 });

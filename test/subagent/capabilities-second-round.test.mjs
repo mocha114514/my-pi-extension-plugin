@@ -10,13 +10,21 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { framePrompt } from "../../mpep/subagent/command-work.ts";
 import { randomUUID } from "node:crypto";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
-import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE } from "../../mpep/subagent/extension-guard.ts";
-import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
-import { managedBash } from "../../mpep/subagent/macos-bash-extension.ts";
-import { MCP_DIAGNOSTICS, MCP_SERVERS_ENV } from "../../mpep/subagent/mcp.ts";
+import { createJiti } from "jiti";
+
+// The register hook gives native ESM only a default wrapper for TypeScript.
+// Use jiti directly so these imports share the actual exports and module cache.
+const jiti = createJiti(import.meta.url);
+const { framePrompt } = await jiti.import("../../mpep/subagent/command-work.ts");
+const { RpcSubprocess } = await jiti.import("../../mpep/subagent/client.ts");
+const {
+	CHILD_CAPABILITY_ENV,
+	CHILD_CAPABILITY_NOTICE,
+} = await jiti.import("../../mpep/subagent/extension-guard.ts");
+const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/extensions.ts");
+const { managedBash } = await jiti.import("../../mpep/subagent/macos-bash-extension.ts");
+const { MCP_DIAGNOSTICS, MCP_SERVERS_ENV } = await jiti.import("../../mpep/subagent/mcp.ts");
 
 const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));

@@ -78,14 +78,21 @@ test("only a proven and idle v2 mailbox moves; old lease paths stay fenced", (t)
 	const active = claimInstanceLease(leaseDir);
 	assert.ok("lease" in active);
 	const moduleURL = new URL("../../mpep/subagent/main-session-migration.ts", import.meta.url).href;
-	// A different host process cannot migrate under our live lease. Use the
-	// current test process's TS loader, without inheriting any test-runner flags.
+	// A different host process cannot migrate under our live lease. Load the
+	// entry through jiti directly: the register hook only exposes a default
+	// wrapper and would spin up another loader thread for this one import.
 	const fromOtherProcess = () => {
-		const script = `import { migrateLegacyMainSession } from ${JSON.stringify(moduleURL)};
-console.log(JSON.stringify(migrateLegacyMainSession(${JSON.stringify(identity)}, "move")));`;
-		const child = spawnSync(process.execPath, [
-			...process.execArgv.filter(arg => !arg.startsWith("--test")), "--input-type=module", "--eval", script,
-		], { env: process.env, encoding: "utf8", timeout: 15_000 });
+		const script = `
+import { createJiti } from "jiti";
+const jiti = createJiti(${JSON.stringify(import.meta.url)});
+const { migrateLegacyMainSession } = await jiti.import(${JSON.stringify(moduleURL)});
+console.log(JSON.stringify(migrateLegacyMainSession(${JSON.stringify(identity)}, "move")));
+		`;
+		const child = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
+			env: process.env,
+			encoding: "utf8",
+			timeout: 15_000,
+		});
 		assert.equal(child.status, 0, child.stderr || String(child.error));
 		return JSON.parse(child.stdout);
 	};

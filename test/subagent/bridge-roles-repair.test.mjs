@@ -3,11 +3,20 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, un
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { discoverAgents, seedPresets } from "../../mpep/subagent/agents.ts";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
-import { CHILD_CAPABILITY_NOTICE } from "../../mpep/subagent/extension-guard.ts";
-import { MCP_DIAGNOSTIC_NOTICE, MCP_DIAGNOSTICS, MCP_SERVERS_ENV } from "../../mpep/subagent/mcp.ts";
-import { agentsDir } from "../../mpep/subagent/paths.ts";
+import { createJiti } from "jiti";
+
+// The register hook gives native ESM only a default wrapper for TypeScript.
+// Use jiti directly so these imports share the actual exports and module cache.
+const jiti = createJiti(import.meta.url);
+const { discoverAgents, seedPresets } = await jiti.import("../../mpep/subagent/agents.ts");
+const { RpcSubprocess } = await jiti.import("../../mpep/subagent/client.ts");
+const { CHILD_CAPABILITY_NOTICE } = await jiti.import("../../mpep/subagent/extension-guard.ts");
+const {
+	MCP_DIAGNOSTIC_NOTICE,
+	MCP_DIAGNOSTICS,
+	MCP_SERVERS_ENV,
+} = await jiti.import("../../mpep/subagent/mcp.ts");
+const { agentsDir } = await jiti.import("../../mpep/subagent/paths.ts");
 
 test("built-in roles repair by content without rewriting unchanged or custom roles", (t) => {
 	const temp = mkdtempSync(join(tmpdir(), "mpep-roles-repair-"));

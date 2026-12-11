@@ -63,7 +63,12 @@ function fixture(t: TestContext) {
 		},
 		foreground(code: string, ...args: string[]) {
 			const child = spawnSync(process.execPath, ["--input-type=module", "-e", code, "--", cwd, ...args], {
-				cwd, env: { ...process.env, PI_CODING_AGENT_DIR: agent }, encoding: "utf8", timeout: 5_000,
+				cwd,
+				env: { ...process.env, PI_CODING_AGENT_DIR: agent },
+				encoding: "utf8",
+				// The child takes about 1.3 seconds in isolation but exceeded 5 seconds
+				// when the full suite ran test files in parallel on Windows.
+				timeout: 30_000,
 			});
 			assert.ifError(child.error);
 			assert.equal(child.status, 0, child.stderr);
