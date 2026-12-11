@@ -218,6 +218,16 @@ test("shared formatter distinguishes lifecycle, navigation, and running details 
 		"worker A — Tree navigation unconfirmed");
 });
 
+test("shared roster shows task time during compaction but not during retries or approval", () => {
+	const row: ChristinaRosterRow = { workerId: "w1", state: "live" };
+	const format = (status: WorkerSnapshot["status"], runStartedAt?: number) =>
+		formatChristinaRosterRow({ ...row, snapshot: snapshot(status, { runStartedAt }) }, theme, 65_000);
+	assert.equal(format("compacting", 0), "w1 — Compacting 1m5s");
+	assert.equal(format("compacting"), "w1 — Compacting");
+	assert.equal(format("retrying", 0), "w1 — Retrying #1");
+	assert.equal(format("waiting_approval", 0), "w1 — Awaiting approval");
+});
+
 test("shared roster and panel keep archive and compaction warnings distinct from worker lifecycle", () => {
 	const blocked: ChristinaRosterRow = {
 		workerId: "blocked", state: "crashed", snapshot: snapshot("crashed", {
@@ -423,10 +433,13 @@ test("fullscreen uses the host's rendered Container dock cache and never measure
 	}
 });
 
-test("regular mode can show the panel roster and never mounts a hover hook", () => {
+test("regular mode shows task time in the compacting panel row and never mounts a hover hook", t => {
+	t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
 	const f = tuiFixture(false);
 	const nativeInput = Reflect.get(f.tui, "handleTerminalInput");
-	const roster: ChristinaRosterRow[] = [{ workerId: "worker-A", state: "starting" }];
+	const roster: ChristinaRosterRow[] = [
+		{ workerId: "worker-A", state: "live", snapshot: snapshot("compacting", { runStartedAt: 35_000 }) },
+	];
 	const badge = createChristinaBorderBadge(f.ctx, {
 		isActive: () => true, isPanelOpen: () => false, readRoster: () => roster, onClick() {},
 	});
@@ -436,7 +449,7 @@ test("regular mode can show the panel roster and never mounts a hover hook", () 
 		const overlay = f.tui.showOverlay(panel, { width: 68, maxHeight: "80%" });
 		f.tui.renderNow();
 		const rendered = (Reflect.get(f.tui, "previousLines") as string[]).join("\n");
-		assert.match(rendered, /worker-A — Starting…/);
+		assert.match(rendered, /worker-A — Compacting 1m5s/);
 		overlay.hide();
 	} finally {
 		badge?.dispose();
@@ -444,7 +457,8 @@ test("regular mode can show the panel roster and never mounts a hover hook", () 
 	}
 });
 
-test("fullscreen hover uses the painted label cells, yields clicks, and hides across resize and deactivation", async () => {
+test("fullscreen hover uses the painted label cells, yields clicks, and hides across resize and deactivation", async t => {
+	t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
 	const f = tuiFixture(true);
 	let active = false;
 	let panelOpen = false;
@@ -516,6 +530,10 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 
 		f.terminal.mouse(35, x, y);
 		f.tui.renderNow();
+		roster = [{ workerId: "run", state: "live", snapshot: snapshot("compacting", { runStartedAt: 35_000 }) }];
+		badge.sync();
+		f.tui.renderNow();
+		assert.match(f.screen().join("\n"), /run — Compacting 1m5s/);
 		roster = [{ workerId: "finished", state: "released" }];
 		badge.sync();
 		f.tui.renderNow();

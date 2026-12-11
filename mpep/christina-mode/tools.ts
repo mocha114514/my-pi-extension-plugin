@@ -284,7 +284,8 @@ function buildSnapshotSummaryData(workerId: string, s: WorkerSnapshot, shutdownU
 		? Math.round((s.contextTokens / s.contextWindow) * 100)
 		: undefined;
 
-	const currentRunElapsedSeconds = s.runStartedAt && (s.status !== "idle" || !s.navigation)
+	// The wire field keeps its historical name but measures the current task, not an attempt.
+	const currentRunElapsedSeconds = s.runStartedAt !== undefined && (s.status !== "idle" || !s.navigation)
 		? Math.max(0, Math.round((Date.now() - s.runStartedAt) / 1000))
 		: undefined;
 
@@ -855,7 +856,10 @@ export function registerChristinaTools(
 	registerChristinaTool({
 		name: "christina_status",
 		label: "Christina Status",
-		description: "Read one worker's metadata, exact final output, tree, node, navigation receipt, or unread events. Summary, output, and unread do not require a live worker. Use the returned continuation arguments exactly.",
+		description: "Read one worker's metadata, exact final output, tree, node, navigation receipt, or unread events. " +
+			"Summary, output, and unread do not require a live worker. " +
+			"In the summary, currentRunElapsedSeconds (when present) measures time since the current task started, including compaction and retries. " +
+			"Use the returned continuation arguments exactly.",
 		promptSnippet: "inspect a worker's metadata, report, tree, receipt, or unread events",
 		parameters: Type.Object({
 			workerId: workerIdSchema(),

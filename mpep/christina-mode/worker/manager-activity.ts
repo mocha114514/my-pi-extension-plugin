@@ -96,7 +96,6 @@ export class WorkerActivity {
 	status: WorkerStatus = "starting";
 	activeTools = new Map<string, string>();
 	private syntheticToolSeq = 0;
-	runStartedAt: number | undefined;
 	lastActivityAt: number = Date.now();
 	private lastProbeAt = 0;
 	private probeFailStreak = 0;
@@ -143,6 +142,11 @@ export class WorkerActivity {
 		this.port = port;
 	}
 
+	/** Task start shared by live snapshots and completion events, not an attempt start. */
+	get runStartedAt(): number | undefined {
+		return this.tasks.currentStartedAt;
+	}
+
 	prepareForLaunch(): void {
 		// A stopped process cannot produce another settle event. Its half-finished turn must
 		// not keep the replacement worker permanently ineligible for idle-only navigation.
@@ -152,7 +156,6 @@ export class WorkerActivity {
 		this.runSettlement = undefined;
 		this.completionWakeups.length = 0;
 		this.tasks.clear();
-		this.runStartedAt = undefined;
 		this.activeTools.clear();
 		this.notifiedExtensionErrors.clear();
 		this.retryAttempt = undefined;
@@ -378,8 +381,10 @@ export class WorkerActivity {
 				this.invalidateSettlement();
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				this.runStartedAt = Date.now();
-				this.tasks.agentStarted(this.runStartedAt);
+				// Another agent_start can continue the same task. If settlement
+				// arrived, start fresh even if its idle probe is still pending.
+				if (this.receivedSettlement) this.tasks.clear();
+				this.tasks.agentStarted(Date.now());
 				this.sawAgentEnd = false;
 				this.abortRequested = false;
 				this.receivedSettlement = false;
@@ -641,10 +646,10 @@ export class WorkerActivity {
 	}
 
 	handleTaskBoundary(input: WorkerTaskBoundary): void {
+		if (this.receivedSettlement) return;
 		const completedAt = Date.now();
 		const previous = this.tasks.boundary(input, completedAt);
 		if (!previous) return;
-		this.runStartedAt = completedAt;
 		this.currentTextItem = "";
 		this.touchHeartbeat();
 		// The next user task already started. Its eventual quiescence must not
@@ -656,7 +661,8 @@ export class WorkerActivity {
 	private recordSettlement(client: ChristinaRpcClient, reportedAborted: boolean): void {
 		if (this.receivedSettlement) return;
 		this.receivedSettlement = true;
-		const task = this.tasks.settled();
+		// Keep the task start visible until idle is confirmed or a new task starts.
+		const task = this.tasks.settledResult();
 		const aborted = reportedAborted || this.abortRequested || task.aborted;
 		this.runSettlement = { aborted, error: task.error };
 		this.finalOutput = task.text;
@@ -775,7 +781,7 @@ export class WorkerActivity {
 			this.activeTools.clear();
 			this.retryAttempt = undefined;
 			this.retryReason = undefined;
-			this.runStartedAt = undefined;
+			this.tasks.clear();
 			this.sawAgentEnd = false;
 			this.abortRequested = false;
 			if (settlement.error) {

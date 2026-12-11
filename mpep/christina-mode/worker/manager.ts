@@ -692,7 +692,6 @@ export class ChristinaWorkerManager {
 		this.cancelPendingApprovals();
 		this.activity.clearTimers();
 		this.activity.activeTools.clear();
-		this.activity.runStartedAt = undefined;
 		const rawStderr = client.stderrText().trim();
 		if (rawStderr) this.lastStderr = rawStderr;
 		const summaryStderr = rawStderr ? `: ${sanitizeControlText(rawStderr, 180)}` : "";

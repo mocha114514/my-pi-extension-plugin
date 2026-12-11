@@ -42,15 +42,17 @@ function workerStatus(row: ChristinaRosterRow, now: number): [Parameters<Theme["
 	switch (snapshot.status) {
 		case "starting": return ["dim", t("christina.status.starting")];
 		case "idle": return ["dim", t("christina.status.idle")];
-		case "running": {
-			const tool = snapshot.activeTool ? sanitizeChristinaText(snapshot.activeTool) : "";
+		case "running":
+		case "compacting": {
+			const running = snapshot.status === "running";
+			const status = running ? t("christina.status.running") : t("christina.status.compacting");
+			const tool = running && snapshot.activeTool ? sanitizeChristinaText(snapshot.activeTool) : "";
 			const elapsed = snapshot.runStartedAt === undefined
 				? ""
 				: formatCompactDuration((now - snapshot.runStartedAt) / 1000);
-			return ["success", [t("christina.status.running"), tool, elapsed].filter(Boolean).join(" ")];
+			return [running ? "success" : "accent", [status, tool, elapsed].filter(Boolean).join(" ")];
 		}
 		case "retrying": return ["warning", t("christina.status.retrying", { attempt: snapshot.retryAttempt ?? 1 })];
-		case "compacting": return ["accent", t("christina.status.compacting")];
 		case "waiting_approval": return ["warning", t("christina.status.waitingApproval")];
 		case "stalled": return ["error", t("christina.roster.stalled")];
 		case "error": return ["error", t("christina.roster.error")];

@@ -453,8 +453,134 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	assert.equal(fleet.getLatestOutput("w1"), undefined);
 });
 
+for (const continuation of ["overflow recovery", "provider retry", "pre-settlement continuation"] as const) {
+	test(`task time survives another agent_start during ${continuation}`, async t => {
+		const startedAt = 80_000;
+		t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
+		const completions: ChristinaWorkerEventPayload[] = [];
+		const f = managed(t, {
+			onStateChange() {},
+			onWakeup() {},
+			onRunCompletion(event) { completions.push(event); },
+		});
+		const finished = { role: "assistant", stopReason: "stop", content: "done" };
+		const failure = { role: "assistant", stopReason: "error", errorMessage: continuation };
+		const first = continuation === "pre-settlement continuation" ? finished : failure;
+
+		f.inject({ type: "agent_start" });
+		f.inject({ type: "turn_start" });
+		t.mock.timers.tick(12_000);
+		f.inject({ type: "message_end", message: first });
+		f.inject({ type: "turn_end", message: first });
+		f.inject({ type: "agent_end", messages: [first], willRetry: continuation === "provider retry" });
+		if (continuation === "overflow recovery") {
+			f.inject({ type: "compaction_start", reason: "overflow" });
+			assert.equal(f.worker.getSnapshot().status, "compacting");
+			assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+		} else if (continuation === "provider retry") {
+			f.inject({ type: "auto_retry_start", attempt: 1 });
+		}
+		assert.equal(completions.length, 0);
+
+		t.mock.timers.tick(3_000);
+		if (continuation === "overflow recovery") {
+			f.inject({ type: "compaction_end", reason: "overflow", aborted: false, willRetry: true });
+			assert.equal(f.requests[0]?.type, "get_state");
+		}
+		f.inject({ type: "agent_start" });
+		f.inject({ type: "turn_start" });
+		if (continuation === "overflow recovery") {
+			f.reply(0, { isStreaming: true, isCompacting: false });
+			await tick();
+		}
+		assert.equal(f.worker.getSnapshot().status, "running");
+		assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+
+		t.mock.timers.tick(5_000);
+		f.inject({ type: "message_end", message: finished });
+		if (continuation === "provider retry") f.inject({ type: "auto_retry_end", success: true, attempt: 1 });
+		f.inject({ type: "turn_end", message: finished });
+		f.inject({ type: "agent_end", messages: [finished], willRetry: false });
+		f.inject({ type: "agent_settled" });
+		assert.equal(completions.length, 1);
+		const completion = completions[0];
+		assert.equal(completion?.eventType, "worker_finished");
+		assert.equal(completion.elapsedSeconds, 20);
+	});
+}
+
+test("threshold compaction between turns preserves the task start until confirmed idle", async t => {
+	const startedAt = 80_000;
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
+	const f = managed(t);
+	const toolTurn = { role: "assistant", stopReason: "toolUse", content: [] };
+	const finished = { role: "assistant", stopReason: "stop", content: "done" };
+	f.inject({ type: "agent_start" });
+	f.inject({ type: "turn_start" });
+	t.mock.timers.tick(10_000);
+	f.inject({ type: "turn_end", message: toolTurn });
+	f.inject({ type: "compaction_start", reason: "threshold" });
+	t.mock.timers.tick(4_000);
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+	f.inject({ type: "compaction_end", reason: "threshold", aborted: false, willRetry: false });
+	assert.equal(f.requests[0]?.type, "get_state");
+	f.reply(0, { isStreaming: true, isCompacting: false });
+	await tick();
+	f.inject({ type: "turn_start" });
+	assert.equal(f.worker.getSnapshot().status, "running");
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+
+	f.inject({ type: "turn_end", message: finished });
+	f.inject({ type: "agent_end", messages: [toolTurn, finished], willRetry: false });
+	f.inject({ type: "agent_settled" });
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt, "settlement does not replace the idle probe");
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	assert.equal(f.requests[1]?.type, "get_state");
+	f.reply(1, { isStreaming: false, isCompacting: false });
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "idle");
+	assert.equal(f.worker.getSnapshot().runStartedAt, undefined);
+});
+
+test("a new prompt after settlement starts a fresh task even while the previous idle probe is pending", async t => {
+	const startedAt = 80_000;
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
+	const elapsed: number[] = [];
+	const f = managed(t, {
+		onStateChange() {},
+		onWakeup() {},
+		onRunCompletion(event) { if (event.eventType === "worker_finished") elapsed.push(event.elapsedSeconds); },
+	});
+	const finished = { role: "assistant", stopReason: "stop", content: "done" };
+	f.inject({ type: "agent_start" });
+	t.mock.timers.tick(60_000);
+	f.inject({ type: "agent_end", messages: [finished], willRetry: false });
+	f.inject({ type: "agent_settled" });
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	assert.equal(f.requests[0]?.type, "get_state");
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+
+	const prompt = f.worker.sendInstruction("next task", "prompt");
+	await tick();
+	assert.equal(f.requests[1]?.type, "prompt");
+	f.reply(1, { disposition: "started" });
+	const nextStartedAt = Date.now();
+	f.inject({ type: "agent_start" });
+	await prompt;
+	f.reply(0, { isStreaming: false, isCompacting: false });
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "running");
+	assert.equal(f.worker.getSnapshot().runStartedAt, nextStartedAt);
+
+	t.mock.timers.tick(4_000);
+	f.inject({ type: "agent_end", messages: [finished], willRetry: false });
+	f.inject({ type: "agent_settled" });
+	assert.deepEqual(elapsed, [60, 4]);
+});
+
 test("follow-up boundaries persist separate results within one agent_settled, without giving steers or failed tasks IDs", async t => {
-	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const startedAt = 80_000;
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
 	const recorded: Array<{ event: ChristinaWorkerEventPayload; text?: string; sessionId?: string }> = [];
 	const f = managed(t, {
 		onStateChange() {}, onWakeup() {},
@@ -474,17 +600,24 @@ test("follow-up boundaries persist separate results within one agent_settled, wi
 	f.inject({ type: "agent_start" });
 	boundary("start", "initial");
 	f.inject({ type: "turn_end", message: first });
+	t.mock.timers.tick(5_000);
 	f.inject({ type: "message_start", message: { role: "user", content: "steer" } });
 	f.inject({ type: "turn_end", message: afterSteer });
 	assert.equal(recorded.length, 0);
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+	t.mock.timers.tick(7_000);
 	boundary("followUp", "empty");
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt + 12_000);
 	assert.equal(recorded[0]?.text, "First final\n🔬");
 	assert.equal(recorded[0]?.sessionId, sessionId);
 	f.inject({ type: "turn_end", message: { role: "assistant", stopReason: "toolUse", content: [
 		{ type: "text", text: "intermediate narration must not be archived" }, { type: "toolCall", id: "fixture" },
 	] } });
 	f.inject({ type: "turn_end", message: empty });
+	t.mock.timers.tick(3_000);
 	boundary("followUp", "failed");
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt + 15_000);
+	t.mock.timers.tick(4_000);
 	f.inject({ type: "turn_end", message: errored });
 	f.inject({ type: "agent_end", messages: [first, afterSteer, empty, errored] });
 	f.inject({ type: "agent_settled" });
@@ -499,9 +632,12 @@ test("follow-up boundaries persist separate results within one agent_settled, wi
 	const partial = assistant("partial");
 	f.inject({ type: "turn_end", message: partial });
 	f.inject({ type: "agent_end", messages: [partial] });
+	t.mock.timers.tick(6_000);
 	f.inject({ type: "agent_settled", aborted: true });
 	assert.equal(recorded.at(-1)?.event.eventType, "worker_aborted");
 	assert.equal(recorded.at(-1)?.text, undefined);
+	assert.deepEqual(recorded.map(({ event }) => "elapsedSeconds" in event ? event.elapsedSeconds : undefined),
+		[12, 3, 4, 6]);
 });
 
 test("a navigation receipt re-arms settlement of a target hook run already ended", async t => {

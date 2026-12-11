@@ -52,6 +52,10 @@ export class WorkerTasks {
 	private sessionId?: string;
 	private splitSinceAgentStart = false;
 
+	get currentStartedAt(): number | undefined {
+		return this.startedAt;
+	}
+
 	clear(): void {
 		this.result = emptyResult();
 		this.previousAttempt = undefined;
@@ -95,10 +99,8 @@ export class WorkerTasks {
 		}
 	}
 
-	settled(): CompletedWorkerTask {
-		const result = this.snapshot(this.result);
-		this.clear();
-		return result;
+	settledResult(): CompletedWorkerTask {
+		return this.snapshot(this.result);
 	}
 
 	private snapshot(result: AssistantResult): CompletedWorkerTask {

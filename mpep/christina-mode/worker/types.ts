@@ -83,6 +83,7 @@ export interface WorkerSnapshot {
 	contextWindow?: number;
 	turns: number;
 	activeTool?: string;
+	/** Start of the current task (epoch milliseconds), shared across agent attempts. */
 	runStartedAt?: number;
 	lastActivityAt?: number;
 	silenceSeconds: number;

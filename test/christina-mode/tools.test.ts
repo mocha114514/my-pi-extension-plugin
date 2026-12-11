@@ -479,6 +479,26 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 	assert.equal(failedStart.data.untrustedStartupError.text, "startup fixture error");
 });
 
+test("status elapsed measures the current task during compaction and is absent after idle confirmation", async t => {
+	t.mock.timers.enable({ apis: ["Date"], now: 65_000 });
+	const row: ChristinaRosterRow = {
+		workerId: "w1",
+		state: "live",
+		snapshot: { ...snapshot("running"), runStartedAt: 0 },
+	};
+	const { execute } = fixture({ rows: [row] });
+	const elapsed = async () => {
+		const result = await execute("christina_status", { workerId: "w1" });
+		return parseSuccess(result).data.snapshot.currentRunElapsedSeconds;
+	};
+	assert.equal(await elapsed(), 65);
+	row.snapshot = { ...snapshot("compacting"), runStartedAt: 0 };
+	t.mock.timers.tick(5_000);
+	assert.equal(await elapsed(), 70);
+	row.snapshot = snapshot("idle");
+	assert.equal(await elapsed(), undefined);
+});
+
 test("a release in progress wins over the temporary archive fence and shutdown uncertainty", async () => {
 	const entered = Promise.withResolvers<void>();
 	const terminal = Promise.withResolvers<void>();
