@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import type { ChristinaRpcClient, RpcEvent } from "../rpc-client.ts";
 import {
-	untrustedText,
+	workerText,
 	type ChristinaWorkerEventPayload,
 } from "../protocol.ts";
 import type { WorkerCompletionOutput } from "../output-store.ts";
@@ -560,7 +560,7 @@ export class WorkerActivity {
 				this.port.hooks.onWakeup({
 					eventType: "worker_extension_error",
 					summary: "Worker reported an extension error.",
-					untrustedError: untrustedText(sanitizeControlText(formatted, 240)),
+					workerError: workerText(sanitizeControlText(formatted, 240)),
 				});
 				break;
 			}
@@ -686,7 +686,7 @@ export class WorkerActivity {
 				eventType: "worker_stopped_with_error",
 				elapsedSeconds: elapsedSec,
 				summary: `Worker stopped with error after ${elapsedSec}s. Inspect status or the session tree and nodes and inform the user.`,
-				untrustedError: untrustedText(sanitizeControlText(error, 240)),
+				workerError: workerText(sanitizeControlText(error, 240)),
 				nextActions: [
 					{ tool: "christina_status", args: { workerId } },
 					{ tool: "christina_status", args: { workerId, view: "tree" } },

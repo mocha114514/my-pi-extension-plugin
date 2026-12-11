@@ -221,7 +221,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const receivedReport = (workerId: string) => completionsFor(workerId)[0];
 		const readReport = async (workerId: string, outputId: string) => {
 			const result = await host.call("christina_status", { workerId, view: "output", outputId });
-			return JSON.parse(result.content[0].text).data.untrustedOutput.text;
+			return JSON.parse(result.content[0].text).data.workerOutput.text;
 		};
 		await Promise.all(reports.map(workerId => host.call("christina_send", { workerId, message: `report-${workerId}` })));
 		for (let n = 0; n < 100 && !reports.every(receivedReport); n++) await delay(30);

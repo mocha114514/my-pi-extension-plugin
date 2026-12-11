@@ -477,7 +477,7 @@ test("the manager wakes once when an unconfirmed prompt is later rejected", asyn
 	assert.equal(wakeups.length, 1);
 	const wakeup = wakeups[0];
 	assert.equal(wakeup?.eventType, "worker_late_prompt_rejection");
-	assert.equal(wakeup.untrustedError.text, "preflight rejected");
+	assert.equal(wakeup.workerError.text, "preflight rejected");
 	assert.doesNotMatch(JSON.stringify(wakeups[0]), /private prompt/);
 });
 

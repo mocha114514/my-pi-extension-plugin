@@ -596,7 +596,7 @@ test("uncertain shutdown blocks its own release and consumes capacity without bl
 	await eventually(() => !worker.hasLiveProcess() && f.notices.some(event =>
 		event.eventType === "worker_crashed" &&
 		event.exitCode === 7 &&
-		event.untrustedError.text.includes("exited unexpectedly (code 7)"),
+		event.workerError.text.includes("exited unexpectedly (code 7)"),
 	));
 	assert.match(worker.getSnapshot().lastError ?? "", /exited unexpectedly \(code 7\)/);
 	assert.equal(new ChristinaLifecycleLock(file(worker, WORKER_LEASE_DIR)).activePid(), process.pid);

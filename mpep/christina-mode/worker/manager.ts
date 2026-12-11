@@ -14,7 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ChristinaConfig } from "../config.ts";
 import { NavigationReceiptStore, type NavigationResultWithReceipt } from "../navigation-receipts.ts";
 import { workerDir } from "../paths.ts";
-import { untrustedText } from "../protocol.ts";
+import { workerText } from "../protocol.ts";
 import { ChristinaRosterStore } from "../roster-store.ts";
 import { ChristinaRpcClient, type RpcUIResponder } from "../rpc-client.ts";
 import { WORKER_SLOT_FILE } from "../worker-name.ts";
@@ -303,7 +303,7 @@ export class ChristinaWorkerManager {
 			this.hooks.onWakeup({
 				eventType: "worker_startup_failed",
 				summary: "Worker startup failed.",
-				untrustedError: untrustedText(msg),
+				workerError: workerText(msg),
 				nextActions: [
 					{ tool: "christina_status", args: { workerId: this.workerId } },
 					{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
@@ -466,7 +466,7 @@ export class ChristinaWorkerManager {
 			this.hooks.onWakeup({
 				eventType: "worker_launch_preparation_failed",
 				summary: "Failed to prepare worker launch.",
-				untrustedError: untrustedText(msg),
+				workerError: workerText(msg),
 			});
 			return false;
 		}
@@ -538,7 +538,7 @@ export class ChristinaWorkerManager {
 			this.hooks.onWakeup({
 				eventType: "worker_startup_failed",
 				summary: "Background worker failed to start. Inspect status or retry via restart.",
-				untrustedError: untrustedText(msg),
+				workerError: workerText(msg),
 				nextActions: [
 					{ tool: "christina_status", args: { workerId: this.workerId } },
 					{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
@@ -571,7 +571,7 @@ export class ChristinaWorkerManager {
 				this.hooks.onWakeup({
 					eventType: "worker_session_drift",
 					summary: "Worker reported an unverified session path; restart will return to the last verified christina session.",
-					untrustedPath: untrustedText(detail),
+					workerPath: workerText(detail),
 				});
 			}
 			return false;
@@ -709,7 +709,7 @@ export class ChristinaWorkerManager {
 			exitCode: code,
 			processExited,
 			summary: "Worker process exited or disconnected unexpectedly. Inform the user clearly and restart when ready to resume its saved session.",
-			untrustedError: untrustedText(msg),
+			workerError: workerText(msg),
 			nextActions: [
 				{ tool: "christina_status", args: { workerId: this.workerId } },
 				{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
@@ -1080,7 +1080,7 @@ export class ChristinaWorkerManager {
 					this.hooks.onWakeup({
 						eventType: "worker_late_prompt_rejection",
 						summary: "Worker rejected an unconfirmed prompt. Inspect status before deciding what to do next.",
-						untrustedError: untrustedText(detail),
+						workerError: workerText(detail),
 						nextActions: [{ tool: "christina_status", args: { workerId: this.workerId } }],
 					});
 				},

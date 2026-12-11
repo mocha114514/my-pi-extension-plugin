@@ -217,7 +217,7 @@ test("lists compact roster status and forwards create/release/wake with the righ
 	const listJson = parseSuccess(list);
 	assert.equal(listJson.tool, "christina_worker");
 	assert.equal(listJson.action, "list");
-	assert.equal(listJson.trust, "plugin_data");
+	assert.equal(listJson.origin, "plugin");
 	assert.equal(listJson.data.aliveCount, 1);
 	assert.equal(listJson.data.limit, 3);
 	assert.deepEqual(listJson.data.workers, [
@@ -378,7 +378,7 @@ test("leases the worker for send, inspection, and normal control while preservin
 	const tree = await execute("christina_status", { workerId: "w8", view: "tree", includeTools: true }, signal);
 	assert.deepEqual(tree.details, { workerId: "w8", name: "Mei", view: "tree", sessionId: "s8", instanceId: "instance-8", leafId: "entry" });
 	const treeJson = parseSuccess(tree);
-	assert.equal(treeJson.trust, "untrusted_worker_data");
+	assert.equal(treeJson.origin, "worker");
 	assert.equal(treeJson.name, "Mei");
 	assert.equal(treeJson.data.sessionId, "s8");
 	assert.equal(treeJson.data.instanceId, "instance-8");
@@ -388,7 +388,7 @@ test("leases the worker for send, inspection, and normal control while preservin
 	const node = await execute("christina_status", { workerId: "w8", view: "node", entryId: "entry" }, signal);
 	assert.deepEqual(node.details, { workerId: "w8", name: "Mei", view: "node", entryId: "entry", sessionId: "s8" });
 	const nodeJson = parseSuccess(node);
-	assert.equal(nodeJson.trust, "untrusted_worker_data");
+	assert.equal(nodeJson.origin, "worker");
 	assert.equal(nodeJson.data.found, true);
 	assert.match(nodeJson.data.content, /le: user\n\nfixture message body/);
 
@@ -403,11 +403,11 @@ test("leases the worker for send, inspection, and normal control while preservin
 	}, signal);
 	const navJson = parseSuccess(nav);
 	assert.equal(navJson.workerId, "w9");
-	assert.equal(navJson.trust, "untrusted_worker_data");
+	assert.equal(navJson.origin, "worker");
 	assert.equal(navJson.data.outcome, "navigated");
-	assert.deepEqual(navJson.data.untrustedBranchSummary, {
+	assert.deepEqual(navJson.data.workerBranchSummary, {
 		id: "summary",
-		trust: "untrusted_worker_data",
+		origin: "worker",
 		text: "branch text", totalLength: 11, truncated: false,
 	});
 	assert.deepEqual(nav.details, {
@@ -476,7 +476,7 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 	assert.equal(disconnected.data.snapshot.connection, "rpc_disconnected_process_alive");
 
 	const failedStart = parseSuccess(await execute("christina_status", { workerId: "failed-start" }));
-	assert.equal(failedStart.data.untrustedStartupError.text, "startup fixture error");
+	assert.equal(failedStart.data.workerStartupError.text, "startup fixture error");
 });
 
 test("status elapsed measures the current task during compaction and is absent after idle confirmation", async t => {
@@ -577,7 +577,7 @@ test("reports archive recovery blocks and compaction settlement without treating
 	assert.deepEqual((pending.details as { compaction: unknown }).compaction, { pending: true });
 
 	const settledJson = parseSuccess(await execute("christina_status", { workerId: "settled" }));
-	assert.deepEqual(settledJson.data.snapshot.compaction, { pending: false, lastOutcome: { trust: "untrusted_worker_data", text: "ok", truncated: false, totalLength: 2 } });
+	assert.deepEqual(settledJson.data.snapshot.compaction, { pending: false, lastOutcome: { origin: "worker", text: "ok", truncated: false, totalLength: 2 } });
 });
 
 test("unread tool pages the real archived fleet across acknowledgments, new arrivals, and a large Unicode body", async (t) => {
@@ -626,7 +626,7 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 			events: Array<{ id: string; offset: number; truncated: boolean; chunk?: string; event?: unknown }>;
 			pagination: { hasMore: boolean; nextCursor?: string; nextOffset?: number; nextAction?: unknown };
 		}>(result);
-		assert.equal(json.trust, "untrusted_worker_data");
+		assert.equal(json.origin, "worker");
 		assert.equal(json.name, name);
 		const details = result.details as { name?: string; count: number; nextCursor?: string; nextOffset?: number };
 		assert.equal(details.name, name);
@@ -769,9 +769,9 @@ test("late receipts expose a metadata pointer and losslessly page either part by
 		let first = true;
 		while (args) {
 			const page = parseSuccess(await execute("christina_status", args));
-			assert.equal(page.trust, "untrusted_worker_data");
+			assert.equal(page.origin, "worker");
 			assert.equal(page.data.entryId, entryId);
-			const chunk = page.data.untrustedReceiptText.text;
+			const chunk = page.data.workerReceiptText.text;
 			if (first) assert.equal(page.data.page.nextOffset, 7_399);
 			first = false;
 			reconstructed += chunk;
@@ -818,7 +818,7 @@ test("approval list exposes uncertainty separately from pending requests", async
 	const { execute } = fixture({ workers: { w1: { listApprovals: () => [], listApprovalDeliveries: () => [delivery] } } });
 	const result = await execute("christina_approval", { workerId: "w1", action: "list" });
 	const json = parseSuccess(result);
-	assert.equal(json.trust, "untrusted_worker_data");
+	assert.equal(json.origin, "worker");
 	assert.deepEqual(json.data.pending, []);
 	assert.deepEqual(json.data.submitting, []);
 	assert.deepEqual(json.data.recentDeliveries, [delivery]);
@@ -891,7 +891,7 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 	const pending = await execute("christina_approval", { workerId: "w2", action: "list" });
 	const pendingJson = parseSuccess(pending);
 	assert.equal(pendingJson.workerId, "w2");
-	assert.equal(pendingJson.trust, "untrusted_worker_data");
+	assert.equal(pendingJson.origin, "worker");
 	assert.equal(pendingJson.data.pending[0].request.command, "synthetic-command-w2");
 	assert.doesNotMatch(JSON.stringify(pending), /synthetic-command-w1/);
 	assert.equal((pending.details as { workerId: string }).workerId, "w2");
@@ -1103,17 +1103,17 @@ test("output is scoped, paginates exact UTF-16 text, and never echoes it in summ
 	});
 	const summary = parseSuccess(await execute("christina_status", { workerId: "w1" }));
 	assert.equal(summary.data.latestOutput.totalLength, body.length);
-	assert.equal(Object.hasOwn(summary.data, "untrustedLatestCompletedOutput"), false);
+	assert.equal(Object.hasOwn(summary.data, "workerLatestCompletedOutput"), false);
 	const args = summary.data.latestOutput.nextAction.args;
 	const first = parseSuccess(await execute("christina_status", args));
-	assert.equal(first.trust, "untrusted_worker_data");
-	assert.equal(first.data.untrustedOutput.text.length, 65_535);
+	assert.equal(first.origin, "worker");
+	assert.equal(first.data.workerOutput.text.length, 65_535);
 	assert.equal(first.data.page.nextOffset, 65_535);
 	const rest = parseSuccess(await execute("christina_status", first.data.page.nextAction.args));
-	assert.equal(first.data.untrustedOutput.text + rest.data.untrustedOutput.text, body);
+	assert.equal(first.data.workerOutput.text + rest.data.workerOutput.text, body);
 	assert.equal(rest.data.page.nextOffset, undefined);
 	const boundary = parseSuccess(await execute("christina_status", { ...args, outputId: "exact" }));
-	assert.equal(boundary.data.untrustedOutput.text, exact);
+	assert.equal(boundary.data.workerOutput.text, exact);
 	assert.equal(boundary.data.page.truncated, false);
 	for (const offset of [-1, 1.5, 65_536, body.length + 1]) {
 		await expectToolError(execute("christina_status", { ...args, offset }), { code: "invalid_arguments", message: /Offset/ });
@@ -1133,13 +1133,13 @@ test("summary bounds diagnostic text and excludes completed body", async () => {
 	} }] });
 	const result = await execute("christina_status", { workerId: "w1" });
 	const data = parseSuccess(result).data.snapshot;
-	for (const [value, limit] of [[data.untrustedStderrTail, 1200], [data.untrustedLastError, 1200],
-		[data.activeTool, 240], [data.retry.reason, 600], [data.untrustedRecentActivity[0], 240]]) {
+	for (const [value, limit] of [[data.workerStderrTail, 1200], [data.workerLastError, 1200],
+		[data.activeTool, 240], [data.retry.reason, 600], [data.workerRecentActivity[0], 240]]) {
 		assert.ok(value.text.length <= limit);
 		assert.equal(value.totalLength, diagnostic.length);
 		assert.equal(value.truncated, true);
 		assert.doesNotMatch(value.text, /[\uD800-\uDFFF]/u);
-		if (value === data.untrustedStderrTail || value === data.retry.reason) assert.match(value.guidance, /runtime diagnostic/);
+		if (value === data.workerStderrTail || value === data.retry.reason) assert.match(value.guidance, /runtime diagnostic/);
 		else assert.equal(value.nextAction.args.view, "tree");
 	}
 	assert.doesNotMatch(textOf(result), /private final output/);
@@ -1202,7 +1202,7 @@ test("long deletion details require contiguous actual delivery before either dec
 		const { data, name: pageName } = parseSuccess(result);
 		assert.equal(pageName, name);
 		assert.equal(Object.hasOwn(args, "name"), false);
-		text += data.untrustedRequestText;
+		text += data.workerRequestText;
 		args = data.page.nextAction?.args;
 		if (args) await expectToolError(tryDecision("deny"), { message: /Read the full details/ });
 	}
@@ -1237,7 +1237,7 @@ test("sync navigation fits 16 KiB and continues both receipt parts without anoth
 	assert.equal(data.newLeafId, "landed");
 	assert.deepEqual(data.warnings, receipt.warnings);
 	assert.equal(data.receiptId, receipt.receiptId);
-	for (const [first, expected] of [[data.untrustedEditorDraft, draft], [data.untrustedBranchSummary, summary]]) {
+	for (const [first, expected] of [[data.workerEditorDraft, draft], [data.workerBranchSummary, summary]]) {
 		assert.ok(first.text.length > 0);
 		assert.equal(first.truncated, true);
 		let text = first.text;
@@ -1247,7 +1247,7 @@ test("sync navigation fits 16 KiB and continues both receipt parts without anoth
 			const envelope = parseSuccess(await execute("christina_status", args));
 			assert.equal(envelope.name, name);
 			const page = envelope.data;
-			text += page.untrustedReceiptText.text;
+			text += page.workerReceiptText.text;
 			args = page.page.nextAction?.args;
 		}
 		assert.equal(text, expected);

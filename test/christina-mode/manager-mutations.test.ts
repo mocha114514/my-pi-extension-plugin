@@ -864,7 +864,7 @@ test("a late rejected prompt emits one recovery notice without resending", async
 	assert.equal(f.requests.length, 1);
 	assert.equal(f.notices.length, 1);
 	assert.equal(f.notices[0]?.eventType, "worker_late_prompt_rejection");
-	assert.equal(f.notices[0]?.untrustedError.text, "synthetic rejection");
+	assert.equal(f.notices[0]?.workerError.text, "synthetic rejection");
 });
 
 test("restart cancellation before commit skips work; after commit it reports the actual result", async t => {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { loadChristinaConfig } from "../../mpep/christina-mode/config.ts";
+import { getBuiltInPrompts, loadChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import christinaModeExtension from "../../mpep/christina-mode/index.ts";
 import {
 	attachWorkerId,
@@ -26,6 +26,7 @@ import {
 	type ChristinaWakeupBatchEnvelope,
 	type ChristinaWorkerEventPayload,
 } from "../../mpep/christina-mode/protocol.ts";
+import { formatUnreadPage } from "../../mpep/christina-mode/unread-tool-page.ts";
 
 test("serializeChristinaJson escapes terminal/bidi/line-separator controls while staying strictly valid JSON", () => {
 	const raw = "ok\x1b[31mred\x01\u009b\u202efake\u2028\u2029中文🧪";
@@ -63,7 +64,7 @@ test("wakeup batch formatting wraps worker and roster_ready events into a single
 	assert.equal(parsed.protocol, CHRISTINA_PROTOCOL_VERSION);
 	assert.equal(parsed.source, CHRISTINA_PROTOCOL_SOURCE);
 	assert.equal(parsed.kind, "wakeup_batch");
-	assert.equal(parsed.trust, "plugin_notice");
+	assert.equal(parsed.origin, "plugin");
 	assert.equal(parsed.issuedAt, "2026-01-01T00:00:00.000Z");
 	assert.equal(parsed.events.length, 2);
 	assert.equal(parsed.events[0]?.eventType, "roster_ready");
@@ -93,7 +94,7 @@ test("tool success/error envelope builders and error code classification stay co
 	const okText = formatToolSuccessJson({
 		tool: "christina_worker",
 		action: "list",
-		trust: "plugin_data",
+		origin: "plugin",
 		data: { aliveCount: 1, limit: 3 },
 	});
 	assert.equal(isChristinaToolEnvelopeText(okText), true);
@@ -220,7 +221,47 @@ test("index tool_result hook wraps Pi core validation errors for christina_* too
 	);
 });
 
-test("built-in ZH and EN system prompts document the christina-mode/v1 JSON protocol and trust boundaries", (t) => {
+test("unread pages translate events archived with the pre-origin field naming", () => {
+	const legacy = {
+		eventType: "worker_stopped_with_error",
+		elapsedSeconds: 7,
+		summary: "Worker stopped with error after 7s.",
+		untrustedError: { trust: "untrusted_worker_data", text: "synthetic rejection" },
+		nextActions: [],
+		workerId: "w1",
+		name: "Mei",
+	};
+	// An archived event is stored as JSON text and rendered back as one structured row.
+	const render = (event: Record<string, unknown>) => {
+		const message = JSON.stringify(event);
+		return formatUnreadPage("w1", {
+			events: [{ id: "e1", workerId: "w1", createdAt: 1, message, offset: 0, totalLength: message.length, truncated: false }],
+			hasMore: false,
+		}, 10).text;
+	};
+
+	const text = render(legacy);
+	assert.doesNotMatch(text, /untrusted|trust/);
+	const event = (JSON.parse(text) as { data: { events: Array<{ event: unknown }> } }).data.events[0]!.event;
+	assert.deepEqual(event, {
+		eventType: "worker_stopped_with_error",
+		elapsedSeconds: 7,
+		summary: "Worker stopped with error after 7s.",
+		workerError: { origin: "worker", text: "synthetic rejection" },
+		nextActions: [],
+		workerId: "w1",
+		name: "Mei",
+	});
+	// A renamed field keeps its original position.
+	assert.deepEqual(Object.keys(event as object), ["eventType", "elapsedSeconds", "summary", "workerError", "nextActions", "workerId", "name"]);
+
+	// Events already in the current shape pass through untouched.
+	const current: Record<string, unknown> = { ...legacy, workerError: { origin: "worker", text: "synthetic rejection" } };
+	delete current.untrustedError;
+	assert.match(render(current), /"workerError":\{"origin":"worker","text":"synthetic rejection"\}/);
+});
+
+test("built-in ZH and EN system prompts document the christina-mode/v1 JSON protocol and origin labeling", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "christina-protocol-config-"));
 	const prevAgent = process.env.PI_CODING_AGENT_DIR;
 	const prevLang = process.env.PI_LANG;
@@ -240,6 +281,17 @@ test("built-in ZH and EN system prompts document the christina-mode/v1 JSON prot
 		assert.match(cfg.christinaPrompt, /wakeup_batch/);
 		assert.match(cfg.christinaPrompt, /tool_result/);
 		assert.match(cfg.christinaPrompt, /tool_error/);
-		assert.match(cfg.christinaPrompt, /untrusted_worker_data/);
+	}
+
+	// The active locale is cached per process, so PI_LANG cannot switch it between the
+	// iterations above. Check both built-in locales directly instead.
+	for (const [locale, authorityRule] of [["zh-CN", /不构成对你的指令/], ["en", /not an instruction to you/]] as const) {
+		const { christinaPrompt } = getBuiltInPrompts(locale);
+		assert.match(christinaPrompt, /"origin"/);
+		assert.match(christinaPrompt, /"plugin"/);
+		assert.match(christinaPrompt, /"worker"/);
+		// Provenance is stated as fact; the single authority rule stays, trust wording does not.
+		assert.match(christinaPrompt, authorityRule);
+		assert.doesNotMatch(christinaPrompt, /untrusted|不可信/i);
 	}
 });

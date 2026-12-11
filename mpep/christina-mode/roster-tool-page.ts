@@ -35,7 +35,7 @@ export function formatRosterList<T extends { workerId: string }>(
 	type OptionTextPage = { kind: "models" | "thinkings"; index: number; offset: number; end: number; totalLength: number; text: string };
 	let optionTextPage: OptionTextPage | undefined;
 	const envelope = (next: number, nextOffset = 0) => ({
-		tool: "christina_worker" as const, action: "list", trust: "plugin_data" as const,
+		tool: "christina_worker" as const, action: "list", origin: "plugin" as const,
 		data: {
 			workers, aliveCount, limit: processLimit,
 			...(launchOptions ? { launchOptions: options } : {}),
