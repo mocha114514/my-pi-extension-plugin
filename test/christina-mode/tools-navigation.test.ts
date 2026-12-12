@@ -12,8 +12,10 @@ import {
 	NAVIGATION_PREFIX,
 	registerWorkerNavigation,
 } from "../../mpep/christina-mode/worker/navigation.ts";
+import { WorkerAbort } from "../../mpep/christina-mode/worker/manager-abort.ts";
 import { WorkerMutationQueue } from "../../mpep/christina-mode/worker/manager-queue.ts";
 import { NavigationDispatch } from "../../mpep/christina-mode/worker/navigation-dispatch.ts";
+import { WorkerRelayApprovals } from "../../mpep/christina-mode/worker/relay-approvals.ts";
 import { parseTreeChannel, readTreeChannel } from "../../mpep/christina-mode/worker/tree-protocol.ts";
 
 const targetId = "entry";
@@ -32,6 +34,8 @@ async function managerFixture(client: Record<string, unknown>): Promise<Christin
 		activity: { status: "idle", activeTools: new Map() },
 		meta: { sessionId: "deliberately-stale-cache" },
 		approvals: { size: 0 },
+		relays: new WorkerRelayApprovals(),
+		interruption: new WorkerAbort(),
 		compaction: { pending: undefined },
 		activeRequests: 0,
 		mutations: new WorkerMutationQueue(),

@@ -15,6 +15,7 @@ import {
 	type DeleteApprovalRequest,
 } from "../shared/delete-approval.ts";
 import type { RpcSubprocess, RpcUIResponder } from "./client.ts";
+import { DeleteApprovalRelay, isChristinaApprovalWorker, type CurrentApprovalContext } from "./delete-approval-relay.ts";
 import type { SubagentNoticeGuard } from "./notices.ts";
 
 export const DELETE_APPROVAL_SUPERVISOR_PROMPT =
@@ -82,6 +83,8 @@ interface PendingEntry {
 	run: RunState;
 	respond: RpcUIResponder;
 	awaitingOwnershipWake: boolean;
+	/** The only place a response may wait for a temporarily unreadable lease. */
+	relay?: { lifetime: AbortController; decision?: DeleteApprovalDecision };
 }
 
 const MAX_CONTEXT_PENDING = 16;
@@ -108,10 +111,13 @@ export class DeleteApprovalBroker {
 	constructor(
 		queueNotice: (content: string, guard: SubagentNoticeGuard) => void,
 		isApprovalToolAvailable: () => boolean = () => true,
+		private readonly relay?: DeleteApprovalRelay,
 	) {
 		this.queueNotice = queueNotice;
 		this.isApprovalToolAvailable = isApprovalToolAvailable;
 	}
+
+	get isRelaying(): boolean { return this.relay !== undefined; }
 
 	openRun(caller: DeleteApprovalCaller): DeleteApprovalRun {
 		// A resident process may be reused, but an earlier run's authority cannot.
@@ -147,7 +153,7 @@ export class DeleteApprovalBroker {
 			// Consume this invocation even if it is denied because the supervisor tool
 			// is disabled. A retryable lease does not itself decide or deny anything.
 			call.requested = true;
-			if (ownership === "owned" && !this.isApprovalToolAvailable()) {
+			if (!this.relay && ownership === "owned" && !this.isApprovalToolAvailable()) {
 				respond({ value: INACTIVE_TOOL_DENIAL });
 				return true;
 			}
@@ -169,9 +175,11 @@ export class DeleteApprovalBroker {
 			this.pending.set(requestId, entry);
 			run.pendingByCall.set(call, entry);
 			try { caller.onPending?.(); } catch { /* Activity reporting cannot settle the request. */ }
-			// Register before waking the main agent; the transient context projection
-			// can now supply the summary even if compaction delays the notice.
-			this.wakeSupervisor(entry);
+			// Never wake the employee model. The existing run poll starts a
+			// deferred relay once the original child lease becomes verifiable.
+			if (this.relay) {
+				if (ownership === "owned") this.reconcileRelay(entry);
+			} else this.wakeSupervisor(entry);
 			return true;
 		}));
 		run.detach.push(caller.client.onEvent(event => {
@@ -227,12 +235,15 @@ export class DeleteApprovalBroker {
 				ownership = this.reconcilePending(entry.run);
 				ownershipByRun.set(entry.run, ownership);
 			}
-			if (ownership !== "lost" && this.pending.has(entry.data.requestId)) entries.push({ ...entry.data, ownership });
+			if (ownership !== "lost" && this.pending.has(entry.data.requestId)) {
+				entries.push({ ...(this.relay ? structuredClone(entry.data) : entry.data), ownership });
+			}
 		}
 		return entries;
 	}
 
 	decide(requestId: string, decision: DeleteApprovalDecision["decision"], reason: string): PendingDeleteApproval {
+		if (this.relay) throw new Error("Only the foreground Christina can decide a relayed deletion request.");
 		if ((decision !== "approve" && decision !== "deny") || !reason.trim()) {
 			throw new Error("Deletion decisions require approve/deny and a non-empty reason.");
 		}
@@ -284,6 +295,10 @@ export class DeleteApprovalBroker {
 	private reconcilePending(run: RunState, decisionTarget?: PendingEntry): DeleteApprovalOwnership {
 		const ownership = this.checkOwnership(run);
 		if (ownership !== "owned" || !run.pendingByCall.size) return ownership;
+		if (this.relay) {
+			for (const entry of run.pendingByCall.values()) this.reconcileRelay(entry);
+			return ownership;
+		}
 		if (!this.isApprovalToolAvailable()) {
 			// Disabling the tool consumes owned requests, but not unverified ones.
 			// The invocation remains marked as requested if the tool is re-enabled.
@@ -300,6 +315,49 @@ export class DeleteApprovalBroker {
 			this.wakeSupervisor(entry, true);
 		}
 		return ownership;
+	}
+
+	private reconcileRelay(entry: PendingEntry): void {
+		const { data, run, call } = entry;
+		if (!this.relay || this.pending.get(data.requestId) !== entry) return;
+		// A tool ID can recur in another turn, even on the same resident client.
+		// Only the original run, turn's call object and pending entry own this grant.
+		if (this.runs.get(run.caller.client) !== run || run.caller.instanceId !== data.instanceId ||
+			run.caller.agent !== data.agent || run.turn?.calls.get(data.request.toolCallId) !== call ||
+			run.pendingByCall.get(call) !== entry || !this.relay.available) {
+			this.removePending(entry);
+			entry.respond({ cancelled: true });
+			return;
+		}
+		if (!entry.relay) {
+			const lifetime = new AbortController();
+			entry.relay = { lifetime }; // Claim before select, including synchronous UI failures.
+			const { requestId: relayId, instanceId, agent, request } = data;
+			void this.relay.request({ relayId, instanceId, agent, request }, lifetime.signal).then(
+				decision => this.receiveRelay(entry, decision),
+				() => this.receiveRelay(entry, undefined),
+			);
+			return;
+		}
+		const { decision } = entry.relay;
+		// Recheck at delivery, not just when the poll began. A retry retains the
+		// single response in this entry; loss closes the run and discards it.
+		if (!decision || this.checkOwnership(run) !== "owned" || this.pending.get(data.requestId) !== entry) return;
+		this.removePending(entry);
+		entry.respond({ value: JSON.stringify(decision) });
+	}
+
+	private receiveRelay(entry: PendingEntry, decision: DeleteApprovalDecision | undefined): void {
+		if (!entry.relay || this.pending.get(entry.data.requestId) !== entry) return;
+		if (!decision) {
+			// An unclaimed dialog (including an older host), cancellation or
+			// malformed response is terminal, even during an ownership retry.
+			this.removePending(entry);
+			entry.respond({ cancelled: true });
+			return;
+		}
+		entry.relay.decision = decision;
+		this.reconcileRelay(entry);
 	}
 
 	private wakeSupervisor(entry: PendingEntry, recovered = false): void {
@@ -322,6 +380,9 @@ export class DeleteApprovalBroker {
 	private removePending(entry: PendingEntry): void {
 		this.pending.delete(entry.data.requestId);
 		entry.run.pendingByCall.delete(entry.call);
+		const relay = entry.relay;
+		entry.relay = undefined;
+		relay?.lifetime.abort();
 	}
 
 	private startToolCall(run: RunState, toolCallId: string, parent: unknown): void {
@@ -391,7 +452,13 @@ export function registerDeleteApprovalTool(
 	pi: ExtensionAPI,
 	queueNotice: (content: string, guard: SubagentNoticeGuard) => void,
 	ensureContext: (context: ExtensionContext) => unknown,
+	currentContext: CurrentApprovalContext = () => undefined,
 ): DeleteApprovalBroker {
+	if (isChristinaApprovalWorker()) {
+		// This is a role boundary, not a tool visibility setting. Even on a
+		// broken RPC channel, never install a locally callable decision tool.
+		return new DeleteApprovalBroker(queueNotice, undefined, new DeleteApprovalRelay(currentContext));
+	}
 	const name = "subagent_delete_approval";
 	const parameters = Type.Object({
 		action: Type.Union([Type.Literal("list"), Type.Literal("approve"), Type.Literal("deny")]),

@@ -23,8 +23,11 @@ import {
 	type DeleteApprovalDecision,
 } from "../../shared/delete-approval.ts";
 import { WorkerActivity } from "./manager-activity.ts";
+import { ABORT_QUEUE_COMMAND } from "./abort-queue.ts";
+import { WorkerAbort, type WorkerAbortResult } from "./manager-abort.ts";
 import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-boundaries.ts";
-import { WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals.ts";
+import { isRelayApprovalId, WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals.ts";
+import { WorkerRelayApprovals } from "./relay-approvals.ts";
 import { planWorkerLaunch } from "./manager-launch.ts";
 import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch-settings.ts";
 import { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
@@ -86,7 +89,9 @@ import {
 
 export class ChristinaWorkerManager {
 	readonly dir: string;
+	private readonly interruption = new WorkerAbort();
 	private readonly activity = new WorkerActivity({
+		abortBlocked: () => Boolean(this.interruption.phase),
 		currentClient: () => this.client,
 		generation: () => this.generation,
 		backgroundAllowed: client => this.backgroundRpcAllowed(client),
@@ -148,6 +153,7 @@ export class ChristinaWorkerManager {
 	private readonly navigationReceipts = new NavigationReceiptStore<ChristinaRpcClient>();
 	// Same process and session ID do not imply the same branch for a stats request already in flight.
 	private approvals = new WorkerApprovalBroker();
+	private relays = new WorkerRelayApprovals();
 	private readonly compaction = new WorkerCompaction();
 	private readonly prompt = new WorkerPrompt();
 	private detachListeners: Array<() => void> = [];
@@ -251,6 +257,12 @@ export class ChristinaWorkerManager {
 
 	private controlCall(action: "abort" | "restart" | "reset" | "compact"): string {
 		return `christina_control({ workerId: "${this.workerId}", action: "${action}" })`;
+	}
+
+	// Both queues fence mutations and release. Only the direct queue is a
+	// worker activity pause and participates in the activity port above.
+	private get hasPendingApprovals(): boolean {
+		return this.approvals.size > 0 || this.relays?.busy === true;
 	}
 
 	private approvalListCall(): string {
@@ -413,6 +425,7 @@ export class ChristinaWorkerManager {
 
 		this.activity.setStatus("starting");
 		this.activity.prepareForLaunch();
+		this.interruption.reset();
 		this.approvals.clearSeen();
 		this.lastStderr = undefined;
 
@@ -478,6 +491,7 @@ export class ChristinaWorkerManager {
 		this.writeMeta(this.meta);
 		const client = createManagedRpcClient(this.meta.cwd, args, env);
 		this.client = client;
+		this.relays.bind(client, this.workerId);
 		this.startingClient = client;
 
 		this.detachListeners.push(client.onEvent((event) => this.handleRpcEvent(client, event)));
@@ -584,6 +598,7 @@ export class ChristinaWorkerManager {
 
 	private handleRpcEvent(client: ChristinaRpcClient, event: { type: string; [key: string]: unknown }): void {
 		if (this.disposed || this.client !== client) return;
+		if (event.type === "queue_update") this.prompt.observeQueue(client, event);
 		if (this.idleRelease && (
 			event.type === "agent_start" || event.type === "tool_execution_start" || event.type === "auto_retry_start" ||
 			event.type === "compaction_start" || event.type === "agent_settled" ||
@@ -616,6 +631,11 @@ export class ChristinaWorkerManager {
 			return true;
 		}
 		if (this.disposed || this.client !== client) return false;
+		const relayed = this.relays.handle(client, message, respond, event => {
+			if (this.idleRelease) this.idleRelease.disturbed = true;
+			this.hooks.onWakeup(event);
+		});
+		if (relayed !== undefined) return relayed;
 		if (message.method === "notify" && typeof message.message === "string" &&
 			message.message.startsWith(TASK_BOUNDARY_PREFIX)) {
 			const boundary = decodeWorkerTaskBoundary(message.message);
@@ -685,7 +705,8 @@ export class ChristinaWorkerManager {
 		if (this.disposed || this.client !== client) return;
 		this.navigationReceipts.clear();
 		const release = this.idleRelease;
-		if (release && !release.disturbed && this.approvals.size === 0 && drainedReleaseExit(client, code, release)) return;
+		if (release && !release.disturbed && !this.hasPendingApprovals && drainedReleaseExit(client, code, release)) return;
+		this.relays.disconnect();
 		this.navigation?.retire();
 		this.compaction.disconnect(client);
 		if (client.isProcessConfirmedDead()) this.compaction.retire(client);
@@ -708,7 +729,8 @@ export class ChristinaWorkerManager {
 			eventType: "worker_crashed",
 			exitCode: code,
 			processExited,
-			summary: "Worker process exited or disconnected unexpectedly. Inform the user clearly and restart when ready to resume its saved session.",
+			summary: "Worker process exited or disconnected unexpectedly. Inform the user clearly and restart when ready to resume its saved session." +
+				this.prompt.takeQueueWarning(client),
 			workerError: workerText(msg),
 			nextActions: [
 				{ tool: "christina_status", args: { workerId: this.workerId } },
@@ -729,6 +751,7 @@ export class ChristinaWorkerManager {
 		this.navigationReceipts.clear();
 		this.navigation?.retire();
 		this.activity.clearTimers();
+		this.relays.disconnect();
 		this.cancelPendingApprovals();
 		for (const detach of this.detachListeners) detach();
 		this.detachListeners = [];
@@ -834,14 +857,15 @@ export class ChristinaWorkerManager {
 	}
 
 	private locallyIdle(): boolean {
-		return !this.navigation && !this.startupPromise && !this.activeShutdownPromise && !this.retiringClient &&
+		return !this.navigation && !(this.interruption?.phase && this.client?.alive) &&
+			!this.startupPromise && !this.activeShutdownPromise && !this.retiringClient &&
 			!this.mutations.size && !this.activeRequests && !this.prompt.inflight && !this.compaction.pending &&
-			!this.activity.settlementPending && !this.activity.activeTools.size && this.activity.runStartedAt === undefined && this.approvals.size === 0 &&
+			!this.activity.settlementPending && !this.activity.activeTools.size && this.activity.runStartedAt === undefined && !this.hasPendingApprovals &&
 			!this.client?.hasOutstandingRemoteCommands();
 	}
 
 	private idleReleaseBlocked(reason: string): Error {
-		if (this.approvals.size > 0) {
+		if (this.hasPendingApprovals) {
 			return new Error(`${reason}; a deletion approval is pending. Inspect ${this.approvalListCall()} and resolve it before retrying.`);
 		}
 		return new Error(`${reason}; refusing idle release. Wait for active or queued work to finish. ` +
@@ -931,7 +955,7 @@ export class ChristinaWorkerManager {
 				} else if (!attempt.disturbed && this.dirLock.verifyCurrentOwnership().ok) {
 					setReleaseIdentityUnresolved(this.dir, false); // The worker verified the sample before refusing.
 				}
-				if (outcome.reason === "busy" || this.approvals.size > 0) throw this.idleReleaseBlocked(RELEASE_REFUSALS[outcome.reason]);
+				if (outcome.reason === "busy" || this.hasPendingApprovals) throw this.idleReleaseBlocked(RELEASE_REFUSALS[outcome.reason]);
 				throw new Error(RELEASE_REFUSALS[outcome.reason]);
 			}
 			if (outcome === "closed" && canRelease() && client.isProcessConfirmedDead()) {
@@ -958,7 +982,7 @@ export class ChristinaWorkerManager {
 					return;
 				}
 			}
-			const pending = this.approvals.size > 0 ? ` An approval is pending; inspect ${this.approvalListCall()} before recovery.` : "";
+			const pending = this.hasPendingApprovals ? ` An approval is pending; inspect ${this.approvalListCall()} before recovery.` : "";
 			const reason = outcome === "closed" ? "The managed process scope drained, but idle release could not commit" : "Could not confirm a clean idle worker shutdown";
 			const message = `${reason}; writer ownership was not released.${pending} Inspect ${this.statusCall()}. ${this.recoveryGuidance()}`;
 			if (!this.disposed && this.status !== "crashed") {
@@ -1016,6 +1040,7 @@ export class ChristinaWorkerManager {
 	}
 
 	private advanceGeneration(): number {
+		this.relays.disconnect();
 		this.navigationReceipts.clear();
 		this.generationAbort.abort(new Error("Worker was restarted, reset, or disposed while the operation was waiting."));
 		this.generationAbort = new AbortController();
@@ -1041,23 +1066,25 @@ export class ChristinaWorkerManager {
 	): Promise<string> {
 		this.assertAcceptingWork();
 		this.assertNoNavigation();
-		const opSignal = this.operationSignal(signal);
 		const command = message.trim().split(/\s+/, 1)[0];
 		if (isReservedReleaseCommand(command)) {
 			throw new Error(`Reserved worker command; use christina_worker({ action: "release", workerId: "${this.workerId}" }) instead.`);
 		}
+		if (command === `/${ABORT_QUEUE_COMMAND}`) throw new Error(`Reserved worker command; use ${this.controlCall("abort")} instead.`);
 		if (command === `/${COMPACT_COMMAND}`) throw new Error(`Reserved worker command; use ${this.controlCall("compact")} instead.`);
 		if (command === `/${NAVIGATION_COMMAND}`) {
 			throw new Error(`Reserved worker command; use christina_control({ workerId: "${this.workerId}", action: "navigate", targetId }) instead.`);
 		}
 		const queuedGen = this.generation;
-		return this.mutations.run(async () => {
+		const operation = this.operationSignal(signal);
+		const instruction = { mode, text: message };
+		return this.interruption.enqueue(this.mutations, instruction, operation, async (opSignal, markDispatched) => {
 			this.assertActive(queuedGen, opSignal);
 			const trimmed = message.trim();
 			if (!trimmed) throw new Error("Message cannot be empty.");
 			const client = await this.ensureReadyClient(opSignal);
 			this.assertActive(queuedGen, opSignal);
-			if (this.approvals.size > 0 || this.status === "waiting_approval") {
+			if (this.hasPendingApprovals || this.status === "waiting_approval") {
 				throw new Error(
 					`Worker is paused waiting for deletion approval. Use ${this.approvalListCall()} to inspect pending requests before resolving them.`,
 				);
@@ -1072,6 +1099,7 @@ export class ChristinaWorkerManager {
 			}
 			this.activity.touchHeartbeat();
 
+			markDispatched();
 			return this.prompt.dispatch({
 				client, trimmed, mode, signal: opSignal, statusCall: () => this.statusCall(),
 				isCurrent: () => !this.disposed && this.client === client && this.generation === queuedGen,
@@ -1086,7 +1114,7 @@ export class ChristinaWorkerManager {
 				},
 				refreshSession: () => this.activity.refreshSlashIdentity(client),
 			});
-		}, opSignal);
+		});
 	}
 
 	private assertNoNavigation(): void {
@@ -1096,7 +1124,7 @@ export class ChristinaWorkerManager {
 	}
 
 	private navigationBusy(): boolean {
-		return (this.status !== "idle" && this.status !== "error") || this.approvals.size > 0 ||
+		return Boolean(this.interruption?.phase) || (this.status !== "idle" && this.status !== "error") || this.hasPendingApprovals ||
 			this.activity.settlementPending || this.activity.sawAgentEnd || this.activity.runStartedAt !== undefined ||
 			this.activity.activeTools.size > 0;
 	}
@@ -1235,9 +1263,14 @@ export class ChristinaWorkerManager {
 		}
 	}
 
+	readAbortReceipt(id: string): string | undefined {
+		return this.interruption.readReceipt(id);
+	}
+
 	async control(
 		action: "abort" | "abort_retry" | "compact" | "restart" | "reset",
 		signal?: AbortSignal,
+		onAbort?: (result: WorkerAbortResult) => void,
 	): Promise<string> {
 		if (signal?.aborted) throw new Error("Operation aborted.");
 		this.assertAcceptingWork(action === "restart" || action === "reset");
@@ -1249,32 +1282,41 @@ export class ChristinaWorkerManager {
 			if (!client?.alive) {
 				throw new Error(`Worker is not running (status: ${this.status}).`);
 			}
-			// A branch-summary abort has no corresponding agent turn or agent_settled wakeup.
-			const navigation = this.navigation;
-			if (!navigation || this.activity.runStartedAt !== undefined) this.activity.abortRequested = true;
-			const navigationCaveat = navigation
-				? ` Abort is best effort during tree navigation; it does not confirm the branch change was cancelled. Inspect ${this.statusCall()} and the current tree.`
-				: "";
-			try {
-				await this.trackRequest(() => client.abort());
-			} catch (error) {
-				const errMsg = error instanceof Error ? error.message : String(error);
-				// Preserve `abortRequested = true` when the abort RPC merely timed out
-				// while the worker is still unwinding a slow tool/extension, so
-				// subsequent `agent_settled` still reports aborted rather than completed.
-				if (/timed out/i.test(errMsg) && client.alive) {
-					return navigation
-						? `Timed out waiting for abort acknowledgement.${navigationCaveat}`
-						: `Abort signal was dispatched, but the worker is still unwinding its current operation (timed out waiting for acknowledgement); inspect ${this.statusCall()} to confirm when it settles.`;
+			// Navigation owns its own mutation fence. A branch-summary abort has
+			// no corresponding agent turn and cannot certify a branch change.
+			if (this.navigation) {
+				if (this.activity.runStartedAt !== undefined) this.activity.abortRequested = true;
+				const caveat = ` Abort is best effort during tree navigation; it does not confirm the branch change was cancelled. Inspect ${this.statusCall()} and the current tree.`;
+				try {
+					await this.trackRequest(() => client.abort());
+					return `Abort acknowledged by the worker.${caveat}`;
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					if (/timed out/i.test(detail) && client.alive) return `Timed out waiting for abort acknowledgement.${caveat}`;
+					if (client === this.client) this.activity.abortRequested = false;
+					throw new Error(`Failed to confirm abort delivery: ${detail}${caveat}`);
 				}
-				this.activity.abortRequested = false;
-				throw new Error(navigation
-					? `Failed to confirm abort delivery: ${errMsg}${navigationCaveat}`
-					: `Failed to deliver abort signal to worker: ${errMsg}`);
 			}
-			return navigation
-				? `Abort acknowledged by the worker.${navigationCaveat}`
-				: "Abort signal sent to the worker; its session context will remain intact.";
+
+			const generation = this.generation;
+			const sessionId = this.meta.sessionId;
+			const current = () => !this.disposed && this.client === client && this.generation === generation &&
+				this.meta.sessionId === sessionId;
+			if (this.activity.runStartedAt !== undefined) this.activity.abortRequested = true;
+			const result = await this.trackRequest(() => {
+				const work = this.interruption.interrupt(client, sessionId, current);
+				this.hooks.onStateChange();
+				return work;
+			});
+			if (current()) {
+				if (result.queueCleared) {
+					this.prompt.takeQueueWarning(client);
+					this.activity.scheduleSettleConfirm(client);
+				}
+				this.hooks.onStateChange();
+			}
+			onAbort?.(result);
+			return result.message;
 		}
 		if (action === "abort_retry") {
 			const client = this.client;
@@ -1289,9 +1331,17 @@ export class ChristinaWorkerManager {
 			this.assertAcceptingWork(true);
 			if (releaseIdentityUnresolved(this.dir)) throw new Error(`${RELEASE_IDENTITY_UNRESOLVED} ${this.recoveryGuidance()}`);
 			// From the first teardown action, report the real recovery result rather than caller cancellation.
+			// Deliberate teardown detaches the old exit listener. Report that pipe's
+			// last observation here, even when the replacement fails to start.
+			const warning = this.prompt.takeQueueWarning(this.client);
 			const gen = this.advanceGeneration();
-			if (!await this.spawnProcess(gen, true)) throw new Error("Worker changed before restart could be confirmed.");
-			return `Worker restarted and ${this.resumedSession ? "resumed" : "started without a saved transcript for"} session ${this.meta.sessionId} (status: ${this.status}).`;
+			try {
+				if (!await this.spawnProcess(gen, true)) throw new Error("Worker changed before restart could be confirmed.");
+			} catch (error) {
+				if (!warning) throw error;
+				throw new Error((error instanceof Error ? error.message : String(error)) + warning, { cause: error });
+			}
+			return `Worker restarted and ${this.resumedSession ? "resumed" : "started without a saved transcript for"} session ${this.meta.sessionId} (status: ${this.status}).` + warning;
 		}, signal);
 
 		if (action === "reset") {
@@ -1348,6 +1398,7 @@ export class ChristinaWorkerManager {
 				// Late local writes still belong to the old session, including their
 				// audit records. They cannot repopulate this session's new broker.
 				this.approvals = new WorkerApprovalBroker();
+				this.relays = new WorkerRelayApprovals();
 				const launchDefaults = this.meta.launchDefaults ?? this.creationDefaults();
 				this.meta = {
 					sessionId: randomUUID(),
@@ -1412,19 +1463,21 @@ export class ChristinaWorkerManager {
 	}
 
 	listApprovals(): PendingWorkerApproval[] {
-		return this.approvals.list();
+		return [...this.approvals.list(), ...this.relays.broker.list()];
 	}
 
 	listApprovalDeliveries() {
-		return this.approvals.listDeliveries();
+		return [...this.approvals.listDeliveries(), ...this.relays.broker.listDeliveries()];
 	}
 
 	readApprovalDetail(requestId: string, signal?: AbortSignal): WorkerApprovalDetail | undefined {
 		const client = this.client;
-		const broker = this.approvals;
+		const relayed = isRelayApprovalId(requestId);
+		const broker = relayed ? this.relays.broker : this.approvals;
 		const generation = this.generation;
 		const isCurrent = () => !signal?.aborted && !this.disposed && !this.startupPromise && !this.idleRelease &&
-			client?.alive && this.client === client && this.generation === generation && this.approvals === broker;
+			client?.alive && this.client === client && this.generation === generation &&
+			(relayed ? this.relays.broker === broker && this.relays.isCurrent(client) : this.approvals === broker);
 		if (!isCurrent()) return;
 		const detail = broker.readDetail(requestId);
 		return detail && {
@@ -1461,6 +1514,13 @@ export class ChristinaWorkerManager {
 	): Promise<SubmittedWorkerApproval> {
 		this.assertAcceptingWork();
 		const client = this.client;
+		// No worker heartbeat or settlement belongs to a child decision, even
+		// if another worker prompt started while the RPC write was outstanding.
+		if (isRelayApprovalId(requestId)) {
+			if (!requireCompleteDetails) throw new Error("Relayed requests require foreground inspection via christina_approval.");
+			const ready = !this.startupPromise && this.relays.isCurrent(client);
+			return this.relays.broker.decide(requestId, decision, reason, ready, signal, true);
+		}
 		const generation = this.generation;
 		const isCurrent = () => !this.disposed && this.client === client && this.generation === generation;
 		try {
@@ -1502,8 +1562,11 @@ export class ChristinaWorkerManager {
 	getSnapshot(): WorkerSnapshot {
 		const now = Date.now();
 		const lateNavigation = this.canReadNavigationReceipts() ? this.navigationReceipts.latestLate() : undefined;
+		const interruption = this.interruption?.phase;
 		return {
-			status: this.status,
+			// Do not overwrite the real activity/approval state just to display a fence.
+			status: interruption && this.status === "idle" ? (interruption === "pending" ? "running" : "stalled") : this.status,
+			...(interruption ? { interruption } : {}),
 			navigation: this.navigation?.phase,
 			compaction: this.compaction.snapshot(),
 			// The durable fence also blocks reopening before a cold start changes status.

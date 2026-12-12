@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,6 +11,8 @@ import {
 	DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
+import type { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
+import type { ChristinaWorkerHooks, ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 
 const EARLIER = "Earlier extension text";
 const LATER = "Later extension text";
@@ -23,8 +26,42 @@ function textOf(messages: Message[]): string {
 		: message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n");
 }
 
+// Replace the manager factory, not the fleet hooks: completion recording,
+// delayed wakeups, unread consumption and the foreground queue are all real.
+async function offlineWorker(fleet: FleetSession) {
+	const { TREE_INSTANCE_PROTOCOL } = await import("../../mpep/christina-mode/roster.ts");
+	const { binding } = fleet as unknown as { binding: Parameters<FleetSession["bind"]>[0] };
+	const approvals = new Set<string>();
+	const cleanup = new Set<() => void>();
+	let hooks!: ChristinaWorkerHooks;
+	let live = true;
+	let deliveryWrites = 0;
+	binding.make = (workerId, captured) => {
+		hooks = captured;
+		return {
+			workerId, hooks, [TREE_INSTANCE_PROTOCOL]: true,
+			startReady: async () => {},
+			hasLiveProcess: () => live,
+			getSnapshot: () => ({ alive: live, status: "idle" }),
+			readApprovalDetail: (id: string) => approvals.has(id)
+				? { recordDelivery: () => { deliveryWrites++; } } : undefined,
+			isCleanupCompleted: () => !live,
+			onCleanupComplete: (done: () => void) => cleanup.add(done),
+			async disposeAsync() {
+				live = false;
+				for (const done of cleanup) done();
+			},
+		} as unknown as ChristinaWorkerManager;
+	};
+	const { workerId } = await fleet.roster.manage("create", undefined, undefined, undefined, "Offline");
+	assert.ok(workerId && hooks.onRunCompletion);
+	return { workerId, hooks, approvals, deliveryWrites: () => deliveryWrites };
+}
+
 test("real Pi applies Christina policy to an idle wakeup and keeps it when steering a live run", {
-	timeout: 10_000,
+	// This budget includes cold extension imports and all five sequential
+	// scenarios sharing the same offline session, not just one provider call.
+	timeout: 20_000,
 }, async t => {
 	const root = mkdtempSync(join(tmpdir(), "christina-pi-wakeup-"));
 	const cwd = process.cwd();
@@ -81,7 +118,11 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	await modelRuntime.setRuntimeApiKey("anthropic", "synthetic-offline-test-key");
 	const { session } = await createAgentSession({
 		cwd: root, agentDir: root, resourceLoader, sessionManager, modelRuntime,
-		model: getModel("anthropic", "claude-sonnet-4-6"), settingsManager: SettingsManager.inMemory(),
+		model: getModel("anthropic", "claude-sonnet-4-6"),
+		settingsManager: SettingsManager.inMemory({
+			steeringMode: "one-at-a-time",
+			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
+		}),
 	});
 	const shared = getSharedLifecycle();
 	let releaseStream: (() => void) | undefined;
@@ -95,9 +136,10 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	const requests: Array<{ prompt: string; text: string }> = [];
 	const errors: string[] = [];
 	let holdNext = false;
+	let rateLimitNext = false;
 	// Replace only the provider transport: Pi still runs its real prompt,
 	// extension runner, context transform, queues and settlement events.
-	session.agent.streamFunction = (model, context) => {
+	session.agent.streamFunction = (model, context, options) => {
 		requests.push({
 			prompt: getCurrentSystemPrompt(context.messages),
 			text: textOf(context.messages.filter(message => message.role !== "system")),
@@ -111,7 +153,15 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		};
 		const finish = () => {
 			releaseStream = undefined;
-			response.push({ type: "done", reason: "stop", message });
+			if (options?.signal?.aborted) {
+				response.push({ type: "error", reason: "aborted", error: { ...message, stopReason: "aborted", content: [] } });
+			} else if (rateLimitNext) {
+				rateLimitNext = false;
+				response.push({
+					type: "error", reason: "error",
+					error: { ...message, stopReason: "error", content: [], errorMessage: "429 Too Many Requests" },
+				});
+			} else response.push({ type: "done", reason: "stop", message });
 		};
 		if (holdNext) {
 			holdNext = false;
@@ -193,5 +243,183 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	assert.equal(entries.filter(entry => entry.type === "message" && entry.message.role === "system" &&
 		entry.message.sections?.[POLICY_SECTION]).length, 1, "Pi records a section patch, not one full override per request");
 	assert.doesNotMatch(JSON.stringify(wakeupNotices), /<christina-mode-wakeup-policy>/, "notices never store an inline policy block");
+	assert.deepEqual(errors, []);
+
+	// Bound individual scenarios independently; keep the shorter waitFor limits.
+	const scenarioOptions = { timeout: 5_000 };
+	const worker = await offlineWorker(fleet);
+	const { workerId, hooks } = worker;
+	const reads = t.mock.method(fleet, "unreadIdsForRecovery");
+	const steers = t.mock.method(session.agent, "steer");
+	const finished = (summary: string) => ({
+		eventType: "worker_finished" as const, summary, elapsedSeconds: 1, hasTextOutput: false, nextActions: [],
+	});
+	const record = (payload: ReturnType<typeof finished>) => {
+		const wake = hooks.onRunCompletion!(payload);
+		assert.ok(wake);
+		return wake;
+	};
+	const unreadIds = () => fleet.listUnread(workerId).map(event => event.id);
+	const duringStream = async (action: "deliver" | "escape" | "dequeue", wake: () => void) => {
+		const before = requests.length;
+		holdNext = true;
+		const run = session.prompt("hold the provider");
+		await t.waitFor(() => assert.ok(releaseStream));
+		// Identical custom message in two roles. Only the actual steer can hide
+		// another queue item. The passive one survives clearQueue in Pi's buffer.
+		const reminder = { customType: "compact-forewarn-reminder", content: "fixture-reminder", display: false };
+		if (action === "deliver") await session.sendCustomMessage(reminder, { triggerTurn: true, deliverAs: "steer" });
+		if (action === "escape") await session.sendCustomMessage(reminder, { triggerTurn: false });
+		const sent = steers.mock.callCount();
+		wake();
+		await t.waitFor(() => assert.ok(steers.mock.callCount() > sent && session.agent.hasQueuedMessages()));
+		const queued = steers.mock.calls.at(-1)?.arguments[0];
+		assert.ok(queued?.role === "custom" && queued.customType === NOTICE_TYPE && typeof queued.content === "string");
+		assert.ok(queued.details);
+		if (action !== "deliver") assert.deepEqual(session.clearQueue(), { steering: [], followUp: [] });
+		const abort = action === "escape" ? session.abort() : undefined;
+		releaseStream!();
+		await Promise.all([run, abort]);
+		assert.equal(requests.length - before, action === "deliver" ? 3 : 1, "a lost steer must not start another turn");
+		return { content: queued.content, details: queued.details };
+	};
+
+	await t.test("a real custom head protects a hidden completion until its own delivery", scenarioOptions, async () => {
+		let received: unknown;
+		const stop = session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "custom" && event.message.customType === NOTICE_TYPE) {
+				received = event.message.details;
+			}
+		});
+		const queued = await duringStream("deliver", record(finished("regular-completion")));
+		stop();
+		assert.equal(received, queued.details);
+		assert.match(requests.at(-2)!.text, /fixture-reminder/);
+		assert.doesNotMatch(requests.at(-2)!.text, /regular-completion/);
+		assert.equal(requests.at(-1)!.text.match(/regular-completion/g)?.length, 1);
+		await session.prompt("after normal delivery");
+		assert.equal(requests.at(-1)!.text.match(/regular-completion/g)?.length, 1, "only the history copy remains");
+		assert.equal(reads.mock.callCount(), 0);
+	});
+
+	await t.test("Esc with a passive reminder recovers only the unconsumed ID of equal completions", scenarioOptions, async () => {
+		const previous = new Set(unreadIds());
+		const payload = finished("twin-completion");
+		const first = record(payload);
+		const consumed = unreadIds().find(id => !previous.has(id));
+		const second = record(payload);
+		assert.ok(consumed);
+		const queued = await duringStream("escape", () => { first(); second(); });
+		const batch = JSON.parse(queued.content);
+		const event = { ...payload, workerId, name: "Offline" };
+		assert.deepEqual(batch.events, [event, event]);
+		fleet.consumeUnread(workerId, [consumed]);
+		const remaining = unreadIds();
+		assert.equal(remaining.length, previous.size + 1);
+		await session.prompt("first natural request after Esc");
+		assert.equal(requests.at(-1)!.text.match(/fixture-reminder/g)?.length, 2, "the passive append survived Esc");
+		const expected = JSON.stringify({ ...batch, events: batch.events.slice(1) });
+		assert.ok(requests.at(-1)!.text.includes(expected), "preserves the original envelope and issuedAt");
+		assert.equal(requests.at(-1)!.text.match(/twin-completion/g)?.length, 1);
+		await session.prompt("second natural request after Esc");
+		assert.doesNotMatch(requests.at(-1)!.text, /twin-completion/);
+		assert.doesNotMatch(JSON.stringify(sessionManager.getEntries()), /twin-completion/);
+		assert.deepEqual(unreadIds(), remaining);
+		assert.equal(reads.mock.callCount(), 1);
+	});
+
+	await t.test("dequeued approvals survive Pi's 429 retry unless withdrawn before the rebuilt context", scenarioOptions, async () => {
+		await duringStream("dequeue", () => {
+			for (const requestId of ["approval-live", "approval-withdrawn", "approval-decided"]) {
+				worker.approvals.add(requestId);
+				hooks.onWakeup({ eventType: "worker_awaiting_deletion_approval", requestId, summary: "review", nextActions: [] });
+			}
+			fleet.hold([buildRosterReadyEvent(["synthetic-only"])]);
+			fleet.commitBinding();
+		});
+		worker.approvals.delete("approval-decided");
+		const remaining = unreadIds();
+		const before = requests.length;
+		const stop = session.subscribe(event => {
+			if (event.type === "auto_retry_start") worker.approvals.delete("approval-withdrawn");
+		});
+		rateLimitNext = true;
+		try { await session.prompt("after queue retrieval"); }
+		finally { stop(); }
+		assert.equal(requests.length - before, 2, "only the natural request and Pi's retry");
+		assert.match(requests[before]!.text, /approval-live/);
+		assert.match(requests[before]!.text, /approval-withdrawn/);
+		assert.doesNotMatch(requests[before]!.text, /approval-decided|synthetic-only/);
+		assert.equal(requests.at(-1)!.text.match(/approval-live/g)?.length, 1);
+		assert.doesNotMatch(requests.at(-1)!.text, /approval-withdrawn|approval-decided|synthetic-only/);
+		assert.equal(worker.deliveryWrites(), 0);
+		assert.deepEqual(unreadIds(), remaining);
+		await session.prompt("after approval recovery");
+		assert.doesNotMatch(requests.at(-1)!.text, /approval-live/);
+		assert.equal(reads.mock.callCount(), 3, "recheck once per attempt, not per event or after success");
+	});
+
+	await t.test("a failed publication stays recoverable after an inconclusive read without another journal write", scenarioOptions, async t => {
+		const storage = fleet["unreadEvents"]!;
+		const snapshot = join(fleet.store.archiveDirectory, "christina-unread-events.json");
+		const journal = join(fleet.store.archiveDirectory, "christina-unread-pending.json");
+		const readJournal = () => JSON.parse(fs.readFileSync(journal, "utf8"));
+		const renameSync = fs.renameSync;
+		const rename = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+			if (args[1] === snapshot) throw new Error("injected publication failure");
+			renameSync(...args);
+		});
+		syncBuiltinESMExports();
+		let id: string;
+		let stagedJournal: string;
+		try {
+			await duringStream("dequeue", record(finished("journal-only-completion")));
+			stagedJournal = fs.readFileSync(journal, "utf8");
+			const { events, publication } = JSON.parse(stagedJournal);
+			assert.equal(events.length, 1);
+			id = events[0].id;
+			assert.ok(fs.existsSync(join(fleet.store.archiveDirectory, publication)));
+			assert.equal(fleet["pendingUnread"]?.size, 0);
+			assert.ok(!storage.list(workerId).some(event => event.id === id));
+			const writes = t.mock.method(storage, "persist");
+			assert.equal(fleet.unreadIdsForRecovery()?.get(id), workerId);
+			assert.equal(writes.mock.callCount(), 0, "the recovery read must not trigger a publication retry");
+
+			// The provider succeeds, but the archive was unavailable for this request.
+			t.mock.method(storage, "unreadIdsForRecovery", () => { throw new Error("transient read failure"); }, { times: 1 });
+			await session.prompt("while the archive is unavailable");
+			assert.doesNotMatch(requests.at(-1)!.text, /journal-only-completion/);
+			await session.prompt("after the archive is readable again");
+			assert.equal(requests.at(-1)!.text.match(/journal-only-completion/g)?.length, 1);
+			await session.prompt("after journal recovery");
+			assert.doesNotMatch(requests.at(-1)!.text, /journal-only-completion/);
+			assert.deepEqual(readJournal().events, events, "C4 may retry publication, never append a duplicate ID");
+		} finally {
+			rename.mock.restore();
+			syncBuiltinESMExports();
+		}
+		assert.deepEqual(unreadIds().filter(value => value === id), [id], "normal publication retains the original ID");
+		fleet.consumeUnread(workerId, [id]);
+
+		// Reproduce a committed rename with an unpruned journal and a predecessor
+		// that consumed the snapshot without leaving a receipt. The stage is gone.
+		fs.writeFileSync(journal, stagedJournal, { flag: "wx" });
+		assert.equal(fleet.unreadIdsForRecovery()?.has(id), false, "a stale journal cannot revive a consumed ID");
+		assert.equal(fs.readFileSync(journal, "utf8"), stagedJournal, "the read must leave cleanup to C4");
+	});
+
+	await t.test("switching the foreground session abandons a lost steer", scenarioOptions, async () => {
+		const priorReads = reads.mock.callCount();
+		await duringStream("dequeue", record(finished("previous-session-only")));
+		await session.extensionRunner.emit({ type: "session_shutdown", reason: "new" });
+		await Promise.all(shared.retiringFleets.values());
+		sessionManager.newSession();
+		sessionManager.appendCustomEntry("mpep-christina-mode-state", { enabled: true });
+		await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+		assert.ok(shared.fleet && shared.fleet !== fleet);
+		const projected = await session.extensionRunner.emitContext([]);
+		assert.doesNotMatch(JSON.stringify(projected), /previous-session-only/);
+		assert.equal(reads.mock.callCount(), priorReads, "the new foreground never touches the previous archive");
+	});
 	assert.deepEqual(errors, []);
 });

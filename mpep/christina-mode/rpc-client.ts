@@ -14,6 +14,7 @@ import { StringDecoder } from "node:string_decoder";
 import { launchChristinaProcess, type ChristinaProcessContainment } from "./process-containment.ts";
 import { launchWindowsChristinaProcess } from "./process-windows.ts";
 import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
+import { AbortQueueChannel } from "./worker/abort-queue.ts";
 import { waitWithSignal } from "./worker/manager-queue.ts";
 import { inspectPiRuntime } from "./worker/pi-runtime.ts";
 import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/tree-protocol.ts";
@@ -38,6 +39,8 @@ type LatePromptSuccess = (data: unknown) => void;
 
 interface RemoteCommand {
 	command: string;
+	/** Ordinary dispatch supplies streamingBehavior. Internal control prompts do not. */
+	instruction: boolean;
 	onLatePromptRejection?: LatePromptRejection;
 	onLatePromptSuccess?: LatePromptSuccess;
 	onPromptAcknowledged?: (data: unknown) => void;
@@ -123,6 +126,7 @@ export class ChristinaRpcClient {
 	private nextId = 0;
 	private pending = new Map<string, PendingRequest>();
 	private remoteCommands = new Map<string, RemoteCommand>();
+	readonly abortQueue = new AbortQueueChannel();
 	private listeners = new Set<(event: RpcEvent) => void>();
 	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
 	private exitListeners = new Set<(code: number | null) => void>();
@@ -540,6 +544,7 @@ export class ChristinaRpcClient {
 
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (message.method === "notify" && typeof message.message === "string") {
+				if (this.abortQueue.receive(message.message)) return;
 				if (message.message.startsWith(TREE_CHANNEL_PREFIX)) {
 					// The local channel capability is private and never forwarded as worker activity.
 					const channel = parseTreeChannel(message.message);
@@ -618,10 +623,10 @@ export class ChristinaRpcClient {
 	}
 
 	/** Remains true after the foreground prompt waiter times out or is cancelled. */
-	hasUnconfirmedPrompt(): boolean {
+	hasUnconfirmedPrompt(scope: "any" | "instruction" = "any"): boolean {
 		if (this.remoteCommands.size === 0 || this.remoteWriterDrained()) return false;
-		for (const { command } of this.remoteCommands.values()) {
-			if (command === "prompt") return true;
+		for (const { command, instruction } of this.remoteCommands.values()) {
+			if (command === "prompt" && (scope === "any" || instruction)) return true;
 		}
 		return false;
 	}
@@ -679,7 +684,11 @@ export class ChristinaRpcClient {
 				resolve: (data) => finish(() => resolve(data)),
 				reject: (err) => finish(() => reject(err)),
 			});
-			this.remoteCommands.set(id, { command: type, onLatePromptRejection, onLatePromptSuccess, onPromptAcknowledged });
+			this.remoteCommands.set(id, {
+				command: type,
+				instruction: command.streamingBehavior === "steer" || command.streamingBehavior === "followUp",
+				onLatePromptRejection, onLatePromptSuccess, onPromptAcknowledged,
+			});
 			this.syncStdoutRef();
 			try {
 				stdin.write(line, (error) => {

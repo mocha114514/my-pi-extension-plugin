@@ -148,6 +148,87 @@ test("each takeover checks the actual manager stamp and recovery replaces only t
 	assert.equal(await roster.useWorker("w1", manager => manager, "tree identity"), current);
 });
 
+test("a retained tree-v1 peer keeps its inspection lease but only a verified replacement can take new work", async () => {
+	// Use the literal key from the previous release, not today's exported symbol.
+	const v1 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v1");
+	const dispatch = "deletion approval relay and queue-safe dispatch";
+	const { roster, created } = setup(["w1", "w2"]);
+	await roster.manage("wake", "w1");
+	await roster.manage("wake", "w2");
+	const current = Object.assign(created[0]!, { [TREE_INSTANCE_PROTOCOL]: true });
+	const prior = Object.assign(created[1]!, {
+		[v1]: true,
+		listApprovals: () => [{ requestId: "pending" }],
+		readApprovalDetail: () => ({ text: "fixture" }),
+		decideInspectedApproval: async () => "submitted",
+	});
+	const prototype = Object.getPrototypeOf(prior);
+	const replacements: FakeManager[] = [];
+	const factory = (id: string) => {
+		const next = Object.assign(new FakeManager(id), { [TREE_INSTANCE_PROTOCOL]: true });
+		replacements.push(next);
+		return next as unknown as ChristinaWorkerManager;
+	};
+	const send = (id: string) => roster.useWorker(id, manager => manager, dispatch);
+	for (let takeover = 0; takeover < 2; takeover++) {
+		ChristinaRoster.adopt(roster, factory);
+		assert.equal(await send("w1"), current);
+		await assert.rejects(send("w2"), /queue-safe dispatch.*explicitly restart/i);
+		assert.equal(await roster.useWorker("w2", m => m.getSnapshot().sessionId), "w2");
+		assert.equal(await roster.useWorker("w2", m => m, "tree provenance"), prior);
+		await roster.manage("wake", "w2");
+	}
+	assert.equal(Object.getPrototypeOf(prior), prototype);
+	assert.equal(Object.hasOwn(prior, TREE_INSTANCE_PROTOCOL), false);
+	assert.deepEqual(prior.disposals, []);
+	assert.equal(replacements.length, 0);
+
+	// A foreground reading a pending approval still owns the old manager.
+	const reading = gate();
+	const approval = roster.useWorker("w2", async manager => {
+		const [{ requestId }] = manager.listApprovals();
+		assert.equal(manager.readApprovalDetail(requestId)?.text, "fixture");
+		await reading.wait;
+		return manager.decideInspectedApproval(requestId, "deny", "fixture");
+	}, "approval detail delivery");
+	await assert.rejects(roster.recover("w2", "restart"), /still using the previous runtime/);
+	assert.deepEqual(prior.disposals, []);
+	reading.open();
+	assert.equal(await approval, "submitted");
+
+	// Disposal returning is not proof that the old writer and lease are gone.
+	prior.onDispose = async () => {};
+	await assert.rejects(roster.recover("w2", "restart"), /not confirmed exit and lease release/);
+	assert.equal(roster.getWorker("w2"), prior);
+	assert.equal(replacements.length, 0);
+	await assert.rejects(send("w2"), /previous christina runtime/i);
+	prior.onDispose = undefined;
+	assert.equal(await roster.recover("w2", "restart"), "w2: restart");
+	assert.equal(prior.isCleanupCompleted(), true);
+	assert.deepEqual(prior.recoveryActions, []);
+	assert.equal(replacements.length, 1);
+	assert.deepEqual(replacements[0]!.recoveryActions, ["restart"]);
+	assert.equal(await send("w2"), replacements[0]);
+	ChristinaRoster.adopt(roster, factory);
+	assert.equal(await send("w2"), replacements[0]);
+	assert.equal(await send("w1"), current);
+	assert.deepEqual(current.disposals, []);
+	assert.deepEqual(current.recoveryActions, []);
+});
+
+test("a crashed tree-v1 manager cannot be implicitly upgraded by wake or claim missing approval support", async () => {
+	const { roster, created } = setup(["w1"]);
+	await roster.manage("wake", "w1");
+	const prior = Object.assign(created[0]!, { [Symbol.for("mpep.christina-mode.tree-instance-protocol.v1")]: true });
+	ChristinaRoster.adopt(roster, () => assert.fail("unexpected replacement"));
+	await assert.rejects(roster.useWorker("w1", () => assert.fail(), "approval detail delivery"), /previous christina runtime/i);
+	prior.crash();
+	await assert.rejects(roster.manage("wake", "w1"), /explicit restart/i);
+	assert.equal(roster.getWorker("w1"), prior);
+	assert.deepEqual(prior.disposals, []);
+	assert.deepEqual(prior.recoveryActions, []);
+});
+
 test("fresh and archived rosters stay at zero until an explicit create or wake", async () => {
 	const fresh = setup();
 	const empty = await fresh.roster.manage("list");

@@ -8,6 +8,7 @@ export interface WorkerCompletionOutput {
 	text: string;
 	sessionId?: string;
 	completedAt: number;
+	modelTruncated?: true;
 }
 
 export interface WorkerOutput extends WorkerCompletionOutput {
@@ -17,6 +18,7 @@ export interface WorkerOutput extends WorkerCompletionOutput {
 export interface WorkerOutputSummary {
 	outputId: string;
 	completedAt: number;
+	modelTruncated?: true;
 	totalLength: number;
 }
 
@@ -36,6 +38,7 @@ function checkedDir(dir: string): fs.BigIntStats | undefined {
 function validateCompletion(value: WorkerCompletionOutput): void {
 	if (typeof value?.text !== "string" || !value.text.trim() ||
 		!Number.isSafeInteger(value.completedAt) || value.completedAt < 0 ||
+		(value.modelTruncated !== undefined && value.modelTruncated !== true) ||
 		(value.sessionId !== undefined && (typeof value.sessionId !== "string" || !value.sessionId || value.sessionId.length > 512))) {
 		throw new Error("Invalid christina worker completion output.");
 	}
@@ -97,6 +100,7 @@ export class ChristinaOutputStore {
 		const header = JSON.parse(bytes.toString("utf8", 0, newline)) as OutputHeader;
 		if (header?.outputId !== outputId || !Number.isSafeInteger(header.completedAt) || header.completedAt < 0 ||
 			!Number.isSafeInteger(header.totalLength) || header.totalLength < 1 ||
+			(header.modelTruncated !== undefined && header.modelTruncated !== true) ||
 			(header.sessionId !== undefined && (typeof header.sessionId !== "string" || !header.sessionId || header.sessionId.length > 512))) {
 			throw new Error("Invalid christina output header.");
 		}
@@ -113,8 +117,11 @@ export class ChristinaOutputStore {
 		const sequence = latest ? BigInt(`0x${latest.slice(0, 16)}`) + 1n : 1n;
 		const outputId = `${sequence.toString(16).padStart(16, "0")}-${randomUUID()}`;
 		if (!OUTPUT_ID.test(outputId)) throw new Error("Christina output sequence exhausted.");
-		const { text, completedAt, sessionId } = completion;
-		const summary = { outputId, completedAt, totalLength: text.length };
+		const { text, completedAt, sessionId, modelTruncated } = completion;
+		const summary: WorkerOutputSummary = {
+			outputId, completedAt, totalLength: text.length,
+			...(modelTruncated ? { modelTruncated } : {}),
+		};
 		const header = JSON.stringify({ ...summary, sessionId });
 		if (Buffer.byteLength(header) >= MAX_HEADER_BYTES) throw new Error("Christina output header is too large.");
 		const file = path.join(dir, `${outputId}.jsonl`);
@@ -162,13 +169,17 @@ export class ChristinaOutputStore {
 		if (!OUTPUT_ID.test(outputId)) return undefined;
 		const archive = this.open(workerId);
 		return archive && this.read(archive, outputId, fd => {
-			const { header: { completedAt, sessionId, totalLength }, bodyStart } = this.readHeader(fd, outputId);
+			const { header: { completedAt, sessionId, totalLength, modelTruncated }, bodyStart } = this.readHeader(fd, outputId);
 			const raw = fs.readFileSync(fd, "utf8");
 			// The header's measured byte boundary need not equal its UTF-16 length.
 			if (Buffer.byteLength(raw.slice(0, raw.indexOf("\n") + 1)) !== bodyStart) throw new Error("Invalid christina output record.");
 			const text = JSON.parse(raw.slice(raw.indexOf("\n") + 1)) as unknown;
 			if (typeof text !== "string" || text.length !== totalLength) throw new Error("Christina output body does not match its header.");
-			return { outputId, completedAt, ...(sessionId !== undefined ? { sessionId } : {}), text };
+			return {
+				outputId, completedAt, text,
+				...(sessionId !== undefined ? { sessionId } : {}),
+				...(modelTruncated ? { modelTruncated } : {}),
+			};
 		});
 	}
 
@@ -177,8 +188,8 @@ export class ChristinaOutputStore {
 		if (!archive) return;
 		const id = this.latestId(archive.dir);
 		return id === undefined ? undefined : this.read(archive, id, fd => {
-			const { header: { outputId, completedAt, totalLength } } = this.readHeader(fd, id);
-			return { outputId, completedAt, totalLength };
+			const { header: { outputId, completedAt, totalLength, modelTruncated } } = this.readHeader(fd, id);
+			return { outputId, completedAt, totalLength, ...(modelTruncated ? { modelTruncated } : {}) };
 		});
 	}
 }

@@ -579,6 +579,27 @@ test("a new prompt after settlement starts a fresh task even while the previous 
 	assert.deepEqual(elapsed, [60, 4]);
 });
 
+test("C11: only a full abort confirmed by Pi supersedes the previous retry error", async t => {
+	const f = managed(t);
+	const attempt = { role: "assistant", stopReason: "error", errorMessage: "429 backoff", content: [] };
+	for (const [index, mode] of ["abort", "abort_retry", "failed", "unconfirmed"].entries()) {
+		f.inject({ type: "agent_start" });
+		f.inject({ type: "agent_end", messages: [attempt] });
+		f.inject({ type: "auto_retry_start", attempt: 1, errorMessage: attempt.errorMessage });
+		f.state.activity.abortRequested = mode === "abort" || mode === "unconfirmed";
+		f.inject({ type: "auto_retry_end", success: false, finalError: mode === "failed" ? "429 backoff" : "Retry cancelled" });
+		f.inject({ type: "agent_settled", aborted: mode === "abort" });
+		const confirmed = f.state.activity.confirmSettled(f.state.client, 0);
+		f.reply(index, { isStreaming: false, isCompacting: false });
+		await confirmed;
+		assert.equal(f.worker.getSnapshot().status, mode === "abort" ? "idle" : "error");
+		assert.deepEqual(f.state.activity.lastMessages, [attempt]);
+	}
+	assert.deepEqual(f.notices.map(event => event.eventType), [
+		"worker_aborted", "worker_stopped_with_error", "worker_stopped_with_error", "worker_stopped_with_error",
+	]);
+});
+
 test("follow-up boundaries persist separate results within one agent_settled, without giving steers or failed tasks IDs", async t => {
 	const startedAt = 80_000;
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
@@ -639,6 +660,67 @@ test("follow-up boundaries persist separate results within one agent_settled, wi
 	assert.equal(recorded.at(-1)?.text, undefined);
 	assert.deepEqual(recorded.map(({ event }) => "elapsedSeconds" in event ? event.elapsedSeconds : undefined),
 		[12, 3, 4, 6]);
+});
+
+test("only a terminal length stop marks a partial report, independently for each follow-up", t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const recorded: Array<Parameters<NonNullable<ChristinaWorkerHooks["onRunCompletion"]>>> = [];
+	const f = managed(t, {
+		onStateChange() {}, onWakeup() {},
+		onRunCompletion(...args) { recorded.push(args); },
+	});
+	const partial = { role: "assistant", stopReason: "length", content: [{ type: "text", text: "Partial…" }] };
+	const done = { role: "assistant", stopReason: "stop", content: "Complete" };
+	const nextTask = () => f.inject({
+		type: "extension_ui_request", method: "notify", id: "next",
+		message: TASK_BOUNDARY_PREFIX + JSON.stringify({ kind: "followUp", sessionId: f.worker.getSnapshot().sessionId }),
+	});
+
+	f.inject({ type: "agent_start" });
+	f.inject({ type: "turn_end", message: partial });
+	f.inject({ type: "agent_end", messages: [partial] });
+	assert.equal(recorded.length, 0, "a length stop can still be recovered before settlement");
+	f.inject({ type: "agent_start" });
+	f.inject({ type: "turn_end", message: done });
+	f.inject({ type: "agent_end", messages: [done] });
+	f.inject({ type: "agent_settled" });
+	assert.equal(recorded.length, 1);
+	assert.equal(recorded[0]![1]?.text, "Complete");
+	assert.ok(!Object.hasOwn(recorded[0]![0], "modelTruncated"));
+	assert.ok(!Object.hasOwn(recorded[0]![1]!, "modelTruncated"));
+
+	f.inject({ type: "agent_start" });
+	f.inject({ type: "turn_end", message: partial });
+	nextTask();
+	assert.equal(recorded.length, 2);
+	f.inject({ type: "turn_end", message: done });
+	f.inject({ type: "agent_end", messages: [partial, done] });
+	f.inject({ type: "agent_settled" });
+	assert.ok(!Object.hasOwn(recorded[2]![0], "modelTruncated"));
+	assert.equal(recorded[2]![1]?.text, "Complete");
+
+	f.inject({ type: "agent_start" });
+	const cutCall = { ...partial, content: [...partial.content, { type: "toolCall", id: "unfinished" }] };
+	f.inject({ type: "agent_end", messages: [cutCall] });
+	f.inject({ type: "agent_settled" });
+	assert.equal(recorded.length, 4);
+	for (const [event, output] of [recorded[1]!, recorded[3]!]) {
+		assert.equal(event.eventType, "worker_finished");
+		assert.equal(event.modelTruncated, true);
+		assert.match(event.summary, /incomplete/i);
+		assert.doesNotMatch(event.summary, /full report/i);
+		assert.equal(output?.text, "Partial…");
+		assert.equal(output?.modelTruncated, true);
+	}
+
+	f.inject({ type: "agent_start" });
+	f.inject({ type: "agent_end", messages: [{ ...partial, content: [] }] });
+	f.inject({ type: "agent_settled" });
+	const [empty, output] = recorded[4]!;
+	assert.equal(empty.eventType, "worker_finished");
+	assert.equal(empty.modelTruncated, true);
+	assert.equal(empty.hasTextOutput, false);
+	assert.equal(output, undefined);
 });
 
 test("a navigation receipt re-arms settlement of a target hook run already ended", async t => {

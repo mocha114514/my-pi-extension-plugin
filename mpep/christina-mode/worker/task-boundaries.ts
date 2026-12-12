@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerQueueWithdrawal } from "./abort-queue.ts";
 import { installWorkerTaskQueue } from "./task-queue-runtime.ts";
 
 export const TASK_BOUNDARY_PREFIX = "MPEP_CHRISTINA_TASK_BOUNDARY:";
@@ -24,6 +25,10 @@ export function decodeWorkerTaskBoundary(message: string): WorkerTaskBoundary | 
 export function registerWorkerTaskBoundaries(pi: ExtensionAPI): void {
 	const queue = installWorkerTaskQueue();
 	pi.on("session_start", (_event, ctx) => { queue.configure(ctx); });
+	registerQueueWithdrawal(pi, ctx => {
+		const removed = queue.withdraw(ctx);
+		return removed;
+	});
 	pi.on("input", (_event, ctx) => { queue.configure(ctx); });
 	pi.on("before_agent_start", (_event, ctx) => { queue.configure(ctx); });
 	pi.on("message_start", (event, ctx) => {

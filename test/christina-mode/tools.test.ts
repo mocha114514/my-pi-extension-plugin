@@ -1108,6 +1108,8 @@ test("output is scoped, paginates exact UTF-16 text, and never echoes it in summ
 	const first = parseSuccess(await execute("christina_status", args));
 	assert.equal(first.origin, "worker");
 	assert.equal(first.data.workerOutput.text.length, 65_535);
+	assert.equal(first.data.page.truncated, true);
+	assert.ok(!Object.hasOwn(first.data, "modelTruncated"), "paging is not a model cutoff");
 	assert.equal(first.data.page.nextOffset, 65_535);
 	const rest = parseSuccess(await execute("christina_status", first.data.page.nextAction.args));
 	assert.equal(first.data.workerOutput.text + rest.data.workerOutput.text, body);
@@ -1123,6 +1125,27 @@ test("output is scoped, paginates exact UTF-16 text, and never echoes it in summ
 	}
 	await expectToolError(execute("christina_status", { ...args, workerId: "w2" }), { message: /No persisted report/ });
 	assert.ok(lookups.every(lookup => lookup.startsWith("row:")), "reports never lease a live worker");
+});
+
+test("a model cutoff is visible in the index and on every output page, even without pagination", async () => {
+	const metadata = { completedAt: 12, modelTruncated: true as const };
+	const text = "a".repeat(65_537);
+	const { execute } = fixture({
+		rows: [{ workerId: "w1", state: "released" }],
+		getLatestOutput: () => ({ ...metadata, outputId: "partial", totalLength: text.length }),
+		getOutput: (_ctx, _id, outputId) => ({ ...metadata, outputId, text: outputId === "partial" ? text : "short" }),
+	});
+	const status = async (args: Record<string, unknown>) => parseSuccess(await execute("christina_status", args)).data;
+	const { latestOutput } = await status({ workerId: "w1" });
+	assert.equal(latestOutput.modelTruncated, true);
+	const first = await status(latestOutput.nextAction.args);
+	const last = await status(first.page.nextAction.args);
+	assert.equal(first.modelTruncated, true);
+	assert.equal(last.modelTruncated, true);
+	assert.equal(first.workerOutput.text + last.workerOutput.text, text);
+	const short = await status({ workerId: "w1", view: "output", outputId: "short" });
+	assert.equal(short.modelTruncated, true);
+	assert.equal(short.page.truncated, false);
 });
 
 test("summary bounds diagnostic text and excludes completed body", async () => {

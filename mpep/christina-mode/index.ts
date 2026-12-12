@@ -22,6 +22,7 @@ import type { TUI } from "@earendil-works/pi-tui";
 import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
+import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
 import { FleetSession, refreshFleetWorker } from "./fleet-session.ts";
 import {
@@ -47,6 +48,7 @@ import {
 	type ChristinaNoticeEvent,
 	type ChristinaRosterReadyEvent,
 	type ChristinaToolName,
+	type ChristinaWorkerNoticeEvent,
 } from "./protocol.ts";
 import { TREE_INSTANCE_PROTOCOL } from "./roster.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "./tools.ts";
@@ -77,6 +79,40 @@ const COMPACT_PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
 const REMIND_TYPE = "mpep-christina-remind";
 const NOTICE_TYPE = "mpep-christina-notice";
 const CHRISTINA_TOOL_NAMES = CHRISTINA_TOOL_NAME_SET;
+
+// Hot adoption keeps the same live fleet; a new session (even with the same
+// archive key) must not inherit any in-flight or missed foreground messages.
+type WakeupSteer = { issuedAt: string; notices: ChristinaWorkerNoticeEvent[] };
+const STEERS_SLOT = Symbol.for("mpep.christina-mode.steer-receipts.v1");
+const fleetSteers = (globals[STEERS_SLOT] ??= new WeakMap()) as WeakMap<FleetSession, SteerReceipts<WakeupSteer>>;
+
+function projectMissingWakeups(fleet: FleetSession): string[] {
+	const steers = fleetSteers.get(fleet);
+	if (!steers) return [];
+	const missing = steers.projectMissing();
+	if (!missing.length) return [];
+
+	// One read for the whole fleet. An unavailable archive is not an empty one:
+	// a successful response to this request must not consume unseen notices.
+	const unread = fleet.unreadIdsForRecovery();
+	if (!unread) {
+		steers.deferProjection();
+		return [];
+	}
+	const isLive = (notice: ChristinaWorkerNoticeEvent) => {
+		const { workerId } = notice;
+		const id = fleet.noticeEventId(notice);
+		if (!id || unread.get(id) !== workerId) return false;
+		// An unread approval is not itself evidence of a live request.
+		if (notice.eventType !== "worker_awaiting_deletion_approval") return true;
+		try { return Boolean(fleet.roster.getWorker(workerId).readApprovalDetail(notice.requestId)); }
+		catch { return false; } // Released or transitioning; never reopen a request.
+	};
+	return missing.flatMap(({ issuedAt, notices }) => {
+		const live = notices.filter(isLive);
+		return live.length ? [formatWakeupBatchJson(live, issuedAt)] : [];
+	});
+}
 
 function relatedStorageKeys(key: string, file: string | undefined, legacyWindowsKey: string | undefined): ReadonlySet<string> {
 	return new Set([key, ...legacyWorkerSessionKeys(key, file, legacyWindowsKey)]);
@@ -345,11 +381,24 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			if (includeNormal) normalNoticeDeadline = undefined;
 			try {
 				const passive = Boolean(globals[COMPACT_PENDING_SLOT]);
-				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch) };
-				if (passive) {
-					pi.sendMessage(message, { triggerTurn: false });
-				} else {
-					pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
+				const issuedAt = new Date().toISOString();
+				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch, issuedAt) };
+				const current = fleet;
+				// Only a running steer enters Pi's clearable queue. Keep synthetic
+				// roster notices and uncorrelated legacy events out of recovery.
+				const notices = !passive && current && currentCtx && !currentCtx.isIdle()
+					? batch.filter((notice): notice is ChristinaWorkerNoticeEvent =>
+						isChristinaWorkerNoticeEvent(notice) && !!current.noticeEventId(notice))
+					: [];
+				const ticket = notices.length ? {} : undefined;
+				pi.sendMessage(
+					ticket ? { ...message, details: ticket } : message,
+					passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
+				);
+				if (ticket && current) {
+					const steers = fleetSteers.get(current) ?? new SteerReceipts<WakeupSteer>();
+					steers.track(ticket, { issuedAt, notices });
+					fleetSteers.set(current, steers);
 				}
 			} catch {
 				heldNotices.unshift(...batch);
@@ -1049,7 +1098,22 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	};
 	pi.on("session_start", (event, ctx) => beginForegroundSession(ctx, event.reason === "reload"));
 
-	pi.on("context", (event) => {
+	pi.on("turn_start", (_event, ctx) => {
+		if (fleet && ownsContext(ctx)) fleetSteers.get(fleet)?.startTurn();
+	});
+
+	pi.on("message_start", ({ message }, ctx) => {
+		if (message.role !== "custom" || !fleet || !ownsContext(ctx)) return;
+		fleetSteers.get(fleet)?.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
+	});
+
+	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role !== "assistant" || !fleet) return;
+		const steers = fleetSteers.get(fleet);
+		if (steers?.size && ownsContext(ctx)) steers.finishProjection(message.stopReason);
+	});
+
+	pi.on("context", (event, ctx) => {
 		if (!activeInSession) {
 			// If a session previously recorded christina-mode reminders/notices and is later
 			// opened without active christina mode (e.g. headless print/RPC or disabled),
@@ -1075,6 +1139,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			changed = true;
 			return { ...msg, content: rec.content.replace(LEGACY_WAKE_POLICY_RE, "") } as typeof msg;
 		});
+		// Request-only projection: no new wakeup, transcript entry or unread record.
+		if (fleet && fleetSteers.get(fleet)?.size && ownsContext(ctx)) {
+			for (const content of projectMissingWakeups(fleet)) {
+				cleaned.push({ role: "custom", customType: NOTICE_TYPE, content, display: false, timestamp: Date.now() });
+				changed = true;
+			}
+		}
 		const baseMessages = changed ? cleaned : event.messages;
 
 		// If Christina was enabled mid-turn, the prompt hook has already run. Add
@@ -1175,9 +1246,14 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		checkReminderMilestones(ctx);
 	});
 
-	pi.on("turn_end", (_event, ctx) => {
+	pi.on("turn_end", (event, ctx) => {
 		if (!ownsContext(ctx)) return;
+		if (fleet) fleetSteers.get(fleet)?.observeQueue(event.context.pendingMessages);
 		checkReminderMilestones(ctx);
+	});
+
+	pi.on("agent_before_settle", (event, ctx) => {
+		if (fleet && ownsContext(ctx)) fleetSteers.get(fleet)?.observeQueue(event.context.pendingMessages);
 	});
 
 	pi.on("session_before_compact", () => {

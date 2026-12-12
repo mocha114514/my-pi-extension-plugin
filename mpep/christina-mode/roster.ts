@@ -6,9 +6,31 @@ import { normalizeWorkerName } from "./worker-name.ts";
 
 const LIVE_WORKER_LIMIT = 6;
 
-// Stamped by the manager factory that understands the three-field tree header.
-// A stable symbol survives module reloads without confusing roster API shape with wire support.
-export const TREE_INSTANCE_PROTOCOL = Symbol.for("mpep.christina-mode.tree-instance-protocol.v1");
+// The factory stamps only newly constructed managers. Keep the exported name
+// stable, but never promote a retained v1 writer by rebinding its foreground:
+// v2 also owns child deletion relays and queue-safe dispatch.
+const TREE_V1 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v1");
+export const TREE_INSTANCE_PROTOCOL = Symbol.for("mpep.christina-mode.tree-instance-protocol.v2");
+
+function hasProtocol(manager: ChristinaWorkerManager, key: symbol): boolean {
+	return Object.getOwnPropertyDescriptor(manager, key)?.value === true;
+}
+
+/** Retained writers can finish earlier work, not receive fresh dispatches.
+ * Allow only proofs they can still provide. Unknown requirements fail closed. */
+function supportsRetainedProof(manager: ChristinaWorkerManager, proof: string): boolean {
+	if (!hasProtocol(manager, TREE_V1)) return false;
+	switch (proof) {
+		case "tree provenance": return true;
+		case "navigation receipt identity": return typeof manager.readNavigationReceipt === "function";
+		case "abort receipt identity": return typeof manager.readAbortReceipt === "function";
+		case "approval detail delivery":
+			// Never fall back to the older, uninspected decideApproval path.
+			return typeof manager.listApprovals === "function" && typeof manager.readApprovalDetail === "function" &&
+				typeof manager.decideInspectedApproval === "function";
+		default: return false;
+	}
+}
 
 type RosterAction = "list" | "create" | "release" | "wake";
 type RecoveryAction = "restart" | "reset";
@@ -91,9 +113,7 @@ export class ChristinaRoster {
 	}
 
 	private checkManagerProtocol(entry: WorkerEntry): void {
-		const manager = entry.manager as (ChristinaWorkerManager & { [TREE_INSTANCE_PROTOCOL]?: true }) | undefined;
-		entry.predecessor = manager && (!Object.hasOwn(manager, TREE_INSTANCE_PROTOCOL) || manager[TREE_INSTANCE_PROTOCOL] !== true)
-			? true : undefined;
+		entry.predecessor = entry.manager && !hasProtocol(entry.manager, TREE_INSTANCE_PROTOCOL) ? true : undefined;
 	}
 
 	rows(): ChristinaRosterRow[] {
@@ -182,7 +202,7 @@ export class ChristinaRoster {
 	/** Leases prevent release during a command without serializing commands, even on the same worker. */
 	async useWorker<T>(id: string, operation: (manager: ChristinaWorkerManager) => T | Promise<T>, requireCurrentFor?: string): Promise<T> {
 		const entry = this.requireEntry(id);
-		if (entry.predecessor && requireCurrentFor) {
+		if (entry.predecessor && requireCurrentFor && !supportsRetainedProof(entry.manager, requireCurrentFor)) {
 			throw new Error(`Previous christina runtime for '${id}' cannot verify ${requireCurrentFor}; explicitly restart this worker with christina_control first.`);
 		}
 		entry.leases++;
@@ -429,6 +449,11 @@ export class ChristinaRoster {
 		}
 		if (entry.failedStart) throw new Error(`Christina worker '${id}' is still cleaning up after a failed start; wait before waking it.`);
 		if (this.isLive(entry)) return;
+		// A wake of a crashed predecessor must not implicitly authorize replacing
+		// its manager. Only the explicit recovery path may retire the old lease.
+		if (entry.predecessor) {
+			throw new Error(`Previous christina runtime for '${id}' requires an explicit restart with christina_control before waking.`);
+		}
 
 		// A resident manager may still own a child or its archive lock. Restart it
 		// through the same admission checks as control; do not create a second manager.

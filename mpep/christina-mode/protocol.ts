@@ -63,6 +63,8 @@ export type ChristinaWorkerEventPayload =
 		eventType: "worker_finished";
 		elapsedSeconds: number;
 		hasTextOutput: boolean;
+		/** The final assistant response hit its output limit, independent of report pagination. */
+		modelTruncated?: true;
 		summary: string;
 		outputId?: string;
 		totalLength?: number;

@@ -69,6 +69,7 @@ interface RunSettlement {
 }
 
 export interface WorkerActivityPort {
+	abortBlocked?(): boolean;
 	currentClient(): ChristinaRpcClient | undefined;
 	generation(): number;
 	backgroundAllowed(client: ChristinaRpcClient): boolean;
@@ -568,7 +569,7 @@ export class WorkerActivity {
 				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				this.recordSettlement(client, event.aborted === true);
+				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined);
 				break;
 			}
 		}
@@ -658,12 +659,23 @@ export class WorkerActivity {
 		catch { /* A notification cannot affect the new task. */ }
 	}
 
-	private recordSettlement(client: ChristinaRpcClient, reportedAborted: boolean): void {
+	private recordSettlement(
+		client: ChristinaRpcClient,
+		reportedAborted: boolean | undefined,
+	): void {
 		if (this.receivedSettlement) return;
 		this.receivedSettlement = true;
 		// Keep the task start visible until idle is confirmed or a new task starts.
 		const task = this.tasks.settledResult();
-		const aborted = reportedAborted || this.abortRequested || task.aborted;
+		// An abort request can race a natural finish or be rejected. Prefer Pi's
+		// explicit verdict and use local intent only on older event shapes.
+		const aborted = (reportedAborted ?? this.abortRequested) || task.aborted;
+		// During retry backoff the last assistant still describes the failed attempt.
+		// Only a confirmed full abort supersedes it, never abort_retry or intent alone.
+		// settledResult() is a snapshot; retain the original messages and retry log.
+		if (this.abortRequested && reportedAborted === true && this.retryAttempt !== undefined) {
+			task.error = undefined;
+		}
 		this.runSettlement = { aborted, error: task.error };
 		this.finalOutput = task.text;
 		// Record now; a stalled probe or the next run can defer quiescence indefinitely.
@@ -678,7 +690,8 @@ export class WorkerActivity {
 	private recordTask(task: CompletedWorkerTask, completedAt: number, aborted: boolean): (() => void) | void {
 		const { error, startedAt, text, sessionId } = task;
 		const elapsedSec = startedAt === undefined ? 0 : Math.max(1, Math.round((completedAt - startedAt) / 1000));
-		const output = !error && !aborted && text.trim() ? { text, sessionId, completedAt } : undefined;
+		const truncation = task.modelTruncated ? { modelTruncated: true as const } : {};
+		const output = !error && !aborted && text.trim() ? { text, sessionId, completedAt, ...truncation } : undefined;
 		const workerId = this.port.workerId();
 		let event: ChristinaWorkerEventPayload;
 		if (error) {
@@ -701,13 +714,22 @@ export class WorkerActivity {
 			};
 		} else {
 			const hasTextOutput = Boolean(output);
+			let summary: string;
+			if (task.modelTruncated) {
+				summary = `Worker reached the model output limit after ${elapsedSec}s. ` + (hasTextOutput
+					? "The report is incomplete. Review the partial text before deciding how to continue."
+					: "No report text was produced. Inspect the session tree and nodes.");
+			} else {
+				summary = hasTextOutput
+					? `Worker finished in ${elapsedSec}s. Read the full report and explain it clearly to the user.`
+					: `Worker finished in ${elapsedSec}s without assistant text output. Inspect the session tree and nodes to review tool or turn results.`;
+			}
 			event = {
 				eventType: "worker_finished",
 				elapsedSeconds: elapsedSec,
 				hasTextOutput,
-				summary: hasTextOutput
-					? `Worker finished in ${elapsedSec}s. Read the full report and explain it clearly to the user.`
-					: `Worker finished in ${elapsedSec}s without assistant text output. Inspect the session tree and nodes to review tool or turn results.`,
+				...truncation,
+				summary,
 				nextActions: [
 					{ tool: "christina_status", args: { workerId, view: "tree" } },
 					{ tool: "christina_status", args: { workerId } },
@@ -825,9 +847,8 @@ export class WorkerActivity {
 	}
 
 	private settlementBusy(state: Record<string, unknown>): boolean {
-		const wasAborted = this.runSettlement?.aborted || this.abortRequested;
-		return Boolean(state.isStreaming) || Boolean(state.isCompacting) ||
-			(!wasAborted && Number(state.pendingMessageCount ?? 0) > 0);
+		if (this.port.abortBlocked?.()) return true;
+		return isStateBusy(state);
 	}
 
 	private clearCompactionTimer(): void {

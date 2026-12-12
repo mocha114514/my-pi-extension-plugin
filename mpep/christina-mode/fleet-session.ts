@@ -57,6 +57,9 @@ export class FleetSession {
 	private readonly notices: ChristinaNoticeEvent[] = [];
 	private unreadEvents?: ChristinaUnreadEvents;
 	private pendingUnread?: Map<string, ChristinaUnreadEvent>;
+	// The payload, delayed wake and buffered notice share an unread ID, never a
+	// wire field. Initialize lazily for fleets adopted from an older runtime.
+	private noticeIds?: WeakMap<ChristinaWorkerEventPayload, string>;
 	private unreadRetry?: ReturnType<typeof setTimeout>;
 	private unreadRetryDelay?: number;
 	private unreadFailure?: string;
@@ -131,7 +134,7 @@ export class FleetSession {
 
 	private deliverWorkerWake(id: string, manager: ChristinaWorkerManager, payload: ChristinaWorkerEventPayload): void {
 		if (this.retired || !this.roster.owns(id, manager)) return;
-		const notice = attachWorkerId(id, payload, this.roster.nameOf(id));
+		const notice = this.linkNotice(payload, attachWorkerId(id, payload, this.roster.nameOf(id)));
 		if (this.binding) this.binding.wake(notice);
 		else this.notices.push(notice);
 	}
@@ -140,7 +143,8 @@ export class FleetSession {
 		const settle = (payload: ChristinaWorkerEventPayload, completion?: WorkerCompletionOutput) => {
 			const manager = getManager();
 			if (this.retired || !this.roster.owns(id, manager)) return;
-			const notice = this.withStoredOutput(id, payload, completion);
+			// Even a reused payload needs a distinct identity for each deferred callback.
+			const notice = { ...this.withStoredOutput(id, payload, completion) };
 			this.saveWorkerUnread(id, notice);
 			// The idle probe can finish after a reload or another run. Deliver to the
 			// current binding (or buffer), without calling the combined wakeup hook.
@@ -210,9 +214,9 @@ export class FleetSession {
 		if (!payload.hasTextOutput && outputId === undefined && totalLength === undefined && untrustedPreview === undefined) return payload;
 		return {
 			...event,
-			summary: payload.hasTextOutput
-				? `Worker finished in ${payload.elapsedSeconds}s. No full report is available for this completion; inspect the session tree and nodes.`
-				: payload.summary,
+			summary: !payload.hasTextOutput ? payload.summary : payload.modelTruncated
+				? "Worker reached the model output limit. No partial report is available here; inspect the session tree and nodes."
+				: `Worker finished in ${payload.elapsedSeconds}s. No full report is available for this completion; inspect the session tree and nodes.`,
 			nextActions: (payload.nextActions ?? []).filter(action => !Object.hasOwn(action.args ?? {}, "outputId")),
 		} as T;
 	}
@@ -241,7 +245,11 @@ export class FleetSession {
 	}
 
 	private unreadStorage(): ChristinaUnreadEvents {
-		return this.unreadEvents ??= ChristinaUnreadEvents.open(this.store);
+		// Retained fleets may predate the journal-aware recovery reader.
+		if (!this.unreadEvents?.preserveUnjournaled || !this.unreadEvents.unreadIdsForRecovery) {
+			this.unreadEvents = ChristinaUnreadEvents.open(this.store);
+		}
+		return this.unreadEvents;
 	}
 
 	private recordUnread(id: string, manager: ChristinaWorkerManager, payload: ChristinaWorkerEventPayload): boolean {
@@ -253,8 +261,32 @@ export class FleetSession {
 
 	private saveWorkerUnread(id: string, payload: ChristinaWorkerEventPayload): void {
 		const message = serializeChristinaJson(attachWorkerId(id, payload, this.roster.nameOf(id)));
-		this.enqueueUnread({ id: randomUUID(), workerId: id, message, createdAt: Date.now() });
+		const eventId = randomUUID();
+		(this.noticeIds ??= new WeakMap()).set(payload, eventId);
+		this.enqueueUnread({ id: eventId, workerId: id, message, createdAt: Date.now() });
 		this.tryFlushUnread();
+	}
+
+	private linkNotice(source: ChristinaWorkerEventPayload, notice: ChristinaWorkerNoticeEvent): ChristinaWorkerNoticeEvent {
+		const id = this.noticeIds?.get(source);
+		if (id) this.noticeIds?.set(notice, id);
+		return notice;
+	}
+
+	noticeEventId(notice: ChristinaWorkerNoticeEvent): string | undefined {
+		return this.noticeIds?.get(notice);
+	}
+
+	/** Read-only snapshot for a proven queue loss. Unlike listUnread, do not
+	 * initiate a journal retry or publish anything while building a request. */
+	unreadIdsForRecovery(): Map<string, string> | undefined {
+		try {
+			const ids = this.unreadStorage().unreadIdsForRecovery();
+			for (const event of this.pendingUnread?.values() ?? []) ids.set(event.id, event.workerId);
+			return ids;
+		} catch {
+			return undefined; // The archive cannot be verified on this attempt.
+		}
 	}
 
 	private enqueueUnread(event: ChristinaUnreadEvent): void {
@@ -325,8 +357,9 @@ export class FleetSession {
 		this.unreadRetry = undefined;
 		try {
 			const queued = [...(this.pendingUnread?.values() ?? [])];
-			this.unreadStorage().persist(queued);
-			for (const event of queued) this.pendingUnread?.delete(event.id);
+			this.unreadStorage().persist(queued, () => {
+				for (const event of queued) this.pendingUnread?.delete(event.id);
+			});
 			this.unreadRetryDelay = undefined;
 			this.unreadFailure = undefined;
 			return true;
@@ -375,7 +408,9 @@ export class FleetSession {
 
 	takeNotices(): ChristinaNoticeEvent[] {
 		return this.notices.splice(0).map(notice =>
-			notice.eventType === "worker_finished" && !notice.outputId ? this.withoutOutputReference(notice) : notice);
+			notice.eventType === "worker_finished" && !notice.outputId
+				? this.linkNotice(notice, this.withoutOutputReference(notice))
+				: notice);
 	}
 
 	/** Transfer any notices already waiting for foreground compaction/tree navigation. */
@@ -411,7 +446,10 @@ export class FleetSession {
 	retire(): ChristinaWorkerManager[] {
 		if (this.retired) return this.roster.managers();
 		this.retired = true;
-		this.tryFlushUnread();
+		if (!this.tryFlushUnread() && this.pendingUnread?.size &&
+			this.unreadEvents?.preserveUnjournaled(this.pendingUnread.values())) {
+			this.pendingUnread.clear();
+		}
 		this.detach();
 		this.notices.length = 0;
 		this.roster.retire();
@@ -426,11 +464,15 @@ export class FleetSession {
 		return this.stopped ??= new Promise<void>(resolve => {
 			let retry: ReturnType<typeof setTimeout> | undefined;
 			let released = false;
+			let closing = false;
 			const check = () => {
 				if (released || retry || !managers.every(manager => manager.isCleanupCompleted())) return;
 				let closed = false;
 				try {
-					if (this.pendingUnread?.size) this.tryFlushUnread();
+					// Retry once after worker drain. Even an unsuccessful close seals
+					// this store, so later lease retries must never attempt another write.
+					if (!closing && this.unreadFailure) this.tryFlushUnread();
+					closing = true;
 					const result = this.store.close();
 					if (typeof result === "boolean") closed = result;
 					else {

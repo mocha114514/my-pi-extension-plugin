@@ -29,6 +29,7 @@ function samplePayload(text: string): ChristinaWorkerEventPayload {
 }
 import type { ChristinaWorkerHooks, ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 
+const realDelay = delay;
 const foreground = (sessionId: string) => ({ sessionId, sessionManager: {} }) as ForegroundOwner;
 
 function isolatedFleet(t: TestContext) {
@@ -135,6 +136,7 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		block = snapshot;
 		hooks.onWakeup(coldPayload);
 		const stagedId = pending()[0].id;
+		assert.equal(fleet["pendingUnread"]?.size, 0, "a journaled ID no longer needs an in-memory retry");
 		assert.equal(written().length, 2);
 		fleet.detach();
 		fleet.hold([displayOnly]);
@@ -158,6 +160,134 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		rename.mock.restore();
 		syncBuiltinESMExports();
 	}
+});
+
+test("a failed first journal survives retirement only for the original leased archive and event IDs", async t => {
+	const fixture = isolatedFleet(t);
+	const delivered: ChristinaNoticeEvent[] = [];
+	const binding = {
+		make: (id: string, hooks: ChristinaWorkerHooks) => Object.assign(fakeManager(id, hooks), {
+			isCleanupCompleted: () => true, onCleanupComplete() {},
+		}),
+		changed() {}, wake: (event: ChristinaNoticeEvent) => delivered.push(event), reportUnreadError() {},
+	};
+	const first = fixture.open("memory-only", binding);
+	first.commitBinding();
+	const id = (await first.roster.manage("create", undefined, undefined, undefined, "Courier")).workerId!;
+	const hooks = first.roster.getWorker(id)["hooks"];
+	const archive = first.store.archiveDirectory;
+	const journal = join(archive, "christina-unread-pending.json");
+	const snapshot = join(archive, "christina-unread-events.json");
+	const renameSync = fs.renameSync;
+	let block = journal;
+	const rename = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+		if (args[1] === block) throw new Error("injected unread write failure");
+		renameSync(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		// Syncing the fs mock also refreshes node:timers/promises named exports.
+		// Keep the fake clock strictly between the two syncs: Node's automatic
+		// timer reset alone would leave later ESM callers waiting on a dead clock.
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const repeated = samplePayload("same payload");
+		hooks.onWakeup(repeated);
+		hooks.onWakeup(repeated);
+		const expected = [...first["pendingUnread"]!.values()];
+		assert.equal(expected.length, 2);
+		assert.notEqual(expected[0]!.id, expected[1]!.id);
+		// A failed lease close has already sealed the store. Force exactly one
+		// close retry and verify that it cannot run another persistence attempt.
+		const close = first.store.close.bind(first.store);
+		let retryClose = true;
+		t.mock.method(first.store, "close", () => {
+			const closed = close();
+			if (!retryClose) return closed;
+			retryClose = false;
+			return false;
+		});
+		const writes = t.mock.method(first["unreadEvents"]!, "persist");
+		const stopped = first.waitForRelease(first.retire());
+		const attempts = writes.mock.callCount();
+		t.mock.timers.tick(100);
+		await stopped;
+		assert.equal(writes.mock.callCount(), attempts);
+		assert.equal(fs.existsSync(journal), false);
+		assert.equal(fs.existsSync(snapshot), false);
+		assert.equal(ChristinaRosterStore.current(first.key, fixture.dir), undefined);
+
+		// Neither another host directory with the same key nor a replacement
+		// archive at the very same path may receive the old directory's events.
+		const agent = process.env.PI_CODING_AGENT_DIR!;
+		process.env.PI_CODING_AGENT_DIR = join(fixture.dir, "another-agent");
+		const other = fixture.open(first.key, idleBinding);
+		assert.equal(fs.existsSync(join(other.store.archiveDirectory, "christina-unread-events.json")), false);
+		await other.waitForRelease(other.retire());
+		process.env.PI_CODING_AGENT_DIR = agent;
+		block = "";
+		const parked = join(fixture.dir, "original");
+		fs.renameSync(archive, parked);
+		const replacement = fixture.open(first.key, idleBinding);
+		assert.equal(fs.existsSync(snapshot), false);
+		await replacement.waitForRelease(replacement.retire());
+		fs.renameSync(archive, join(fixture.dir, "replacement"));
+		fs.renameSync(parked, archive);
+
+		block = journal;
+		const stillBlocked = fixture.open(first.key, binding);
+		await stillBlocked.waitForRelease(stillBlocked.retire());
+		assert.equal(fs.existsSync(journal), false);
+
+		// Handoff ends when the journal commits, not when the snapshot succeeds.
+		block = snapshot;
+		const journaled = fixture.open(first.key, binding);
+		assert.deepEqual(JSON.parse(fs.readFileSync(journal, "utf8")).events, expected);
+		await journaled.waitForRelease(journaled.retire());
+		block = "";
+		const restored = fixture.open(first.key, binding);
+		restored.commitBinding();
+		assert.deepEqual(restored.listUnread(id), expected);
+		assert.equal(delivered.length, 2, "recovering unread data must not repeat a wakeup");
+		restored.consumeUnread(id, [expected[0]!.id]);
+		await restored.waitForRelease(restored.retire());
+		const final = fixture.open(first.key, idleBinding);
+		assert.deepEqual(final.listUnread(id), expected.slice(1), "never resurrect an acknowledged occurrence");
+	} finally {
+		t.mock.timers.reset();
+		rename.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("a partial report keeps its model cutoff across notification, unread, and archive reopen", async t => {
+	const fixture = isolatedFleet(t);
+	const delivered: ChristinaNoticeEvent[] = [];
+	const fleet = fixture.open("partial-report", {
+		make: (id, hooks) => fakeManager(id, hooks), changed() {}, wake: event => delivered.push(event),
+	});
+	fleet.commitBinding();
+	const id = (await fleet.roster.manage("create", undefined, undefined, undefined, "Reporter")).workerId!;
+	const hooks = fleet.roster.getWorker(id)["hooks"];
+	const event = {
+		eventType: "worker_finished" as const, elapsedSeconds: 2, hasTextOutput: true,
+		modelTruncated: true as const, summary: "Incomplete report", nextActions: [],
+	};
+	const output = { text: "🧪 partial…", completedAt: 12, modelTruncated: true as const };
+	hooks.onRunCompletion!(event, output)?.();
+	const notice = delivered[0]!;
+	assert.equal(notice.eventType, "worker_finished");
+	assert.equal(notice.modelTruncated, true);
+	const { outputId } = notice;
+	assert.ok(outputId);
+	fleet.retire();
+	assert.ok(fleet.store.close());
+
+	const reopened = fixture.open(fleet.key, idleBinding);
+	assert.deepEqual(JSON.parse(reopened.listUnread(id)[0]!.message), notice);
+	assert.deepEqual(reopened.getLatestOutput(id), {
+		outputId, completedAt: 12, totalLength: output.text.length, modelTruncated: true,
+	});
+	assert.deepEqual(reopened.getOutput(id, outputId), { ...output, outputId });
 });
 
 test("mixed retained managers are reconciled even when the fleet already lists unread events", async (t) => {
@@ -272,6 +402,7 @@ test("fleet stopped waits for child cleanup and its own roster lease tombstone",
 
 			allowRelease = true;
 			// Keep the test alive for the production retry (which is unreferenced).
+			assert.equal(delay, realDelay, "a previous test leaked a fake node:timers/promises timeout");
 			await delay(180);
 			assert.equal(stopped, true, "lease release was not retried");
 			const reopened = ChristinaRosterStore.open(fleet.key, dir, { cwd: dir });

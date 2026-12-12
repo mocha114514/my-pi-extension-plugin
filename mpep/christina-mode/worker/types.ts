@@ -48,9 +48,21 @@ export interface WorkerActivityItem {
 	isError?: boolean;
 }
 
+/** Only the receiving manager can assign workerId and channelId. Child
+ * instance and role are supplied by its supervisor, never inferred from args. */
+export interface SubagentApprovalSource {
+	kind: "subagent";
+	workerId: string;
+	channelId: string;
+	relayId: string;
+	instanceId: string;
+	agent: string;
+}
+
 export interface PendingWorkerApproval {
 	requestId: string;
 	requestedAt: number;
+	source?: SubagentApprovalSource;
 	request: DeleteApprovalRequest;
 }
 
@@ -65,6 +77,8 @@ export interface WorkerSnapshot {
 	status: WorkerStatus;
 	/** Maintenance is independent of an actual agent run (including a run started by a tree hook). */
 	navigation?: "pending" | "unknown";
+	/** No new instructions until both the stop and the user queue are verified. */
+	interruption?: "pending" | "unknown";
 	lateNavigation?: LateNavigationReceipt;
 	alive: boolean;
 	/** The OS process may still be alive after RPC disconnects. */

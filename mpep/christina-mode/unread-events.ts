@@ -40,6 +40,14 @@ const RECEIPT_FILE = "christina-unread-receipts.json";
 const PUBLICATION_FILE = /^christina-unread-events\.json\.[a-f0-9-]{36}\.publish$/;
 
 type Journal = { events: ChristinaUnreadEvent[]; publication?: string };
+
+// Keep only event data across same-process fleet replacements, never the
+// departing lease, callbacks or timers. A reload may instantiate this module again.
+const UNJOURNALED = Symbol.for("mpep.christina-mode.unjournaled.v1");
+type Unjournaled = Map<string, Map<string, ChristinaUnreadEvent>>;
+const globals = globalThis as typeof globalThis & { [UNJOURNALED]?: Unjournaled };
+const unjournaled: Unjournaled = globals[UNJOURNALED] ??= new Map();
+
 const PAGE_CHARS = 12_000;
 const CURSOR_PREFIX = "christina-unread:";
 
@@ -203,9 +211,30 @@ export class ChristinaUnreadEvents {
 		this.commit(UNREAD_FILE, archive, [...events, event]);
 	}
 
+	/** Use the directory captured under the lease, not the current agent directory
+	 * or just a logical session key. A replacement at the same path is unrelated. */
+	private handoffKey(): string | undefined {
+		const archive = this.ownedArchive;
+		if (!archive?.ino) return;
+		return JSON.stringify([this.archivePath, String(archive.dev), String(archive.ino), String(archive.birthtimeNs)]);
+	}
+
+	/** Called only at retirement. Leave durable events to the existing journal. */
+	preserveUnjournaled(events: Iterable<ChristinaUnreadEvent>): boolean {
+		const key = this.handoffKey();
+		if (!key) return false;
+		const pending = unjournaled.get(key) ?? new Map<string, ChristinaUnreadEvent>();
+		for (const event of events) if (!pending.has(event.id)) pending.set(event.id, event);
+		if (pending.size) unjournaled.set(key, pending);
+		return true;
+	}
+
 	/** Journal stable IDs before publishing; retries (including cold open) merge by identity. */
-	persist(incoming: readonly ChristinaUnreadEvent[] = []): void {
+	persist(incoming: readonly ChristinaUnreadEvent[] = [], onJournaled?: () => void): void {
 		const archive = this.writableArchive();
+		const key = this.handoffKey();
+		const carried = key ? unjournaled.get(key) : undefined;
+		if (carried) incoming = [...carried.values(), ...incoming];
 		if (!incoming.every(isUnreadEvent)) throw new Error("Invalid pending christina unread event.");
 		let { events: previous, publication } = this.readJournal(archive);
 		if (publication) {
@@ -238,6 +267,11 @@ export class ChristinaUnreadEvents {
 		}
 		const events = [...pending.values()];
 		if (changed) this.commit(PENDING_FILE, archive, { events });
+		// Every incoming ID is now journaled or fenced by a receipt. Drop volatile
+		// copies BEFORE publication: a later owner may publish and consume the
+		// snapshot even if this writer never sees a successful snapshot commit.
+		if (key && carried) unjournaled.delete(key);
+		onJournaled?.();
 		if (events.length) {
 			const snapshot = this.readEvents(UNREAD_FILE, archive);
 			for (const event of snapshot) pending.delete(event.id);
@@ -247,6 +281,29 @@ export class ChristinaUnreadEvents {
 		// cleanup failure so a recovery can safely finish writing receipts later.
 		try { this.finishPublished(archive, events); }
 		catch { warn("Could not prune the committed christina unread event journal; it can be retried."); }
+	}
+
+	/** Read one event-ID -> worker-ID view for a lost foreground delivery.
+	 * Mirror persist's publication decision without retrying or pruning anything.
+	 * A failed read must propagate: it is not evidence of consumption. */
+	unreadIdsForRecovery(): Map<string, string> {
+		const archive = this.writableArchive();
+		const ids = new Map(this.readEvents(UNREAD_FILE, archive).map(event => [event.id, event.workerId]));
+		const { events, publication } = this.readJournal(archive);
+		if (!events.length) return ids;
+		if (publication) {
+			// A missing stage means the rename committed. Only the snapshot can
+			// say which of these events are still unread, even before journal cleanup.
+			const stage = statIfPresent(path.join(this.archivePath, publication));
+			if (!stage) return ids;
+			if (!stage.isFile() || stage.nlink !== 1n) throw new Error("Invalid christina unread publication stage.");
+		}
+		const receipts = this.readReceipts(archive);
+		for (const event of events) {
+			// Receipts fence journal replays, never an event still in the snapshot.
+			if (!receipts.has(event.id) && !ids.has(event.id)) ids.set(event.id, event.workerId);
+		}
+		return ids;
 	}
 
 	list(workerId: string): ChristinaUnreadEvent[] {

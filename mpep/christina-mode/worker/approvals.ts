@@ -11,9 +11,17 @@ import {
 	DELETE_APPROVAL_PREFIX,
 	decodeDeleteRequest,
 	type DeleteApprovalDecision,
+	type DeleteApprovalRequest,
 } from "../../shared/delete-approval.ts";
 import type { RpcUIResponder } from "../rpc-client.ts";
-import type { PendingApprovalEntry, PendingWorkerApproval } from "./types.ts";
+import type { PendingApprovalEntry, PendingWorkerApproval, SubagentApprovalSource } from "./types.ts";
+
+// The foreground tool accepts opaque request IDs. Keep the two queues disjoint
+// even when the same raw call ID occurs in two processes at the same time.
+const RELAY_ID_PREFIX = "subagent:";
+export function isRelayApprovalId(id: string): boolean {
+	return id.startsWith(RELAY_ID_PREFIX);
+}
 
 interface ApprovalEntry extends PendingApprovalEntry {
 	/** Stable text and the exclusive end of its contiguous delivered prefix. */
@@ -103,7 +111,10 @@ export class WorkerApprovalBroker {
 	}
 
 	private detailText(entry: ApprovalEntry): string {
-		return entry.detailText ??= JSON.stringify(entry.data.request, null, 2);
+		const { source, request } = entry.data;
+		// Source is part of the immutable, contiguously delivered text, not
+		// merely a truncated label that can disappear on a paged request.
+		return entry.detailText ??= JSON.stringify(source ? { source, request } : request, null, 2);
 	}
 
 	/** Writes are non-retryable as soon as they start. Keep fenced writes
@@ -147,10 +158,20 @@ export class WorkerApprovalBroker {
 		}
 
 		this.seenCalls.add(request.toolCallId);
-		const requestId = randomUUID();
+		return this.capture(request, respond);
+	}
+
+	/** Called only by the separate channel after validating its relay envelope. */
+	captureRelay(request: DeleteApprovalRequest, source: SubagentApprovalSource, respond: RpcUIResponder): PendingWorkerApproval {
+		return this.capture(request, respond, source);
+	}
+
+	private capture(request: DeleteApprovalRequest, respond: RpcUIResponder, source?: SubagentApprovalSource): PendingWorkerApproval {
+		const requestId = source ? RELAY_ID_PREFIX + randomUUID() : randomUUID();
 		const data: PendingWorkerApproval = {
 			requestId,
 			requestedAt: Date.now(),
+			...(source ? { source } : {}),
 			request,
 		};
 		this.pending.set(requestId, { data, respond, deliveredThrough: 0 });
@@ -176,7 +197,7 @@ export class WorkerApprovalBroker {
 		}
 		if (entry.inFlight?.delivery === "submission_unknown") throw new Error(`Submission of approval request ${requestId} is unconfirmed; do not resend it.`);
 		if (entry.inFlight) throw new Error(`A decision for approval request ${requestId} is already being submitted.`);
-		if (requireCompleteDetails && entry.deliveredThrough !== this.detailText(entry).length) {
+		if ((requireCompleteDetails || entry.data.source) && entry.deliveredThrough !== this.detailText(entry).length) {
 			throw new ApprovalDetailsIncompleteError(requestId, entry.deliveredThrough);
 		}
 		const attempt = { requestId, decision, attemptedAt: Date.now() };
@@ -184,7 +205,9 @@ export class WorkerApprovalBroker {
 		try {
 			let written: boolean;
 			try {
-				written = await entry.respond({ value: JSON.stringify({ decision, reason } satisfies DeleteApprovalDecision) });
+				const response: DeleteApprovalDecision = { decision, reason };
+				const source = entry.data.source;
+				written = await entry.respond({ value: JSON.stringify(source ? { relayId: source.relayId, ...response } : response) });
 			} catch (error) {
 				const evidence = { ...attempt, delivery: "submission_unknown" as const };
 				this.recordDelivery(evidence);
@@ -206,6 +229,15 @@ export class WorkerApprovalBroker {
 		}
 	}
 
+	/** A relay end receipt identifies an exact entry, never a worker tool subtree. */
+	cancelRequest(requestId: string): boolean {
+		const entry = this.pending.get(requestId);
+		if (!entry) return false;
+		this.remove(requestId);
+		if (!entry.inFlight) void entry.respond({ cancelled: true }).catch(() => undefined);
+		return true;
+	}
+
 	cancel(toolCallId?: string): boolean {
 		let removedAny = false;
 		for (const [id, entry] of this.pending) {
@@ -213,9 +245,7 @@ export class WorkerApprovalBroker {
 			if (toolCallId !== undefined && request.toolCallId !== toolCallId && request.parentToolCallId !== toolCallId) {
 				continue;
 			}
-			this.remove(id);
-			if (!entry.inFlight) void entry.respond({ cancelled: true }).catch(() => undefined);
-			removedAny = true;
+			if (this.cancelRequest(id)) removedAny = true;
 		}
 		return removedAny;
 	}

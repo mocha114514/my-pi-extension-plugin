@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { RpcDeliveryUnknownError, type ChristinaRpcClient, type RpcEvent } from "../rpc-client.ts";
 import { sanitizeControlText } from "./types.ts";
 
@@ -23,11 +24,63 @@ interface PromptDispatchInput {
 	refreshSession(): Promise<void>;
 }
 
+/** Match a queued send to a later observation without retaining a copy of the
+ * text in memory or publishing it in crash notices. Hints are local to this
+ * connection, not message IDs: equal texts intentionally have equal hints. */
+class QueueObservation {
+	private readonly key = randomBytes(16);
+	warning = "";
+
+	hint(text: string): string {
+		return createHmac("sha256", this.key).update(text).digest("hex").slice(0, 10);
+	}
+
+	observe({ steering, followUp }: RpcEvent): void {
+		if (!Array.isArray(steering) || !Array.isArray(followUp) ||
+			!steering.every(value => typeof value === "string") || !followUp.every(value => typeof value === "string")) return;
+		// Each queue_update is a replacement, including the one Pi emits at
+		// message_start. Never infer removal from text, agent_end or a prompt ACK.
+		const describe = (items: string[]) => {
+			const first = items.slice(0, 3).map(text => this.hint(text));
+			return items.length ? `${items.length} [${first.join(", ")}${items.length > first.length ? ", …" : ""}]` : "0";
+		};
+		this.warning = steering.length || followUp.length
+			? ` Last observed Pi queue: steer=${describe(steering)}, followUp=${describe(followUp)}.` +
+				" Delivery and execution are uncertain. Compare text hints with queued sends (Pi may transform text)," +
+				" inspect history and confirm with the user before resending."
+			: "";
+	}
+}
+
 /** Tracks the foreground wait, separate from the RPC transport's remote mutation fence. */
 export class WorkerPrompt {
 	onError?: (event: RpcEvent, formatted: string) => boolean;
 	onNotify?: (level: string, message: string) => void;
 	inflight?: { startedAt: number; abort: (reason: Error) => void };
+
+	private readonly queues = new WeakMap<object, QueueObservation>();
+
+	private queue(client: ChristinaRpcClient): QueueObservation {
+		// The session-start binding also changes on a rebind of the same RPC pipe.
+		const connection = client.abortQueue?.binding ?? client;
+		let observation = this.queues.get(connection);
+		if (!observation) this.queues.set(connection, observation = new QueueObservation());
+		return observation;
+	}
+
+	observeQueue(client: ChristinaRpcClient, event: RpcEvent): void {
+		this.queue(client).observe(event);
+	}
+
+	/** Consume once: restarting an already disconnected worker is not a second loss. */
+	takeQueueWarning(client?: ChristinaRpcClient): string {
+		if (!client) return "";
+		const observation = this.queues.get(client.abortQueue?.binding ?? client);
+		if (!observation) return "";
+		const warning = observation.warning;
+		observation.warning = "";
+		return warning;
+	}
 
 	async dispatch(input: PromptDispatchInput): Promise<string> {
 		const { client, trimmed, mode, signal } = input;
@@ -139,9 +192,7 @@ export class WorkerPrompt {
 			return `Handled by a worker extension (check ${input.statusCall()} if it started a background turn).${noticesSuffix}`;
 		}
 		if (disposition === "queued") {
-			return mode === "steer"
-				? "Steering message injected into the active worker run."
-				: "Worker is busy, so the message was queued as a follow-up.";
+			return `Worker queued a ${streamingBehavior} message (submitted text hint: ${this.queue(client).hint(trimmed)}). Delivery is not yet confirmed.`;
 		}
 		return "Message dispatched to the worker. Check this worker's unread events with christina_status; a notification does not guarantee a new turn.";
 	}

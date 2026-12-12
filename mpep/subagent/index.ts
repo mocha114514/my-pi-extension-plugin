@@ -28,6 +28,7 @@ import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { registerSubagentResetCommand } from "./reset-command.ts";
 import { RpcSessionMismatchError, RpcSubprocess } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, registerDeleteApprovalTool } from "./delete-approvals.ts";
+import { DELETE_APPROVAL_RELAY_PROMPT } from "./delete-approval-relay.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
 import { UnconfirmedPreflightStop } from "./extension-preflight.ts";
 import { DiscoveryRetry } from "./discovery-retry.ts";
@@ -134,7 +135,14 @@ export default function (pi: ExtensionAPI): void {
 		return pool;
 	}
 
-	const deleteApprovals = registerDeleteApprovalTool(pi, (content, guard) => queueNotice(content, guard), ensurePool);
+	const deleteApprovals = registerDeleteApprovalTool(
+		pi,
+		(content, guard) => queueNotice(content, guard),
+		ensurePool,
+		// Resolve the current UI at request time, not the turn that dispatched
+		// the child. A same-session rebind need not cancel an existing dialog.
+		() => closed ? undefined : ctx,
+	);
 
 	const runInBackground = createRunDispatcher({
 		activePool: () => closed || unknownRetirementBlock() ? undefined : pool,
@@ -700,7 +708,9 @@ export default function (pi: ExtensionAPI): void {
 						type: "text" as const,
 						text: instance.starting ? `${timing}\nSubagent "${instance.meta.id}" is preparing its process; no result is available yet.`
 							: `${timing}\nSubagent "${instance.meta.id}" is still running. You will be notified when it completes; there is no result to read yet. ` +
-							"If it is waiting for deletion approval, inspect subagent_delete_approval({ action: \"list\" }).",
+							(deleteApprovals.isRelaying
+								? "Deletion requests are forwarded to the foreground Christina automatically."
+								: "If it is waiting for deletion approval, inspect subagent_delete_approval({ action: \"list\" })."),
 					}],
 					details: {
 						instanceId: instance.meta.id,
@@ -763,7 +773,9 @@ export default function (pi: ExtensionAPI): void {
 			"(starting / running / awaiting decision / kept / recovered leftover / deleting), whether the process is alive, " +
 			"and an UNREAD marker on results not yet fetched via subagent_check. " +
 			"Timing describes the latest task (not the instance lifetime) and is omitted during startup and deletion cleanup. " +
-			"Inspect any pending child deletion requests with subagent_delete_approval({ action: \"list\" }).",
+			(deleteApprovals.isRelaying
+				? "Child deletion requests are handled by the foreground Christina."
+				: "Inspect any pending child deletion requests with subagent_delete_approval({ action: \"list\" })."),
 		promptSnippet: "list the subagent instances of the current session",
 		parameters: Type.Object({}),
 
@@ -842,7 +854,9 @@ export default function (pi: ExtensionAPI): void {
 	// visible to the model and lets Pi diff it like any other section.
 	const SUPERVISOR_SECTION = "subagent-delete-supervision";
 	pi.on("before_agent_start", event => {
-		event.systemPromptOptions.sections[SUPERVISOR_SECTION] = DELETE_APPROVAL_SUPERVISOR_PROMPT;
+		event.systemPromptOptions.sections[SUPERVISOR_SECTION] = deleteApprovals.isRelaying
+			? DELETE_APPROVAL_RELAY_PROMPT
+			: DELETE_APPROVAL_SUPERVISOR_PROMPT;
 	});
 
 	// Only the model sees this projection; before_agent_start.message would persist it.

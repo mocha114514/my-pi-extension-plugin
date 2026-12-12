@@ -180,8 +180,15 @@ await import(${JSON.stringify(fixture.href)});
 		assert.deepEqual(newWidgetOps, ["mount"]);
 		assert.equal(shared.fleet, oldFleet);
 		assert.deepEqual(await Promise.all([slot("w1"), slot("w2")]), before, "a UI-only rebind does not replace either writer");
+		await assert.rejects(call("christina_send", { workerId: "w2", message: "blocked-before-upgrade" }),
+			/previous christina runtime.*queue-safe dispatch/i);
+		// A retained writer can still report earlier work. Exercise its adopted
+		// wake hook without dispatching a new prompt through the old runtime.
 		const unreadMarker = "baseline-unread-after-upgrade";
-		await call("christina_send", { workerId: "w2", message: unreadMarker });
+		oldWorker["hooks"].onWakeup({
+			eventType: "worker_finished", elapsedSeconds: 1, hasTextOutput: false,
+			summary: unreadMarker, nextActions: [],
+		});
 		let unread = "";
 		for (let attempt = 0; attempt < 50 && !unread.includes(unreadMarker); attempt++) {
 			await delay(50);
@@ -194,6 +201,8 @@ await import(${JSON.stringify(fixture.href)});
 		assert.notEqual(upgraded.writer, after[1].writer);
 		assert.throws(() => process.kill(Number(after[1].writer), 0), { code: "ESRCH" });
 		assert.notEqual(oldFleet.roster.getWorker("w2"), oldWorker, "recovery replaces the manager and its old RPC client");
+		assert.equal(await oldFleet.roster.useWorker("w2", manager => manager, "deletion approval relay and queue-safe dispatch"),
+			oldFleet.roster.getWorker("w2"), "the new manager is dispatchable before the next rebind");
 		const tree = JSON.parse(await call("christina_status", { workerId: "w2", view: "tree" })).data;
 		assert.equal(tree.sessionId, upgraded.sessionId);
 		assert.equal(tree.instanceId, `fixture-instance-${upgraded.writer}`);

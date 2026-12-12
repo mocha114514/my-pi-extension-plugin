@@ -4,6 +4,7 @@ interface AssistantResult {
 	text: string;
 	error?: string;
 	aborted: boolean;
+	modelTruncated: boolean;
 }
 
 export interface CompletedWorkerTask extends AssistantResult {
@@ -12,7 +13,7 @@ export interface CompletedWorkerTask extends AssistantResult {
 }
 
 function emptyResult(): AssistantResult {
-	return { text: "", aborted: false };
+	return { text: "", aborted: false, modelTruncated: false };
 }
 
 function stopError(message: Record<string, unknown>): string | undefined {
@@ -25,9 +26,12 @@ function applyAssistant(result: AssistantResult, value: unknown): boolean {
 	if (message?.role !== "assistant") return false;
 	result.error = stopError(message);
 	result.aborted = message.stopReason === "aborted";
-	// Every assistant turn replaces the candidate. Intermediate narration from a
-	// tool turn must not become the final deliverable if the terminal turn is empty.
-	const toolTurn = message.stopReason === "toolUse" || (Array.isArray(message.content) &&
+	// A retry can replace a length stop. Only the final candidate at a task
+	// boundary or settlement determines whether the report is incomplete.
+	result.modelTruncated = message.stopReason === "length";
+	// Ignore tool-turn narration. A length stop can include an unfinished call;
+	// keep only its text, marked partial, in case no later turn replaces it.
+	const toolTurn = message.stopReason === "toolUse" || (!result.modelTruncated && Array.isArray(message.content) &&
 		message.content.some(block => block?.type === "toolCall"));
 	const { content } = message;
 	result.text = toolTurn || result.error || result.aborted ? ""

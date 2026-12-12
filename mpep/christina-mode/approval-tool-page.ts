@@ -29,7 +29,9 @@ export function formatApprovalDetail(workerId: string, detail: WorkerApprovalDet
 	}
 	const page = pageHistoryText(text, offset, 14_000, jsonEscapedContentBytes);
 	const envelope = approvalEnvelope(workerId, {
-		requestId, workerRequestText: page.text,
+		requestId,
+		...(detail.approval.source ? { sourceKind: detail.approval.source.kind } : {}),
+		workerRequestText: page.text,
 		page: {
 			offset, end: page.end, totalLength: text.length, truncated: offset > 0 || page.nextOffset !== undefined,
 			...(page.nextOffset === undefined ? {} : {
@@ -65,7 +67,7 @@ export function formatApprovalList(
 	if (index > items.length || offset !== 0) throw new ChristinaToolError("invalid_arguments", "Invalid approval list cursor position.");
 	const inline: WorkerApprovalDetail[] = [];
 	const groups = {
-		pending: [] as Array<PendingWorkerApproval | { requestId: string; nextAction: ChristinaToolHint }>,
+		pending: [] as Array<PendingWorkerApproval | { requestId: string; sourceKind?: "subagent"; nextAction: ChristinaToolHint }>,
 		submitting: [] as WorkerApprovalDelivery[],
 		recentDeliveries: [] as WorkerApprovalDelivery[],
 	};
@@ -93,7 +95,13 @@ export function formatApprovalList(
 				}
 				groups.pending.pop();
 			}
-			groups.pending.push({ requestId, nextAction: approvalDetailHint(workerId, requestId, 0) });
+			// Keep unbounded source fields inside the same paged text as the raw
+			// arguments. The index only needs a constant-size provenance marker.
+			groups.pending.push({
+				requestId,
+				...(full.source ? { sourceKind: full.source.kind } : {}),
+				nextAction: approvalDetailHint(workerId, requestId, 0),
+			});
 			if (!withinListBudget(envelope(next + 1))) { groups.pending.pop(); break; }
 		} else {
 			groups[item.kind].push(item.delivery);
