@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 // Use ESM resolution from this file without jiti rewriting import.meta.resolve.
 import { resolve as resolveModule } from "import-meta-resolve";
 import { getPiInvocation, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess } from "../../mpep/subagent/client.ts";
-import { CHILD_CAPABILITY_ENV } from "../../mpep/subagent/extension-guard.ts";
+import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE } from "../../mpep/subagent/extension-guard.ts";
 import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
 import { resolveShell } from "../../mpep/subagent/macos-bash-group.cjs";
 
@@ -22,6 +22,7 @@ function rpcFixture(t: TestContext) {
 	const client = new RpcSubprocess(process.cwd(), [], undefined, undefined, { id: "child" });
 	const wire = client as unknown as {
 		proc: ChildProcess;
+		capabilityToken?: string;
 		handshake(proc: ChildProcess, signal: AbortSignal): Promise<void>;
 		handleLine(line: string): void;
 		sendWithTimeout(command: unknown): Promise<unknown>;
@@ -57,10 +58,39 @@ test("startup rejects the first wrong ID without retry, and warm reuse checks th
 
 	await wire.handshake(wire.proc, signal);
 	const expectedFile = path.join(process.cwd(), "child.jsonl");
-	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", sessionFile: path.join(process.cwd(), "copy.jsonl"), ...busyState }));
+	const copy = { sessionId: "child", sessionFile: path.join(process.cwd(), "copy.jsonl"), ...busyState };
+	state.mock.mockImplementationOnce(async () => copy);
 	await assert.rejects(client.verifySession({ id: "child", file: expectedFile }, signal), /sessionFile mismatch/);
 	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", sessionFile: expectedFile, ...busyState }));
 	await client.verifySession({ id: "child", file: expectedFile }, signal);
+
+	// Only the accepted path is binding, even when the caller later supplies just the ID.
+	state.mock.mockImplementationOnce(async () => copy);
+	await assert.rejects(client.verifySession({ id: "child" }, signal), /sessionFile mismatch/);
+});
+
+test("neither an unready handshake nor a busy warm check pins the first session file", async t => {
+	const { client, wire, state, event } = rpcFixture(t);
+	wire.capabilityToken = "fixture";
+	const notice = (phase: string, fields = {}) => event({
+		type: "extension_ui_request", id: phase, method: "notify",
+		message: `${CHILD_CAPABILITY_NOTICE}${wire.capabilityToken}:${JSON.stringify({ generation: 1, phase, ...fields })}`,
+	});
+	const signal = new AbortController().signal;
+	const expected = { id: "child" };
+	const idle = { ...busyState, sessionId: expected.id, isStreaming: false };
+	notice("loading");
+	state.mock.mockImplementationOnce(async () => ({ ...idle, sessionFile: path.resolve("loading.jsonl") }));
+	await assert.rejects(wire.handshake(wire.proc, signal), /did not confirm/);
+
+	notice("ready", { guard: "registered", bash: null });
+	const verifyIdle = () => client.verifySession(expected, signal, undefined, true);
+	state.mock.mockImplementationOnce(async () => ({ ...idle, isStreaming: true, sessionFile: path.resolve("busy.jsonl") }));
+	await assert.rejects(verifyIdle(), /still busy/);
+	const file = path.resolve("child.jsonl");
+	state.mock.mockImplementationOnce(async () => ({ ...idle, sessionFile: file }));
+	assert.equal(await verifyIdle(), file);
+	assert.equal(state.mock.callCount(), 3);
 });
 
 test("RPC display uses the resolved model and clamped thinking from the verified cold and warm replies", async t => {

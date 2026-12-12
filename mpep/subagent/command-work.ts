@@ -18,6 +18,11 @@ export function framePrompt(token: string, promptId: string, text: string): stri
 	return `${PROMPT}${token}:${promptId}\n${text}`;
 }
 
+/** Private control frame, consumed before Pi's input hooks, queues or history. */
+export function framePromptSeal(token: string, promptId: string): string {
+	return `${PROMPT}${token}:seal:${promptId}`;
+}
+
 function unframePrompt(token: string, text: string): { promptId: string; text: string } | undefined {
 	const prefix = `${PROMPT}${token}:`;
 	if (!text.startsWith(prefix)) return;
@@ -48,6 +53,10 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	if (installed.has(session)) return;
 	installed.add(session);
 	const current = new AsyncLocalStorage<CommandWorkState>();
+	// The original handler may return before its derived work begins. Keep the
+	// scope writable until the parent has observed stable idle and sealed it.
+	let latestRoot: CommandWorkState | undefined;
+	let sealed = false;
 	const publish = (state: CommandWorkState) => {
 		try { notify(`${NOTICE}${token}:${JSON.stringify(state)}`); }
 		catch { /* A closed UI transport must not replace a prompt's result or error. */ }
@@ -69,18 +78,34 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	};
 	const prompt = session.prompt.bind(session);
 	session.prompt = async (text, options) => {
+		if (options?.source === "rpc" && text.startsWith(framePromptSeal(token, ""))) {
+			if (!latestRoot || text !== framePromptSeal(token, latestRoot.promptId)) {
+				throw new Error("Cannot seal a different subagent prompt scope.");
+			}
+			// Test and revoke on the same child event-loop turn. A callback that
+			// won the race is allowed to drain; later callbacks cannot enter Pi.
+			// The private receipt uses 'queued' for busy and never enqueues text.
+			const busy = latestRoot.open || latestRoot.pending !== 0 || !session.isIdle ||
+				session.pendingMessageCount !== 0 || session.agent.hasQueuedMessages();
+			if (!busy) sealed = true;
+			options.preflightResult?.(busy ? "queued" : "handled");
+			return;
+		}
 		const root = options?.source === "rpc" ? unframePrompt(token, text) : undefined;
 		if (root) {
 			const state: CommandWorkState = { promptId: root.promptId, open: true, pending: 0 };
+			latestRoot = state;
+			sealed = false;
 			publish(state);
 			try { await current.run(state, () => prompt(root.text, options)); }
 			catch (error) { rememberFailure(state, error); throw error; }
 			finally { state.open = false; publish(state); }
 			return;
 		}
-		// An already-scheduled callback can enter after this root closes. Its work
-		// still belongs to the original prompt, never the next prompt on this child.
+		// Suppress stale fire-and-forget calls before Pi can emit untagged agent
+		// events or enqueue a message. A rejection would itself escape the old root.
 		const state = current.getStore();
+		if (state && (sealed || state !== latestRoot)) return;
 		if (state && options?.source === "extension") {
 			return track(state, () => prompt(text, options));
 		}
@@ -89,6 +114,8 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	const custom = session.sendCustomMessage.bind(session);
 	session.sendCustomMessage = (message, options) => {
 		const state = current.getStore();
+		// Silent and nextTurn messages also mutate the next task's context.
+		if (state && (sealed || state !== latestRoot)) return Promise.resolve();
 		return state && options?.triggerTurn && options.deliverAs !== "nextTurn"
 			? track(state, () => custom(message, options)) : custom(message, options);
 	};

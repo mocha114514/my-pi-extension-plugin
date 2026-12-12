@@ -49,11 +49,13 @@ function pendingApprovals(queue: (content: string, guard: SubagentNoticeGuard) =
 
 function noticeRunner() {
 	let idle = true;
-	const listeners = new Map<string, (event: object) => void>();
+	const listeners = new Map<string, (event: object) => unknown>();
+	const messages: Array<{ content: string; details?: unknown }> = [];
 	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
 	const pi = {
-		on(type: string, listener: (event: object) => void) { listeners.set(type, listener); },
-		sendMessage(message: { content: string }, options: { triggerTurn: boolean }) {
+		on(type: string, listener: (event: object) => unknown) { listeners.set(type, listener); },
+		sendMessage(message: { content: string; details?: unknown }, options: { triggerTurn: boolean }) {
+			messages.push(message);
 			sent.push({ content: message.content, triggerTurn: options.triggerTurn });
 		},
 	};
@@ -62,6 +64,12 @@ function noticeRunner() {
 		...installSubagentNotices(pi as unknown as Pick<ExtensionAPI, "on" | "sendMessage">, () => ({ isIdle: () => idle })),
 		sent,
 		emit,
+		deliver(index: number) { emit("message_start", { message: { role: "custom", ...messages[index] } }); },
+		assistantEnd(stopReason = "stop") { emit("message_end", { message: { role: "assistant", stopReason } }); },
+		context() {
+			const result = emit("context", { messages: [] }) as { messages: Array<{ content: string }> } | undefined;
+			return result?.messages.map(message => message.content) ?? [];
+		},
 		setIdle: (value: boolean) => { idle = value; },
 		startRequest: (toolCallId = "request") => emit("tool_execution_start", { toolName: "request_compaction", toolCallId }),
 		endRequest: (toolCallId = "request", accepted = true) => emit("tool_execution_end", {
@@ -214,6 +222,217 @@ test("compaction batches one live approval wake and drops notices answered or ca
 	assert.match(batch.content, /Ownership could be verified again/);
 	assert.ok(batch.content.includes("regular completion"));
 	assert.ok(!batch.content.includes(decided) && !batch.content.includes(cancelled));
+});
+
+test("Esc and plain dequeue recover a missing steer once, without ringing the doorbell again", () => {
+	for (const aborted of [true, false]) {
+		const runner = noticeRunner();
+		runner.setIdle(false);
+		runner.queue("lost during provider call");
+		assert.deepEqual(runner.context(), [], "the steer may still be queued");
+		runner.emit("turn_end", { context: { pendingMessages: [] } });
+		if (aborted) runner.emit("agent_settled", { aborted });
+		// Dequeue alone can leave the same agent run going for another tool turn.
+		assert.deepEqual(runner.context(), ["lost during provider call"]);
+		runner.assistantEnd();
+		assert.deepEqual(runner.context(), []);
+		assert.equal(runner.sent.length, 1);
+	}
+});
+
+test("one-at-a-time queue previews, equal text and an SDK abort are not delivery receipts", () => {
+	const runner = noticeRunner();
+	runner.setIdle(false);
+	runner.queue("same text");
+	runner.queue("same text");
+	runner.emit("turn_end", { context: { pendingMessages: [{}] } });
+	runner.emit("agent_settled", { aborted: true });
+	runner.deliver(0);
+	assert.deepEqual(runner.context(), [], "the other steer can still be queued");
+	runner.emit("agent_before_settle", { context: { pendingMessages: [] } });
+	assert.deepEqual(runner.context(), ["same text"], "only the undelivered copy is recovered");
+	runner.assistantEnd();
+
+	runner.queue("delivered normally");
+	runner.deliver(2);
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	assert.deepEqual(runner.context(), []);
+});
+
+test("a passive custom append cannot mask a cleared steer or implicate a later one", () => {
+	const runner = noticeRunner();
+	runner.setIdle(false);
+	runner.queue("cleared");
+	const head = { role: "custom", customType: "another-extension", content: "same" };
+	runner.emit("turn_end", { context: { pendingMessages: [head] } });
+	runner.emit("agent_settled", { aborted: true });
+	assert.deepEqual(runner.context(), [], "no evidence until the next turn polls");
+	runner.queue("after the snapshot");
+	runner.emit("turn_start");
+	runner.emit("message_start", { message: { ...head } }); // Not the original head.
+	assert.deepEqual(runner.context(), ["cleared"]);
+	runner.assistantEnd();
+	runner.deliver(1);
+	assert.deepEqual(runner.context(), []);
+});
+
+test("an actual custom queue head protects a hidden steer in one-at-a-time mode", () => {
+	const runner = noticeRunner();
+	runner.setIdle(false);
+	const head = { role: "custom", customType: "another-extension", content: "same" };
+	runner.queue("behind the head");
+	runner.emit("turn_end", { context: { pendingMessages: [head, { ...head }] } });
+	runner.emit("turn_start");
+	runner.emit("message_start", { message: head });
+	assert.deepEqual(runner.context(), []);
+	runner.deliver(0);
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	assert.deepEqual(runner.context(), []);
+});
+
+test("a new steer after dequeue proves only earlier unacknowledged batches were skipped", () => {
+	const runner = noticeRunner();
+	runner.setIdle(false);
+	runner.queue("lost");
+	runner.queue("first after clear");
+	runner.queue("still behind it");
+	runner.emit("turn_end", { context: { pendingMessages: [{}] } });
+	runner.deliver(1);
+	assert.deepEqual(runner.context(), ["lost"]);
+	runner.assistantEnd();
+	runner.deliver(2);
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	assert.deepEqual(runner.context(), []);
+});
+
+test("an aborted projection survives until an assistant succeeds without another wakeup", () => {
+	const runner = noticeRunner();
+	runner.setIdle(false);
+	runner.queue("keep until success");
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	assert.deepEqual(runner.context(), ["keep until success"]);
+	runner.emit("message_end", { message: { role: "custom" } });
+	runner.assistantEnd("aborted");
+	assert.deepEqual(runner.context(), ["keep until success"]);
+	runner.assistantEnd("toolUse");
+	assert.deepEqual(runner.context(), []);
+	assert.equal(runner.sent.length, 1);
+});
+
+test("retry after a provider error rechecks each missing result and approval before projecting again", () => {
+	const runner = noticeRunner();
+	const approvals = pendingApprovals(runner.queue);
+	let unread = true;
+	runner.setIdle(false);
+	runner.startRequest();
+	runner.queue("already read", { key: "mailbox", isLive: () => unread });
+	runner.queue("still unread");
+	const cancelled = approvals.request("cancelled");
+	const decided = approvals.request("decided");
+	const live = approvals.request("live");
+	runner.endRequest("request", false);
+	assert.equal(runner.sent.length, 1);
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	const [, decision, retained] = approvals.broker.list();
+	assert.deepEqual(runner.context(), [runner.sent[0].content]);
+	runner.assistantEnd("error");
+	unread = false;
+	approvals.cancel("cancelled");
+	approvals.broker.decide(decision.requestId, "deny", "fixture");
+	const [recovered] = runner.context();
+	assert.equal(recovered.split("\n").length, 2);
+	assert.ok(recovered.startsWith("still unread\n"));
+	assert.ok(recovered.includes(retained.requestId));
+	assert.deepEqual(approvals.broker.list(), [retained]);
+	assert.deepEqual(cancelled, [{ cancelled: true }]);
+	assert.equal(decided.length, 1);
+	assert.deepEqual(live, []);
+	runner.assistantEnd();
+	assert.deepEqual(runner.context(), []);
+	assert.equal(runner.sent.length, 1);
+});
+
+test("idle triggers, silent compaction messages and a retired session are never replayed", () => {
+	const runner = noticeRunner();
+	runner.queue("idle");
+	runner.setIdle(false);
+	runner.startRequest();
+	runner.endRequest();
+	runner.queue("silent");
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	assert.deepEqual(runner.context(), []);
+	runner.emit("session_compact_failed");
+	runner.queue("retired");
+	runner.emit("turn_end", { context: { pendingMessages: [] } });
+	runner.clear();
+	assert.deepEqual(runner.context(), []);
+});
+
+test("tree navigation holds completions and approvals until the new branch is installed", t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const runner = noticeRunner();
+	const approvals = pendingApprovals(runner.queue);
+	runner.setIdle(false);
+	runner.emit("session_before_tree");
+	runner.queue("finished");
+	approvals.request("retained");
+	approvals.request("cancelled");
+	const [retained, cancelled] = approvals.broker.list();
+	approvals.cancel("cancelled");
+	t.mock.timers.tick(500);
+	assert.equal(runner.sent.length, 0);
+	runner.setIdle(true);
+	runner.emit("session_tree");
+	t.mock.timers.tick(500);
+	assert.equal(runner.sent.length, 1);
+	assert.ok(runner.sent[0].content.startsWith("finished\n"));
+	assert.ok(runner.sent[0].content.includes(retained.requestId));
+	assert.ok(!runner.sent[0].content.includes(cancelled.requestId));
+});
+
+test("cancelled and failed navigation need no session_tree or abort signal to recover", t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const aborted of [true, false]) {
+		const runner = noticeRunner();
+		const controller = new AbortController();
+		runner.setIdle(false);
+		runner.emit("session_before_tree", { signal: controller.signal });
+		runner.queue("held");
+		if (aborted) controller.abort();
+		t.mock.timers.tick(250);
+		assert.equal(runner.sent.length, 0, "an abort is not proof of controller teardown");
+		runner.setIdle(true);
+		t.mock.timers.tick(250);
+		assert.deepEqual(runner.sent, [{ content: "held", triggerTurn: true }]);
+	}
+});
+
+test("a prompt can beat the tree poll; compaction and session cleanup remain independent", t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const runner = noticeRunner();
+	runner.setIdle(false);
+	runner.emit("session_before_tree");
+	runner.queue("resume now");
+	runner.emit("before_agent_start", { messageType: "user" });
+	assert.equal(runner.sent.length, 1);
+
+	// The previous navigation failed and a manual compaction started before the poll.
+	runner.emit("session_before_tree");
+	runner.queue("after both");
+	runner.emit("session_before_compact");
+	runner.setIdle(true);
+	t.mock.timers.tick(250);
+	assert.equal(runner.sent.length, 1);
+	runner.emit("session_compact_failed");
+	t.mock.timers.tick(0);
+	assert.equal(runner.sent[1].content, "after both");
+
+	runner.emit("session_before_tree");
+	runner.queue("old session");
+	runner.clear();
+	t.mock.timers.tick(500);
+	runner.queue("fresh");
+	assert.deepEqual(runner.sent.map(item => item.content), ["resume now", "after both", "fresh"]);
 });
 
 test("session reset discards held notices and clears local request and flush state", t => {

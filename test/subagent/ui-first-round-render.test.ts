@@ -7,7 +7,7 @@ import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-age
 import { stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
 import {
-	aggregateUsage, renderSubagentResult, terminalStopError, terminalStopReason,
+	aggregateUsage, extractFinalText, renderSubagentResult, terminalStopError, terminalStopReason,
 	type SubagentRenderDetails,
 } from "../../mpep/subagent/render.ts";
 
@@ -52,6 +52,22 @@ test("foreign expanded results keep the exact notice and all original text block
 	assert.match(expanded, /foreign, read-only/);
 	assert.ok(expanded.includes(`${raw}\nAdditional original block.`));
 	assert.equal(expanded.split(output).length, 2); // No duplicate finalOutput.
+});
+
+test("final text belongs to the terminal assistant, never a pre-tool progress message", () => {
+	const before = [
+		{ role: "assistant", stopReason: "toolUse", content: [text("checking files"), { type: "toolCall" }] },
+		{ role: "toolResult" },
+	];
+	for (const stopReason of ["length", "stop"]) {
+		for (const content of [undefined, [], [text("  \n")], [{ type: "thinking", thinking: "not an answer" }]]) {
+			const messages = [...before, { role: "assistant", stopReason, content }, { role: "toolResult" }];
+			assert.equal(terminalStopReason(messages), stopReason);
+			assert.equal(extractFinalText(messages), "");
+		}
+	}
+	const partial = { role: "assistant", stopReason: "length", content: [text("first"), text("second")] };
+	assert.equal(extractFinalText([...before, partial]), "first\nsecond");
 });
 
 test("stop helpers only classify the last assistant turn", () => {

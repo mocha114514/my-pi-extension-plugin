@@ -29,7 +29,7 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { THINKING_LEVELS } from "./agents.ts";
 import { getPiInvocation } from "./pi-invocation.ts";
-import { COMMAND_WORK_EVENT, framePrompt, readCommandWork } from "./command-work.ts";
+import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } from "./command-work.ts";
 export { getPiInvocation, isStandalonePi } from "./pi-invocation.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
@@ -82,7 +82,7 @@ export interface RpcExpectedSession {
 
 /** A different session is not a startup delay or a retryable state-probe failure. */
 export class RpcSessionMismatchError extends Error {
-	constructor(field: "sessionId" | "sessionFile", expected: string, received: unknown) {
+	constructor(field: "sessionId" | "sessionFile" | "sessionInstance", expected: string, received: unknown) {
 		const actual = typeof received === "string" ? JSON.stringify(received) : "<missing or invalid>";
 		super(`pi RPC ${field} mismatch: expected ${JSON.stringify(expected)}, received ${actual}`);
 		this.name = "RpcSessionMismatchError";
@@ -109,6 +109,11 @@ export class RpcTransportError extends Error {
 
 class RpcProtocolError extends RpcTransportError {}
 
+/** Lost contact alone cannot invalidate a previously authenticated answer. */
+export function lostRpcContact(error: unknown): boolean {
+	return error instanceof RpcTransportError && !(error instanceof RpcProtocolError);
+}
+
 /** Loosely typed on purpose: we only read a handful of event fields. */
 export interface RpcEvent {
 	type: string;
@@ -132,11 +137,11 @@ type RpcState = Pick<RpcSessionState, "sessionId" | "sessionFile" | "isStreaming
 type PromptReceipt = Extract<RpcResponse, { command: "prompt"; success: true }>["data"];
 
 function requireRunState(state: unknown): RpcState {
-	if (!state || typeof state !== "object") throw new RpcTransportError("Invalid RPC state response");
+	if (!state || typeof state !== "object") throw new RpcProtocolError("Invalid RPC state response");
 	const { isStreaming, isCompacting, pendingMessageCount } = state as RpcState;
 	if (typeof isStreaming !== "boolean" || typeof isCompacting !== "boolean" ||
 		!Number.isSafeInteger(pendingMessageCount) || pendingMessageCount < 0) {
-		throw new RpcTransportError("Invalid RPC state response");
+		throw new RpcProtocolError("Invalid RPC state response");
 	}
 	return state as RpcState;
 }
@@ -164,7 +169,7 @@ function applyVerifiedDisplay(display: SessionDisplay, { model, thinkingLevel }:
 function requirePromptReceipt(data: unknown): PromptReceipt {
 	const disposition = (data as Partial<PromptReceipt> | null | undefined)?.disposition;
 	if (disposition !== "started" && disposition !== "queued" && disposition !== "handled") {
-		throw new RpcTransportError("Invalid RPC prompt response: expected a prompt disposition");
+		throw new RpcProtocolError("Invalid RPC prompt response: expected a prompt disposition");
 	}
 	return { disposition };
 }
@@ -213,7 +218,7 @@ export class RpcSubprocess {
 	private nextId = 0;
 	private pending = new Map<string, PendingRequest>();
 	private listeners = new Set<(event: RpcEvent) => void>();
-	private exitListeners = new Set<(code: number | null) => void>();
+	private exitListeners = new Set<(code: number | null, cause?: Error) => void>();
 	private uiRequestHandler: RpcUIRequestHandler | undefined;
 	private seenUIRequests = new Set<string>();
 	private stderrTail: string[] = [];
@@ -254,7 +259,7 @@ export class RpcSubprocess {
 	}
 
 	/** Returns an unsubscribe function; completed runs must not accumulate. */
-	onExit(listener: (code: number | null) => void): () => void {
+	onExit(listener: (code: number | null, cause?: Error) => void): () => void {
 		this.exitListeners.add(listener);
 		return () => this.exitListeners.delete(listener);
 	}
@@ -438,9 +443,9 @@ export class RpcSubprocess {
 		signal.throwIfAborted();
 		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
 		// Validate the first successful state reply, before publishing a usable client.
-		const ready = requireRunState(state);
-		if (this.expectedSession) assertSession(ready, this.expectedSession);
+		const ready = this.checkedRunState(state);
 		this.assertReadyCapabilities();
+		this.pinSessionFile(ready);
 		this.reaper?.capture();
 		proc.unref();
 		for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
@@ -463,7 +468,7 @@ export class RpcSubprocess {
 		this.exitListeners.clear();
 		for (const listener of listeners) {
 			try {
-				listener(code);
+				listener(code, customError);
 			} catch (cause) {
 				// A user callback must not prevent other callbacks or OS teardown.
 				process.emitWarning(`pi RPC exit listener failed: ${String(cause)}`);
@@ -480,7 +485,7 @@ export class RpcSubprocess {
 				if (this.buffer.length > MAX_RPC_LINE_CHARS) {
 					this.buffer = "";
 					this.bufferScanOffset = 0;
-					const protocolError = new RpcTransportError(
+					const protocolError = new RpcProtocolError(
 						`pi RPC protocol error: stdout frame exceeded ${MAX_RPC_LINE_CHARS} characters without newline.`,
 					);
 					this.handleClose(null, protocolError);
@@ -497,9 +502,13 @@ export class RpcSubprocess {
 		}
 	}
 
+	private capabilitiesReady(): boolean {
+		return !this.capabilityToken || this.childCapabilities !== undefined;
+	}
+
 	private assertReadyCapabilities(): void {
-		if (this.capabilityToken && !this.childCapabilities) {
-			throw new RpcTransportError("Pi did not confirm its current subagent extension capabilities");
+		if (!this.capabilitiesReady()) {
+			throw new RpcProtocolError("Pi did not confirm its current subagent extension capabilities");
 		}
 	}
 
@@ -516,6 +525,13 @@ export class RpcSubprocess {
 				this.childCapabilities = undefined;
 				return true;
 			}
+			if (phase === "replaced" && generation === this.capabilityGeneration && !this.childCapabilities) {
+				// The session object changed, even if the ID and file did not. Revoke
+				// pending requests and the running listener before any new events.
+				this.handleClose(null, new RpcSessionMismatchError("sessionInstance", "original", "replacement"));
+				this.kill();
+				return true;
+			}
 			const validBash = this.capabilityToken.startsWith("mac:")
 				? bash && ["managed-local", "external", "unavailable"].includes(bash.tool) &&
 					["managed-local", "external", "extension-hook"].includes(bash.user)
@@ -527,7 +543,7 @@ export class RpcSubprocess {
 				return true;
 			}
 		} catch { /* An invalid capability frame cannot leave an older readiness valid. */ }
-		this.handleClose(null, new RpcTransportError("Pi reported invalid subagent extension capabilities"));
+		this.handleClose(null, new RpcProtocolError("Pi reported invalid subagent extension capabilities"));
 		this.kill();
 		return true;
 	}
@@ -750,10 +766,17 @@ export class RpcSubprocess {
 			if (!awaitingPreflight()) return;
 			const recentEvent = observeEvents();
 			try {
-				requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, cancellation.signal));
+				const reply = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, cancellation.signal);
+				if (!awaitingPreflight()) return;
+				const state = this.checkedRunState(reply);
+				if (this.activePromptId === promptId) this.pinSessionFile(state);
 				failures = 0;
 			} catch (cause) {
 				if (!awaitingPreflight()) return;
+				if (cause instanceof RpcSessionMismatchError) {
+					this.failRequest(id, cause);
+					return;
+				}
 				const eventDuringProbe = observeEvents();
 				if (!recentEvent && !eventDuringProbe && ++failures >= MAX_PROMPT_PROBE_FAILURES) {
 					this.failRequest(id, new RpcTransportError("pi RPC stopped answering while accepting a prompt", { cause }));
@@ -785,26 +808,84 @@ export class RpcSubprocess {
 		});
 	}
 
+	/** Seal only the authenticated prompt scope, not arbitrary extension activity.
+	 * This private RPC is consumed by observeCommandWork without starting a turn. */
+	async sealPrompt(promptId: string, signal?: AbortSignal): Promise<boolean> {
+		if (!this.capabilityToken || !this.activePromptId) return true;
+		if (this.activePromptId !== promptId) throw new RpcProtocolError("Subagent prompt changed before sealing");
+		const receipt = requirePromptReceipt(await this.sendWithTimeout({
+			type: "prompt", message: framePromptSeal(this.capabilityToken, promptId),
+		}, STATE_TIMEOUT_MS, false, signal));
+		if (receipt.disposition === "queued") return false;
+		if (receipt.disposition !== "handled" || this.activePromptId !== promptId) {
+			throw new RpcProtocolError("Pi did not confirm the original subagent prompt seal");
+		}
+		this.activePromptId = undefined;
+		return true;
+	}
+
 	/** A supervising caller must not mistake a rejected RPC command for a successful abort. */
 	abort(): Promise<unknown> {
 		return this.send({ type: "abort" });
 	}
 
+	/** Pi's abort waits for idle but leaves both input queues intact. A valid
+	 * clear_queue receipt also covers custom steers absent from get_state. */
+	async clearQueue(): Promise<void> {
+		const data = await this.send({ type: "clear_queue" }) as { steering?: unknown; followUp?: unknown } | undefined;
+		if (![data?.steering, data?.followUp].every(items => Array.isArray(items) && items.every(item => typeof item === "string"))) {
+			throw new RpcProtocolError("Pi did not confirm clearing the subagent input queues");
+		}
+	}
+
+	/** A replacement session can be perfectly responsive while the original
+	 * prompt scope will never close. Authenticate the probe we already made. */
+	private checkedRunState(reply: unknown): RpcState {
+		const state = requireRunState(reply);
+		if (this.expectedSession) assertSession(state, this.expectedSession);
+		return state;
+	}
+
+	/** Commit only after the caller has accepted the reply, including any explicit
+	 * history or idle requirement. Pi can assign the path before the first flush. */
+	private pinSessionFile({ sessionFile }: RpcState): void {
+		const expected = this.expectedSession;
+		if (!expected || expected.file !== undefined) return;
+		// Liveness probes still run during reload, but cannot establish a binding then.
+		if (!this.alive || !this.capabilitiesReady()) return;
+		if (typeof sessionFile === "string" && path.isAbsolute(sessionFile)) expected.file = sessionFile;
+	}
+
 	/** Bounded liveness probe: settlement is not proof that the prompt's command
 	 * or extension work has returned or that all queued work has drained. */
 	async getState(): Promise<RpcState> {
-		return requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS));
+		const active = this.activePromptId;
+		const reply = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS);
+		// Standalone diagnostic probes must neither bind nor change a writer.
+		if (!active || active !== this.activePromptId) return requireRunState(reply);
+		const state = this.checkedRunState(reply);
+		this.pinSessionFile(state);
+		return state;
 	}
 
 	/** Return the verified writer's reported file from the same RPC reply; do not probe twice. */
-	async verifySession(expected: RpcExpectedSession, signal?: AbortSignal, display?: SessionDisplay): Promise<string | undefined> {
-		const state = requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal));
+	async verifySession(
+		expected: RpcExpectedSession, signal?: AbortSignal, display?: SessionDisplay, requireIdle = false,
+	): Promise<string | undefined> {
+		// A rejected command may have bypassed normal settlement. Seal it before
+		// the warm check, while the previous mailbox is still intact.
+		if (requireIdle && this.activePromptId && !(await this.sealPrompt(this.activePromptId, signal))) {
+			throw new RpcTransportError("The previous subagent prompt still has pending work; retry continuation later.");
+		}
+		const state = this.checkedRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal));
 		signal?.throwIfAborted();
 		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during session verification");
 		this.assertReadyCapabilities();
-		// An ID-only warm probe must not discard the approved cold --session path.
-		if (this.expectedSession?.file !== undefined) assertSession(state, this.expectedSession);
 		assertSession(state, expected);
+		if (requireIdle && (state.isStreaming || state.isCompacting || state.pendingMessageCount > 0)) {
+			throw new RpcTransportError("The subagent writer is still busy; retry continuation later.");
+		}
+		this.pinSessionFile(state);
 		if (display) applyVerifiedDisplay(display, state);
 		return state.sessionFile;
 	}

@@ -354,7 +354,7 @@ export default function (pi: ExtensionAPI): void {
 					if (!client.alive) throw new Error(`Subagent "${next.id}" closed before dispatch.`);
 				} else {
 					const resident = client;
-					const file = await resident.verifySession({ id: next.sessionId }, startupSignal, next).catch((error: unknown) => {
+					const file = await resident.verifySession({ id: next.sessionId }, startupSignal, next, true).catch((error: unknown) => {
 						// Only a positive identity mismatch condemns a live writer. A
 						// timeout or an unreadable keep receipt can be retried in place.
 						if (error instanceof RpcSessionMismatchError) {
@@ -562,6 +562,9 @@ export default function (pi: ExtensionAPI): void {
 				retired = !!client?.alive && !pendingPrompts.has(client) && await Promise.race([
 					(async () => {
 						await client.abort();
+						// Abort alone leaves queued user and custom messages behind. Drain
+						// them before joining the poller, under the same retirement deadline.
+						await client.clearQueue();
 						await retiring?.catch(() => undefined);
 						return true;
 					})(),
@@ -821,9 +824,10 @@ export default function (pi: ExtensionAPI): void {
 			return;
 		}
 		closed = false;
-		deleteApprovals.closeAll("Main session started or switched.");
+		// A UI-only SDK rebind also emits session_start. Only a real pool change
+		// (inside ensurePool) or runner retirement should close live approval channels.
 		const currentPool = ensurePool(context);
-		// Rebind the presence widget to the fresh pool.
+		// Rebind the presence widget even when the pool is unchanged.
 		widget?.dispose();
 		widget = installSubagentWidget(context, currentPool);
 		for (const instance of currentPool.recoverFromDisk()) {

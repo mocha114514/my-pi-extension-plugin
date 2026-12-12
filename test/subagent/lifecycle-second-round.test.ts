@@ -210,6 +210,93 @@ test("a session switch fences startup until its installer is handed to the retir
 	} finally { installer.fail(); }
 });
 
+/** Exercise the real tool and lease with a resident whose only I/O is mocked. */
+async function residentFixture(t: TestContext) {
+	const { root, open } = sandbox(t);
+	const runner = open();
+	const recover = t.mock.method(InstancePool.prototype, "recoverFromDisk");
+	await runner.start();
+	const pool = recover.mock.calls[0]!.this as InstancePool;
+	const sessionId = randomUUID();
+	const instance: Instance = {
+		meta: { id: drop.instance, agent: "plain", task: "original", cwd: root, sessionId,
+			dispatchId: randomUUID(), status: "running", runStartedAt: 2, createdAt: 1, updatedAt: 2 },
+		dir: pool.directoryFor(drop.instance), displayItems: [], usage: emptyUsage(), finalOutput: "",
+	};
+	pool.add(instance);
+	const history = path.join(instance.dir, `2026-11-24T00-00-00_${sessionId}.jsonl`);
+	fs.writeFileSync(history, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: root,
+		timestamp: "2026-11-24T00:00:00.000Z" }) + "\n");
+	const client = new RpcSubprocess(root, [], undefined, undefined, { id: sessionId });
+	pool.attachClient(instance, client);
+	client.alive = true;
+	return { runner, pool, instance, client, history };
+}
+
+test("busy warm probes cannot commit over the previous mailbox", async t => {
+	const { runner, pool, instance, client, history } = await residentFixture(t);
+	pool.saveMeta(instance, { ...instance.meta, status: "awaiting_decision" });
+	instance.finalOutput = "previous result";
+	const body = path.join(instance.dir, "result.md");
+	fs.writeFileSync(body, instance.finalOutput);
+	pool.keep(instance);
+	const before = fs.readFileSync(path.join(instance.dir, "meta.json"), "utf8");
+	const wire = client as unknown as { sendWithTimeout(): Promise<unknown> };
+	const probe = t.mock.method(wire, "sendWithTimeout");
+	const prompt = t.mock.method(client, "prompt");
+	for (const busy of [{ isStreaming: true }, { isCompacting: true }, { pendingMessageCount: 1 }]) {
+		probe.mock.mockImplementationOnce(async () => ({ sessionId: instance.meta.sessionId, sessionFile: history,
+			isStreaming: false, isCompacting: false, pendingMessageCount: 0, ...busy }));
+		await assert.rejects(runner.call("subagent", { instance: drop.instance, task: "next" }), /still busy/);
+		assert.equal(fs.readFileSync(body, "utf8"), "previous result");
+		assert.equal(fs.readFileSync(path.join(instance.dir, "meta.json"), "utf8"), before);
+	}
+	assert.equal(probe.mock.callCount(), 3);
+	assert.equal(prompt.mock.callCount(), 0);
+	assert.equal(client.alive, true);
+});
+
+for (const mode of ["custom", "followUp", "invalid receipt", "timeout"] as const) {
+	test(`abort clears the original queues before joining the poller: ${mode}`, async t => {
+		const { runner, instance, client, history } = await residentFixture(t);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const stopped = Promise.withResolvers<void>();
+		instance.runPromise = stopped.promise;
+		client.onExit(() => stopped.resolve());
+		const previous = fs.readFileSync(history, "utf8");
+		const calls: string[] = [];
+		const queue = [mode];
+		const entered = Promise.withResolvers<void>();
+		const abortReply = Promise.withResolvers<void>();
+		t.mock.method(client, "send", async (command: Record<string, unknown>) => {
+			calls.push(String(command.type));
+			if (command.type === "abort") return abortReply.promise;
+			entered.resolve();
+			if (mode === "timeout") return stopped.promise;
+			if (mode === "invalid receipt") return {};
+			queue.length = 0;
+			stopped.resolve();
+			// Custom steers are cleared too, despite not appearing in the receipt.
+			return { steering: [], followUp: mode === "followUp" ? ["old"] : [] };
+		});
+		const abort = runner.call("subagent_abort", { instance: drop.instance });
+		// Spend ten seconds on abort itself; clear_queue must not restart the deadline.
+		if (mode === "timeout") t.mock.timers.tick(10_000);
+		abortReply.resolve();
+		await entered.promise;
+		assert.deepEqual(calls, ["abort", "clear_queue"]);
+		if (mode === "timeout") t.mock.timers.tick(5_000);
+		const result = await abort;
+		const reusable = mode === "custom" || mode === "followUp";
+		assert.equal(client.alive, reusable);
+		assert.equal(instance.client, reusable ? client : undefined);
+		assert.equal(result.details.killed === true, !reusable);
+		if (reusable) assert.deepEqual(queue, []);
+		assert.equal(instance.meta.resultSuppressed, true);
+		assert.equal(fs.readFileSync(history, "utf8"), previous);
+	});
+}
+
 test("transient warm probe keeps the writer; a proven mismatch forces a confirmed stop before cold continue", async t => {
 	const { root, open } = sandbox(t);
 	const runner = open();

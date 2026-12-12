@@ -264,6 +264,13 @@ function installCapabilityLifecycle(
 			const state = root;
 			if (state?.host !== this) return rebind(session);
 			if (state.session || !state.loading) retireChild(new Error("Pi replaced the managed RPC session without revoking its previous generation"));
+			// Only host replacement reaches this callback. Reload keeps the same
+			// AgentSession, and dispose alone may just be an orderly process exit.
+			// A replacement can reopen the exact same JSONL but cannot close the
+			// old object's prompt scope. Revoke the writer before rebinding it.
+			if (token) state.ui.notify(`${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify({
+				generation: state.generation, phase: "replaced",
+			})}`);
 			state.session = session;
 			await rebind(session);
 			if (state.loading) retireChild(new Error("Pi did not bind the replacement managed RPC session"));

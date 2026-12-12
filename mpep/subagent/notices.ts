@@ -1,6 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SteerReceipts } from "../shared/steer-receipts.ts";
 
 const REQUEST_COMPACTION = "request_compaction";
+const NOTICE_TYPE = "mpep-subagent-notice";
 
 export interface SubagentNoticeGuard {
 	key: string;
@@ -19,36 +21,76 @@ export function installSubagentNotices(
 	let compactionInFlight = false;
 	const held = new Map<string | symbol, Notice>();
 	let settlementTimer: ReturnType<typeof setTimeout> | undefined;
+	let treeTimer: ReturnType<typeof setTimeout> | undefined;
 
-	const send = (content: string) => {
+	const steers = new SteerReceipts<Notice>();
+	const send = (notices: Notice[]) => {
 		try {
+			const context = getContext();
+			if (!context) return;
+			const ticket = !compactionQueued && !context.isIdle() ? {} : undefined;
+			const content = notices.map(notice => notice.content).join("\n");
 			pi.sendMessage(
-				{ customType: "mpep-subagent-notice", display: false, content },
+				{ customType: NOTICE_TYPE, display: false, content, ...(ticket && { details: ticket }) },
 				compactionQueued ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
 			);
+			// Active steers enqueue synchronously; idle triggers and silent appends
+			// do not use the clearable queue and must never be replayed here.
+			if (ticket) {
+				for (const notice of notices) steers.track(ticket, notice, notice.guard?.key);
+			}
 		} catch {
 			// An invalidated extension context cannot send. The mailbox remains discoverable.
 		}
 	};
 
 	const flush = () => {
-		if (compactionInFlight || checkingCalls.size || !held.size || !getContext()) return;
+		if (treeTimer !== undefined || compactionInFlight || checkingCalls.size || !held.size || !getContext()) return;
 		const notices = [...held.values()];
 		held.clear();
 		const live = notices.filter(notice => !notice.guard || notice.guard.isLive());
-		if (live.length) send(live.map(notice => notice.content).join("\n"));
+		if (live.length) send(live);
 	};
 
 	const queue = (content: string, guard?: SubagentNoticeGuard) => {
 		if (!getContext() || (guard && !guard.isLive())) return;
-		if (compactionInFlight || checkingCalls.size) {
+		if (guard) steers.delete(guard.key); // A newer wake supersedes this request's previous one.
+		if (treeTimer !== undefined || compactionInFlight || checkingCalls.size) {
 			// A recovered ownership notice replaces an undelivered earlier notice for
 			// the same request. Recheck cancellation/decision at the point of delivery.
 			held.set(guard?.key ?? Symbol(), { content, guard });
 			return;
 		}
-		send(content);
+		send([{ content, guard }]);
 	};
+
+	pi.on("message_start", ({ message }) => {
+		if (message.role !== "custom") return;
+		steers.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
+	});
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "assistant" && steers.size && getContext()) steers.finishProjection(message.stopReason);
+	});
+	pi.on("turn_end", event => steers.observeQueue(event.context.pendingMessages));
+	pi.on("agent_before_settle", event => steers.observeQueue(event.context.pendingMessages));
+	pi.on("context", event => {
+		if (!steers.size || !getContext()) return;
+		const lines: string[] = [];
+		for (const notice of steers.projectMissing()) {
+			if (!notice.guard || notice.guard.isLive()) lines.push(notice.content);
+		}
+		// Request-only: no extra turn on interruption and no new history entry.
+		if (!lines.length) return;
+		return {
+			messages: [...event.messages, {
+				role: "custom" as const,
+				customType: NOTICE_TYPE,
+				display: false,
+				content: lines.join("\n"),
+				timestamp: Date.now(),
+			}],
+		};
+	});
 
 	// Pi emits start before the tool hook/execute and end after the result, while
 	// the run is still active. Hold notices in that gap: a steer can extend even
@@ -67,6 +109,37 @@ export function installSubagentNotices(
 		if ("aborted" in event && event.aborted === true) compactionQueued = false;
 		// Forewarn starts its queued compaction in its own agent_settled handler.
 		// Do not clear a successful request at this moment, regardless of hook order.
+		flush();
+	});
+
+	// Pi blocks ordinary prompts during tree navigation, but not custom turns.
+	// The tree timer is a separate gate: a compaction callback must not open it.
+	const stopTreeProbe = () => {
+		if (treeTimer !== undefined) clearTimeout(treeTimer);
+		treeTimer = undefined;
+	};
+	const probeTree = () => {
+		if (treeTimer === undefined) return;
+		stopTreeProbe();
+		const context = getContext();
+		if (!context) return;
+		if (context.isIdle()) return flush();
+		treeTimer = setTimeout(probeTree, 250);
+		treeTimer.unref?.();
+	};
+	pi.on("session_before_tree", () => {
+		// Cancellation and summary failures skip session_tree. Even an abort
+		// signal precedes controller teardown; only probe after the hook returns.
+		stopTreeProbe();
+		treeTimer = setTimeout(probeTree, 0);
+		treeTimer.unref?.();
+	});
+	pi.on("session_tree", probeTree);
+	pi.on("before_agent_start", event => {
+		// A normal prompt admitted before our next poll has already passed Pi's
+		// navigation check. Steer that run instead of waking again after it ends.
+		if (treeTimer === undefined || event.messageType !== "user") return;
+		stopTreeProbe();
 		flush();
 	});
 
@@ -111,13 +184,18 @@ export function installSubagentNotices(
 		flush();
 	};
 	pi.on("agent_start", flushOnResumedTurn);
-	pi.on("turn_start", flushOnResumedTurn);
+	pi.on("turn_start", () => {
+		steers.startTurn();
+		flushOnResumedTurn();
+	});
 
 	const clear = () => {
+		stopTreeProbe();
 		stopProbe();
 		checkingCalls.clear();
 		compactionQueued = false;
 		compactionInFlight = false;
+		steers.clear();
 		held.clear();
 	};
 	return { queue, clear };

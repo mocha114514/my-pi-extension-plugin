@@ -110,20 +110,16 @@ export function formatUsageStats(usage: UsageStats): string | null {
 
 /** Extract the text of the last assistant message in an agent_end event. */
 export function extractFinalText(messages: unknown): string {
-	if (!Array.isArray(messages)) return "";
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i] as Record<string, unknown> | undefined;
-		if (!message || message.role !== "assistant") continue;
-		const content = message.content;
-		if (!Array.isArray(content)) continue;
-		const text = content
-			.filter((c): c is { type: string; text: string } =>
-				Boolean(c && typeof c === "object" && (c as Record<string, unknown>).type === "text"))
-			.map((c) => c.text)
-			.join("\n");
-		if (text.trim()) return text;
-	}
-	return "";
+	// The stop reason and payload must describe the same turn. Earlier prose
+	// may just be a plan announced before a tool call, not a partial answer.
+	const content = lastAssistantMessage(messages)?.content;
+	if (!Array.isArray(content)) return "";
+	const text = content
+		.filter((part): part is { type: "text"; text: string } =>
+			part?.type === "text" && typeof part.text === "string")
+		.map(part => part.text)
+		.join("\n");
+	return text.trim() ? text : "";
 }
 
 function lastAssistantMessage(messages: unknown): Record<string, unknown> | undefined {
@@ -145,8 +141,7 @@ export function terminalStopReason(messages: unknown): string | undefined {
 
 /**
  * Pi reports provider failures through agent_end, not by rejecting the RPC
- * prompt. Read the final assistant turn instead of allowing extractFinalText
- * to fall back to prose from an earlier turn and mask that failure.
+ * prompt. Only the terminal assistant can establish a provider failure.
  */
 export function terminalStopError(messages: unknown): string | undefined {
 	const message = lastAssistantMessage(messages);

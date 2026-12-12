@@ -258,9 +258,13 @@ export default pi => {
 		{ generation: 1, phase: "ready", guard: "registered", bash: null },
 	]);
 	await child.rpc("switch_session", { sessionPath: initial.sessionFile });
-	assert.equal((await child.rpc("get_state")).sessionId, initial.sessionId);
+	const reopened = await child.rpc("get_state");
+	assert.equal(reopened.sessionId, initial.sessionId);
+	assert.equal(reopened.sessionFile, initial.sessionFile);
+	// Unlike reload, reopening the same JSONL replaces the root before readiness returns.
 	assert.deepEqual(child.notices().slice(2), [
 		{ generation: 2, phase: "loading" },
+		{ generation: 2, phase: "replaced" },
 		{ generation: 2, phase: "ready", guard: "registered", bash: null },
 	]);
 });
