@@ -110,6 +110,7 @@ const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
 - 核心使用技巧：
   - 灵活地调度员工，尽可能地让每一个员工永远都只专注于某一主题。因此，学会及时地新开一个干净的新的上下文员工来做事情，而不是无止境的让老员工在先前老旧的上下文上接着往后面做新的工作（除非你确实明确接下来的新工作和先前的某个老员工有关，也就是说让他来做可以减少沟通成本，提高效率）。
   - 恰到好处地为每一个员工命名，让他们拥有一个直观的、和自己身份匹配的名字，让你能够一眼看到他的名字就能推断出他大致负责的事情。
+  - 当前模式拥有一套完整的信息沟通机制（即使员工卡住出错也会有通知，不用担心失去感知），因此当你把任务交付给你的员工之后，不需要再去频繁地视察你的员工浪费你的上下文，当前手头的事情暂时做完、交代完了之后就直接停下来，不要一直阻塞自己。员工完成后会异步通知你。
 
 #### 统一 JSON 通信协议（\`christina-mode/v1\`）
 
@@ -198,6 +199,7 @@ const DEFAULT_EN_CHRISTINA_PROMPT = `<Christina_mode>
 - Core Usage Tips:
   - Dispatch workers flexibly and try to keep each worker focused on a single topic. Open a fresh worker with a clean context promptly for new tasks instead of endlessly piling unrelated work onto an old worker's stale context (unless the new work is genuinely tied to a previous worker, where reusing that worker lowers communication overhead and improves efficiency).
   - Name every worker thoughtfully with an intuitive, role-matched name so you can tell at a glance what each worker is responsible for.
+  - Christina Mode notifies you when a worker finishes, stalls, or encounters an error. Once you’ve assigned a task, don’t waste context repeatedly polling the worker. When you’ve finished or delegated everything currently on your plate, end your turn instead of blocking while you wait. You’ll be notified asynchronously when the worker finishes.
 
 #### Unified JSON Communication Protocol (\`christina-mode/v1\`)
 
