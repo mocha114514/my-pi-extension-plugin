@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+	CURSOR_MARKER,
+	encodeKitty,
+	stripTerminalSequences,
+	TuiAltScreen,
+	TuiMainScreen,
+	type Terminal,
+} from "@earendil-works/pi-tui";
+import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
+import { readFullscreenLines } from "../../mpep/shared/fullscreen-lines.ts";
+import { installSelectionCopy } from "../../mpep/shared/selection-copy.ts";
+import { decorateFrame, markWrapLines, SELECTION_MARKER_PREFIX } from "../../mpep/shared/selection-markers.ts";
+import { UserBubbleBox } from "../../mpep/user-bubble/bubble_component.ts";
+
+const RESET = "\x1b[0m\x1b]8;;\x07";
+const UP = "\x1b[1A";
+const CLEAR = "\x1b[2K";
+const PRIVATE_OSC = "\x1b]777;mpep";
+
+// Exercise Pi's actual rendering, diff and selection code. Only the terminal is
+// synthetic: capture the byte stream after all writer chunks have been joined.
+class RecordingTerminal implements Terminal {
+	kittyProtocolActive = false;
+	private output = "";
+	input?: (data: string) => void;
+
+	constructor(public columns: number, public rows: number) {}
+
+	start(onInput: (data: string) => void) { this.input = onInput; }
+	write(data: string) { this.output += data; }
+	take() {
+		const output = this.output;
+		this.output = "";
+		assert.ok(!output.includes(PRIVATE_OSC), "neither selection nor transport OSC may reach the terminal");
+		return output;
+	}
+	stop() {}
+	async drainInput() {}
+	moveBy() {}
+	hideCursor() {}
+	showCursor() {}
+	clearLine() {}
+	clearFromCursor() {}
+	clearScreen() {}
+	setTitle() {}
+	setProgress() {}
+	setProgramStatus() {}
+}
+
+test("regular: only adjacent prose and code parts wrap; Pi owns resets, cursor, images and unrelated OSC", (t) => {
+	t.after(installSelectionCopy());
+	const terminal = new RecordingTerminal(8, 8);
+	const tui = new TuiMainScreen(terminal);
+	const body = { role: "body", left: 1, right: 1, src: 0, partCount: 2 } as const;
+	const code = decorateFrame([
+		{ ...body, line: "│code01│", part: 0 },
+		{ ...body, line: "│code02│", part: 1 },
+		{ ...body, line: "│next  │", part: 0, src: 1, partCount: 1 },
+	], 8, ["code01code02", "next"]);
+	const image = encodeKitty("AAAA", { imageId: 33, columns: 2, rows: 1, moveCursor: false });
+	const other = "\x1b]777;other;ok\x07\x1b]8;;https://example.org\x07";
+	const lines = Object.freeze([
+		...markWrapLines(["prose", "tail"], "prose tail"),
+		...code,
+		...markWrapLines([image], "image"),
+		`\x1b]133;A\x07${other}a\t${CURSOR_MARKER}b`,
+	]);
+	tui.addChild({ render: () => lines, invalidate() {} });
+	tui.renderNow();
+	const output = terminal.take();
+	assert.equal(output.split(`${UP}\x1b[8G`).length - 1, 2);
+	assert.ok(output.includes(`prose${RESET}\r\n${UP}\x1b[8G${RESET}  \rtail`));
+	assert.ok(output.includes(`│code01│${RESET}\r\n${UP}\x1b[8G│${RESET} \r│code02│${RESET}\r\n│next  │`));
+	assert.ok(output.includes(`${image}\r\n${other}a   b${RESET}`));
+	assert.ok(!output.includes(CURSOR_MARKER) && !output.includes("\x1b]133;A"));
+	assert.ok(output.endsWith("\x1b[5G"));
+	assert.ok(tui.render(8)[0]!.includes(SELECTION_MARKER_PREFIX), "component cache retains selection metadata");
+	assert.ok(!tui.captureRenderState().previousLines.join("").includes(PRIVATE_OSC));
+});
+
+test("regular: a changed edge re-diffs its unchanged successor, but a broken group keeps Pi's hard clear", (t) => {
+	t.after(installSelectionCopy());
+	const terminal = new RecordingTerminal(8, 3);
+	const tui = new TuiMainScreen(terminal);
+	let lines = markWrapLines(["1234567A", "tail"], "1234567Atail");
+	tui.addChild({ render: () => lines, invalidate() {} });
+	tui.renderNow();
+	terminal.take();
+	lines = [lines[0]!.slice(0, -1) + "B", lines[1]!];
+	tui.renderNow();
+	assert.ok(terminal.take().includes(`${CLEAR}${UP}\x1b[8GB${RESET} \rtail`));
+
+	// Identical visible text, but the second row no longer belongs to the first.
+	lines = [markWrapLines(["1234567B", "tail"], "1234567Btail")[0]!, lines[1]!];
+	tui.renderNow();
+	assert.ok(terminal.take().includes(`${CLEAR}tail`));
+});
+
+test("regular: fresh bubble IDs do not replay history, and cached edges survive a real redraw", (t) => {
+	t.after(installSelectionCopy());
+	const terminal = new RecordingTerminal(16, 2);
+	const tui = new TuiMainScreen(terminal);
+	const bubble = new UserBubbleBox();
+	bubble.addChild({ render: () => ["question"], invalidate() {} });
+	const history = markWrapLines(["history", "continued"], "history continued");
+	let status = "idle";
+	tui.addChild(bubble);
+	tui.addChild({ render: () => [...history, "hard", status], invalidate() {} });
+	tui.renderNow();
+	terminal.take();
+	const initial = tui.fullRedraws;
+	status = "busy";
+	tui.renderNow();
+	const delta = terminal.take();
+	assert.equal(tui.fullRedraws, initial);
+	assert.ok(delta.includes(`${CLEAR}busy`) && !delta.includes("question"));
+	tui.renderNow();
+	assert.equal(terminal.take(), "");
+
+	// Pi reuses both history rows, but changing the bubble forces them to be written.
+	bubble.setBorderFn((text) => `\x1b[31m${text}\x1b[0m`);
+	tui.renderNow();
+	assert.equal(tui.fullRedraws, initial + 1);
+	assert.ok(terminal.take().includes(`${UP}\x1b[16G${RESET}  \rcontinued`));
+});
+
+test("regular: a reused offscreen predecessor protects the viewport top without moving up", (t) => {
+	t.after(installSelectionCopy());
+	const terminal = new RecordingTerminal(12, 2);
+	class CountingScreen extends TuiMainScreen {
+		prepared = 0;
+		protected override prepareTextLine(line: string) {
+			this.prepared++;
+			return super.prepareTextLine(line);
+		}
+	}
+	const tui = new CountingScreen(terminal);
+	const [head, tail] = markWrapLines(["above", "tail"], "above tail");
+	let suffix = "";
+	tui.addChild({ render: () => [head!, tail! + suffix, "bottom"], invalidate() {} });
+	tui.renderNow();
+	terminal.take();
+	tui.prepared = 0;
+	suffix = "!";
+	tui.renderNow();
+	const delta = terminal.take();
+	assert.equal(tui.prepared, terminal.rows);
+	assert.ok(delta.includes("\r\x1b[12Xtail!") && !delta.includes(CLEAR) && !delta.includes(`${UP}\x1b[12G`));
+});
+
+test("regular: composite overlay markers are stripped even with no room for a wrap trigger", (t) => {
+	t.after(installSelectionCopy());
+	const terminal = new RecordingTerminal(12, 1);
+	const tui = new TuiMainScreen(terminal);
+	t.after(() => tui.stop({ preserveScreen: true }));
+	tui.addChild({ render: () => markWrapLines(["base", "under"], "base under"), invalidate() {} });
+	const overlay = tui.showOverlay({ render: () => markWrapLines(["overlay"], "overlay"), invalidate() {} }, {
+		width: 8, anchor: "top-left",
+	});
+	tui.renderNow();
+	const output = terminal.take();
+	assert.ok(output.includes("overlay") && !output.includes(UP));
+	overlay.hide();
+	tui.renderNow();
+	assert.ok(terminal.take().includes("under"));
+});
+
+test("fullscreen: highlight before stripping, rejoin selected prose, and restore hooks on last release", async (t) => {
+	const hooks = () => [
+		Reflect.get(TuiMainScreen.prototype, "prepareFrame"),
+		Reflect.get(TuiMainScreen.prototype, "doRender"),
+		Reflect.get(TuiAltScreen.prototype, "doRender"),
+		Reflect.get(TuiAltScreen.prototype, "applyLineResets"),
+		Reflect.get(TuiAltScreen.prototype, "applySelection"),
+	];
+	const original = hooks();
+	const first = installSelectionCopy();
+	const last = installSelectionCopy();
+	t.after(last);
+	first();
+	first();
+	const terminal = new RecordingTerminal(16, 3);
+	const copied: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: false,
+		copySelection: async (text) => { copied.push(text); return true; },
+	});
+	const snapshots = t.mock.method(tui, "getScreenLines");
+	const lines = markWrapLines(["alpha", "beta"], "alpha beta");
+	tui.addChild({ render: () => lines, invalidate() {} });
+	tui.start();
+	try {
+		tui.renderNow();
+		assert.ok(terminal.take().includes(`${CLEAR}\x1b[?7h${UP}\x1b[16G${RESET}  \r\x1b[?7lbeta`));
+		terminal.input!("\x1b[<0;1;1M");
+		terminal.input!("\x1b[<32;4;2M");
+		terminal.input!("\x1b[<0;4;2m");
+		tui.renderNow();
+		assert.ok(terminal.take().includes("\x1b[7m"));
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.deepEqual(copied, ["alpha beta"]);
+		assert.equal(snapshots.mock.callCount(), 0, "scroll selections use the document, not screen snapshots");
+	} finally {
+		tui.stop();
+	}
+	assert.ok(terminal.take().includes("alpha"), "the fullscreen exit document is stripped without a decoder");
+	last();
+	assert.deepEqual(hooks(), original);
+	assert.ok(!Object.hasOwn(terminal, "write"));
+});
+
+test("fullscreen: a public-only renderer supplies fresh rows when borrowing is unavailable", () => {
+	const host = {
+		rows: ["before"],
+		getScreenLines() { return [...this.rows]; },
+	};
+	assert.deepEqual(readFullscreenLines(host, "borrow"), ["before"]);
+	host.rows = ["after"];
+	assert.deepEqual(readFullscreenLines(host, "borrow"), ["after"]);
+	assert.equal(readFullscreenLines({}, "borrow"), undefined);
+});
+
+test("fullscreen: a screen selection borrows during drag and takes one fresh snapshot for copy", async (t) => {
+	t.after(installSelectionCopy());
+	const terminal = new RecordingTerminal(16, 3);
+	const copied: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: false,
+		copySelection: async (text) => { copied.push(text); return true; },
+	});
+	const snapshots = t.mock.method(tui, "getScreenLines");
+	let first = "old";
+	// A plain layout root bypasses Pi's implicit transcript ScrollView.
+	tui.setLayoutRoot({ render: () => [first, "mid", "end"], invalidate() {} });
+	tui.start();
+	try {
+		tui.renderNow();
+		assert.equal(tui.hasActiveSelection(), false);
+		terminal.input!("\x1b[<0;1;1M");
+		terminal.input!("\x1b[<32;3;2M");
+		tui.renderNow();
+		terminal.input!("\x1b[<32;3;3M");
+		tui.renderNow();
+		terminal.input!("\x1b[<0;3;3m");
+		first = "new";
+		tui.renderNow();
+		assert.ok(terminal.take().includes("\x1b[7m"));
+		assert.equal(snapshots.mock.callCount(), 0);
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.deepEqual(copied, ["new\nmid\nend"]);
+		assert.equal(snapshots.mock.callCount(), 1);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("fullscreen: link hover follows repaints without snapshots and leaves click versus drag to Pi", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const terminal = new RecordingTerminal(40, 6);
+	const opened: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: false,
+		openUrl: (url) => opened.push(url),
+	});
+	const snapshots = t.mock.method(tui, "getScreenLines");
+	const originalInput = Reflect.get(tui, "handleViewportInput");
+	const originalOpen = Reflect.get(tui, "openUrl");
+	const links = installPathLinkInteraction({ theme: () => ({ fg: (_, text) => text }) });
+	let href = "https://example.org/old";
+	tui.addChild({ render: () => [`\x1b]8;;${href}\x07link\x1b]8;;\x07`], invalidate() {} });
+	tui.start();
+	try {
+		assert.equal(links.attach(tui), true);
+		tui.renderNow();
+		const hover = "\x1b[<35;1;1M";
+		terminal.input!(hover);
+		t.mock.timers.tick(159);
+		assert.equal(tui.hasOverlay(), false);
+		href = "https://example.org/new";
+		tui.renderNow();
+		terminal.input!(hover);
+		t.mock.timers.tick(159);
+		assert.equal(tui.hasOverlay(), false, "the old preview was cancelled");
+		t.mock.timers.tick(1);
+		tui.renderNow();
+		assert.ok(stripTerminalSequences(terminal.take()).includes(href));
+
+		terminal.input!("\x1b[<0;1;1M");
+		terminal.input!("\x1b[<32;3;1M");
+		terminal.input!("\x1b[<0;3;1m");
+		assert.equal(tui.hasOverlay(), false);
+		assert.deepEqual(opened, []);
+		terminal.input!("\x1b[<0;1;1M");
+		terminal.input!("\x1b[<0;1;1m");
+		assert.deepEqual(opened, [href]);
+		terminal.input!(hover);
+		links.dispose();
+		t.mock.timers.tick(160);
+		assert.equal(tui.hasOverlay(), false);
+		assert.equal(snapshots.mock.callCount(), 0);
+		assert.equal(Reflect.get(tui, "handleViewportInput"), originalInput);
+		assert.equal(Reflect.get(tui, "openUrl"), originalOpen);
+	} finally {
+		links.dispose();
+		tui.stop({ preserveScreen: true });
+	}
+});

@@ -5,9 +5,10 @@
 // those joins wrap-aware (IBufferLine.isWrapped) without touching the application's
 // own selection copy, the clipboard, or any global terminal object.
 //
-// applyLineResets is patched on TuiMainScreen/TuiAltScreen only: during a render it
-// parses the existing selection markers, then tags every normalized row with a
-// deterministic zero-width transport marker (ESC]777;mpep-native-wrap;<row>;<fp>BEL).
+// Pi 1.10's main screen prepares and reuses rows in prepareFrame. Fullscreen and
+// older main screens still call applyLineResets. Both paths read the selection
+// markers before stripping them and use the same deterministic transport marker
+// (ESC]777;mpep-native-wrap;<row>;<fp>BEL) for differential rendering.
 // doRender temporarily replaces the owner's terminal.write with a streaming decoder
 // that strips the marker (it must never reach the terminal) and, for a verified
 // continuation row, injects the proven trigger right after the renderer's CSI 2K:
@@ -37,7 +38,14 @@
 // part+1); hard breaks, table rows, code borders, and unmarked lines are never joined.
 
 import { TuiAltScreen, TuiMainScreen, type Terminal, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { parseSelectionMarkers, type ParsedMarkers } from "./selection-markers.ts";
+import { wrapMethod } from "./method-wrappers.ts";
+import {
+	installSelectionMarkerStrip,
+	parseWrapGeometry,
+	stripSelectionMarkers,
+	type MainScreenFrame,
+	type ParsedMarkers,
+} from "./selection-markers.ts";
 
 // Private transport namespace. It deliberately differs from the selection marker
 // prefix ("\x1b]777;mpep;") so stripSelectionMarkers never matches it.
@@ -95,15 +103,17 @@ interface WrapSession {
 	edges: Map<number, Edge>;
 	/** Row whose transport marker was most recently consumed in this render. */
 	lastEmittedRow: number;
+	/** Undo the main screen's temporary diff view, including on a failed write. */
+	finishFrame?: () => void;
 }
 
 interface WrapHost {
 	terminal: Terminal;
+	previousLines?: string[];
 	previousHeight?: number;
 	previousViewportTop?: number;
 }
 
-type ApplyLineResets = (this: unknown, lines: string[]) => string[];
 type Proto = Record<string, unknown>;
 
 // Sessions are attached to the TUI owner only for the duration of one synchronous
@@ -372,19 +382,98 @@ function createSession(kind: RenderKind, host: WrapHost, terminal: Terminal): Wr
 	return { kind, columns, startViewportTop, edges: new Map(), lastEmittedRow: -1 };
 }
 
-/** Parse markers, normalize, then tag every row with its deterministic transport marker. */
+/** Only the bridge remembers tagged rows. Pi keeps reusable, transport-free text. */
+interface MainHistory extends MainScreenFrame {
+	columns: number;
+	edges: ReadonlyMap<number, Edge>;
+}
+
+/**
+ * Offscreen, Pi can return last frame's clean text without running prepareTextLine.
+ * Read group membership there from rawLines. On screen use the composited line:
+ * an overlay can replace the underlying markers or bring its own.
+ */
+function annotateMainFrame(
+	host: WrapHost,
+	frame: MainScreenFrame,
+	history: WeakMap<string[], MainHistory>,
+): string[] {
+	const session = sessions.get(host);
+	// One-row terminals cannot move up safely, but must still strip every marker.
+	if (!session) return frame.lines.map(stripSelectionMarkers);
+
+	const saved = host.previousLines;
+	const previous = saved && history.get(saved);
+	const reuseEnd = previous?.columns === session.columns ? Math.min(previous.pureRows, frame.pureRows) : 0;
+	// An overlay can lower pureRows when it hides a tall image. Neighbouring
+	// offscreen text may still have been reused, so use the real viewport here.
+	const viewportTop = Math.max(0, frame.rawLines.length - host.terminal.rows);
+	const geometryAt = (row: number) => parseWrapGeometry(
+		row < viewportTop ? frame.rawLines[row]! : frame.lines[row]!,
+	);
+
+	const clean = frame.lines.slice();
+	const tagged = new Array<string>(clean.length);
+	let previousReused = true;
+	for (let row = 0; row < clean.length; row++) {
+		const prepared = frame.lines[row]!;
+		const reused = row < reuseEnd && prepared === saved?.[row] && frame.rawLines[row] === previous?.rawLines[row];
+		// A change to either neighbour invalidates the continuation fingerprint,
+		// even if Pi reused the second row and skipped its text preparation.
+		const reusePair = reused && previousReused;
+		previousReused = reused;
+		if (reusePair && previous) {
+			tagged[row] = previous.lines[row]!;
+			const edge = previous.edges.get(row - 1);
+			if (edge) session.edges.set(row - 1, edge);
+			continue;
+		}
+
+		const line = stripSelectionMarkers(prepared);
+		clean[row] = line;
+		tagged[row] = line;
+		if (isImageContentLine(line)) continue;
+		const current = geometryAt(row);
+		const group = current.wrap ?? (current.frame?.role === "body" ? current.frame : undefined);
+		if (!group || group.partCount < 2) continue;
+
+		let edge: Edge | undefined;
+		if (row > 0 && group.part > 0 && isContinuation(geometryAt(row - 1), current)) {
+			const prior = clean[row - 1]!;
+			if (!isImageContentLine(prior)) edge = computeEdge(prior, session.columns);
+			if (edge) session.edges.set(row - 1, edge);
+		}
+		// Tag the leader too: during a full redraw it proves that moving up is
+		// safe even above the old viewport. Dynamic IDs never enter the diff.
+		tagged[row] = transportMarker(row, edge ? edgeFingerprint(edge) : "") + line;
+	}
+
+	// Pi compares against previousLines and commits the very same array it wrote.
+	// Swap references only for that synchronous diff. Leave no tokens for a later
+	// cache hit, mode switch or uninstall, and never edit Pi's arrays in place.
+	if (previous) host.previousLines = previous.lines;
+	session.finishFrame = () => {
+		if (host.previousLines === tagged) {
+			host.previousLines = clean;
+			history.set(clean, { ...frame, lines: tagged, columns: session.columns, edges: session.edges });
+		} else if (previous && host.previousLines === previous.lines) {
+			host.previousLines = saved;
+		}
+	};
+	return tagged;
+}
+
 function annotateLines(
 	session: WrapSession,
-	host: WrapHost,
-	original: ApplyLineResets,
+	reset: (lines: string[]) => string[],
 	lines: string[],
 ): string[] {
 	// Selection metadata must be read before the strip hook erases it below.
 	const parsed = new Array<ParsedMarkers>(lines.length);
 	for (let index = 0; index < lines.length; index++) {
-		parsed[index] = parseSelectionMarkers(lines[index] ?? "");
+		parsed[index] = parseWrapGeometry(lines[index] ?? "");
 	}
-	const normalized = original.call(host, lines);
+	const normalized = reset(lines);
 
 	session.edges.clear();
 	for (let index = 0; index + 1 < normalized.length; index++) {
@@ -412,9 +501,9 @@ function runRender(
 	host: WrapHost,
 	terminal: Terminal,
 	session: WrapSession,
-	originalDoRender: (this: unknown) => void,
+	originalDoRender: () => void,
 ): void {
-	sessions.set(host as object, session);
+	sessions.set(host, session);
 	const originalWrite = terminal.write;
 	const hadOwnWrite = Object.prototype.hasOwnProperty.call(terminal, "write");
 	const writeDescriptor = hadOwnWrite ? Object.getOwnPropertyDescriptor(terminal, "write") : undefined;
@@ -430,7 +519,7 @@ function runRender(
 			decoder.push(data, (part) => parts.push(part));
 			emit(parts.join(""));
 		};
-		originalDoRender.call(host);
+		originalDoRender();
 	} finally {
 		try {
 			decoder.flush(emit);
@@ -438,70 +527,51 @@ function runRender(
 			// Restore even when the underlying writer itself throws while flushing.
 			if (hadOwnWrite && writeDescriptor) Object.defineProperty(terminal, "write", writeDescriptor);
 			else delete (terminal as unknown as Proto).write;
-			sessions.delete(host as object);
+			sessions.delete(host);
+			session.finishFrame?.();
 		}
 	}
 }
 
-/** Swap one method on a prototype, restoring own-vs-inherited descriptors exactly. */
-function replaceMethod(proto: Proto, name: string, installed: unknown): () => void {
-	const hadOwn = Object.prototype.hasOwnProperty.call(proto, name);
-	const descriptor = hadOwn ? Object.getOwnPropertyDescriptor(proto, name) : undefined;
-	proto[name] = installed;
-	return () => {
-		if (hadOwn && descriptor) Object.defineProperty(proto, name, descriptor);
-		else delete proto[name];
-	};
-}
-
 function installOnPrototype(proto: Proto, kind: RenderKind): (() => void) | undefined {
-	const originalDoRender = proto.doRender;
-	const originalApply = proto.applyLineResets;
-	if (typeof originalDoRender !== "function" || typeof originalApply !== "function") return undefined;
-	const doRender = originalDoRender as (this: unknown) => void;
-	const applyLineResets = originalApply as ApplyLineResets;
-
-	const installedDoRender = function (this: WrapHost): void {
-		const terminal = this?.terminal;
-		// A one-row viewport has no previous visible row to reprint safely.
-		if (!terminal || terminal.rows < 2 || typeof terminal.write !== "function") {
-			doRender.call(this);
-			return;
-		}
-		runRender(this, terminal, createSession(kind, this, terminal), doRender);
-	};
-
-	const installedApply = function (this: unknown, lines: string[]): string[] {
-		const session = sessions.get(this as object);
-		if (!session || !Array.isArray(lines) || lines.length === 0) {
-			return applyLineResets.call(this, lines);
-		}
-		return annotateLines(session, this as WrapHost, applyLineResets, lines);
-	};
-
-	const restoreApply = replaceMethod(proto, "applyLineResets", installedApply);
-	const restoreDoRender = replaceMethod(proto, "doRender", installedDoRender);
+	if (typeof proto.doRender !== "function") return undefined;
+	const usesFrame = kind === "main" && typeof proto.prepareFrame === "function";
+	const restoreApply = !usesFrame && typeof proto.applyLineResets === "function"
+		? wrapMethod<WrapHost, [string[]], string[]>(proto, "applyLineResets", function (next, lines) {
+			const session = sessions.get(this);
+			// Fullscreen also resets its exit document outside doRender. Strip it
+			// normally, without adding tokens that no decoder would consume.
+			return session && lines.length ? annotateLines(session, next, lines) : next(lines);
+		})
+		: undefined;
+	const restoreDoRender = wrapMethod<WrapHost, [], void>(proto, "doRender", function (next) {
+		const terminal = this.terminal;
+		if (!terminal || terminal.rows < 2 || typeof terminal.write !== "function") return next();
+		runRender(this, terminal, createSession(kind, this, terminal), next);
+	});
 	return () => {
-		restoreApply();
 		restoreDoRender();
+		restoreApply?.();
 	};
 }
 
 function mount(): () => void {
-	const restores = [
-		installOnPrototype(TuiMainScreen.prototype as unknown as Proto, "main"),
-		installOnPrototype(TuiAltScreen.prototype as unknown as Proto, "alt"),
-	].filter((restore): restore is () => void => restore !== undefined);
+	// Install the base strip first. Legacy and fullscreen wrappers read geometry
+	// before calling it; the new main screen projects the prepared frame instead.
+	const history = new WeakMap<string[], MainHistory>();
+	const releaseStrip = installSelectionMarkerStrip((host, frame) => annotateMainFrame(host as WrapHost, frame, history));
+	const restoreMain = installOnPrototype(TuiMainScreen.prototype as unknown as Proto, "main");
+	const restoreAlt = installOnPrototype(TuiAltScreen.prototype as unknown as Proto, "alt");
 	return () => {
-		for (const restore of restores) restore();
+		restoreAlt?.();
+		restoreMain?.();
+		releaseStrip();
 	};
 }
 
 /**
  * Install the shared native-wrap bridge. Dispose releases one holder; the concrete
- * renderer prototypes are restored when the last holder goes away. Must be installed
- * after installSelectionMarkerStrip: the bridge parses the selection markers and then
- * calls the strip it captured, so the strip has to already wrap applyLineResets.
+ * renderer prototypes and marker strip are restored when the last holder goes away.
  */
 export function installNativeTerminalWrap(): () => void {
 	const state = (installs[installSlot] ??= { holders: 0 });

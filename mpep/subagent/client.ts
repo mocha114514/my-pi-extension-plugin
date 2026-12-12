@@ -27,6 +27,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { THINKING_LEVELS } from "./agents.ts";
 import { getPiInvocation } from "./pi-invocation.ts";
 import { COMMAND_WORK_EVENT, framePrompt, readCommandWork } from "./command-work.ts";
 export { getPiInvocation, isStandalonePi } from "./pi-invocation.ts";
@@ -138,6 +139,26 @@ function requireRunState(state: unknown): RpcState {
 		throw new RpcTransportError("Invalid RPC state response");
 	}
 	return state as RpcState;
+}
+
+interface SessionDisplay {
+	model?: string;
+	thinking?: string;
+}
+
+function isModelPart(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.trim() === value && !/[\p{Cc}\u2028\u2029]/u.test(value);
+}
+
+/** Update only the staged display fields, never retain Pi's model object (it may include headers).
+ * Missing or malformed fields independently keep the launch plan or the last committed values. */
+function applyVerifiedDisplay(display: SessionDisplay, { model, thinkingLevel }: Partial<RpcSessionState>): void {
+	if (isModelPart(model?.provider) && isModelPart(model?.id)) {
+		display.model = `${model.provider}/${model.id}`;
+	}
+	if (typeof thinkingLevel === "string" && THINKING_LEVELS.has(thinkingLevel)) {
+		display.thinking = thinkingLevel;
+	}
 }
 
 function requirePromptReceipt(data: unknown): PromptReceipt {
@@ -268,7 +289,7 @@ export class RpcSubprocess {
 		this.startup?.abort(new RpcTransportError("pi RPC startup was retired"));
 	}
 
-	async start(signal?: AbortSignal): Promise<void> {
+	async start(signal?: AbortSignal, display?: SessionDisplay): Promise<void> {
 		if (this.startupRevoked) throw new RpcTransportError("pi RPC startup was retired");
 		if (this.proc || this.startup || this.stopping) throw new Error("pi RPC client has already been started or is stopping");
 		signal?.throwIfAborted();
@@ -276,7 +297,7 @@ export class RpcSubprocess {
 		const cancelled = signal ? AbortSignal.any([signal, startup.signal]) : startup.signal;
 		try {
 			const proc = this.spawnProcess(cancelled);
-			await this.handshake(proc, cancelled);
+			await this.handshake(proc, cancelled, display);
 		} catch (error) {
 			const failure = cancelled.aborted ? cancelled.reason : error;
 			if (this.proc) {
@@ -373,7 +394,7 @@ export class RpcSubprocess {
 		return proc;
 	}
 
-	private async handshake(proc: ChildProcess, signal: AbortSignal): Promise<void> {
+	private async handshake(proc: ChildProcess, signal: AbortSignal, display?: SessionDisplay): Promise<void> {
 		const verifyRelease = () => {
 			signal.throwIfAborted();
 			if (!this.alive) throw new RpcTransportError("pi RPC supervisor closed during startup");
@@ -417,14 +438,15 @@ export class RpcSubprocess {
 		signal.throwIfAborted();
 		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
 		// Validate the first successful state reply, before publishing a usable client.
-		requireRunState(state);
-		if (this.expectedSession) assertSession(state, this.expectedSession);
+		const ready = requireRunState(state);
+		if (this.expectedSession) assertSession(ready, this.expectedSession);
 		this.assertReadyCapabilities();
 		this.reaper?.capture();
 		proc.unref();
 		for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
 			(stream as unknown as { unref?: () => void } | null)?.unref?.();
 		}
+		if (display && this.expectedSession) applyVerifiedDisplay(display, ready);
 	}
 
 	private handleClose(code: number | null, customError?: Error): void {
@@ -775,7 +797,7 @@ export class RpcSubprocess {
 	}
 
 	/** Return the verified writer's reported file from the same RPC reply; do not probe twice. */
-	async verifySession(expected: RpcExpectedSession, signal?: AbortSignal): Promise<string | undefined> {
+	async verifySession(expected: RpcExpectedSession, signal?: AbortSignal, display?: SessionDisplay): Promise<string | undefined> {
 		const state = requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal));
 		signal?.throwIfAborted();
 		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during session verification");
@@ -783,6 +805,7 @@ export class RpcSubprocess {
 		// An ID-only warm probe must not discard the approved cold --session path.
 		if (this.expectedSession?.file !== undefined) assertSession(state, this.expectedSession);
 		assertSession(state, expected);
+		if (display) applyVerifiedDisplay(display, state);
 		return state.sessionFile;
 	}
 

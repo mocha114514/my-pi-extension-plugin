@@ -61,7 +61,7 @@ type AgentFrontmatter = {
 	output?: unknown;
 };
 
-const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const THINKING_LEVELS: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 /**
  * Accept both `tools: read, bash` and `tools: [read, bash]`. Absent or

@@ -63,6 +63,56 @@ test("startup rejects the first wrong ID without retry, and warm reuse checks th
 	await client.verifySession({ id: "child", file: expectedFile }, signal);
 });
 
+test("RPC display uses the resolved model and clamped thinking from the verified cold and warm replies", async t => {
+	const file = path.join(process.cwd(), "child.jsonl");
+	const client = new RpcSubprocess(process.cwd(), [], undefined, undefined, { id: "child", file });
+	const wire = client as unknown as { spawnProcess(): object; sendWithTimeout(command: unknown): Promise<unknown> };
+	t.mock.method(wire, "spawnProcess", () => {
+		client.alive = true;
+		return { unref() {} };
+	});
+	const ready = { ...busyState, sessionId: "child", sessionFile: file };
+	let reply: object = {
+		...ready,
+		model: { provider: "actual", id: "family/model", name: "label", headers: { Authorization: "secret" } },
+		thinkingLevel: "high",
+	};
+	const probe = t.mock.method(wire, "sendWithTimeout", async () => reply);
+	const next = { model: "alias", thinking: "max" };
+	await client.start(undefined, next);
+	assert.deepEqual(next, { model: "actual/family/model", thinking: "high" });
+
+	const warm = { ...ready, model: { provider: "other", id: "model" }, thinkingLevel: "off" };
+	reply = { ...warm, sessionFile: path.join(process.cwd(), "copy.jsonl") };
+	await assert.rejects(client.verifySession({ id: "child" }, undefined, next), RpcSessionMismatchError);
+	assert.deepEqual(next, { model: "actual/family/model", thinking: "high" });
+	reply = warm;
+	assert.equal(await client.verifySession({ id: "child" }, undefined, next), file);
+	assert.deepEqual(next, { model: "other/model", thinking: "off" });
+	assert.equal(probe.mock.callCount(), 3, "one existing get_state per verification");
+});
+
+test("RPC display keeps missing or invalid fields independently without trusting liveness probes", async t => {
+	const { client, state } = rpcFixture(t);
+	const next = { model: "planned/model", thinking: "medium" };
+	const verify = () => client.verifySession({ id: "child" }, undefined, next);
+	await verify();
+	assert.deepEqual(next, { model: "planned/model", thinking: "medium" });
+
+	const ready = { ...busyState, sessionId: "child" };
+	state.mock.mockImplementationOnce(async () => ({ ...ready, model: { provider: " ", id: "bad" }, thinkingLevel: "max" }));
+	await verify();
+	assert.deepEqual(next, { model: "planned/model", thinking: "max" });
+	state.mock.mockImplementationOnce(async () => ({ ...ready, model: { provider: "p", id: "new" }, thinkingLevel: "invalid" }));
+	await verify();
+	assert.deepEqual(next, { model: "p/new", thinking: "max" });
+	state.mock.mockImplementationOnce(async () => ({ ...ready, model: { provider: "p", id: "bad\nrow" }, thinkingLevel: {} }));
+	await verify();
+	state.mock.mockImplementationOnce(async () => ({ ...busyState, sessionId: "other", thinkingLevel: "low" }));
+	await client.getState();
+	assert.deepEqual(next, { model: "p/new", thinking: "max" });
+});
+
 test("RPC state requires all three Pi 1.8 busy fields", async t => {
 	const { client, wire, state } = rpcFixture(t);
 	const signal = new AbortController().signal;

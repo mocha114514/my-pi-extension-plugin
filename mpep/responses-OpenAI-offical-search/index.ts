@@ -95,7 +95,10 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
         }
     });
 
-    pi.on("context", (event) => {
+    // Replacing even one assistant message in `context` makes Pi fold all system
+    // and tool updates into the head. Restore citations on the full transcript
+    // instead, leaving every system message exactly where Pi supplied it.
+    pi.on("context_with_system", (event) => {
         let changed = false;
         const messages = event.messages.map((message) => {
             if (message.role !== "assistant") return message;

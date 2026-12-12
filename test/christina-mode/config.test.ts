@@ -185,15 +185,26 @@ test("built-in prompts distinguish explicit worker startup and zero-worker relea
 	assert.doesNotMatch(en, /started automatically by default|at least (?:\*\*)?1 alive worker/);
 });
 
-test("built-in prompts explain worker naming, ID addressing, and default launch options", () => {
+test("built-in prompts explain naming, asynchronous handoff, ID addressing, and default launch options", () => {
+	// Check the tips in their own section without hard-coding the total number of bullets.
 	const zh = getBuiltInPrompts("zh-CN").christinaPrompt;
-	assert.match(zh, /^- 员工编队与生命周期规则：\n(?:  - [^\n]+\n)+- 核心使用技巧：\n  - 灵活地调度员工，[^\n]+\n  - 恰到好处地为每一个员工命名，[^\n]+\n\n#### 统一 JSON 通信协议/m);
+	const zhTips = zh.match(
+		/^- 员工编队与生命周期规则：\n(?:  - [^\n]+\n)+- 核心使用技巧：\n((?:  - [^\n]+\n)+)\n#### 统一 JSON 通信协议/m,
+	)?.[1];
+	assert.ok(zhTips, "Chinese usage tips must follow the roster rules and precede the protocol");
+	assert.match(zhTips, /^  - 灵活地调度员工，[^\n]+\n  - 恰到好处地为每一个员工命名，/);
+	assert.match(zhTips, /^  - .*不需要再去频繁地视察.*直接停下来.*异步通知你/m);
 	assert.ok(zh.includes("（`workerId`、`name`、运行/休眠状态、当前存活数与上限）"));
 	assert.match(zh, /`"create"`：.*必须传入 `name` 参数.*当前会话内不重复.*使用 `workerId` 寻址.*省略 `model` 与 `thinking` 参数.*action: "list"/);
 	assert.match(zh, /`"wakeup_batch"`：.*`workerId`、`name`（如有）/);
 
 	const en = getBuiltInPrompts("en").christinaPrompt;
-	assert.match(en, /^- Worker Roster & Lifecycle Rules:\n(?:  - [^\n]+\n)+- Core Usage Tips:\n  - Dispatch workers flexibly[^\n]+\n  - Name every worker thoughtfully[^\n]+\n\n#### Unified JSON Communication Protocol/m);
+	const enTips = en.match(
+		/^- Worker Roster & Lifecycle Rules:\n(?:  - [^\n]+\n)+- Core Usage Tips:\n((?:  - [^\n]+\n)+)\n#### Unified JSON Communication Protocol/m,
+	)?.[1];
+	assert.ok(enTips, "English usage tips must follow the roster rules and precede the protocol");
+	assert.match(enTips, /^  - Dispatch workers flexibly[^\n]+\n  - Name every worker thoughtfully/);
+	assert.match(enTips, /^  - .*don['’]t waste context repeatedly polling.*end your turn.*notified asynchronously/m);
 	assert.ok(en.includes("(`workerId`, `name`, live/released state, current alive count and limit)"));
 	assert.match(en, /`"create"`:.*You must pass `name`.*unique within the current session.*strictly by `workerId`.*omit `model` and `thinking`.*action: "list"/);
 	assert.match(en, /`"wakeup_batch"`:.*`workerId`, `name` \(when present\)/);

@@ -6,6 +6,7 @@ import {
 	type OverlayHandle,
 	type TUI,
 } from "@earendil-works/pi-tui";
+import { readFullscreenLines } from "../shared/fullscreen-lines.ts";
 import { t } from "../shared/i18n/index.ts";
 import { findChristinaEditorFrame, type LayoutBox, type Rect } from "./editor-layout.ts";
 import { formatChristinaRosterRow, type ChristinaRosterTheme } from "./roster-format.ts";
@@ -13,7 +14,6 @@ import type { ChristinaRosterRow } from "./roster-types.ts";
 
 interface FullscreenInternals {
 	currentLayout?: { root: LayoutBox; width: number; height: number };
-	previousScreen?: readonly string[];
 	mouseEnabled?: boolean;
 	isOverlayFocused?(): boolean;
 	handleTerminalInput?(data: string): void;
@@ -94,13 +94,15 @@ function locateBadge(tui: TUI, options: HoverOptions): BadgeHit | undefined {
 	if (row < clip.y || row >= clip.y + clip.height || row < 0 || row >= rows ||
 		start < clip.x || end > clip.x + clip.width || start < 1 || end + 3 > columns) return undefined;
 
-	// The shared border can yield to Pi's hidden-line marker (or not fit at all).
-	// Check exactly what was painted at that position, not a competing copy of
-	// the width rules or a hit on matching text elsewhere on the screen.
-	const line = host.previousScreen?.[row] ?? "";
-	const suffix = stripTerminalSequences(sliceByColumn(line, start - 1, end - start + 4, true));
-	if (suffix !== ` ${options.label} ──`) return undefined;
 	return { row, start, end, columns, rows };
+}
+
+// The shared border may yield to Pi's hidden-line marker. Only inspect the
+// painted suffix for a candidate hit or when revalidating an open preview.
+function isBadgePainted(tui: TUI, hit: BadgeHit, label: string): boolean {
+	const line = readFullscreenLines(tui, "borrow")?.[hit.row] ?? "";
+	const suffix = sliceByColumn(line, hit.start - 1, hit.end - hit.start + 4, true);
+	return stripTerminalSequences(suffix) === ` ${label} ──`;
 }
 
 function sameHit(a: BadgeHit, b: BadgeHit): boolean {
@@ -159,9 +161,14 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 		const x = Number(motion[1]) - 1;
 		const y = Number(motion[2]) - 1;
 		const onBadge = y === hit.row && x >= hit.start && x < hit.end;
-		if (shownAt && sameHit(shownAt, hit) && (onBadge || containsCell(previewBounds, x, y))) return;
+		const sameAnchor = shownAt && sameHit(shownAt, hit);
+		const onPreview = sameAnchor && containsCell(previewBounds, x, y);
+		if ((!onBadge && !onPreview) || !isBadgePainted(tui, hit, options.label)) {
+			hide(true);
+			return;
+		}
+		if (sameAnchor) return;
 		hide(true);
-		if (!onBadge) return;
 
 		const width = Math.min(MAX_HOVER_WIDTH, hit.end);
 		const maxHeight = hit.row; // use every terminal row above the badge
@@ -209,7 +216,7 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 				scheduled = false;
 				if (!shownAt) return;
 				const hit = allowed() && locateBadge(tui, options);
-				if (!hit || !sameHit(shownAt, hit)) hide(true);
+				if (!hit || !sameHit(shownAt, hit) || !isBadgePainted(tui, hit, options.label)) hide(true);
 			});
 		},
 		dispose(redraw = true) {

@@ -4,8 +4,8 @@
 // path-links does not bring back whole-row table copies.
 
 import { TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
+import { readFullscreenLines } from "./fullscreen-lines.ts";
 import { installNativeTerminalWrap } from "./native-terminal-wrap.ts";
-import { installSelectionMarkerStrip } from "./selection-markers.ts";
 import {
 	planSelection,
 	readStreamSelection,
@@ -24,7 +24,6 @@ interface LayoutNode {
 
 interface SelectionInternals {
 	getSelectionBounds?: () => SelectionBounds | undefined;
-	previousScreen?: string[];
 	currentLayout?: { root: LayoutNode };
 }
 
@@ -70,7 +69,7 @@ function selectionLines(internals: SelectionInternals, selection: SelectionBound
 		const box = findScrollBox(internals.currentLayout.root, selection.start.scrollView);
 		if (box?.scrollContentLines) return box.scrollContentLines;
 	}
-	return internals.previousScreen;
+	return readFullscreenLines(internals, "snapshot");
 }
 
 function highlightFrame(
@@ -90,8 +89,10 @@ function highlightFrame(
 			colOffset: box.rect.x,
 		};
 	}
-	if (!internals.previousScreen) return undefined;
-	return { lines: internals.previousScreen, rowOffset: 0, colOffset: 0 };
+	// Non-scroll selections refer to the last painted frame, not the incoming
+	// screen being highlighted. Resolve it once for the entire drag frame.
+	const lines = readFullscreenLines(internals, "borrow");
+	return lines && { lines, rowOffset: 0, colOffset: 0 };
 }
 
 function mount(): (() => void) | undefined {
@@ -163,16 +164,12 @@ function mount(): (() => void) | undefined {
 	proto.getActiveSelectionText = installedText;
 	proto.getSelectionColumns = installedColumns;
 	proto.applySelection = installedApply;
-	// Markers have to stay out of the terminal even after the renderer is disabled,
-	// because already-built lines can still be on screen for a frame.
-	const releaseStrip = installSelectionMarkerStrip();
-	// The native-wrap bridge parses the markers above before the strip hook erases
-	// them, so it must be installed after the strip and released alongside it.
+	// Keep stripping and native wrapping under one owner: each renderer must
+	// consume selection metadata exactly once, after highlighting and before diff.
 	const releaseWrap = installNativeTerminalWrap();
 
 	return () => {
 		releaseWrap();
-		releaseStrip();
 		if (proto.getActiveSelectionText === installedText) proto.getActiveSelectionText = originalText;
 		if (proto.getSelectionColumns === installedColumns) proto.getSelectionColumns = originalColumns;
 		if (proto.applySelection === installedApply) proto.applySelection = originalApply;

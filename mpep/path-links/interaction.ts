@@ -11,15 +11,15 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { openLocalPath } from "../shared/open-local-path.ts";
+import { readFullscreenLines } from "../shared/fullscreen-lines.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
+import { openLocalPath } from "../shared/open-local-path.ts";
 import { decodePathHref, isWebHref, PATH_HREF_PREFIX, resolvePrivatePathTarget } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
 type ViewportInputResult = { consume?: boolean } | undefined;
 
 interface TuiInternals {
-	previousScreen?: string[];
 	handleViewportInput?: (data: string) => ViewportInputResult;
 	openUrl?: (url: string) => void;
 	isOverlayFocused?: () => boolean;
@@ -103,34 +103,33 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 		};
 
 		const unwrapInput = wrapMethod<TuiAltScreen, [data: string], ViewportInputResult>(tui, "handleViewportInput", (next, data) => {
-			const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
-			if (!mouse) {
+			// Only unpressed motion can preview a link. Leave presses, releases,
+			// selection drags and wheel events to Pi without consulting the screen.
+			const mouse = /^\x1b\[<(\d+);(\d+);(\d+)M$/.exec(data);
+			const button = mouse ? Number(mouse[1]) : 0;
+			const hovering = (button & 32) !== 0 && (button & 3) === 3 && (button & 64) === 0;
+			if (!mouse || !hovering || internals.isOverlayFocused?.()) {
 				hidePreview();
 				return next(data);
 			}
-			const button = Number(mouse[1]);
+
 			const x = Number(mouse[2]) - 1;
 			const y = Number(mouse[3]) - 1;
-			const motion = (button & 32) !== 0;
-			const line = internals.previousScreen?.[Math.max(0, Math.min((internals.previousScreen?.length ?? 1) - 1, y))] ?? "";
+			const lines = readFullscreenLines(tui, "borrow");
+			const line = lines?.[Math.max(0, Math.min(lines.length - 1, y))] ?? "";
 			const href = getOsc8LinkAtColumn(line, Math.max(0, x));
-			const preview = decodePathHref(href) ?? (isWebHref(href) ? href : undefined);
-
-			if (motion && (button & 3) === 3) {
-				if (!preview || internals.isOverlayFocused?.()) {
-					hidePreview();
-				} else if (pendingHref !== href) {
-					hidePreview();
-					pendingHref = href;
-					previewTimer = setTimeout(() => {
-						previewTimer = undefined;
-						if (pendingHref !== href || !preview) return;
-						showPreview(preview, x, y);
-					}, HOVER_DELAY_MS);
-					previewTimer.unref();
-				}
-			} else {
+			const target = decodePathHref(href) ?? (isWebHref(href) ? href : undefined);
+			if (!target) {
 				hidePreview();
+			} else if (pendingHref !== href) {
+				hidePreview();
+				pendingHref = href;
+				previewTimer = setTimeout(() => {
+					previewTimer = undefined;
+					if (pendingHref !== href) return;
+					showPreview(target, x, y);
+				}, HOVER_DELAY_MS);
+				previewTimer.unref();
 			}
 			return next(data);
 		});

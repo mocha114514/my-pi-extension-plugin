@@ -4,10 +4,11 @@
 // Terminal selection is a stream: the middle rows of a drag are whole lines, so a
 // table drag copies every column and a code-block drag copies the rounded border.
 // The markers ride along in the rendered line (visibleWidth ignores OSC) and are
-// stripped in applyLineResets before the frame is written. Clipboard text never
+// stripped before the renderer compares terminal rows. Clipboard text never
 // keeps them either: stripTerminalSequences drops the OSC.
 
-import { TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
+import { TuiAltScreen, TuiMainScreen, visibleWidth } from "@earendil-works/pi-tui";
+import { wrapMethod } from "./method-wrappers.ts";
 
 /** Shared prefix. Unknown OSC 777 is ignored by terminals if a marker ever leaks. */
 export const SELECTION_MARKER_PREFIX = "\x1b]777;mpep;";
@@ -240,6 +241,22 @@ export function parseSelectionMarkers(line: string): ParsedMarkers {
 	return parsed;
 }
 
+/** Native wrapping only needs group membership, not column origins or decoded clipboard payloads. */
+export function parseWrapGeometry(line: string): ParsedMarkers {
+	const parsed: ParsedMarkers = {};
+	for (const match of line.matchAll(/\x1b\]777;mpep;([wf]\|[^\x07]*)\x07/g)) {
+		applyPayload(parsed, match[1]!, 0);
+	}
+	return parsed;
+}
+
+/** The subset of Pi 1.10's prepared main-screen frame used by the copy bridge. */
+export interface MainScreenFrame {
+	rawLines: readonly string[];
+	lines: string[];
+	pureRows: number;
+}
+
 interface ResetHost {
 	applyLineResets: (lines: string[]) => string[];
 }
@@ -257,23 +274,34 @@ function ownerOf(proto: object, method: string): ResetHost | undefined {
  * Remove markers after selection highlighting and before the frame hits the terminal.
  * applySelection runs first, so the highlighter still sees the markers.
  */
-export function installSelectionMarkerStrip(): () => void {
+export function installSelectionMarkerStrip(
+	mainLines: (host: object, frame: MainScreenFrame) => string[] = (_, frame) => frame.lines.map(stripSelectionMarkers),
+): () => void {
 	installs[stripSlot]?.();
 	const host = ownerOf(TuiAltScreen.prototype, "applyLineResets");
-	const original = host?.applyLineResets;
-	if (!host || typeof original !== "function") return () => {};
+	const restoreReset = host && typeof host.applyLineResets === "function"
+		? wrapMethod<object, [string[]], string[]>(host, "applyLineResets", (next, lines) => {
+			for (let index = 0; index < lines.length; index++) {
+				lines[index] = stripSelectionMarkers(lines[index]!);
+			}
+			return next(lines);
+		})
+		: undefined;
 
-	const installed: ResetHost["applyLineResets"] = function (this: unknown, lines) {
-		for (let index = 0; index < lines.length; index++) {
-			const line = lines[index];
-			if (line?.includes(SELECTION_MARKER_PREFIX)) lines[index] = stripSelectionMarkers(line);
-		}
-		return original.call(this, lines);
-	};
-	host.applyLineResets = installed;
+	// Pi 1.10 still inherits applyLineResets but no longer calls it on the main
+	// screen. Project the *completed* frame once, including reused and overlay rows.
+	// The native bridge can read the markers and strip them in the same pass.
+	const proto = TuiMainScreen.prototype;
+	const restoreFrame = typeof Reflect.get(proto, "prepareFrame") === "function"
+		? wrapMethod<object, [number, number], MainScreenFrame>(proto, "prepareFrame", function (next, width, height) {
+			const frame = next(width, height);
+			return { ...frame, lines: mainLines(this, frame) };
+		})
+		: undefined;
 
 	const dispose = () => {
-		if (host.applyLineResets === installed) host.applyLineResets = original;
+		restoreFrame?.();
+		restoreReset?.();
 		if (installs[stripSlot] === dispose) delete installs[stripSlot];
 	};
 	installs[stripSlot] = dispose;

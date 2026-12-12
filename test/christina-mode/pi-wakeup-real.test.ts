@@ -49,8 +49,8 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	const { default: christina } = await import("../../mpep/christina-mode/index.ts");
 	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground-lifecycle.ts");
 	const { buildRosterReadyEvent } = await import("../../mpep/christina-mode/protocol.ts");
-	// Leave the in-memory server connecting, so Pi must list it in mcp_servers
-	// rather than folding it into the registered tools in codemode.
+	// Leave the only server connecting. Codemode must list its pending namespace
+	// before any tools arrive, leaving no separate MCP server section.
 	const pendingMcp = createInMemoryTransportPair();
 	t.after(() => pendingMcp.server.close());
 	await pendingMcp.server.start();
@@ -144,8 +144,18 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	assert.match(prompt, /<earlier>\nEarlier extension text\n<\/earlier>/);
 	assert.match(prompt, /<addendum>\n\s*<Christina_mode>[\s\S]*?<\/Christina_mode>\s*\n<\/addendum>/);
 	assert.ok(prompt.indexOf("<addendum>") < prompt.indexOf("<earlier>"), "the policy precedes every extension section");
-	assert.match(prompt, /<codemode>[\s\S]*?<\/codemode>/);
-	assert.match(prompt, /<mcp_servers>[\s\S]*?mcp__pending_docs[\s\S]*?<\/mcp_servers>/);
+
+	// Check the rendered section itself: a namespace in a later section must not satisfy this assertion.
+	const lines = prompt.split("\n");
+	const start = lines.indexOf("<codemode>");
+	const end = lines.indexOf("</codemode>");
+	assert.ok(start >= 0 && end > start, "the request includes a complete codemode section");
+	const pendingDocs = lines.slice(start + 1, end).filter(line => line.includes("mcp__pending_docs"));
+	assert.deepEqual(pendingDocs, [
+		"- mcp__pending_docs (connecting: its tools are not listed yet; a call to one by name waits for it)",
+	]);
+	assert.doesNotMatch(prompt, /<mcp_servers>/, "the only server is already listed in codemode");
+
 	assert.match(prompt, /<later>\nLater extension text\n<\/later>/);
 	assert.doesNotMatch(session.systemPrompt, /<Christina_mode>/, "the policy is not part of Pi's base prompt");
 

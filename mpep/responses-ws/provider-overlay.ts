@@ -21,6 +21,17 @@ const key = Symbol.for("mpep.responses.provider-overlays.v1");
 const shared = globalThis as typeof globalThis & { [key]?: WeakMap<ModelRegistry, Map<string, Overlay>> };
 const overlays = shared[key] ??= new WeakMap();
 
+// Pi 1.10's getProvider() can include a fixed set of virtual models. A native
+// provider must not retain those entries: Pi adds the currently registered
+// routes back on top of it. Project each live read using Pi's virtual API tag.
+function physicalCatalog<T extends { api: string }>(read: () => readonly T[]): () => readonly T[] {
+    const isPhysical = (model: T) => model.api !== "pi-virtual";
+    return () => {
+        const models = read();
+        return models.every(isPhysical) ? models : models.filter(isPhysical);
+    };
+}
+
 function wrapProvider(base: Provider, features: Overlay["features"]): Provider {
     const optionsFor = <Options extends StreamOptions>(model: Model<string>, options: Options | undefined) => {
         for (const transform of features.values()) options = transform(model, options);
@@ -34,9 +45,8 @@ function wrapProvider(base: Provider, features: Overlay["features"]): Provider {
         headers: base.headers,
         auth: base.auth,
         refreshModelsAuth: base.refreshModelsAuth,
-        // Keep the original live catalog and method receivers, not a snapshot of its models.
-        getModels: base.getModels.bind(base),
-        getAllModels: base.getAllModels?.bind(base),
+        getModels: physicalCatalog(base.getModels.bind(base)),
+        getAllModels: base.getAllModels && physicalCatalog(base.getAllModels.bind(base)),
         refreshModels: base.refreshModels?.bind(base),
         filterModels: base.filterModels?.bind(base),
         filterAllModels: base.filterAllModels?.bind(base),

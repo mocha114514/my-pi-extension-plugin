@@ -27,9 +27,9 @@
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.9.1",
-    "@earendil-works/pi-coding-agent": "1.9.1",
-    "@earendil-works/pi-tui": "1.9.1",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^26.6.2",
     "@types/ws": "^8.18.1",
     "import-meta-resolve": "4.2.0",

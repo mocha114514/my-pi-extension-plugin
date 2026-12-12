@@ -183,11 +183,15 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 		setStatus() { assert.fail("christina must not register a footer status"); },
 	} } as unknown as ExtensionContext;
 	tui.start();
-	const screen = () => (Reflect.get(tui, "previousScreen") as string[]).map(stripTerminalSequences);
+	const screen = () => {
+		assert.ok(tui instanceof TuiAltScreen);
+		return tui.getScreenLines().map(stripTerminalSequences);
+	};
 	const label = () => {
-		const y = screen().findIndex((line) => line.includes(" Christina Mode ──"));
-		assert.ok(y >= 0, `badge is painted in this frame:\n${screen().join("\n")}`);
-		return { y, x: screen()[y]!.indexOf("Christina Mode") };
+		const lines = screen();
+		const y = lines.findIndex((line) => line.includes(" Christina Mode ──"));
+		assert.ok(y >= 0, `badge is painted in this frame:\n${lines.join("\n")}`);
+		return { y, x: lines[y]!.indexOf("Christina Mode") };
 	};
 	return {
 		tui, terminal, editor, editorContainer, nested, ctx, overlays, screen, label,
@@ -407,7 +411,7 @@ test("fullscreen suppresses the host search shortcut but leaves viewport paging 
 	}
 });
 
-test("fullscreen uses the host's rendered Container dock cache and never measures during a hover hit", () => {
+test("fullscreen hover uses the rendered dock cache without measuring or copying the screen", async t => {
 	const f = tuiFixture(true);
 	const badge = createChristinaBorderBadge(f.ctx, {
 		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], onClick() {},
@@ -424,8 +428,16 @@ test("fullscreen uses the host's rendered Container dock cache and never measure
 		const measurements = f.dockMeasurements();
 		assert.equal(findChristinaEditorFrame(layout())?.y, y - 2);
 		assert.equal(f.dockMeasurements(), measurements);
+		assert.ok(f.tui instanceof TuiAltScreen);
+		const snapshots = t.mock.method(f.tui, "getScreenLines");
+		f.terminal.mouse(35, x - 1, y);
 		f.terminal.mouse(35, x, y);
 		assert.equal(f.tui.hasOverlay(), true);
+		assert.equal(f.dockMeasurements(), measurements);
+		f.tui.renderNow();
+		await Promise.resolve(); // Revalidate the anchor after Pi commits the preview frame.
+		f.terminal.mouse(35, x + 1, y);
+		assert.equal(snapshots.mock.callCount(), 0);
 		// Same width and number of children, but no longer the same painted dock.
 		f.editorContainer.children[0] = { render: () => [], invalidate() {} };
 		assert.equal(findChristinaEditorFrame(layout()), undefined);

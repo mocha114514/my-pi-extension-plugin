@@ -339,8 +339,8 @@ export default function (pi: ExtensionAPI): void {
 					currentPool.attachClient(instance, nextClient, history);
 					client = nextClient;
 					spawned = true;
-					await client.start(startupSignal);
-					if (!client.alive) throw new Error(`Subagent "${next.id}" closed before dispatch.`);
+					// Seed cold starts (including --session) from the plan. Only a verified
+					// reply can override these fields; warm reuse starts from the prior metadata.
 					Object.assign(next, {
 						cwd: plan.cwd,
 						startupDirectory: plan.startupDirectory,
@@ -348,9 +348,11 @@ export default function (pi: ExtensionAPI): void {
 						thinking: plan.thinking,
 						hasStructuredOutput: agent.output !== undefined,
 					});
+					await client.start(startupSignal, next);
+					if (!client.alive) throw new Error(`Subagent "${next.id}" closed before dispatch.`);
 				} else {
 					const resident = client;
-					const file = await resident.verifySession({ id: next.sessionId }, startupSignal).catch((error: unknown) => {
+					const file = await resident.verifySession({ id: next.sessionId }, startupSignal, next).catch((error: unknown) => {
 						// Only a positive identity mismatch condemns a live writer. A
 						// timeout or an unreadable keep receipt can be retried in place.
 						if (error instanceof RpcSessionMismatchError) {
