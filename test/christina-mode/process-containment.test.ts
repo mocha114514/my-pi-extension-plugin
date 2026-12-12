@@ -9,6 +9,8 @@ import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { launchChristinaProcess } from "../../mpep/christina-mode/process-containment.ts";
+import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process-windows.ts";
+import { prepareWindowsSupervisor } from "../../mpep/christina-mode/windows-supervisor-cache.ts";
 import { readPosixProcessTable } from "../../mpep/christina-mode/process-posix-table.mjs";
 import { decodeWindowsWriterExitReceipt } from "../../mpep/christina-mode/process-windows-exit.ts";
 import { setChristinaPiEntryForTest, type ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
@@ -155,12 +157,17 @@ async function eventually(check: () => boolean): Promise<void> {
 }
 
 async function rawWriter(f: ReturnType<typeof fixture>) {
-	const control = launchChristinaProcess({
+	const spec = {
 		command: process.execPath, args: [f.entry], cwd: f.dir, env: { ...process.env, MPEP_CHRISTINA_WORKER: "1" },
-	});
+	};
+	const version = windows ? await prepareWindowsSupervisor(
+		join(f.dir, "pi", "mpep-cache", "christina-mode"), new AbortController().signal,
+	) : undefined;
+	const control = version ? launchWindowsChristinaProcess(spec, version) : launchChristinaProcess(spec);
 	const input = createInterface({ input: control.proc.stdout! });
 	const lines = input[Symbol.asyncIterator]();
 	f.cleanup(() => { input.close(); control.force(); });
+	if (version) assert.equal(control.proc.spawnfile, version.executable(), "native EXE, not fallback");
 	await control.waitForWriter();
 	assert.equal(fs.existsSync(join(f.dir, "started")), false);
 	control.authorizeWriter();
@@ -284,6 +291,12 @@ test("forced stop confirms the writer and managed descendant have stopped", opti
 	await client.start();
 	const descendant = await makeChild(client, f);
 	client.killSync();
+	if (windows && process.versions.bun) {
+		// Bun has no synchronous native handle guarantee. Its exit event
+		// must supply the receipt; Node must still confirm before yielding.
+		assert.equal(client.isProcessConfirmedDead(), false);
+		await eventually(() => client.isProcessConfirmedDead());
+	}
 	assert.ok(client.isProcessConfirmedDead(), client.stderrText());
 	assert.equal(alive(client.pid()!), false);
 	assert.equal(alive(descendant), false);
@@ -292,10 +305,20 @@ test("forced stop confirms the writer and managed descendant have stopped", opti
 test("abrupt foreground death with a live guardian stops managed members even if the writer ignores EOF", options, async t => {
 	const f = fixture(t);
 	const containment = new URL("../../mpep/christina-mode/process-containment.ts", import.meta.url).href;
+	const native = new URL("../../mpep/christina-mode/process-windows.ts", import.meta.url).href;
+	const cache = new URL("../../mpep/christina-mode/windows-supervisor-cache.ts", import.meta.url).href;
 	const source = `
 		import { launchChristinaProcess } from ${JSON.stringify(containment)};
 		import { writeFileSync } from 'node:fs';
-		const control = launchChristinaProcess({ command: process.execPath, args: [process.argv[1], '--resist-eof'], cwd: process.cwd(), env: process.env });
+		const spec = { command: process.execPath, args: [process.argv[1], '--resist-eof'], cwd: process.cwd(), env: process.env };
+		let control;
+		if (process.platform === 'win32') {
+			const { prepareWindowsSupervisor } = await import(${JSON.stringify(cache)});
+			const { launchWindowsChristinaProcess } = await import(${JSON.stringify(native)});
+			const version = await prepareWindowsSupervisor(process.env.PI_CODING_AGENT_DIR, new AbortController().signal);
+			control = launchWindowsChristinaProcess(spec, version);
+			if (control.proc.spawnfile !== version.executable()) throw new Error('Unexpected fallback');
+		} else control = launchChristinaProcess(spec);
 		await control.waitForWriter();
 		control.authorizeWriter();
 		control.proc.stdout.once('data', () => writeFileSync('ready', '1'));

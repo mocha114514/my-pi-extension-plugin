@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ChristinaProcessContainment, ChristinaProcessSpec } from "./process-containment.ts";
+import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
 import { decodeWindowsWriterExitReceipt, WINDOWS_WRITER_EXIT_RECEIPT_MAX_BYTES } from "./process-windows-exit.ts";
 import { WINDOWS_SCAN_FILES, WINDOWS_SCAN_KEY_ENV, type WindowsProcessInstances } from "./process-windows-scan.ts";
 
@@ -84,7 +85,23 @@ export function windowsManagedChristinaMembers(dir: string, releaseDeadline = In
 	}
 }
 
-export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): ChristinaProcessContainment {
+function failedWindowsSpawn(error: unknown): boolean {
+	const { code, syscall } = (error ?? {}) as NodeJS.ErrnoException;
+	return !!syscall?.startsWith("spawn") && ["ENOENT", "EACCES", "EPERM", "ENOEXEC"].includes(code ?? "");
+}
+
+type CreationResult = "created" | "retry" | "failed";
+
+export interface WindowsContainment extends ChristinaProcessContainment {
+	/** Only a definite EXE creation failure can request one PowerShell attempt. */
+	creation?: Promise<CreationResult>;
+}
+
+/** Legacy synchronous callers do not have to wait for the compiler. The RPC
+ * startup path supplies a pinned, already prepared version when available. */
+export function launchWindowsChristinaProcess(
+	spec: ChristinaProcessSpec, supervisor?: WindowsSupervisor, checkStart?: () => void,
+): WindowsContainment {
 	const start = windowsOwnerStart();
 	const commandLine = [spec.command, ...spec.args].map(quote).join(" ");
 	if (commandLine.length > 32_766 || commandLine.includes("\0")) {
@@ -123,9 +140,15 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 		`if ([MpepChristinaJobV2].GetMethods() | Where-Object { $_.Name -eq 'Run' -and $_.GetParameters().Length -eq 9 }) { exit (${legacyRun}, $env:${WINDOWS_SCAN_KEY_ENV})) }`,
 		`$env:${WINDOWS_SCAN_KEY_ENV} = $null; exit (${legacyRun}))`,
 	].join("; ");
-	let proc;
+	let proc: ChildProcess;
+	let exe: string | undefined;
 	try {
-		proc = spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
+		try { exe = supervisor?.executable(); }
+		catch { supervisor?.release(); supervisor = undefined; }
+		checkStart?.();
+		const commandArgs = exe ? ["supervise", String(process.pid), start]
+			: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command];
+		proc = spawn(exe ?? powershell, commandArgs, {
 			cwd: spec.cwd,
 			env: {
 				...spec.env,
@@ -145,14 +168,26 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 		});
 	} catch (error) {
 		cleanup();
+		// Only a definite CreateProcess failure may retry. A thrown error from
+		// preparation/cancellation or a child with a PID is not such evidence.
+		if (exe && failedWindowsSpawn(error)) {
+			supervisor?.release();
+			return launchWindowsChristinaProcess(spec, undefined, checkStart);
+		}
 		throw error;
 	}
 
-	const helperPid = proc.pid || undefined;
+	// A returned ChildProcess belongs to this containment even before a PID is
+	// available. Neither a missing PID nor closed pipes prove an empty Job.
+	let helperPid = proc.pid || undefined;
+	let state: "pending" | "created" | "uncertain" | "not-created" = helperPid ? "created" : "pending";
+	let settle: ((result: CreationResult) => void) | undefined;
+	const creation = helperPid ? undefined : new Promise<CreationResult>(resolve => { settle = resolve; });
 	let stopped = false;
 	let finished = false;
+	let authorized = false;
 	let receipt: { helperCode: number; writerCode: number | null } | undefined;
-	const confirmed = () => helperPid === undefined || receipt !== undefined;
+	const confirmed = () => state === "not-created" || receipt !== undefined;
 
 	function readWriterExitCode(): number | null {
 		try {
@@ -178,14 +213,9 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 		if (finished) return;
 		if (!signal) observeHelperExit(code);
 		finished = true;
+		supervisor?.release();
 		cleanup();
 	};
-	proc.once("exit", finish);
-	proc.on("error", () => {
-		// A failed native wait can report through "error" instead of "exit".
-		// Kill errors, in contrast, leave the ChildProcess live.
-		if (helperPid === undefined || proc.exitCode !== null || proc.signalCode !== null) finish(null);
-	});
 
 	function waitForNativeExit(pid: number): void {
 		// This runs before Node can deliver "exit". Windows does not reuse a
@@ -194,7 +224,10 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 		const query = `$ErrorActionPreference = 'Stop'; Add-Type -LiteralPath $env:MPEP_CHRISTINA_JOB_SOURCE; ` +
 			`[MpepChristinaJobV2]::PrintExitCode(${pid}, ${stopMs})`;
 		try {
-			const code = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", query], {
+			// Never redirect an in-flight query to a newer installation's executable.
+			const exe = supervisor?.executableForQuery();
+			const args = exe ? ["query", String(pid), String(stopMs)] : ["-NoProfile", "-NonInteractive", "-Command", query];
+			const code = execFileSync(exe ?? powershell, args, {
 				encoding: "utf8", timeout: stopMs + 3_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
 				env: { ...process.env, MPEP_CHRISTINA_JOB_SOURCE: source },
 			}).trim();
@@ -211,18 +244,63 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 			if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
 			// Terminate via libuv's retained process handle, never by looking up
 			// its PID. The anonymous job closes even if we cannot verify drain.
-			proc.kill();
+			if (helperPid) proc.kill();
 			throw error;
 		}
 	};
 	const requireDrain = () => {
 		if (confirmed()) return;
-		if (!finished) proc.kill(); // Closing the last job handle still enforces termination.
+		if (!finished && helperPid) proc.kill(); // Never try to kill a not-yet-created handle.
 		throw new Error("Windows christina Job did not confirm that its managed processes drained.");
 	};
 
+	// An inconclusive start must close the gate, but retain the stop request
+	// and exit observer in case the native spawn completes after cancellation.
+	function failClosed(): void {
+		if (finished) return;
+		if (state === "pending") state = "uncertain";
+		settle?.("failed");
+		try { requestStop(); } catch { /* requestStop also attempts handle termination. */ }
+	}
+	proc.once("spawn", () => {
+		if (finished) return;
+		helperPid = proc.pid || helperPid;
+		state = "created";
+		// If a pending stop could not publish its sentinel, this is the
+		// first chance to terminate through a known live handle.
+		if (stopped && !fs.existsSync(file("stop"))) {
+			try { proc.kill(); } catch { /* Keep observing; termination is unproven. */ }
+		}
+		settle?.("created");
+	});
+	proc.once("exit", (code, signal) => {
+		settle?.("failed");
+		finish(code, signal);
+	});
+	proc.on("error", error => {
+		if (finished) return;
+		if (state === "pending" && !proc.pid && failedWindowsSpawn(error)) {
+			state = "not-created";
+			finish(null);
+			settle?.(exe && !stopped ? "retry" : "failed");
+		} else if (!authorized) {
+			failClosed();
+		} else if (proc.exitCode !== null || proc.signalCode !== null) {
+			finish(null);
+		}
+	});
+	proc.once("close", () => {
+		if (finished) return;
+		// No retained handle remains for a synchronous query. Do not remove
+		// the stop file or synthesize an exit receipt from a pipe event.
+		failClosed();
+		helperPid = undefined;
+		supervisor?.release();
+	});
+
 	return {
 		proc,
+		creation,
 		async waitForWriter() {
 			const deadline = performance.now() + 15_000;
 			while (!stopped && !finished && performance.now() < deadline) {
@@ -239,8 +317,11 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 			throw new Error("Windows christina job did not register a writer.");
 		},
 		authorizeWriter() {
-			if (stopped || finished || confirmed()) throw new Error("Windows christina writer authorization was cancelled.");
+			if (state !== "created" || stopped || finished || confirmed()) {
+				throw new Error("Windows christina writer authorization was cancelled.");
+			}
 			fs.writeFileSync(file("go"), "", { flag: "wx" });
+			authorized = true;
 		},
 		async stop() {
 			requestStop();

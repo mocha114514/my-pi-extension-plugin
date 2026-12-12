@@ -499,7 +499,7 @@ export class ChristinaWorkerManager {
 				if (!this.dirLock.updateLockWorkerPid(pid)) {
 					throw new Error("Failed to record spawned worker PID in lock files.");
 				}
-			});
+			}, process.platform === "win32" ? this.operationSignal(signal) : undefined);
 			if (this.disposed || expectedGen !== this.generation || this.client !== client) {
 				if (this.startingClient === client) this.startingClient = undefined;
 				await client.gracefulStop().catch(() => client.killSync());

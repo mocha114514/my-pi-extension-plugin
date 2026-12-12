@@ -12,6 +12,9 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { launchChristinaProcess, type ChristinaProcessContainment } from "./process-containment.ts";
+import { launchWindowsChristinaProcess } from "./process-windows.ts";
+import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
+import { waitWithSignal } from "./worker/manager-queue.ts";
 import { inspectPiRuntime } from "./worker/pi-runtime.ts";
 import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/tree-protocol.ts";
 
@@ -90,6 +93,28 @@ export function getPiInvocation(extraArgs: string[]): { command: string; args: s
 	return { command: runtime.launch.command, args: [...runtime.launch.args, ...extraArgs] };
 }
 
+// Keep the cache and its filesystem work off the synchronous containment API.
+// In particular, late completion of this promise can only publish a build,
+// never launch a worker. An abandoned waiter must also give back its pin.
+async function prepareSupervisor(signal: AbortSignal): Promise<WindowsSupervisor | undefined> {
+	const work = (async () => {
+		const { prepareWindowsSupervisor } = await import("./windows-supervisor-cache.ts");
+		const { christinaModeRoot } = await import("./paths.ts");
+		return prepareWindowsSupervisor(christinaModeRoot(), signal);
+	})();
+	try {
+		return await waitWithSignal(work, signal);
+	} catch {
+		if (signal.aborted) {
+			void work.then(lease => lease.release(), () => {});
+			throw signal.reason;
+		}
+		// Local compiler/lock timeouts are cache failures. Only the caller owns
+		// the overall deadline, which it checks again immediately before spawn.
+		return undefined;
+	}
+}
+
 export class ChristinaRpcClient {
 	private proc: ChildProcess | null = null;
 	private buffer = "";
@@ -111,6 +136,7 @@ export class ChristinaRpcClient {
 	private processDrainWatch?: ProcessDrainWatch;
 	private writerPid: number | undefined;
 	private writerReleased = false;
+	private preparing?: AbortController;
 
 	alive = false;
 	private readonly cwd: string;
@@ -209,7 +235,9 @@ export class ChristinaRpcClient {
 	}
 
 	private beginProcessDrain(containment: ChristinaProcessContainment): void {
-		if (this.containment !== containment) return;
+		// A proven failed EXE creation may yet be replaced by PowerShell. Do
+		// not consume the client's drain listeners on this intermediate event.
+		if (this.containment !== containment || this.preparing) return;
 		const existing = this.processDrainWatch;
 		if (existing) {
 			if (!this.notifyProcessDrainIfConfirmed(existing)) this.scheduleProcessDrainCheck(existing);
@@ -238,13 +266,13 @@ export class ChristinaRpcClient {
 		}
 	}
 
-	async start(onSpawn?: (pid: number) => void): Promise<void> {
+	async start(onSpawn?: (pid: number) => void, signal?: AbortSignal): Promise<void> {
 		const invocation = getPiInvocation(this.args);
 		const spawnEnv: NodeJS.ProcessEnv = this.env ? { ...process.env, ...this.env } : { ...process.env };
 		if (spawnEnv.PI_CODING_AGENT_DIR) {
 			spawnEnv.PI_CODING_AGENT_DIR = anchorAgentDir(spawnEnv.PI_CODING_AGENT_DIR);
 		}
-		if (this.alive || !this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous christina containment is still active.");
+		if (this.preparing || this.alive || !this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous christina containment is still active.");
 		const previousWatch = this.processDrainWatch;
 		if (previousWatch) {
 			this.notifyProcessDrainIfConfirmed(previousWatch);
@@ -252,28 +280,57 @@ export class ChristinaRpcClient {
 			this.cancelProcessDrainCheck(previousWatch);
 			this.processDrainWatch = undefined;
 		}
-		const containment = launchChristinaProcess({ ...invocation, cwd: this.cwd, env: spawnEnv });
-		const proc = this.proc = containment.proc;
-		this.containment = containment;
-		this.buffer = "";
-		this.stdoutDecoder = new StringDecoder("utf-8");
-		this.stderrDecoder = new StringDecoder("utf-8");
-		this.stderrTail = [];
-		this.remoteCommands.clear();
-		this.writerPid = undefined;
-		this.writerReleased = false;
-		this.processExited = false;
-		this.stopPromise = undefined;
-		this.watchProcess(containment);
-
+		const spec = { ...invocation, cwd: this.cwd, env: spawnEnv };
+		let containment: ChristinaProcessContainment | undefined;
 		try {
+			if (process.platform === "win32") {
+				const pending = this.preparing = new AbortController();
+				const deadline = performance.now() + 15_000;
+				const timer = setTimeout(() => pending.abort(new Error("Windows supervisor preparation timed out.")), 15_000);
+				const active = signal ? AbortSignal.any([signal, pending.signal]) : pending.signal;
+				const checkStart = () => {
+					active.throwIfAborted();
+					if (performance.now() >= deadline) throw new Error("Windows supervisor preparation timed out.");
+				};
+				let version: WindowsSupervisor | undefined;
+				try {
+					checkStart();
+					version = await prepareSupervisor(active);
+					for (;;) {
+						checkStart();
+						const direct = version !== undefined;
+						const attempt = launchWindowsChristinaProcess(spec, version, checkStart);
+						version = undefined; // The attempt owns this version until exit.
+						containment = attempt;
+						// Install the owner and all event observers before yielding, even
+						// when the runtime has not returned a PID yet.
+						this.adoptProcess(attempt);
+						const result = attempt.creation ? await waitWithSignal(attempt.creation, active) : "created";
+						checkStart();
+						if (result === "created") break;
+						if (!direct || result !== "retry") throw new Error("Windows supervisor creation was not confirmed.");
+					}
+				} finally {
+					clearTimeout(timer);
+					this.preparing = undefined;
+					version?.release();
+					if (containment && this.processExited) this.beginProcessDrain(containment);
+				}
+			} else {
+				containment = launchChristinaProcess(spec);
+				this.adoptProcess(containment);
+			}
+			const { proc } = containment;
 			// Publish only the PID that will execute Pi while its containment
 			// gate is closed. The Pi lease preload still checks the record at exec.
 			this.writerPid = await containment.waitForWriter();
+			if (process.platform === "win32") signal?.throwIfAborted();
 			onSpawn?.(this.writerPid);
 			proc.stdout?.on("data", (chunk: Buffer) => {
 				if (this.proc === proc && this.alive) this.handleData(this.stdoutDecoder.write(chunk));
 			});
+			// Publishing the lease can synchronously abort the operation.
+			if (process.platform === "win32") signal?.throwIfAborted();
 			containment.authorizeWriter();
 			this.writerReleased = true;
 			this.alive = true;
@@ -294,6 +351,8 @@ export class ChristinaRpcClient {
 		} catch (error) {
 			// Clean up this exact launch, including a throwing PID publisher or
 			// cancellation before authorization. Preserve the original failure.
+			if (!containment) throw error;
+			const { proc } = containment;
 			await containment.stop().catch(cleanupError => {
 				if (this.proc === proc) this.recordContainmentError(cleanupError);
 			});
@@ -302,11 +361,29 @@ export class ChristinaRpcClient {
 		} finally {
 			// Unref child streams once started (or failed) so an idle resident
 			// worker never holds the parent's event loop open on exit.
-			proc.unref();
-			for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
-				(stream as unknown as { unref?: () => void } | null)?.unref?.();
+			if (containment) {
+				const { proc } = containment;
+				proc.unref();
+				for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
+					(stream as unknown as { unref?: () => void } | null)?.unref?.();
+				}
 			}
 		}
+	}
+
+	private adoptProcess(containment: ChristinaProcessContainment): void {
+		this.proc = containment.proc;
+		this.containment = containment;
+		this.buffer = "";
+		this.stdoutDecoder = new StringDecoder("utf-8");
+		this.stderrDecoder = new StringDecoder("utf-8");
+		this.stderrTail = [];
+		this.remoteCommands.clear();
+		this.writerPid = undefined;
+		this.writerReleased = false;
+		this.processExited = false;
+		this.stopPromise = undefined;
+		this.watchProcess(containment);
 	}
 
 	private watchProcess(containment: ChristinaProcessContainment): void {
@@ -334,7 +411,7 @@ export class ChristinaRpcClient {
 			this.recordContainmentError(error);
 			// Spawn failure has no exit event. Other errors (e.g. a failed
 			// signal) do not establish that the guardian has exited.
-			if (proc.pid === undefined) finish(null);
+			if (process.platform === "win32" ? !proc.pid && containment.confirmed() : proc.pid === undefined) finish(null);
 		});
 		proc.on("exit", (helperCode) => {
 			if (this.proc !== proc || exit) return;
@@ -346,7 +423,10 @@ export class ChristinaRpcClient {
 			drainTimer = setTimeout(() => finish(helperCode), 250);
 			drainTimer.unref?.();
 		});
-		proc.on("close", finish);
+		proc.on("close", code => {
+			if (process.platform === "win32" && !this.writerReleased && !exit && !containment.confirmed()) return;
+			finish(code);
+		});
 	}
 
 	private writerExitCode(containment: ChristinaProcessContainment, helperCode: number | null): number | null {
@@ -712,6 +792,7 @@ export class ChristinaRpcClient {
 	 * (default 15s) to finish pending credential/MCP writes.
 	 */
 	gracefulStop(responsiveTimeoutMs = 15_000, unresponsiveTimeoutMs = 2_000): Promise<void> {
+		this.preparing?.abort();
 		if (this.stopPromise) return this.stopPromise;
 		const promise = this.performGracefulStop(responsiveTimeoutMs, unresponsiveTimeoutMs).finally(() => {
 			// Cache only while in-flight so a retry can re-attempt stop if the child
@@ -790,6 +871,7 @@ export class ChristinaRpcClient {
 	}
 
 	kill(): void {
+		this.preparing?.abort();
 		if (this.writerReleased && this.isProcessRunning(this.proc)) {
 			void this.send({ type: "abort" }, 1_000).catch(() => undefined);
 		}
@@ -811,6 +893,7 @@ export class ChristinaRpcClient {
 	}
 
 	killSync(): void {
+		this.preparing?.abort();
 		try {
 			this.containment?.force();
 		} catch (error) {
