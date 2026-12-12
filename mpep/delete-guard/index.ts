@@ -8,10 +8,25 @@ import { t } from "../shared/i18n/index.ts";
 import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
 import { detectDeletion } from "./detection.ts";
 
-const SLOT = Symbol.for("mpep.delete-guard.dispose.v1");
+interface RunnerGuard {
+	owner: symbol;
+	dispatches: WeakMap<ExtensionContext, { event: object; toolName: string; input: string }>;
+	sessionId: string;
+	lifetime: AbortController;
+	queue: ApprovalQueue;
+	warnAboutOrder: (ctx: ExtensionContext) => void;
+}
+
+// Pi 1.10 creates a new ModelRegistry wrapper per AgentSession._buildRuntime,
+// even on reload with the same session manager. All contexts from that runner
+// share the wrapper, unlike the separate APIs passed to extension factories.
+type RunnerGuards = WeakMap<ExtensionContext["modelRegistry"], RunnerGuard | null>;
+const SLOT = Symbol.for("mpep.delete-guard.runners.v1");
+const shared = globalThis as typeof globalThis & { [SLOT]?: RunnerGuards };
+const installations: RunnerGuards = shared[SLOT] ??= new WeakMap();
+
 /** Shared across extensions in the same process to recover original MCP tool labels after 64-char truncation. */
 const MCP_LABELS_SLOT = Symbol.for("mpep.mcpToolLabels.v1");
-const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
 const blocked = (reason: string) => ({ block: true as const, reason });
 const doNotBypass = "Do not automatically retry, disguise the command, or delegate it to a subagent to bypass approval.";
 
@@ -131,31 +146,49 @@ export function installManagedDeleteGuard(pi: ExtensionAPI, entryUrl: string): v
 }
 
 function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): void {
-	installations[SLOT]?.();
 	if (!isPluginEnabled("delete-guard")) return;
-	const queue = new ApprovalQueue();
-	const warnAboutOrder = makeOrderWarning(entry);
-	let active = true;
-	let sessionId: string | undefined;
-	let lifetime = new AbortController();
+	const owner = Symbol();
 
-	const bind = (ctx: ExtensionContext) => {
-		const nextId = ctx.sessionManager.getSessionId();
-		if (sessionId === nextId) return;
-		lifetime.abort();
-		lifetime = new AbortController();
-		sessionId = nextId;
+	const bind = (ctx: ExtensionContext, starting = false): RunnerGuard | null | undefined => {
+		const key = ctx.modelRegistry;
+		const current = installations.get(key);
+		// session_start runs in extension order: the last copy owns the hook.
+		// SDK calls before bindExtensions can also claim an unbound runner, but
+		// a later tool_call must never steal ownership from another copy.
+		if (current === null) return null;
+		if (current && !starting && current.owner !== owner) return;
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (current && current.sessionId === sessionId) {
+			if (current.owner !== owner) {
+				current.owner = owner;
+				current.warnAboutOrder = makeOrderWarning(entry);
+			}
+			return current;
+		}
+		const guard: RunnerGuard = {
+			owner,
+			dispatches: new WeakMap(),
+			sessionId,
+			lifetime: new AbortController(),
+			queue: new ApprovalQueue(),
+			warnAboutOrder: makeOrderWarning(entry),
+		};
+		installations.set(key, guard);
+		current?.lifetime.abort();
+		return guard;
 	};
 
 	pi.on("tool_call", async (event, ctx) => {
-		// Superseded handlers leave new calls to the current installation. Any
-		// already-pending call still observes its aborted lifetime below.
-		if (!active) return;
-		warnAboutOrder(ctx);
 		try {
+			const guard = bind(ctx);
+			// Only a duplicate can defer to another handler. A retired runner
+			// has no approver, but still allows ordinary non-deletion calls.
+			if (guard === undefined) return;
+			guard?.warnAboutOrder(ctx);
 			const intent = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
 			if (!intent) return;
-			bind(ctx);
+			if (guard === null) return blocked("Deletion blocked: this runner has shut down. Nothing was executed.");
+			const { lifetime, queue } = guard;
 			const { parentToolCallId } = event;
 			const request: DeleteApprovalRequest = {
 				...intent,
@@ -164,6 +197,11 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 				arguments: structuredClone(event.input),
 			};
 			const originalInput = JSON.stringify(event.input);
+			// Pi shares one fresh context across a dispatch. If the snapshot
+			// repeats the very same handler, only skip an unchanged request.
+			const previous = guard.dispatches.get(ctx);
+			if (previous?.event === event && previous.toolName === event.toolName && previous.input === originalInput) return;
+			guard.dispatches.set(ctx, { event, toolName: event.toolName, input: originalInput });
 			const signal = ctx.signal ? AbortSignal.any([ctx.signal, lifetime.signal]) : lifetime.signal;
 			if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 
@@ -185,7 +223,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 			// Serialize only dialogs that are currently pending. Once a call
 			// settles, no permission, denial, timeout record or pause is retained.
 			return await queue.run(async () => {
-				if (signal.aborted || !active) return blocked("Deletion approval was cancelled. Nothing was executed.");
+				if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 				if (!ctx.hasUI) return blocked("Deletion blocked: no interactive approval UI is available. Nothing was executed.");
 				const decision = await askHuman(ctx.ui, {
 					title: t("deleteGuard.title"),
@@ -199,7 +237,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 						approve: t("deleteGuard.approve"),
 					},
 				}, signal, ctx.mode);
-				if (signal.aborted || !active) return blocked("Deletion approval was cancelled. Nothing was executed.");
+				if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 				if (decision === "timeout") {
 					return blocked("Deletion blocked: the user did not respond within 60 seconds and may be away from the window. " +
 						"Nothing was executed. This request has ended; any later invocation requires a fresh approval.");
@@ -217,19 +255,18 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 		}
 	});
 
-	pi.on("session_start", (_event, ctx) => bind(ctx));
+	pi.on("session_start", (_event, ctx) => { bind(ctx, true); });
 	// Pi emits this after session_start handlers finish, including on reload.
 	pi.on("resources_discover", (_event, ctx) => {
-		if (active) warnAboutOrder(ctx);
+		bind(ctx)?.warnAboutOrder(ctx);
 	});
-	pi.on("session_shutdown", () => {
-		lifetime.abort();
-		sessionId = undefined;
+	pi.on("session_shutdown", (_event, ctx) => {
+		const key = ctx.modelRegistry;
+		const current = installations.get(key);
+		if (current && current.owner !== owner) return;
+		// A late hook must not lazily rebind a retired runner. The weak key
+		// lets this marker disappear with the runner, not its session file.
+		installations.set(key, null);
+		current?.lifetime.abort();
 	});
-	const dispose = () => {
-		active = false;
-		lifetime.abort();
-		if (installations[SLOT] === dispose) delete installations[SLOT];
-	};
-	installations[SLOT] = dispose;
 }
