@@ -66,6 +66,7 @@ interface SettlementSample extends ActivitySample {
 interface RunSettlement {
 	aborted: boolean;
 	error?: string;
+	checkCompactionQueue?: boolean;
 }
 
 export interface WorkerActivityPort {
@@ -115,7 +116,19 @@ export class WorkerActivity {
 	sawAgentEnd = false;
 	abortRequested = false;
 	private receivedSettlement = false;
+	// A Pi run can settle while its user task is waiting for one requested
+	// compaction. Serials increase within this worker process, including rebinds.
+	private lastCompactionRequest = 0;
+	private requested?: {
+		sessionId: string;
+		requestId: number;
+		settled: boolean;
+		stop?: "aborted" | "failed";
+	};
 	private runSettlement?: RunSettlement;
+	// A stopped task and an empty instruction queue are separate facts. A
+	// positive queue observation is latched until a correlated C1 withdrawal.
+	private retainedQueue?: string;
 	private readonly completionWakeups: Array<() => void> = [];
 	private readonly tasks = new WorkerTasks();
 	runGeneration = 0;
@@ -128,6 +141,7 @@ export class WorkerActivity {
 	private observedIdentity?: ActivitySample;
 	private slashIdentityRefresh?: object;
 	private compactionRevision = 0;
+	private compactionEnded = false;
 	private compactionSample = 0;
 	private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 	settleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -149,6 +163,9 @@ export class WorkerActivity {
 	}
 
 	prepareForLaunch(): void {
+		this.lastCompactionRequest = 0;
+		this.retainedQueue = undefined;
+		this.requested = undefined;
 		// A stopped process cannot produce another settle event. Its half-finished turn must
 		// not keep the replacement worker permanently ineligible for idle-only navigation.
 		this.sawAgentEnd = false;
@@ -357,6 +374,7 @@ export class WorkerActivity {
 	}
 
 	setStatus(next: WorkerStatus, scheduleHydration = true): void {
+		if (next !== "crashed" && this.retainedQueue) next = "stalled";
 		if (next !== "crashed" && this.port.approvalSize() > 0) next = "waiting_approval";
 		if (this.status === next) return;
 		this.status = next;
@@ -376,6 +394,14 @@ export class WorkerActivity {
 	}
 
 	handleRpcEvent(client: ChristinaRpcClient, event: { type: string; [key: string]: unknown }): void {
+		// Pi can resume before the post-compaction get_state reply. Routed requests
+		// may even compact after turn_start, just before the assistant starts.
+		if (this.status === "compacting" && this.compactionEnded &&
+			(event.type === "turn_start" || (event.type === "message_start" &&
+				(event.message as { role?: unknown } | undefined)?.role === "assistant"))) {
+			this.clearCompactionTimer();
+			this.setStatus("running");
+		}
 		switch (event.type) {
 			case "agent_start": {
 				this.runGeneration += 1;
@@ -509,6 +535,7 @@ export class WorkerActivity {
 				break;
 			}
 			case "compaction_start": {
+				this.compactionEnded = false;
 				this.clearCompactionTimer();
 				this.compactionRevision++;
 				this.touchHeartbeat();
@@ -517,6 +544,7 @@ export class WorkerActivity {
 				break;
 			}
 			case "compaction_end": {
+				this.compactionEnded = true;
 				this.compactionRevision++;
 				this.touchHeartbeat();
 				this.pushActivity({
@@ -569,7 +597,15 @@ export class WorkerActivity {
 				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined);
+				const request = this.requested;
+				if (request && !request.stop && event.aborted !== true) {
+					// Do not even journal an intermediate result. No idle probe can
+					// establish whether the reserved continuation actually started.
+					request.settled = true;
+					break;
+				}
+				this.requested = undefined;
+				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined, request?.stop);
 				break;
 			}
 		}
@@ -646,8 +682,35 @@ export class WorkerActivity {
 		}
 	}
 
+	private handleCompactionBoundary(input: Extract<WorkerTaskBoundary, { kind: "compaction" }>): void {
+		const { requestId, sessionId, phase } = input;
+		if (phase === "accepted") {
+			if (this.requested || requestId <= this.lastCompactionRequest || this.runStartedAt === undefined ||
+				sessionId !== (this.tasks.settledResult().sessionId ?? this.port.meta().sessionId)) return;
+			this.lastCompactionRequest = requestId;
+			this.requested = { sessionId, requestId, settled: false };
+			return;
+		}
+		const request = this.requested;
+		if (!request || request.sessionId !== sessionId || request.requestId !== requestId || request.stop) return;
+		if (phase === "resume" || phase === "continued") {
+			// Pi either accepted the continuation or continued natively. Leaving
+			// receivedSettlement false preserves the original task's start time.
+			this.requested = undefined;
+			return;
+		}
+		// Cancellation can precede the public settlement (extension handlers
+		// run first) or arrive later, during manual compaction or preflight.
+		request.stop = phase;
+		if (!request.settled) return;
+		this.requested = undefined;
+		const client = this.port.currentClient();
+		if (client) this.recordSettlement(client, undefined, phase);
+	}
+
 	handleTaskBoundary(input: WorkerTaskBoundary): void {
 		if (this.receivedSettlement) return;
+		if (input.kind === "compaction") return this.handleCompactionBoundary(input);
 		const completedAt = Date.now();
 		const previous = this.tasks.boundary(input, completedAt);
 		if (!previous) return;
@@ -662,6 +725,7 @@ export class WorkerActivity {
 	private recordSettlement(
 		client: ChristinaRpcClient,
 		reportedAborted: boolean | undefined,
+		stop?: "aborted" | "failed",
 	): void {
 		if (this.receivedSettlement) return;
 		this.receivedSettlement = true;
@@ -669,14 +733,18 @@ export class WorkerActivity {
 		const task = this.tasks.settledResult();
 		// An abort request can race a natural finish or be rejected. Prefer Pi's
 		// explicit verdict and use local intent only on older event shapes.
-		const aborted = (reportedAborted ?? this.abortRequested) || task.aborted;
+		const aborted = stop === "aborted" || (reportedAborted ?? this.abortRequested) || task.aborted;
+		if (stop === "failed" && !aborted) task.error ??= "Requested compaction did not resume the task.";
 		// During retry backoff the last assistant still describes the failed attempt.
 		// Only a confirmed full abort supersedes it, never abort_retry or intent alone.
 		// settledResult() is a snapshot; retain the original messages and retry log.
 		if (this.abortRequested && reportedAborted === true && this.retryAttempt !== undefined) {
 			task.error = undefined;
 		}
-		this.runSettlement = { aborted, error: task.error };
+		this.runSettlement = {
+			aborted, error: task.error,
+			checkCompactionQueue: !!stop && !this.abortRequested && !this.port.abortBlocked?.(),
+		};
 		this.finalOutput = task.text;
 		// Record now; a stalled probe or the next run can defer quiescence indefinitely.
 		try {
@@ -742,6 +810,20 @@ export class WorkerActivity {
 
 	get settlementPending(): boolean { return this.runSettlement !== undefined; }
 
+	get compactionQueueWarning(): string | undefined { return this.retainedQueue; }
+
+	get checkingCompactionQueue(): boolean { return !!this.runSettlement?.checkCompactionQueue; }
+
+	/** Only the manager's verified withdrawal path can reopen this gate. A
+	 * heartbeat, queue_update or an older idle reply is not a receipt. */
+	confirmQueueWithdrawal(): void {
+		if (this.runSettlement) this.runSettlement.checkCompactionQueue = false;
+		if (!this.retainedQueue) return;
+		this.retainedQueue = undefined;
+		this.touchHeartbeat();
+		this.setStatus("idle");
+	}
+
 	scheduleSettleConfirm(client: ChristinaRpcClient): void {
 		if (!this.runSettlement) return;
 		if (!this.port.backgroundAllowed(client)) {
@@ -798,30 +880,42 @@ export class WorkerActivity {
 			if (!isCurrent() || !settlement) return;
 			if (this.settlementBusy(state)) return this.retrySettlement(sample, attempt);
 
-			this.invalidateSettlement();
-			this.runSettlement = undefined;
-			this.activeTools.clear();
-			this.retryAttempt = undefined;
-			this.retryReason = undefined;
-			this.tasks.clear();
-			this.sawAgentEnd = false;
-			this.abortRequested = false;
-			if (settlement.error) {
-				this.port.meta().lastError = settlement.error;
-				this.port.persistMeta();
-			} else if (this.port.meta().lastError === HEARTBEAT_FAILURE) {
-				this.port.meta().lastError = undefined;
-				this.port.persistMeta();
-			}
-			const wakeups = this.completionWakeups.splice(0);
-			try { this.setStatus(settlement.error ? "error" : "idle"); }
-			finally {
-				for (const wake of wakeups) {
-					try { wake(); } catch { /* A notification cannot undo the record or block the others. */ }
-				}
-			}
+			this.finishSettlement(settlement, Number(state.pendingMessageCount ?? 0));
 		} catch {
 			this.retrySettlement(sample, attempt);
+		}
+	}
+
+	private finishSettlement(settlement: RunSettlement, pending: number): void {
+		// Only an interrupted continuation can finish with queued work. End
+		// A (including its wakeup) now; never submit or withdraw B/C here.
+		if (settlement.checkCompactionQueue && pending > 0) {
+			this.retainedQueue = `Compaction continuation stopped with ${pending} queued instruction(s). ` +
+				"Use christina_control abort to withdraw them and inspect the receipt before sending more work.";
+			this.touchHeartbeat();
+			this.pushActivity({ type: "event", text: this.retainedQueue });
+		}
+		this.invalidateSettlement();
+		this.runSettlement = undefined;
+		this.activeTools.clear();
+		this.retryAttempt = undefined;
+		this.retryReason = undefined;
+		this.tasks.clear();
+		this.sawAgentEnd = false;
+		this.abortRequested = false;
+		if (settlement.error) {
+			this.port.meta().lastError = settlement.error;
+			this.port.persistMeta();
+		} else if (this.port.meta().lastError === HEARTBEAT_FAILURE) {
+			this.port.meta().lastError = undefined;
+			this.port.persistMeta();
+		}
+		const wakeups = this.completionWakeups.splice(0);
+		try { this.setStatus(this.retainedQueue ? "stalled" : settlement.error ? "error" : "idle"); }
+		finally {
+			for (const wake of wakeups) {
+				try { wake(); } catch { /* A notification cannot undo the record or block the others. */ }
+			}
 		}
 	}
 
@@ -848,6 +942,12 @@ export class WorkerActivity {
 
 	private settlementBusy(state: Record<string, unknown>): boolean {
 		if (this.port.abortBlocked?.()) return true;
+		// An interrupted continuation has no remaining consumer. Do not keep
+		// retrying an idle Pi just because it is retaining independent work.
+		if (this.checkingCompactionQueue) {
+			return state.isStreaming !== false || state.isCompacting !== false ||
+				!Number.isSafeInteger(state.pendingMessageCount) || Number(state.pendingMessageCount) < 0;
+		}
 		return isStateBusy(state);
 	}
 
@@ -858,6 +958,8 @@ export class WorkerActivity {
 	}
 
 	clearTimers(): void {
+		this.retainedQueue = undefined;
+		this.requested = undefined;
 		this.invalidateSettlement();
 		this.runSettlement = undefined;
 		this.completionWakeups.length = 0;
@@ -909,7 +1011,13 @@ export class WorkerActivity {
 				const state = await client.getState();
 				if (!isCurrent()) return;
 				this.probeFailStreak = 0;
-				if (canRecoverSettlement() && !this.settlementBusy(state)) this.scheduleSettleConfirm(client);
+				if (canRecoverSettlement() && !this.settlementBusy(state)) {
+					// A positive observation already proves there is work to withdraw.
+					// Do not let a later empty poll erase it before C1 has a receipt.
+					if (this.runSettlement?.checkCompactionQueue && Number(state.pendingMessageCount) > 0) {
+						this.finishSettlement(this.runSettlement, Number(state.pendingMessageCount));
+					} else this.scheduleSettleConfirm(client);
+				}
 			} catch {
 				if (!isCurrent()) return;
 				this.probeFailStreak += 1;

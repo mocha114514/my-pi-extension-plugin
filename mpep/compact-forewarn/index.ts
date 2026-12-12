@@ -2,6 +2,7 @@ import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@eare
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { COMPACTION_REQUEST, type CompactionRequest, type CompactionSignal } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
 import { buildCompactionCompletedNotice, NativeCompactionContinuation } from "./continuation.ts";
 
@@ -75,7 +76,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	let compactionStarted = false;
 	let pendingInstructions: string | undefined;
 	let marginTokens = DEFAULT_MARGIN_TOKENS;
-	let requestedCompactionAborted = false;
+	let current: CompactionRequest | undefined;
+	let deferredOnly: (() => boolean) | undefined;
+	let nativeOutcome: "completed" | "aborted" | undefined;
 	const nativeContinuation = new NativeCompactionContinuation();
 
 	const resetCompactionRequest = () => {
@@ -85,45 +88,84 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		sharedState[PENDING_SLOT] = false;
 	};
 
+	const emit = (signal: CompactionSignal) => pi.events?.emit(COMPACTION_REQUEST, signal);
+	const cancel = (reason: "aborted" | "failed" | "continued") => {
+		const request = current;
+		current = undefined;
+		deferredOnly = undefined;
+		nativeOutcome = undefined;
+		resetCompactionRequest();
+		if (request) emit({ kind: "cancelled", request, reason });
+	};
+
+	// Pi delivers event-bus listeners synchronously up to their first await. Only
+	// the first claimant can take this notice, and only while resume is emitted.
+	let offered: string | undefined;
+	const accept = (ctx: ExtensionContext) => {
+		const request = { sessionManager: ctx.sessionManager, sessionId: ctx.sessionManager.getSessionId() };
+		current = request;
+		let open = true;
+		emit({
+			kind: "accepted", request,
+			claim(onlyDeferredFollowUps) {
+				if (!open || current !== request || deferredOnly) return;
+				deferredOnly = onlyDeferredFollowUps;
+				return {
+					take() {
+						if (current !== request) return;
+						const text = offered;
+						offered = undefined;
+						return text;
+					},
+					cancel() { if (current === request) cancel("aborted"); },
+				};
+			},
+		});
+		open = false;
+	};
+
+	const resume = (request: CompactionRequest, text: string) => {
+		if (current !== request) return;
+		if (request.sessionManager.getSessionId() !== request.sessionId) return cancel("aborted");
+		resetCompactionRequest();
+		nativeOutcome = undefined;
+		offered = text;
+		emit({ kind: "resume", request });
+		const taken = offered === undefined;
+		offered = undefined;
+		if (current !== request) return;
+		// A detached claimant is not permission to send into a different binding.
+		if (deferredOnly && !taken) return cancel("failed");
+		current = undefined;
+		deferredOnly = undefined;
+		if (!taken) pi.sendUserMessage(text, { deliverAs: "followUp" });
+	};
+
 	// Idle-only. agent_settled is emitted after the run flag is cleared, so
 	// compact()'s internal abort does not cancel an assistant response.
-	const startQueuedCompaction = (ctx: { isIdle(): boolean; compact: ExtensionContext["compact"] }) => {
-		if (!pending || compactionStarted || !ctx.isIdle()) return;
+	const startQueuedCompaction = (ctx: ExtensionContext) => {
+		const request = current;
+		if (!pending || compactionStarted || !request) return;
+		if (!ctx.isIdle()) {
+			if (deferredOnly) cancel("failed");
+			return;
+		}
 		compactionStarted = true;
-		requestedCompactionAborted = false;
 		nativeContinuation.cancel();
-		const customInstructions = pendingInstructions;
-		pendingInstructions = undefined;
 		try {
 			ctx.compact({
-				customInstructions,
-				onComplete: () => {
-					resetCompactionRequest();
-					pi.sendUserMessage(
-						buildCompactionCompletedNotice(new Date().toISOString()),
-						{ deliverAs: "followUp" },
-					);
-				},
-				onError: () => {
-					resetCompactionRequest();
-					// A cancelled compaction must not undo the user's interruption.
-					if (requestedCompactionAborted) return;
-					// The requesting run already terminated, so nothing would wake the
-					// agent up otherwise (in practice it used to linger until some
-					// unrelated notification happened to trigger a turn). Resume with a
-					// failure notice so work continues and a later retry stays possible.
-					pi.sendUserMessage(
-						"[System Notice: The requested context compaction failed or was aborted, so no compaction took " +
-							"place. Continue your work normally; you may call request_compaction again at the next clean " +
-							"boundary if the forewarning is still relevant.]",
-						{ deliverAs: "followUp" },
-					);
-				},
+				customInstructions: pendingInstructions,
+				onComplete: () => resume(request, buildCompactionCompletedNotice(new Date().toISOString())),
+				// A failed compaction still needs the original continuation. An abort
+				// invalidates this request in session_compact_failed before onError.
+				onError: () => resume(request,
+					"[System Notice: The requested context compaction failed or was aborted, so no compaction took " +
+						"place. Continue your work normally; you may call request_compaction again at the next clean " +
+						"boundary if the forewarning is still relevant.]",
+				),
 			});
 		} catch {
-			// A synchronous throw (e.g. no model selected) never reaches onError;
-			// reset here or the pending flag would wedge the whole pipeline.
-			resetCompactionRequest();
+			if (current === request) cancel("failed");
 		}
 	};
 
@@ -172,8 +214,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 				}),
 			),
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			if (pending) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (pending || current) {
 				// Same-batch duplicates must also terminate. One non-terminating
 				// result keeps the whole batch alive and the run continues.
 				return {
@@ -186,6 +228,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			// Published for the subagent plugin: from here until the compaction
 			// settles, notices must not ring the doorbell (see PENDING_SLOT).
 			sharedState[PENDING_SLOT] = true;
+			accept(ctx);
 
 			const nextSteps = (params as { next_steps?: string }).next_steps?.trim();
 			pendingInstructions = nextSteps
@@ -206,20 +249,27 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 
 	pi.on("session_start", () => {
 		armed = false;
-		requestedCompactionAborted = false;
-		resetCompactionRequest();
+		cancel("aborted");
 		nativeContinuation.reset();
 	});
 
+	pi.on("session_shutdown", () => cancel("aborted"));
 	pi.on("agent_start", () => {
+		if (nativeOutcome) cancel("continued");
 		nativeContinuation.cancel();
 	});
 	pi.on("message_start", (event) => {
 		if (event.message.role === "user" || event.message.role === "assistant") {
+			if (nativeOutcome) cancel("continued");
 			nativeContinuation.cancel();
 		}
 	});
-	pi.on("input", (event) => nativeContinuation.handleInput(event.source, event.text));
+	pi.on("input", (event) => {
+		// A reserved follow-up arriving during native summarization is not a
+		// turn. Preserve the request evidence until actual delivery above.
+		if (deferredOnly && event.streamingBehavior === "followUp") return;
+		return nativeContinuation.handleInput(event.source, event.text);
+	});
 	pi.on("turn_end", (event, ctx) => {
 		// Observe the raw completed response even if a later boundary handler
 		// omits it. Length is a continuation signal, not a cleanup condition.
@@ -237,9 +287,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
-		if (event.aborted) {
+		if (event.aborted || nativeOutcome === "aborted") {
 			nativeContinuation.cancel();
-			resetCompactionRequest();
+			cancel("aborted");
 			return;
 		}
 		if (pending) {
@@ -249,9 +299,12 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		const notice = nativeContinuation.takeNoticeAtSettlement({
 			aborted: event.aborted,
 			idle: ctx.isIdle(),
-			hasPendingMessages: ctx.hasPendingMessages(),
+			hasPendingMessages: ctx.hasPendingMessages() && !deferredOnly?.(),
 		}, new Date().toISOString());
-		if (notice) pi.sendUserMessage(notice, { deliverAs: "followUp" });
+		if (nativeOutcome === "completed" && current) {
+			if (notice) resume(current, notice);
+			else cancel("continued");
+		} else if (notice) pi.sendUserMessage(notice, { deliverAs: "followUp" });
 	});
 
 	function checkForewarning(ctx: ExtensionContext, steer: boolean): void {
@@ -288,6 +341,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		// Native compaction can preempt a queued request before ctx.compact()
 		// starts; capture that case before clearing the cross-plugin slot.
 		const requestQueued = pending && !compactionStarted;
+		if (requestQueued) nativeOutcome = "completed";
 		nativeContinuation.observeCompaction({
 			id: event.compactionEntry.id,
 			reason: event.reason,
@@ -299,13 +353,15 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	pi.on("session_compact_failed", (event) => {
 		nativeContinuation.cancel();
 		// Pi reports ctx.compact() as manual and emits this event before onError.
-		// Let that callback clear our request and suppress its follow-up on abort.
-		if (compactionStarted && event.reason === "manual") {
-			requestedCompactionAborted = event.aborted;
+		// Invalidate its callback on cancellation. A failed native compaction did
+		// not fulfill the request: keep its instructions until settlement.
+		if (!event.aborted) return;
+		if (deferredOnly && pending && !compactionStarted && event.reason !== "manual") {
+			// Pi checks its queues again after a failed native summary. Keep the
+			// reservation through that poll; settlement will release it without a run.
+			nativeOutcome = "aborted";
 			return;
 		}
-		// A failed native compaction did not fulfill a queued request. Keep its
-		// instructions and pending slot until settlement unless Pi cancelled it.
-		if (event.aborted) resetCompactionRequest();
+		cancel("aborted");
 	});
 }

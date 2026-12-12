@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const ABORT_QUEUE_COMMAND = "mpep-christina-withdraw-queue";
+/** RPC event envelope only. Never add this to a transcript message. */
+export const RESUME_WITHDRAWAL = "mpepChristinaResumeWithdrawal";
 const PREFIX = "MPEP_CHRISTINA_WITHDRAW:";
 const UUID = /^[0-9a-f-]{36}$/;
 
@@ -59,7 +61,7 @@ export class AbortQueueChannel {
  * Even a rebind of the same archive invalidates commands still in the pipe. */
 export function registerQueueWithdrawal(
 	pi: ExtensionAPI,
-	withdraw: (ctx: ExtensionContext) => WithdrawnInstruction[] | undefined,
+	withdraw: (ctx: ExtensionContext, nonce: string) => WithdrawnInstruction[] | undefined,
 ): void {
 	let active: (QueueBinding & { manager: ExtensionContext["sessionManager"] }) | undefined;
 	pi.on("session_start", (_event, ctx) => {
@@ -76,7 +78,7 @@ export function registerQueueWithdrawal(
 			if (!active || token !== active.token || !nonce || !UUID.test(nonce) || extra !== undefined ||
 				ctx.sessionManager !== active.manager || ctx.sessionManager.getSessionId() !== active.sessionId) return;
 			// No asynchronous gap between the binding check and the mutation.
-			const items = withdraw(ctx);
+			const items = withdraw(ctx, nonce);
 			if (items) ctx.ui.notify(PREFIX + JSON.stringify({ kind: "removed", token, nonce, items }), "info");
 		},
 	});

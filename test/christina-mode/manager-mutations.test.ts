@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,7 @@ import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-ac
 import { COMPACT_COMMAND, type WorkerCompaction } from "../../mpep/christina-mode/worker/manager-compact.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX } from "../../mpep/christina-mode/worker/navigation.ts";
+import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/abort-queue.ts";
 import { TASK_BOUNDARY_PREFIX } from "../../mpep/christina-mode/worker/task-boundaries.ts";
 import { MAX_SETTLE_RETRIES, CHRISTINA_COMPACT_PREFIX, SETTLE_CONFIRM_MS, type ChristinaWorkerHooks } from "../../mpep/christina-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
@@ -543,6 +545,42 @@ test("threshold compaction between turns preserves the task start until confirme
 	assert.equal(f.worker.getSnapshot().runStartedAt, undefined);
 });
 
+test("a resumed turn outruns the compaction probe without letting it overwrite newer activity", async t => {
+	const f = managed(t);
+	f.inject({ type: "agent_start" });
+	const startedAt = f.worker.getSnapshot().runStartedAt;
+	f.inject({ type: "compaction_start", reason: "threshold" });
+	f.inject({ type: "compaction_end", reason: "threshold", aborted: false, willRetry: false });
+	assert.equal(f.requests[0]?.type, "get_state");
+	f.inject({ type: "message_start", message: { role: "custom" } });
+	assert.equal(f.worker.getSnapshot().status, "compacting");
+	f.inject({ type: "turn_start" });
+	assert.equal(f.worker.getSnapshot().status, "running");
+	assert.equal(f.worker.getSnapshot().runStartedAt, startedAt);
+
+	// Routing can compact again inside this turn. The first reply belongs to neither
+	// the new compaction nor the approval that follows the assistant response.
+	f.inject({ type: "compaction_start", reason: "threshold" });
+	f.reply(0, { isStreaming: true, isCompacting: false });
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "compacting");
+	f.inject({ type: "compaction_end", reason: "threshold", aborted: false, willRetry: false });
+	assert.equal(f.requests[1]?.type, "get_state");
+	f.inject({ type: "message_start", message: { role: "assistant" } });
+	assert.equal(f.worker.getSnapshot().status, "running");
+	assert.equal(f.state.handleUIRequest(f.state.client, {
+		method: "select", options: ["deny", "approve"],
+		title: encodeDeleteRequest({
+			toolCallId: "approval", toolName: "fixture", cwd: f.worker.dir,
+			command: "fixture", reasons: ["fixture"], arguments: {},
+		}),
+	}, async () => true), true);
+	f.reply(1, { isStreaming: false, isCompacting: false });
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "waiting_approval");
+	assert.equal(f.requests.length, 2);
+});
+
 test("a new prompt after settlement starts a fresh task even while the previous idle probe is pending", async t => {
 	const startedAt = 80_000;
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
@@ -577,6 +615,244 @@ test("a new prompt after settlement starts a fresh task even while the previous 
 	f.inject({ type: "agent_end", messages: [finished], willRetry: false });
 	f.inject({ type: "agent_settled" });
 	assert.deepEqual(elapsed, [60, 4]);
+});
+
+function requestedCompaction(f: ReturnType<typeof managed>, requestId = 1) {
+	const sessionId = f.worker.getSnapshot().sessionId;
+	let serial = 0;
+	return (phase: string, id = requestId, session = sessionId) => f.inject({
+		type: "extension_ui_request", method: "notify", id: `request-${requestId}-${++serial}`,
+		message: TASK_BOUNDARY_PREFIX + JSON.stringify({ kind: "compaction", phase, requestId: id, sessionId: session }),
+	});
+}
+
+test("C5: one completion includes the full requested compaction gap and ignores stale receipts", async t => {
+	const start = 100_000;
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+	const records: Array<Parameters<NonNullable<ChristinaWorkerHooks["onRunCompletion"]>>> = [];
+	const wakes: string[] = [];
+	const f = managed(t, {
+		onStateChange() {}, onWakeup(event) { wakes.push(event.eventType); },
+		onRunCompletion(...args) {
+			records.push(args);
+			return () => { wakes.push(args[0].eventType); };
+		},
+	});
+	const signal = requestedCompaction(f, 2);
+	f.inject({ type: "agent_start" });
+	t.mock.timers.tick(227_000);
+	signal("accepted");
+	f.inject({ type: "agent_end", messages: [{ role: "assistant", stopReason: "toolUse", content: "draft" }] });
+	f.inject({ type: "compaction_start", reason: "manual" });
+	f.inject({ type: "agent_settled", aborted: false });
+	signal("aborted", 1);
+	signal("failed", 2, "other-session");
+	t.mock.timers.tick(120_000);
+	assert.equal(records.length, 0);
+	assert.deepEqual(wakes, []);
+	assert.equal(f.requests.length, 0);
+	f.inject({ type: "compaction_end", reason: "manual", aborted: false });
+	f.reply(0, { isStreaming: false, isCompacting: false });
+	await tick();
+	signal("resume");
+	f.inject({ type: "agent_start" });
+	signal("accepted");
+	signal("aborted");
+	assert.equal(f.worker.getSnapshot().runStartedAt, start);
+	t.mock.timers.tick(505_000);
+	f.inject({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: "final" }] });
+	f.inject({ type: "agent_settled", aborted: false });
+	f.inject({ type: "agent_settled", aborted: false });
+	assert.equal(records.length, 1);
+	const [[event, output]] = records;
+	assert.equal(event.eventType, "worker_finished");
+	assert.equal(event.elapsedSeconds, 852);
+	assert.equal(output?.text, "final");
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	f.reply(1, { isStreaming: false, isCompacting: false });
+	await tick();
+	assert.deepEqual(wakes, ["worker_finished"]);
+	assert.equal(f.worker.getSnapshot().status, "idle");
+});
+
+test("C5: cancellation on either side of settlement, failed dispatch and disconnect release the task", async t => {
+	const f = managed(t);
+	for (const [index, phase] of ["aborted", "aborted", "failed"].entries()) {
+		const signal = requestedCompaction(f, index + 1);
+		f.inject({ type: "agent_start" });
+		signal("accepted");
+		f.inject({ type: "agent_end", messages: [] });
+		if (!index) signal(phase);
+		f.inject({ type: "agent_settled", aborted: false });
+		signal(phase);
+		signal("resume");
+		const confirmed = f.state.activity.confirmSettled(f.state.client, 0);
+		f.reply(index, { isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
+		await confirmed;
+		assert.equal(f.worker.getSnapshot().runStartedAt, undefined);
+		assert.equal(f.worker.getSnapshot().status, phase === "aborted" ? "idle" : "error");
+	}
+	assert.deepEqual(f.notices.map(event => event.eventType), ["worker_aborted", "worker_aborted", "worker_stopped_with_error"]);
+	f.inject({ type: "agent_start" });
+	requestedCompaction(f, 4)("accepted");
+	f.inject({ type: "agent_settled" });
+	f.disconnect();
+	assert.equal(f.worker.getSnapshot().runStartedAt, undefined);
+	assert.equal(f.worker.getSnapshot().status, "crashed");
+});
+
+/** Drive both existing C1 acknowledgements and the final quiescence proof. */
+async function withdrawAfterCompaction(f: ReturnType<typeof managed>, during?: (nonce: string) => void, verified = true) {
+	const sessionId = f.worker.getSnapshot().sessionId;
+	const { abortQueue } = f.state.client;
+	const prefix = "MPEP_CHRISTINA_WITHDRAW:";
+	const token = abortQueue.binding?.token ?? randomUUID();
+	if (!abortQueue.binding) abortQueue.receive(prefix + JSON.stringify({ kind: "bind", token, sessionId }));
+	const start = f.requests.length;
+	const items = verified ? ["B", "C"].map(text => ({ mode: "followUp", text })) : [];
+	let cleared: boolean | undefined;
+	const work = f.worker.control("abort", undefined, result => {
+		cleared = result.queueCleared;
+		assert.deepEqual(result.withdrawn, items);
+	});
+	assert.deepEqual(f.requests.slice(start).map(req => req.type), ["prompt", "abort"]);
+	const nonce = String(f.requests[start].message).split(" ")[2];
+	f.inject({ type: "queue_update", steering: [], followUp: [] });
+	abortQueue.receive(prefix + JSON.stringify({ kind: "removed", token, nonce, items }));
+	during?.(nonce);
+	f.reply(start, { disposition: "handled" });
+	f.reply(start + 1, {});
+	await tick();
+	assert.equal(f.requests[start + 2]?.type, "get_state");
+	f.reply(start + 2, { sessionId, isStreaming: false, isCompacting: false, pendingMessageCount: verified ? 0 : 2 });
+	await work;
+	assert.equal(cleared, verified);
+}
+
+for (const phase of ["aborted", "failed"]) {
+	test(`C12: ${phase} with a retained queue settles once and only verified withdrawal reopens dispatch`, async t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const f = managed(t);
+		const signal = requestedCompaction(f);
+		const { activity, client } = f.state;
+		const heartbeat = activity as unknown as { checkHeartbeat(): Promise<void> };
+		f.inject({ type: "agent_start" });
+		f.inject({ type: "queue_update", steering: [], followUp: ["B", "C"] });
+		signal("accepted");
+		f.inject({ type: "agent_end", messages: [] });
+		f.inject({ type: "agent_settled", aborted: false });
+		signal(phase);
+		await assert.rejects(f.worker.sendInstruction("too early", "prompt"), /queue/i);
+		const late = heartbeat.checkHeartbeat();
+		const stale = activity.confirmSettled(client, 0);
+		const current = activity.confirmSettled(client, 0);
+		assert.equal(f.requests.length, 3);
+		const stopped = { isStreaming: false, isCompacting: false };
+		f.reply(2, { ...stopped, pendingMessageCount: 2 });
+		await current;
+		assert.equal(f.worker.getSnapshot().runStartedAt, undefined);
+		assert.equal(f.worker.getSnapshot().status, "stalled");
+		assert.match(f.worker.getSnapshot().lastError!, /2 queued.*abort/i);
+		const empty = { ...stopped, pendingMessageCount: 0 };
+		f.reply(0, empty);
+		f.reply(1, empty);
+		await Promise.all([late, stale]);
+		f.inject({ type: "queue_update", steering: [], followUp: [] });
+		f.inject({ type: "agent_settled", aborted: false });
+		signal("resume");
+		t.mock.timers.tick(30_000);
+		await heartbeat.checkHeartbeat();
+		assert.equal(f.requests.length, 3);
+		assert.equal(f.worker.getSnapshot().status, "stalled");
+		await assert.rejects(f.worker.sendInstruction("blocked", "followUp"), /queued.*abort/i);
+		await withdrawAfterCompaction(f, undefined, false);
+		assert.equal(f.worker.getSnapshot().status, "stalled");
+		await withdrawAfterCompaction(f);
+		assert.equal(f.worker.getSnapshot().status, "idle");
+		assert.doesNotMatch(f.worker.getSnapshot().lastError ?? "", /queued/);
+		const next = f.worker.sendInstruction("new work", "prompt");
+		await tick();
+		assert.equal(f.requests.at(-1)?.message, "new work");
+		f.reply(f.requests.length - 1, { disposition: "started" });
+		await next;
+		assert.deepEqual(f.notices.map(event => event.eventType), [phase === "aborted" ? "worker_aborted" : "worker_stopped_with_error"]);
+	});
+}
+
+test("C12: an exhausted probe can finish from heartbeat without losing a retained queue", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = managed(t);
+	const signal = requestedCompaction(f);
+	const { activity, client } = f.state;
+	f.inject({ type: "agent_start" });
+	signal("accepted");
+	f.inject({ type: "agent_end", messages: [] });
+	f.inject({ type: "agent_settled", aborted: false });
+	signal("failed");
+	const stopped = { isStreaming: false, isCompacting: false };
+	const probe = activity.confirmSettled(client, MAX_SETTLE_RETRIES);
+	f.reply(0, stopped); // Missing queue count is not evidence of an empty queue.
+	await probe;
+	assert.equal(f.notices.length, 0);
+	const heartbeat = activity as unknown as { checkHeartbeat(): Promise<void> };
+	const recovered = heartbeat.checkHeartbeat();
+	f.reply(1, { ...stopped, pendingMessageCount: 2 });
+	await recovered;
+	assert.equal(f.worker.getSnapshot().status, "stalled");
+	t.mock.timers.tick(60_000);
+	await heartbeat.checkHeartbeat();
+	assert.equal(f.requests.length, 2);
+	assert.deepEqual(f.notices.map(event => event.eventType), ["worker_stopped_with_error"]);
+});
+
+test("C12: active abort clearing the reserved queue never reports a retained queue", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = managed(t);
+	const signal = requestedCompaction(f);
+	f.inject({ type: "agent_start" });
+	f.inject({ type: "queue_update", steering: [], followUp: ["B", "C"] });
+	signal("accepted");
+	f.inject({ type: "agent_end", messages: [] });
+	f.inject({ type: "agent_settled", aborted: false });
+	await withdrawAfterCompaction(f, () => {
+		signal("aborted");
+		assert.notEqual(f.worker.getSnapshot().status, "stalled");
+	});
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	f.reply(3, { isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "idle");
+	assert.deepEqual(f.notices.map(event => event.eventType), ["worker_aborted"]);
+});
+
+test("C14: an acknowledged start followed by Pi abort settles the original task only once", async t => {
+	const f = managed(t);
+	const signal = requestedCompaction(f);
+	f.inject({ type: "agent_start" });
+	signal("accepted");
+	f.inject({ type: "agent_end", messages: [] });
+	f.inject({ type: "agent_settled", aborted: false });
+	const start = f.worker.getSnapshot().runStartedAt;
+	await withdrawAfterCompaction(f, nonce => {
+		signal("resume");
+		f.inject({ type: "agent_start" });
+		assert.equal(f.worker.getSnapshot().runStartedAt, start);
+		f.inject({ type: "turn_start" });
+		f.inject({ type: "message_start", message: { role: "user", content: "fixture" }, [RESUME_WITHDRAWAL]: nonce });
+		f.inject({ type: "agent_end", messages: [] });
+		f.inject({ type: "agent_settled", aborted: true });
+	});
+	assert.equal(f.worker.getSnapshot().interruption, undefined);
+	const confirmed = f.state.activity.confirmSettled(f.state.client, 0);
+	f.reply(3, { isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
+	await confirmed;
+	assert.equal(f.worker.getSnapshot().status, "idle");
+	const next = f.worker.sendInstruction("next", "prompt");
+	await tick();
+	assert.equal(f.requests[4]?.message, "next");
+	f.reply(4, { disposition: "started" });
+	await next;
+	assert.deepEqual(f.notices.map(event => event.eventType), ["worker_aborted"]);
 });
 
 test("C11: only a full abort confirmed by Pi supersedes the previous retry error", async t => {

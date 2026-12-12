@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ChristinaRpcClient } from "../rpc-client.ts";
-import type { QueueBinding, WithdrawnInstruction } from "./abort-queue.ts";
+import { RESUME_WITHDRAWAL, type QueueBinding, type WithdrawnInstruction } from "./abort-queue.ts";
 import type { WorkerMutationQueue } from "./manager-queue.ts";
 
 type Instruction = { mode: "prompt" | "steer" | "followUp"; text: string };
@@ -123,11 +123,17 @@ export class WorkerAbort {
 		};
 		// Cover the writes as well as the idle probe. Our own withdrawal emits
 		// queue_update([], []); that is not evidence of another user delivery.
+		let sawResume = false;
 		let probing = false;
 		let disturbed = false;
 		const detach = client.onEvent(event => {
 			if (event.type === "message_start" && (event.message as { role?: unknown } | undefined)?.role === "user") {
-				deliveryUnknown = true;
+				// Pi can publish the reserved continuation between withdrawal and
+				// abort ACK. Only its exact, single-use envelope is exempt. Never
+				// undo uncertainty from another delivery or an in-flight dispatch.
+				if (!sawResume && request?.items && current() && event[RESUME_WITHDRAWAL] === request.nonce) {
+					sawResume = true;
+				} else deliveryUnknown = true;
 			}
 			if (event.type === "queue_update" && (
 				!Array.isArray(event.steering) || !Array.isArray(event.followUp) || event.steering.length || event.followUp.length

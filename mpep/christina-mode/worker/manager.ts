@@ -1089,6 +1089,12 @@ export class ChristinaWorkerManager {
 					`Worker is paused waiting for deletion approval. Use ${this.approvalListCall()} to inspect pending requests before resolving them.`,
 				);
 			}
+			// Do not let a new idle prompt jump ahead of the instructions whose
+			// disposition we are still verifying after a failed continuation.
+			if (this.activity.checkingCompactionQueue) {
+				throw new Error("Checking the worker queue after compaction stopped. Inspect status before dispatching.");
+			}
+			if (this.activity.compactionQueueWarning) throw new Error(this.activity.compactionQueueWarning);
 			if (this.status === "crashed" || this.status === "stalled") {
 				throw new Error(
 					`Worker is currently ${this.status}. Inspect via ${this.statusCall()} or recover with ${this.controlCall("restart")} first.`,
@@ -1311,6 +1317,9 @@ export class ChristinaWorkerManager {
 			if (current()) {
 				if (result.queueCleared) {
 					this.prompt.takeQueueWarning(client);
+					if (this.activity.compactionQueueWarning || this.activity.checkingCompactionQueue) {
+						this.activity.confirmQueueWithdrawal();
+					}
 					this.activity.scheduleSettleConfirm(client);
 				}
 				this.hooks.onStateChange();
@@ -1589,7 +1598,7 @@ export class ChristinaWorkerManager {
 			stallTimeoutSeconds: this.config.stallTimeoutSeconds,
 			retryAttempt: this.activity.retryAttempt,
 			retryReason: this.activity.retryReason,
-			lastError: this.meta.lastError,
+			lastError: this.activity.compactionQueueWarning ?? this.meta.lastError,
 			lastStderr: this.lastStderr,
 			finalOutput: this.activity.finalOutput,
 			recentItems: [...this.activity.recentItems],

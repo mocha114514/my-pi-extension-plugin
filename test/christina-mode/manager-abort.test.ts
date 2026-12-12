@@ -5,7 +5,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { AgentSession, type ExtensionAPI, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/christina-mode/tools.ts";
-import { ABORT_QUEUE_COMMAND } from "../../mpep/christina-mode/worker/abort-queue.ts";
+import { ABORT_QUEUE_COMMAND, RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/abort-queue.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { WorkerActivity, type WorkerActivityPort } from "../../mpep/christina-mode/worker/manager-activity.ts";
 import { WorkerAbort, type WorkerAbortResult } from "../../mpep/christina-mode/worker/manager-abort.ts";
@@ -255,6 +255,35 @@ test("the pre-write snapshot survives a detached dispatch ACK without queue even
 	assert.equal(result.promptUnconfirmed, true);
 	assert.deepEqual(result.withdrawn, [{ mode: "followUp", text: "old" }]);
 	assert.equal(f.interruption.phase, "unknown");
+});
+
+test("only one internal delivery belongs to this withdrawal; no proof can clear earlier uncertainty", async () => {
+	for (const scenario of ["stale", "duplicate", "external-first", "in-flight"] as const) {
+		const f = fixture();
+		const dispatch = scenario === "in-flight" ? f.worker.sendInstruction("same", "followUp") : undefined;
+		if (dispatch) await tick();
+		const index = f.writes.length;
+		const stopping = f.abort();
+		await f.withdraw(index);
+		const nonce = f.writes[index].message!.split(" ")[2];
+		const user = (proof?: string) => f.wire.handleData(JSON.stringify({
+			type: "message_start", message: { role: "user", content: "same" }, [RESUME_WITHDRAWAL]: proof,
+		}) + "\n");
+		if (scenario === "external-first") user();
+		user(scenario === "stale" ? randomUUID() : nonce);
+		if (scenario === "duplicate") user(nonce);
+		if (dispatch) {
+			f.reply(0, { disposition: "queued" });
+			await dispatch;
+		}
+		f.reply(index + 1);
+		await tick();
+		if (f.writes[index + 2]?.type === "get_state") f.reply(index + 2, idle);
+		const result = await stopping;
+		assert.equal(result.promptUnconfirmed, true, scenario);
+		assert.equal(result.queueCleared, false, scenario);
+		assert.equal(f.interruption.phase, "unknown", scenario);
+	}
 });
 
 test("a previously acknowledged user delivery during withdrawal is not proof of removal", async () => {
