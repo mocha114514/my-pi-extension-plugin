@@ -24,6 +24,8 @@ export function sandbox(t: TestContext) {
 		type Event = Record<string, any>;
 		type Hook = (event: Event, context: ExtensionContext) => any;
 		type Tool = { name: string; description: string; execute: (...args: any[]) => Promise<any> };
+		type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
+		const commands = new Map<string, Command>();
 		const handlers = new Map<string, Hook[]>();
 		const tools = new Map<string, Tool>();
 		const notices: string[] = [];
@@ -32,6 +34,7 @@ export function sandbox(t: TestContext) {
 		extension({
 			on(name: string, hook: Hook) { handlers.set(name, [...(handlers.get(name) ?? []), hook]); },
 			registerTool(tool: Tool) { tools.set(tool.name, tool); },
+			registerCommand(name: string, command: Command) { commands.set(name, command); },
 			getActiveTools: () => [...tools.keys()],
 			sendMessage: (message: { content: string }) => notices.push(message.content),
 		} as unknown as ExtensionAPI);
@@ -46,7 +49,7 @@ export function sandbox(t: TestContext) {
 		let closed = false;
 		const shutdown = async () => { if (!closed) { closed = true; await emit("session_shutdown", { reason: "reload" }); } };
 		cleanup.push(shutdown);
-		return { id, emit, tools, notices, shutdown, context,
+		return { id, emit, tools, commands, notices, shutdown, context,
 			call: (name: string, args: object) => tools.get(name)!.execute("call", args, undefined, undefined, context) };
 	}
 	return { root, runner };

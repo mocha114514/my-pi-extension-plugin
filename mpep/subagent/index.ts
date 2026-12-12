@@ -25,6 +25,7 @@ import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { attachRunner } from "./runner-lifecycle.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
+import { registerSubagentResetCommand } from "./reset-command.ts";
 import { RpcSessionMismatchError, RpcSubprocess } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, registerDeleteApprovalTool } from "./delete-approvals.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
@@ -63,6 +64,7 @@ export default function (pi: ExtensionAPI): void {
 	// Disabling removes the UI and tools, not responsibility for old writers.
 	if (!isPluginEnabled("subagent")) return;
 
+	registerSubagentResetCommand(pi);
 	ensureSubagentDirs();
 	seedPresets();
 

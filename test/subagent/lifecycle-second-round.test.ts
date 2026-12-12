@@ -39,6 +39,7 @@ function sandbox(t: TestContext) {
 		extension({
 			on(name: string, hook: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), hook]); },
 			registerTool(tool: { name: string; execute: (...args: any[]) => Promise<any> }) { tools.set(tool.name, tool); },
+			registerCommand() {},
 			getActiveTools: () => [...tools.keys()],
 			sendMessage() {},
 		} as unknown as ExtensionAPI);
