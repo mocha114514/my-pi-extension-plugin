@@ -15,6 +15,34 @@ const options = { skip: process.platform !== "win32", timeout: 25_000 };
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const christinaDir = "mpep/christina-mode";
 
+function isolatedEnvironment(dir: string) {
+	const agent = join(dir, "pi");
+	fs.mkdirSync(agent);
+	return {
+		TEMP: dir, TMP: dir, TMPDIR: dir, PI_CODING_AGENT_DIR: agent,
+		PI_OFFLINE: "1", OPENAI_API_KEY: "synthetic-christina-startup-key",
+	};
+}
+
+// rpc-client imports the Pi SDK through worker/pi-runtime. Cold module loading
+// can exhaust the recovery deadline before the first launch. Load only the
+// module here, before registering any tests, with no ambient profile or keys.
+// The writer fixture, client construction and both launches stay in the test.
+async function loadWindowsRpcClient() {
+	if (options.skip) return;
+	const env = process.env;
+	const dir = fs.mkdtempSync(join(tmpdir(), "christina-windows-import-"));
+	try {
+		process.env = { ...isolatedEnvironment(dir), HOME: dir, USERPROFILE: dir };
+		return await import("../../mpep/christina-mode/rpc-client.ts");
+	} finally {
+		process.env = env;
+		fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+	}
+}
+
+const rpcClient = await loadWindowsRpcClient();
+
 function fixture(t: TestContext) {
 	const dir = fs.mkdtempSync(join(tmpdir(), "christina-windows-startup-"));
 	const entry = join(dir, "writer.mjs");
@@ -27,12 +55,7 @@ createInterface({ input: process.stdin }).on("line", line => {
 	console.log(JSON.stringify({ id, type: "response", command: type, success: true, data: { pid: process.pid } }));
 });
 `);
-	const agent = join(dir, "pi");
-	fs.mkdirSync(agent);
-	const isolated = {
-		TEMP: dir, TMP: dir, TMPDIR: dir, PI_CODING_AGENT_DIR: agent,
-		PI_OFFLINE: "1", OPENAI_API_KEY: "synthetic-christina-startup-key",
-	};
+	const isolated = isolatedEnvironment(dir);
 	const previous = Object.keys(isolated).map(key => [key, process.env[key]] as const);
 	Object.assign(process.env, isolated);
 	const launches: ChristinaProcessContainment[] = [];
@@ -124,7 +147,8 @@ test("Windows PID publication failure drains the real suspended writer", options
 
 test("Windows RPC can restart after its PID publisher rejects a suspended launch", options, async t => {
 	const f = fixture(t);
-	const { ChristinaRpcClient, setChristinaPiEntryForTest } = await import("../../mpep/christina-mode/rpc-client.ts");
+	assert.ok(rpcClient);
+	const { ChristinaRpcClient, setChristinaPiEntryForTest } = rpcClient;
 	const restore = setChristinaPiEntryForTest(f.entry);
 	const client = new ChristinaRpcClient(f.dir, []);
 	try {
