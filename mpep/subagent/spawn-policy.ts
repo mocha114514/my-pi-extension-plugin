@@ -23,8 +23,8 @@ const childMcpPath = fileURLToPath(new URL("./child-mcp.ts", import.meta.url));
 const compactForewarnPath = fileURLToPath(new URL("../compact-forewarn/index.ts", import.meta.url));
 /** Each child owns its WS pool; the sibling's manager/model guards still apply. */
 const responsesWsPath = fileURLToPath(new URL("../responses-ws/index.ts", import.meta.url));
-/** Hosted search and citation repair keep the same opt-in rules in each child. */
-const responsesSearchPath = fileURLToPath(new URL("../responses-OpenAI-offical-search/index.ts", import.meta.url));
+/** Hosted tools follow the child's physical model. Pi still filters local tools such as attach_video. */
+const responsesHostedToolsPath = fileURLToPath(new URL("../responses-openai-hosted-tools/index.ts", import.meta.url));
 /** Additional model/session capabilities; each sibling keeps its own enable guard. */
 const reasoningCleanupPath = fileURLToPath(new URL("../drop-useless-reasoning-item-before-compact/index.ts", import.meta.url));
 const listExtensionPath = fileURLToPath(new URL("../list/index.ts", import.meta.url));
@@ -822,7 +822,7 @@ export async function buildSpawn(
 	const extensionSources = [
 		compactForewarnPath,
 		responsesWsPath,
-		responsesSearchPath,
+		responsesHostedToolsPath,
 		reasoningCleanupPath,
 	];
 	// Scout stays a lean researcher: List has no practical value under its tool

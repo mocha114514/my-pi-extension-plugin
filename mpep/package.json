@@ -4,6 +4,9 @@
   "type": "module",
   "license": "MIT",
   "description": "MPEP's personal extension suite for Pi",
+  "scripts": {
+    "postinstall": "node ./shared/media/ffmpeg/distribution/install.mjs"
+  },
   "dependencies": {
     "https-proxy-agent": "7.0.6",
     "import-meta-resolve": "4.2.0",
@@ -42,7 +45,9 @@
       "./stderr-guard/index.ts",
       "./user-bubble/index.ts",
       "./responses-ws/index.ts",
-      "./responses-OpenAI-offical-search/index.ts",
+      "./responses-openai-hosted-tools/index.ts",
+      "./video-reader/index.ts",
+      "./shared/media/ffmpeg/distribution/notice.ts",
       "./tips/index.ts",
       "./christina-mode/index.ts",
       "./delete-guard/index.ts"

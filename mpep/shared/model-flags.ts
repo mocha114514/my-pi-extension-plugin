@@ -11,10 +11,10 @@ export interface ModelFlagRules {
 	enabled(provider: string, modelId: string): boolean;
 }
 
-export interface ModelFlagReader {
-	load(path: string): Promise<ModelFlagRules>;
-	parse(text: string): ModelFlagRules;
-	empty(): ModelFlagRules;
+export interface ModelFlagReader<T = ModelFlagRules> {
+	load(path: string): Promise<T>;
+	parse(text: string): T;
+	empty(): T;
 }
 
 /**
@@ -27,9 +27,20 @@ export function createModelFlagReader(
 	flag: string,
 	description = "model feature rules",
 ): ModelFlagReader {
+	return createModelRulesReader(description, (read) => read(flag));
+}
+
+/**
+ * Share one file read and JSONC tree across related flags. Each selected
+ * boolean still gets its own model/override votes, not a merged object vote.
+ * Only select keys supplied by code: diagnostic labels must never contain data.
+ */
+export function createModelRulesReader<T>(
+	description: string,
+	combine: (read: (key: string, member?: string) => ModelFlagRules) => T,
+): ModelFlagReader<T> {
 	const invalidJson = `Invalid ${description}: invalid JSON.`;
 	const malformedStructure = `Invalid ${description}: malformed structure.`;
-	const nonBooleanFlag = `Invalid ${description}: ${flag} must be a boolean.`;
 	const ambiguousRules =
 		`Invalid ${description}: ambiguous duplicate model rules.`;
 	const unreadableFile = `Unable to read ${description}.`;
@@ -38,6 +49,8 @@ export function createModelFlagReader(
 		name: string;
 		value: Node;
 	}
+
+	type ReadFlag = (fields: readonly Field[]) => boolean | undefined;
 
 	/** Agreed boolean, or `conflict` when duplicate contributions disagree. */
 	interface Vote {
@@ -59,7 +72,7 @@ export function createModelFlagReader(
 	 * read failure throws a fixed message so the original error cannot leak
 	 * file contents or a raw credential.
 	 */
-	async function load(path: string): Promise<ModelFlagRules> {
+	async function load(path: string): Promise<T> {
 		let text: string;
 		try {
 			text = await readFile(path, "utf8");
@@ -71,24 +84,28 @@ export function createModelFlagReader(
 	}
 
 	/** Parse one JSONC document. Exported so tests can avoid touching disk. */
-	function parse(text: string): ModelFlagRules {
+	function parse(text: string): T {
 		const root = lastFields(parseDocument(text));
 		const providersNode = root.get("providers");
 		if (providersNode === undefined) return emptyRules();
 		if (providersNode.type !== "object") fail(malformedStructure);
 
-		const enabled = new Map<string, ReadonlySet<string>>();
 		// Duplicate object keys follow JSON.parse last-key-wins, which is how Pi
 		// loads models.json. Shadowed provider blocks must not enable the feature.
-		for (const [provider, node] of lastFields(providersNode)) {
-			const ids = enabledModels(node);
-			if (ids.size > 0) enabled.set(provider, ids);
-		}
-		return rulesFrom(enabled);
+		const providers = lastFields(providersNode);
+		return combine((key, member) => {
+			const enabled = new Map<string, ReadonlySet<string>>();
+			const readFlag: ReadFlag = (fields) => explicitFlag(fields, key, member);
+			for (const [provider, node] of providers) {
+				const ids = enabledModels(node, readFlag);
+				if (ids.size > 0) enabled.set(provider, ids);
+			}
+			return rulesFrom(enabled);
+		});
 	}
 
-	function emptyRules(): ModelFlagRules {
-		return rulesFrom(new Map());
+	function emptyRules(): T {
+		return combine(() => rulesFrom(new Map()));
 	}
 
 	function rulesFrom(
@@ -126,35 +143,35 @@ export function createModelFlagReader(
 		return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 	}
 
-	function enabledModels(providerNode: Node): Set<string> {
+	function enabledModels(providerNode: Node, readFlag: ReadFlag): Set<string> {
 		if (providerNode.type !== "object") fail(malformedStructure);
 		const fields = lastFields(providerNode);
 		const models = new Map<string, Vote>();
 		const overrides = new Map<string, OverrideVote>();
 		const modelNode = fields.get("models");
 		const overrideNode = fields.get("modelOverrides");
-		if (modelNode !== undefined) readModels(modelNode, models);
-		if (overrideNode !== undefined) readOverrides(overrideNode, overrides);
+		if (modelNode !== undefined) readModels(modelNode, models, readFlag);
+		if (overrideNode !== undefined) readOverrides(overrideNode, overrides, readFlag);
 		return resolveEnabled(models, overrides);
 	}
 
-	function readModels(node: Node, votes: Map<string, Vote>): void {
+	function readModels(node: Node, votes: Map<string, Vote>, readFlag: ReadFlag): void {
 		if (node.type !== "array") fail(malformedStructure);
 		for (const item of node.children ?? []) {
 			if (item.type !== "object") fail(malformedStructure);
 			const fields = properties(item);
-			voteModel(votes, requireModelId(modelId(fields)), explicitFlag(fields) ?? false);
+			voteModel(votes, requireModelId(modelId(fields)), readFlag(fields) ?? false);
 		}
 	}
 
-	function readOverrides(node: Node, votes: Map<string, OverrideVote>): void {
+	function readOverrides(node: Node, votes: Map<string, OverrideVote>, readFlag: ReadFlag): void {
 		if (node.type !== "object") fail(malformedStructure);
 		for (const field of properties(node)) {
 			if (field.value.type !== "object") fail(malformedStructure);
 			voteOverride(
 				votes,
 				requireModelId(field.name),
-				explicitFlag(properties(field.value)),
+				readFlag(properties(field.value)),
 			);
 		}
 	}
@@ -225,14 +242,25 @@ export function createModelFlagReader(
 		return id;
 	}
 
-	function explicitFlag(fields: readonly Field[]): boolean | undefined {
+	function explicitFlag(fields: readonly Field[], key: string, member?: string): boolean | undefined {
+		if (member !== undefined) {
+			// Like the provider container, a repeated object key uses its last value.
+			let group: Node | undefined;
+			for (const field of fields) if (field.name === key) group = field.value;
+			if (!group) return undefined;
+			if (group.type !== "object") fail(`Invalid ${description}: ${key} must be an object.`);
+			fields = properties(group);
+		}
+
+		const flag = member ?? key;
 		let seen = false;
 		let value = false;
 		for (const field of fields) {
 			if (field.name !== flag) continue;
 			const literal = field.value.value;
 			if (field.value.type !== "boolean" || typeof literal !== "boolean") {
-				fail(nonBooleanFlag);
+				const label = member === undefined ? key : `${key}.${member}`;
+				fail(`Invalid ${description}: ${label} must be a boolean.`);
 			}
 			if (seen && value !== literal) fail(ambiguousRules);
 			seen = true;

@@ -1,0 +1,77 @@
+import { checkInterval, decodeArgs, MAX_OUTPUT_BYTES } from "../ffmpeg/input.ts";
+import type { SourceInfo } from "../ffmpeg/probe.ts";
+import { runMediaProcess } from "../ffmpeg/process.ts";
+import type { MediaAudio, ReadAudioOptions } from "../types.ts";
+
+const HEADER_BYTES = 44;
+const BYTES_PER_SAMPLE = 2;
+
+function checkRate(rate: number): void {
+	if (!Number.isInteger(rate) || rate < 1 || rate > 384000) throw new RangeError("Invalid audio sample rate");
+}
+
+export function planAudio(options: ReadAudioOptions): ReadAudioOptions {
+	checkInterval(options);
+	const { startSeconds, endSeconds, sampleRate } = options;
+	if (sampleRate !== undefined) checkRate(sampleRate);
+	return { startSeconds, endSeconds, sampleRate };
+}
+
+/** A non-seekable WAV muxer cannot backpatch the two RIFF lengths. Wrap the
+ * actual PCM payload ourselves, including when a track ends before the video. */
+export function wavFromPcm(pcm: Buffer, rate: number, channels: number): Buffer {
+	const blockAlign = channels * BYTES_PER_SAMPLE;
+	if (!pcm.length || pcm.length % blockAlign) throw new Error("Incomplete PCM audio");
+	const header = Buffer.alloc(HEADER_BYTES);
+	header.write("RIFF", 0);
+	header.writeUInt32LE(36 + pcm.length, 4);
+	header.write("WAVEfmt ", 8);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20); // WAVE_FORMAT_PCM
+	header.writeUInt16LE(channels, 22);
+	header.writeUInt32LE(rate, 24);
+	header.writeUInt32LE(rate * blockAlign, 28);
+	header.writeUInt16LE(blockAlign, 32);
+	header.writeUInt16LE(16, 34);
+	header.write("data", 36);
+	header.writeUInt32LE(pcm.length, 40);
+	return Buffer.concat([header, pcm]);
+}
+
+export async function decodeAudio(
+	ffmpeg: string,
+	file: string,
+	{ audio, probe }: SourceInfo,
+	options: ReadAudioOptions,
+	signal?: AbortSignal,
+): Promise<MediaAudio> {
+	if (!audio) throw new Error("Media has no audio track");
+	const { startSeconds, endSeconds } = options;
+	if (endSeconds > probe.durationSeconds) throw new RangeError("Audio time out of range");
+	const rate = options.sampleRate ?? audio.sampleRate;
+	checkRate(rate);
+	if (!Number.isInteger(audio.channels) || audio.channels < 1) throw new Error("Invalid audio channels");
+	// A classic PCM header is widely playable for mono and stereo.
+	const channels = Math.min(audio.channels, 2);
+	const samples = Math.ceil((endSeconds - startSeconds) * rate);
+	if (samples * channels * BYTES_PER_SAMPLE + HEADER_BYTES > MAX_OUTPUT_BYTES) {
+		throw new RangeError("Audio output limit exceeded");
+	}
+
+	// Anchor sample zero to the requested time, not to the first decoded
+	// sample. Preserve a delayed track's leading silence and cap any resampler
+	// rounding at the number of samples that fit the half-open interval.
+	const filters = [
+		`atrim=start=${startSeconds.toFixed(6)}:end=${endSeconds.toFixed(6)}`,
+		`asetpts=PTS-${startSeconds.toFixed(6)}/TB`,
+		`aresample=${rate}:first_pts=0`,
+		`atrim=end_sample=${samples}`,
+	];
+	const { data } = await runMediaProcess(ffmpeg, [
+		...decodeArgs(file, audio.index, startSeconds),
+		"-af", filters.join(","),
+		"-ar", String(rate), "-ac", String(channels),
+		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
+	], samples * channels * BYTES_PER_SAMPLE, signal);
+	return { startSeconds, mimeType: "audio/wav", data: wavFromPcm(data, rate, channels) };
+}

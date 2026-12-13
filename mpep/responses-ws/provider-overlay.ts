@@ -1,14 +1,20 @@
-import type { Model, Provider, StreamOptions } from "@earendil-works/pi-ai";
+import type { Model, Provider, StreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
 
 export type ResponsesOptionsOverlay = <Options extends StreamOptions>(
     model: Model<string>, options: Options | undefined,
 ) => Options | undefined;
 
+/** Project only the request copy, after physical routing and before adapter serialization. */
+export type ResponsesContextOverlay = (
+    model: Model<string>, context: TranscriptContext, options: StreamOptions | undefined,
+) => TranscriptContext;
+
 type Feature = "ws" | "search";
 interface Overlay {
     provider: Provider;
     features: Map<Feature, ResponsesOptionsOverlay>;
+    projections: Map<Feature, ResponsesContextOverlay>;
 }
 
 type Installation =
@@ -32,7 +38,11 @@ function physicalCatalog<T extends { api: string }>(read: () => readonly T[]): (
     };
 }
 
-function wrapProvider(base: Provider, features: Overlay["features"]): Provider {
+function wrapProvider(base: Provider, features: Overlay["features"], projections: Overlay["projections"]): Provider {
+    const contextFor: ResponsesContextOverlay = (model, context, options) => {
+        for (const project of projections.values()) context = project(model, context, options);
+        return context;
+    };
     const optionsFor = <Options extends StreamOptions>(model: Model<string>, options: Options | undefined) => {
         for (const transform of features.values()) options = transform(model, options);
         return options;
@@ -54,8 +64,10 @@ function wrapProvider(base: Provider, features: Overlay["features"]): Provider {
         cancelDeferred: base.cancelDeferred?.bind(base),
         generateImages: base.generateImages?.bind(base),
         classify: base.classify?.bind(base),
-        stream: (model, context, options) => base.stream(model, context, optionsFor(model, options)),
-        streamSimple: (model, context, options) => base.streamSimple(model, context, optionsFor(model, options)),
+        stream: (model, context, options) =>
+            base.stream(model, contextFor(model, context, options), optionsFor(model, options)),
+        streamSimple: (model, context, options) =>
+            base.streamSimple(model, contextFor(model, context, options), optionsFor(model, options)),
     };
 }
 
@@ -67,6 +79,7 @@ export function installResponsesOverlay(
     feature: Feature,
     matches: (model: Model<string>) => boolean,
     transform: ResponsesOptionsOverlay,
+    projectContext?: ResponsesContextOverlay,
 ): Installation {
     let entries = overlays.get(registry);
     if (!entries) overlays.set(registry, entries = new Map());
@@ -84,7 +97,8 @@ export function installResponsesOverlay(
 
     if (!entry) {
         const features: Overlay["features"] = new Map();
-        const provider = wrapProvider(current, features);
+        const projections: Overlay["projections"] = new Map();
+        const provider = wrapProvider(current, features, projections);
         try {
             pi.registerProvider(provider);
             if (registry.getRegisteredNativeProvider(providerId) !== provider) {
@@ -94,11 +108,12 @@ export function installResponsesOverlay(
             if (registry.getRegisteredNativeProvider(providerId) === provider) pi.unregisterProvider(providerId);
             throw error;
         }
-        entry = { provider, features };
+        entry = { provider, features, projections };
         entries.set(providerId, entry);
     }
-    const { provider, features } = entry;
+    const { provider, features, projections } = entry;
     features.set(feature, transform);
+    if (projectContext) projections.set(feature, projectContext);
     const isCurrent = () => registry.getRegisteredNativeProvider(providerId) === provider;
     return {
         status: "installed",
@@ -106,6 +121,7 @@ export function installResponsesOverlay(
         dispose() {
             if (features.get(feature) !== transform) return;
             features.delete(feature);
+            projections.delete(feature);
             if (features.size > 0) return;
             if (entries.get(providerId)?.provider === provider) entries.delete(providerId);
             if (isCurrent()) pi.unregisterProvider(providerId);

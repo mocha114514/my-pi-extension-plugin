@@ -1,0 +1,397 @@
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import test from "node:test";
+import type { AssistantMessage, Message, Model, StreamOptions } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import type { MediaReader } from "../../mpep/shared/media/types.ts" with { "resolution-mode": "import" };
+
+// Deliberately loose at the wire boundary: installed Pi/SDK types have no native video items.
+type Wire = Record<string, any>;
+const model = {
+    api: "openai-responses", provider: "fixture", id: "physical", input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+} as Model<string>;
+const cwd = resolve("fictional-workspace");
+const path = resolve(cwd, "clips", "private.mp4");
+const active = "attach_video";
+const attach = {
+    type: "function_call", name: active, arguments: JSON.stringify({ path }),
+    id: "fc_attach", call_id: "attach", status: "completed",
+};
+const ordinary = {
+    type: "function_call", name: "lookup", arguments: "{}", id: "fc_lookup", call_id: "lookup", status: "completed",
+};
+const metadata = (video_id: string) => ({
+    type: "video_metadata_call", id: "vm_1", call_id: "meta", execution: "client", video_id,
+});
+const read = (video_id: string) => ({
+    type: "video_read_call", id: "vr_1", call_id: "read", execution: "client", video_id, status: "completed",
+    start_seconds: 1, end_seconds: 2, modalities: ["frames"], frames: { fps: 1 }, compression: 0.05,
+});
+const search = { type: "web_search_call", status: "completed", id: "ws_1" };
+const image = { type: "image_generation_call", status: "completed", id: "ig_1", result: "mock" };
+const answer = {
+    type: "message", role: "assistant", id: "msg_1", status: "completed",
+    content: [{ type: "output_text", text: "Finished.", annotations: [] }],
+};
+
+/** Real Pi Responses parser and serializer; no provider, SDK client, media I/O or UI. */
+async function fixture() {
+    const { normalizeContext } = await import("@earendil-works/pi-ai");
+    const { AssistantMessageEventStream } = await import("@earendil-works/pi-ai/utils/event-stream");
+    const { convertResponsesMessages, processResponsesStream } = await import("@earendil-works/pi-ai/api/openai-responses-shared");
+    const { createVideoReadBridge } = await import("../../mpep/responses-openai-hosted-tools/video-read/index.ts");
+    const { installVideoTools } = await import("../../mpep/responses-openai-hosted-tools/video-tools.ts");
+    const { injectHostedTools } = await import("../../mpep/responses-openai-hosted-tools/payload.ts");
+    const handlers = new Map<string, ((event: Wire, ctx: Wire) => any)[]>();
+    let tool: Wire;
+    const selection = new Set([active, "lookup"]);
+    const pi = {
+        on(name: string, handler: (event: Wire, ctx: Wire) => any) {
+            const list = handlers.get(name) ?? [];
+            list.push(handler);
+            handlers.set(name, list);
+        },
+        registerTool(value: Wire) { assert.equal(tool, undefined); tool = value; },
+        getActiveTools: () => [...selection],
+    } as unknown as ExtensionAPI;
+    const flags = { video_read: true, web_search: true, image_generation: true };
+    const enabled = (item?: { api: string; id: string }) => item?.api === model.api && flags.video_read;
+    const videoTools = installVideoTools(pi, () => ({ forModel: m => ({ ...flags, video_read: enabled(m) }) }));
+    const reads: string[] = [];
+    const media: MediaReader = {
+        async probe(file) {
+            reads.push(`probe:${file}`);
+            return { durationSeconds: 4, width: 640, height: 360, sourceFps: 30, hasAudio: false };
+        },
+        async readFrames(file) {
+            reads.push(`frames:${file}`);
+            return [{ timestampSeconds: 1, mimeType: "image/jpeg", data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) }];
+        },
+        async readAudio() { throw new Error("Unexpected audio"); },
+    };
+    const bridge = createVideoReadBridge(pi, { media, enabled, videoTools });
+    const branch: (Wire & { id: string })[] = [];
+    let owner = new AbortController();
+    let sessionId = "one";
+    const ctx = {
+        cwd, hasUI: false, model: { api: "pi-virtual", id: "virtual" },
+        get signal() { return owner.signal; },
+        sessionManager: {
+            getBranch: () => branch, getSessionId: () => sessionId,
+            getLeafId: () => branch.at(-1)?.id ?? null,
+        },
+        abort() { owner.abort(); },
+    };
+    async function emit(type: string, fields: Wire = {}): Promise<any> {
+        let result;
+        for (const handler of handlers.get(type) ?? []) {
+            const value = await handler({ type, ...fields }, ctx);
+            if (value !== undefined) result = value;
+            if (value?.messages) fields = { ...fields, messages: value.messages };
+        }
+        return result;
+    }
+    const history: Wire[] = [{ role: "user", content: "Analyze the clip.", timestamp: 1 }];
+    const events: unknown[] = [];
+    const tools = [{ type: "function", name: active }, { type: "function", name: "lookup" }];
+    const original: StreamOptions = {
+        get sessionId() { return sessionId; },
+        get signal() { return owner.signal; },
+        async onPayload(payload) {
+            await emit("before_provider_request", { payload });
+            return injectHostedTools({ ...payload as object, originalHook: true }, flags);
+        },
+        onProviderStreamEvent(data) { events.push(data); },
+        fetch: async () => assert.fail("Transport must never be called"),
+    };
+    let options: StreamOptions;
+    let physical = model;
+    async function request(route = model): Promise<Wire> {
+        physical = route;
+        const system = { role: "system", content: "Test", timestamp: 0, toolsAdded: tools };
+        const messages = [system, ...history];
+        const projected = (await emit("context_with_system", { messages }))?.messages ?? messages;
+        assert.ok(projected.every((m: Wire) => m.role !== "custom"), "no scheduling markers reach Pi serialization");
+        const context = normalizeContext({ messages: projected as Message[] });
+        const input = convertResponsesMessages(route, context, new Set([route.provider]));
+        options = bridge.wrapOptions(route, original);
+        assert.equal(options.fetch, original.fetch);
+        return await options.onPayload!({ model: route.id, stream: true, store: false, input, tools, include: ["web_search_call.action.sources"] }, route) as Wire;
+    }
+    let sequence = 0;
+    async function reply(output: Wire[], terminal = "completed", snapshot = true) {
+        const response = { id: `resp_${++sequence}`, status: terminal, output: snapshot ? output : undefined };
+        async function* wire() {
+            yield { type: "response.created", response: { id: response.id } };
+            // Completion order is not call order. Pi must still get every event exactly once.
+            for (const [output_index, item] of output.entries()) yield { type: "response.output_item.added", output_index, item };
+            for (const [output_index, item] of [...output.entries()].reverse()) yield { type: "response.output_item.done", output_index, item };
+            yield { type: `response.${terminal}`, response };
+        }
+        const message = {
+            role: "assistant", api: physical.api, provider: physical.provider, model: physical.id, content: [], stopReason: "pending",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: {} },
+        } as unknown as AssistantMessage;
+        await processResponsesStream(wire() as never, message, new AssistantMessageEventStream(), physical, options);
+        await emit("message_end", { message });
+        history.push(message);
+        return message;
+    }
+    async function finish(message: AssistantMessage, toolResults: Wire[] = []) {
+        const messageEntryId = `msg_${sequence}`;
+        const toolResultEntryIds = toolResults.map(result => `entry_${result.toolCallId}`);
+        for (const id of [messageEntryId, ...toolResultEntryIds]) branch.push({ id });
+        history.push(...toolResults);
+        const result = await emit("turn_end", {
+            message, messageEntryId, toolResults, toolResultEntryIds, entries: [], outcome: "completed",
+            context: { canContinue: !!toolResults.length },
+        });
+        for (const entry of result?.entries ?? []) history.push({ ...entry, role: "custom" });
+        return result;
+    }
+    async function fail(errorMessage = "503 Service Unavailable", omit = true) {
+        const message = {
+            role: "assistant", api: physical.api, provider: physical.provider, model: physical.id,
+            stopReason: "error", errorMessage, content: [{ type: "text", text: "partial response" }],
+        };
+        const id = `failure_${++sequence}`;
+        await emit("message_end", { message });
+        branch.push({ type: "message", id, message });
+        assert.equal(await emit("turn_end", {
+            message, messageEntryId: id, toolResults: [], toolResultEntryIds: [], outcome: "error", entries: [],
+        }), undefined);
+        await emit("agent_end", { messages: [message] });
+        // Pi 1.10 retains the failed entry in the raw branch. Only its omission
+        // is appended after agent_end; the next model projection excludes it.
+        if (omit) branch.push({ type: "context_edit", id: `omit_${id}`, parentId: id, targetId: id, replacement: null });
+    }
+    async function invoke(id: string, file = path) {
+        return tool.execute(id, { path: file }, owner.signal, undefined, ctx);
+    }
+    async function register() {
+        await request();
+        const message = await reply([attach]);
+        const id = "attach|fc_attach";
+        assert.equal(await emit("tool_call", { toolName: active, toolCallId: id, input: { path } }), undefined);
+        const result = await invoke(id);
+        assert.ok(!JSON.stringify(result).includes("private.mp4"));
+        const { video_id } = JSON.parse(result.content[0].text);
+        assert.match(video_id, /^vid_[a-f0-9-]+$/);
+        const boundary = await finish(message, [{ role: "toolResult", toolCallId: id, toolName: active, ...result }]);
+        assert.equal(boundary, undefined);
+        return video_id as string;
+    }
+    async function start(id = sessionId) {
+        owner = new AbortController();
+        sessionId = id;
+        await emit("agent_start");
+    }
+    await emit("session_start");
+    await start();
+    return { request, reply, finish, fail, register, invoke, emit, start, bridge, original, flags, ctx, reads, events, history, branch, selection, media };
+}
+
+test("video: real Pi serialization from attachment through metadata, frames and final answer", async () => {
+    const f = await fixture();
+    const id = await f.register();
+    const first = await f.request();
+    assert.equal(first.originalHook, true);
+    assert.equal(first.store, false);
+    assert.deepEqual(first.include, ["web_search_call.action.sources", "reasoning.encrypted_content"]);
+    assert.deepEqual(first.input.at(-1), { role: "user", content: [{ type: "input_video_reference", execution: "client", video_id: id }] });
+    const output = [{ type: "reasoning", id: "rs_1", encrypted_content: "sealed", summary: [] }, metadata(id)];
+    const message = await f.reply(output);
+    assert.equal(message.stopReason, "stop");
+    const result = await f.finish(message);
+    assert.equal(result.continue, true);
+    assert.deepEqual(result.entries, [{ type: "custom_message", customType: "mpep.video-continuation", content: [], display: false }]);
+    assert.deepEqual(await f.emit("session_before_compact", { reason: "threshold" }), { cancel: true });
+    assert.equal(await f.emit("session_before_compact", { reason: "manual" }), undefined);
+    // Simulate a context_edit omitting Pi's thinking-only assistant. Wire replay
+    // still needs the entire original output, including encrypted reasoning.
+    f.history.splice(f.history.indexOf(message), 1);
+    const next = await f.request();
+    assert.deepEqual(next.input.slice(0, -1), [...first.input, ...output]);
+    assert.equal(next.input.at(-1).type, "video_metadata_call_output");
+    assert.equal(await f.emit("session_before_compact", { reason: "threshold" }), undefined);
+    await f.finish(await f.reply([read(id)]));
+    const last = await f.request();
+    assert.deepEqual(last.input.slice(0, -1), [...next.input, read(id)]);
+    assert.equal(last.input.at(-1).output.frames[0].timestamp_seconds, 1);
+    assert.equal(await f.finish(await f.reply([answer])), undefined);
+    assert.ok(!JSON.stringify(f.history).includes("base64"));
+    assert.deepEqual(f.reads, [`probe:${path}`, `probe:${path}`, `probe:${path}`, `frames:${path}`]);
+    await f.emit("agent_end");
+    await f.start();
+    const followUp = JSON.stringify(await f.request());
+    assert.ok(followUp.includes(id) && followUp.includes("input_video_reference"));
+    assert.ok(!followUp.includes("base64") && !followUp.includes("video_read_call_output"));
+});
+
+test("video: mixed native, hosted and ordinary calls replay once in wire order including queued input", async () => {
+    const f = await fixture();
+    const id = await f.register();
+    const sent = await f.request();
+    const output = [metadata(id), search, ordinary, image, read(id)];
+    const before = f.events.length;
+    const message = await f.reply(output);
+    assert.equal(f.events.length - before, 2 + 2 * output.length);
+    assert.equal(message.stopReason, "toolUse");
+    assert.deepEqual(message.content.map(c => c.type), ["toolCall"]);
+    assert.equal(await f.finish(message, [{
+        role: "toolResult", toolName: "lookup", toolCallId: "lookup|fc_lookup", content: [{ type: "text", text: "from Pi" }],
+    }]), undefined);
+    assert.equal(f.reads.length, 1, "do not decode if ordinary tools terminate the turn");
+    f.history.push({ role: "user", content: "Follow-up", timestamp: 2 });
+    const next = await f.request();
+    assert.deepEqual(next.input.slice(0, -4), [...sent.input, ...output]);
+    assert.deepEqual(next.input.slice(-4).map((x: Wire) => x.call_id ?? x.role), ["meta", "lookup", "read", "user"]);
+    assert.deepEqual(next.input.at(-3), { type: "function_call_output", call_id: "lookup", output: "from Pi" });
+    assert.equal(next.input.at(-1).content[0].text, "Follow-up");
+});
+
+test("video: done-only ordering, incomplete responses and normally terminated ordinary batches", async () => {
+    const f = await fixture();
+    const id = await f.register();
+    await f.request();
+    const output = [metadata(id), read(id)];
+    await f.finish(await f.reply(output, "completed", false));
+    const replay = await f.request();
+    assert.deepEqual(replay.input.slice(-4, -2), output);
+    assert.deepEqual(replay.input.slice(-2).map((item: Wire) => item.call_id), ["meta", "read"]);
+    const count = f.reads.length;
+    assert.equal(await f.finish(await f.reply([read(id)], "incomplete")), undefined);
+    assert.equal(await f.emit("session_before_compact", { reason: "threshold" }), undefined);
+    assert.equal(f.reads.length, count);
+
+    const terminated = await fixture();
+    const video = await terminated.register();
+    await terminated.request();
+    const message = await terminated.reply([ordinary, read(video)]);
+    assert.equal(await terminated.finish(message, [{ toolCallId: "lookup|fc_lookup", role: "toolResult" }]), undefined);
+    await terminated.emit("agent_end");
+    assert.deepEqual(terminated.reads, [`probe:${path}`]);
+});
+
+async function preparedRead() {
+    const f = await fixture();
+    const id = await f.register();
+    await f.request();
+    await f.finish(await f.reply([ordinary, read(id)]), [{
+        role: "toolResult", toolName: "lookup", toolCallId: "lookup|fc_lookup", content: [{ type: "text", text: "once" }],
+    }]);
+    const sent = await f.request();
+    assert.equal(sent.input.at(-1).type, "video_read_call_output");
+    return { f, sent };
+}
+
+test("video: Pi session retries reuse the exact mixed request without repeating tools or media reads", async () => {
+    const { f, sent } = await preparedRead();
+    const reads = [...f.reads];
+    for (const error of ["503 Service Unavailable", "stream was interrupted"]) {
+        await f.fail(error);
+        await f.start();
+        assert.deepEqual(await f.request(), sent);
+        assert.deepEqual(f.reads, reads);
+    }
+    assert.equal(await f.finish(await f.reply([answer])), undefined);
+});
+
+test("video: never infer a retry from agent_start alone or replay into a changed request", async () => {
+    for (const change of ["missing edit", "different target", "input", "model"]) {
+        const { f } = await preparedRead();
+        await f.fail("503 Service Unavailable", change !== "missing edit");
+        if (change === "different target") f.branch.at(-1)!.targetId = "other";
+        if (change === "input") f.history[0].content = "rewritten";
+        await f.start();
+        await assert.rejects(f.request(change === "model" ? { ...model, id: "other" } : model), /history/);
+    }
+    for (const event of ["agent_settled", "cancel", "before_agent_start", "model_select"]) {
+        const { f } = await preparedRead();
+        await f.fail();
+        if (event === "cancel") await f.emit("agent_settled", { aborted: true });
+        else await f.emit(event, { aborted: false });
+        await f.start();
+        assert.doesNotMatch(JSON.stringify(await f.request()), /video_read_call_output|base64/);
+    }
+});
+
+test("video: ordinary model switches re-arm attachment in the same loop; outstanding media aborts it", async () => {
+    const f = await fixture();
+    f.flags.video_read = false;
+    const previousModel = { ...model, id: "previous" };
+    await f.request(previousModel);
+    const message = await f.reply([ordinary]);
+    f.flags.video_read = true;
+    await f.emit("model_select", { previousModel, model });
+    await f.finish(message, [{
+        role: "toolResult", toolName: "lookup", toolCallId: "lookup|fc_lookup", content: [{ type: "text", text: "done" }],
+    }]);
+    assert.equal(f.ctx.signal.aborted, false);
+    const id = await f.register(); // No intervening agent_start.
+    await f.request();
+    await f.finish(await f.reply([read(id)]));
+    await f.emit("model_select", { previousModel: model, model: previousModel });
+    assert.equal(f.ctx.signal.aborted, true);
+    assert.deepEqual(f.reads, [`probe:${path}`]);
+});
+
+test("video: nested physical tool permission, not virtual selection, UI or prompt text, controls attachment", async () => {
+    const f = await fixture();
+    await f.request();
+    await f.reply([ordinary]);
+    const nested = "lookup|fc_lookup/1";
+    await assert.rejects(f.invoke(nested, "https://example.invalid/clip.mp4"));
+    await assert.rejects(f.invoke(nested, "\\\\server\\share\\file.mp4"));
+    await assert.rejects(f.invoke("other|fc_unknown"));
+    f.flags.video_read = false;
+    await assert.rejects(f.invoke(nested));
+    f.flags.video_read = true;
+    f.selection.delete(active);
+    await assert.rejects(f.invoke(nested));
+    f.selection.add(active);
+    await f.invoke(nested);
+    assert.deepEqual(f.reads, [`probe:${path}`]);
+});
+
+test("video: auxiliary requests, stale branches, shutdown and same-instance restart", async () => {
+    const f = await fixture();
+    await f.register();
+    for (const options of [
+        { ...f.original, disableContinuation: true }, { ...f.original, sessionId: "aux" },
+        { ...f.original, onPayload: undefined }, { ...f.original, signal: new AbortController().signal },
+    ]) assert.equal(f.bridge.wrapOptions(model, options), options);
+    f.branch.length = 0;
+    await assert.rejects(f.request(), /history/);
+    await f.emit("session_shutdown", { reason: "fork" });
+    await f.emit("session_start", { reason: "fork" });
+    f.history.splice(1);
+    await f.start("child");
+    const fresh = await f.register();
+    assert.ok(JSON.stringify((await f.request()).input.at(-1)).includes(fresh));
+    await f.emit("session_tree");
+    await f.start();
+    assert.ok(!JSON.stringify(await f.request()).includes("input_video_reference"));
+    f.bridge.dispose();
+});
+
+test("video: abort or refuse mismatched history, physical model and unregistered IDs before media access", async () => {
+    for (const change of ["history", "model", "cancel", "foreign", "disabled"]) {
+        const f = await fixture();
+        const id = await f.register();
+        await f.request();
+        const message = await f.reply([read(change === "foreign" ? "../other.mp4" : id)]);
+        if (change === "foreign") {
+            await assert.rejects(f.finish(message), /history/);
+        } else {
+            await f.finish(message);
+            if (change === "cancel") f.ctx.abort();
+            if (change === "history") f.history[0].content = "unrelated";
+            if (change === "disabled") f.flags.video_read = false;
+            if (change === "cancel") assert.equal(f.bridge.wrapOptions(model, f.original), f.original);
+            else await assert.rejects(f.request(change === "model" ? { ...model, id: "other" } : model), /history/);
+        }
+        assert.deepEqual(f.reads, [`probe:${path}`]);
+    }
+});

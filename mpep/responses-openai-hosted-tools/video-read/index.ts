@@ -1,0 +1,307 @@
+import { isDeepStrictEqual } from "node:util";
+import { isContextOverflow, isRetryableAssistantError, type Model, type StreamOptions } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { HostedToolsModel } from "../config.ts";
+import type { HostedVideoBridge } from "../request-routing.ts";
+import {
+    registerAttachment,
+    sameModel,
+    VideoRegistry,
+    type AttachmentBatch,
+    type VideoDependencies,
+} from "./registry.ts";
+import {
+    alignmentError,
+    clientPayload,
+    planContinuation,
+    prepareVideoRequest,
+    VideoStream,
+    type Pending,
+    type SentRequest,
+    type VideoPayload,
+} from "./replay.ts";
+
+const marker = "mpep.video-continuation";
+
+interface Request extends AttachmentBatch {
+    token: symbol;
+    sent: SentRequest;
+    payload: VideoPayload;
+    stream: VideoStream;
+}
+
+// A failed response is never replayed. Keep only the already assembled request
+// until Pi either omits this exact failure for retry or settles the operation.
+interface Retry extends Pick<Request, "model" | "sent" | "payload"> {
+    failedId: string;
+    owner: AbortSignal;
+    leaf?: string;
+}
+
+interface Run {
+    ctx: ExtensionContext;
+    sessionId: string;
+    controller: AbortController;
+    owner?: AbortSignal;
+    detach: () => void;
+    request?: Request;
+    pending?: Pending;
+    route?: HostedToolsModel;
+    waitingForRoute: boolean;
+}
+
+/**
+ * Per-extension state, never shared between sessions or child agents. Pi owns
+ * transport, tool permissions, message persistence and all ordinary tool calls.
+ * Only a real agent request may spend a staged video continuation.
+ */
+export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDependencies): HostedVideoBridge {
+    const { media, enabled } = dependencies;
+    const registry = new VideoRegistry();
+    let run: Run | undefined;
+    let retry: Retry | undefined;
+    let sessionId: string | undefined;
+    let manager: ExtensionContext["sessionManager"] | undefined;
+
+    function endRun(): void {
+        const previous = run;
+        run = undefined;
+        if (!previous) return;
+        previous.detach();
+        previous.request = undefined;
+        previous.pending = undefined;
+        previous.controller.abort();
+    }
+
+    function reset(): void {
+        retry = undefined;
+        endRun();
+        registry.clear();
+    }
+
+    function discardRetry(): void {
+        if (!retry) return;
+        retry = undefined;
+        registry.clear();
+    }
+
+    function owns(current: Run, ctx: ExtensionContext): boolean {
+        return run === current && manager === ctx.sessionManager && current.sessionId === manager.getSessionId() &&
+            !current.controller.signal.aborted && !current.owner?.aborted;
+    }
+
+    function startRun(ctx: ExtensionContext): void {
+        endRun();
+        const id = ctx.sessionManager.getSessionId();
+        if (sessionId !== id || manager !== ctx.sessionManager) reset();
+        manager = ctx.sessionManager;
+        sessionId = id;
+        const owner = ctx.signal;
+        if (owner?.aborted) return reset();
+        const cancel = () => reset();
+        run = {
+            ctx, sessionId: id, owner,
+            controller: new AbortController(),
+            waitingForRoute: false,
+            detach: () => owner?.removeEventListener("abort", cancel),
+        };
+        owner?.addEventListener("abort", cancel, { once: true });
+    }
+
+    // The tool is registered exactly once. video-tools owns physical visibility
+    // and the tool_call guard, including parent IDs for nested calls.
+    registerAttachment(pi, dependencies, ctx => run && owns(run, ctx) ? run.request : undefined);
+
+    pi.on("session_start", (_event, ctx) => {
+        reset();
+        manager = ctx.sessionManager;
+        sessionId = manager.getSessionId();
+    });
+    function closeSession(): void {
+        reset();
+        manager = undefined;
+        sessionId = undefined;
+    }
+    pi.on("session_shutdown", closeSession);
+    pi.on("session_tree", reset);
+    pi.on("model_select", (_event, ctx) => {
+        const active = run && owns(run, ctx);
+        const wasPending = retry || run?.pending || run?.request?.sent.ids.size || run?.request?.staged.length;
+        reset();
+        if (wasPending) return ctx.abort();
+        // Model changes inside an ordinary tool do not emit a new agent_start.
+        // Re-arm the same live loop, without keeping its previous physical route.
+        if (active) startRun(ctx);
+    });
+    pi.on("before_agent_start", discardRetry);
+    pi.on("agent_start", (_event, ctx) => startRun(ctx));
+    pi.on("agent_end", (_event, ctx) => {
+        // Extension agent_end has no willRetry. Record the branch tip *before*
+        // AgentSession._prepareRetry appends its context_edit, not at turn_end
+        // where other boundary drafts may still be waiting to be committed.
+        if (retry && run?.owner === retry.owner && owns(run, ctx)) {
+            retry.leaf = ctx.sessionManager.getLeafId() ?? undefined;
+        } else discardRetry();
+        endRun();
+    });
+    pi.on("message_start", ({ message }) => {
+        // Queued prompts can start a low-level loop without before_agent_start.
+        if (message.role === "user" || message.role === "custom") discardRetry();
+    });
+    pi.on("agent_before_settle", discardRetry);
+    pi.on("agent_settled", event => {
+        if (event.aborted || retry) reset();
+        else endRun();
+    });
+
+    pi.on("session_before_compact", event => {
+        if (event.reason !== "manual" && run?.pending?.hasVideoCalls) return { cancel: true };
+    });
+    pi.on("session_compact", (_event, ctx) => {
+        // There is no safe splice across a rewritten prefix. Never send a
+        // continuation stripped of its original calls after a compaction.
+        if (retry || run?.pending) {
+            reset();
+            ctx.abort();
+        }
+    });
+
+    pi.on("context_with_system", ({ messages }) => {
+        if (run && (retry || run.pending)) run.waitingForRoute = true;
+        // Pi 1.10 needs non-assistant context at its continuation boundary.
+        // Remove just our empty marker from the request copy for every API,
+        // including later requests after a reload or a physical route change.
+        const visible = messages.filter(message => message.role !== "custom" || message.customType !== marker);
+        if (visible.length !== messages.length) return { messages: visible };
+    });
+    pi.on("before_provider_request", (_event, ctx) => {
+        // A virtual route can change to a provider that never invokes our
+        // wrapper. Only an agent context arms this guard; auxiliary hooks alone
+        // cannot arm it. Abort before the adapter sends an incomplete history.
+        if (run?.waitingForRoute && (retry || run.pending) && owns(run, ctx)) {
+            reset();
+            ctx.abort();
+            throw alignmentError();
+        }
+    });
+
+    pi.on("turn_end", (event, ctx) => {
+        const current = run;
+        const request = current?.request;
+        if (!current || !request || !owns(current, ctx)) return;
+        current.request = undefined;
+        const message = event.message;
+        if (message.role === "assistant" && event.outcome === "error" && current.owner &&
+            request.sent.ids.size && !event.toolResults.length && !request.staged.length &&
+            sameModel(request.model, { api: message.api, provider: message.provider, id: message.model }) &&
+            !isContextOverflow(message) && isRetryableAssistantError(message)) {
+            const { model, sent, payload } = request;
+            retry = { model, sent, payload, failedId: event.messageEntryId, owner: current.owner };
+            return;
+        }
+        if (message.role !== "assistant" || event.outcome !== "completed" ||
+            (message.stopReason !== "stop" && message.stopReason !== "toolUse")) {
+            reset();
+            return;
+        }
+        try {
+            const physical = { api: message.api, provider: message.provider, id: message.model };
+            if (!sameModel(request.model, physical) || !enabled(physical)) throw alignmentError();
+            const added = registry.commit(request, event);
+            const output = request.stream.finish(event, !!(request.sent.ids.size || added.length));
+            if (!output) return;
+            const pending = planContinuation(request.sent, output, added, event);
+            current.pending = pending;
+            if (!pending) return;
+            current.route = request.model;
+            // Pi naturally advances ordinary tool batches unless the tools
+            // terminated the run. Do not override that decision or run them again.
+            if (event.toolResults.length) return;
+            if (!pending.hasVideoCalls) throw alignmentError();
+            if (event.context.canContinue) return { continue: true };
+            return {
+                entries: [
+                    ...event.entries,
+                    { type: "custom_message", customType: marker, content: [], display: false },
+                ],
+                continue: true,
+            };
+        } catch {
+            reset();
+            ctx.abort();
+            throw alignmentError();
+        }
+    });
+
+    function wrapOptions<T extends StreamOptions>(model: Model<string>, options: T): T {
+        const current = run;
+        const onPayload = options.onPayload;
+        if (!current || !onPayload || options.disableContinuation || model.api !== "openai-responses" ||
+            !enabled(model) || !owns(current, current.ctx) ||
+            (options.sessionId !== undefined && options.sessionId !== current.sessionId) ||
+            (current.owner && options.signal !== current.owner)) return options;
+
+        const onEvent = options.onProviderStreamEvent;
+        const signal = options.signal
+            ? AbortSignal.any([options.signal, current.controller.signal])
+            : current.controller.signal;
+        // A retained options object must not retain a completed request's media.
+        const token = Symbol();
+        return {
+            ...options,
+            onPayload: async (payload, requested) => {
+                signal.throwIfAborted();
+                current.waitingForRoute = false;
+                const replacement = await onPayload(payload, requested);
+                const finalized = replacement === undefined ? payload : replacement;
+                signal.throwIfAborted();
+                try {
+                    if (!owns(current, current.ctx) || !sameModel(model, requested) || !enabled(requested) ||
+                        (current.route && !sameModel(current.route, requested))) throw alignmentError();
+                    const sources = registry.active(current.ctx, model);
+                    if (!clientPayload(finalized)) {
+                        if (retry || current.pending || sources.size) throw alignmentError();
+                        return finalized;
+                    }
+                    let prepared: Pick<Request, "sent" | "payload">;
+                    if (retry) {
+                        // A new abort signal or a 503 alone proves nothing. Require
+                        // Pi's branch-local omission AND the entire pre-video request
+                        // to match. In particular, never redo reads or ordinary tools.
+                        const { failedId } = retry;
+                        const edit = current.ctx.sessionManager.getBranch().findLast(entry =>
+                            entry.type === "context_edit" && entry.targetId === failedId);
+                        if (!current.owner || current.owner === retry.owner || retry.owner.aborted || !retry.leaf ||
+                            edit?.type !== "context_edit" || edit.parentId !== retry.leaf || edit.replacement !== null ||
+                            !sameModel(retry.model, requested) || !isDeepStrictEqual(retry.sent.baseline, finalized) ||
+                            !isDeepStrictEqual(retry.sent.ids, new Set(sources.keys()))) throw alignmentError();
+                        prepared = retry;
+                        retry = undefined;
+                    } else {
+                        prepared = await prepareVideoRequest(finalized, current.pending, sources, media, signal);
+                    }
+                    signal.throwIfAborted();
+                    if (!owns(current, current.ctx) || !enabled(requested)) throw alignmentError();
+                    current.request = {
+                        token, model: { api: model.api, provider: model.provider, id: model.id },
+                        signal, staged: [], sent: prepared.sent, payload: prepared.payload, stream: new VideoStream(),
+                    };
+                    current.pending = undefined;
+                    return prepared.payload;
+                } catch (error) {
+                    if (run === current) reset();
+                    throw error;
+                }
+            },
+            onProviderStreamEvent: async (data, physical) => {
+                const request = current.request;
+                if (request?.token === token && owns(current, current.ctx) && sameModel(model, physical)) {
+                    request.stream.observe(data);
+                }
+                await onEvent?.(data, physical);
+            },
+        } as T;
+    }
+
+    return { wrapOptions, dispose: closeSession };
+}

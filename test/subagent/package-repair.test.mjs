@@ -158,6 +158,24 @@ test("Pi 1.8 validates tool selectors before startup and preserves structured de
 		mailbox, options.cwd, context), /conflicts with required structured-output tool/);
 });
 
+test("scout loads hosted tools once without granting local attach_video or changing its model", async (t) => {
+	const options = fixture(t);
+	const role = agent(options, {
+		name: "scout",
+		model: "custom/scout-model",
+		tools: ["read", "grep", "find", "ls"],
+		excludeTools: ["attach_video", "bash*"],
+	});
+	const { args } = await buildSpawn(role, instance(options), options.cwd, {
+		cwd: options.cwd, isProjectTrusted: () => false, model: { provider: "custom", id: "parent" },
+	});
+	const hosted = join("responses-openai-hosted-tools", "index.ts");
+	assert.equal(args.filter((arg, i) => args[i - 1] === "--extension" && arg.endsWith(hosted)).length, 1);
+	assert.equal(args[args.indexOf("--model") + 1], role.model);
+	assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls,request_compaction");
+	assert.equal(args[args.indexOf("--exclude-tools") + 1], "attach_video,bash*");
+});
+
 test("role-builtins are kept verbatim and MCP still uses the role-filtered path", async (t) => {
 	const options = fixture(t);
 	const plan = await buildSpawn(agent(options, {

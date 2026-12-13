@@ -23,7 +23,8 @@ const builtinIds = [
 	"stderr-guard",
 	"user-bubble",
 	"responses-ws",
-	"responses-OpenAI-offical-search",
+	"responses-openai-hosted-tools",
+	"video-reader",
 	"tips",
 	"christina-mode",
 ] as const;

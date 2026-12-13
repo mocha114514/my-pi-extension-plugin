@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import test from "node:test";
+import { createMediaReader, type MediaFrame } from "../../../mpep/shared/media/index.ts";
+import { decodeAudio, wavFromPcm } from "../../../mpep/shared/media/audio/read.ts";
+import { parseProbe } from "../../../mpep/shared/media/ffmpeg/probe.ts";
+import { runMediaProcess } from "../../../mpep/shared/media/ffmpeg/process.ts";
+import { collectFrames, frameArgs } from "../../../mpep/shared/media/video/read.ts";
+import { checkFrameSource, frameBatches, planFrames } from "../../../mpep/shared/media/video/sampling.ts";
+
+const phone = parseProbe(Buffer.from(JSON.stringify({
+	format: { start_time: "7.5", duration: "11.5" },
+	streams: [{
+		index: 0, codec_type: "video", width: 1920, height: 1080,
+		start_time: "7.5", duration: "4", avg_frame_rate: "50/2",
+		side_data_list: [{ rotation: 90 }], tags: { rotate: "90" },
+	}],
+})));
+
+test("phone display matrix: validate portrait pixels, autorotate once, crop before resizing", () => {
+	assert.deepEqual(phone.probe, { durationSeconds: 4, width: 1080, height: 1920, sourceFps: 25, hasAudio: false });
+	const plan = planFrames({
+		frameIndices: [7, 0, 7],
+		crop: { x: 1, y: 1501, width: 800, height: 400 },
+		size: { width: 320, height: 160 },
+	});
+	const video = checkFrameSource(plan, phone);
+	assert.deepEqual(frameBatches(plan), [[0, 7]]);
+	const args = frameArgs("phone.mp4", video, plan, plan.points);
+	assert.ok(!args.includes("-ss") && !args.includes("-noautorotate"));
+	assert.ok(!args.some((arg) => arg.startsWith("-display_rotation")));
+	const filters = args[args.indexOf("-vf") + 1];
+	assert.doesNotMatch(filters, /transpose|rotate=/);
+	assert.match(filters, /crop=800:400:1:1501:exact=1,scale=320:160/);
+	assert.throws(() => checkFrameSource({ ...plan, crop: { x: 1080, y: 0, width: 1, height: 1 } }, phone), RangeError);
+});
+
+test("sampling uses half-open slots and rational source PTS, not nominal FPS", () => {
+	const interval = { startSeconds: 1, endSeconds: 2 };
+	const plan = planFrames({ ...interval, count: 4 });
+	assert.deepEqual(plan.points, [1, 1.25, 1.5, 1.75]);
+	assert.deepEqual(planFrames({ ...interval, fps: 4 }).points, plan.points);
+	assert.deepEqual(frameBatches(planFrames({ timestamps: [100, 1, 2, 1] })), [[1, 2], [100]]);
+	const args = frameArgs("vfr.mp4", checkFrameSource(plan, phone), plan, plan.points);
+	assert.ok(args.includes("-start_at_zero") && args.includes("-copyts"));
+	assert.equal(args[args.indexOf("-protocol_whitelist") + 1], "file");
+	assert.equal(args[args.indexOf("-ss") + 1], "1.000000");
+
+	// Only the packet boundaries are relevant; no external codecs are needed.
+	const image = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
+	const frames = new Map<number, MediaFrame>();
+	collectFrames({
+		data: Buffer.concat([image, image, image, image]),
+		stats: Buffer.from("1010 1/1000 5\n1010 1/1000 5\n1451 1/1000 5\n2000 1/1000 5\n"),
+	}, plan, frames);
+	assert.deepEqual([...frames.keys()], [1.01, 1.451]);
+	assert.throws(() => collectFrames({ data: image, stats: Buffer.from("1010 1/1000 6") }, plan, frames));
+});
+
+test("PCM WAV reports actual RIFF size, sample layout and data length", () => {
+	const pcm = Buffer.alloc(400 * 2 * 2, 0x18);
+	const wav = wavFromPcm(pcm, 16000, 2);
+	assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+	assert.equal(wav.readUInt32LE(4), wav.length - 8);
+	assert.equal(wav.toString("ascii", 8, 16), "WAVEfmt ");
+	assert.equal(wav.readUInt32LE(16), 16);
+	assert.equal(wav.readUInt16LE(20), 1);
+	assert.equal(wav.readUInt16LE(22), 2);
+	assert.equal(wav.readUInt32LE(24), 16000);
+	assert.equal(wav.readUInt32LE(28), 64000);
+	assert.equal(wav.readUInt16LE(32), 4);
+	assert.equal(wav.readUInt16LE(34), 16);
+	assert.equal(wav.toString("ascii", 36, 40), "data");
+	assert.equal(wav.readUInt32LE(40), pcm.length);
+	assert.deepEqual(wav.subarray(44), pcm);
+	assert.throws(() => wavFromPcm(Buffer.alloc(3), 16000, 1));
+});
+
+test("reject non-local input, bad samples and absent audio before decoding", async () => {
+	const reader = createMediaReader("unused");
+	for (const name of ["https://example.invalid/a.mp4", "file://host/video", "\\\\server\\share\\clip", "pipe:0"]) {
+		await assert.rejects(reader.probe(name), /Expected a local media file/);
+	}
+	await assert.rejects(reader.readFrames("unused", { timestamps: [NaN] }), RangeError);
+	await assert.rejects(reader.readFrames("unused", { frameIndices: [1.5] }), RangeError);
+	await assert.rejects(reader.readFrames("unused", { startSeconds: 0, endSeconds: 1, count: 129 }), RangeError);
+	await assert.rejects(reader.readAudio("unused", { startSeconds: 1, endSeconds: 1 }), RangeError);
+	await assert.rejects(decodeAudio("unused", "unused", phone, { startSeconds: 0, endSeconds: 1 }), /no audio/);
+	await assert.rejects(runMediaProcess("ffmpeg", [], 16), /Invalid local media executable/);
+});
+
+test("abort targets only the owned child and waits for close without exposing its arguments", async (t) => {
+	const kills: string[] = [];
+	const child = Object.assign(new EventEmitter(), {
+		pid: 123, exitCode: null, signalCode: null,
+		stdout: new EventEmitter(), stderr: new EventEmitter(),
+		kill: (signal: string) => kills.push(signal),
+	});
+	const spawn = t.mock.method(childProcess, "spawn", () => child);
+	const controller = new AbortController();
+	const result = runMediaProcess(process.execPath, ["private"], 16, controller.signal);
+	const rejected = assert.rejects(result, { name: "AbortError", message: "Media read aborted" });
+	controller.abort("private");
+	assert.deepEqual(kills, ["SIGKILL"]);
+	child.emit("close", null);
+	await rejected;
+	assert.equal(spawn.mock.callCount(), 1);
+});
