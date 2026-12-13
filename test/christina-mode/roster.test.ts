@@ -344,6 +344,35 @@ test("concurrent creates respect the six-process cap without allocating an extra
 	assert.equal(ids.length, 6);
 });
 
+test("custom admission limits apply to creation, wake and recovery without evicting live workers", async () => {
+	const { roster, created, ids } = setup();
+	roster.setLiveWorkerLimit(7);
+	for (let i = 1; i <= 7; i++) {
+		const result = await roster.manage("create", undefined, undefined, undefined, `Worker ${i}`);
+		assert.equal(result.limit, 7);
+	}
+	created[0].crash();
+	await roster.manage("release", "w2");
+	roster.setLiveWorkerLimit(1);
+	const over = await roster.manage("list");
+	assert.equal(over.aliveCount, 5);
+	assert.equal(over.limit, 1);
+	const full = /process limit \(1\)/;
+	await assert.rejects(roster.manage("create", undefined, undefined, undefined, "Over limit"), full);
+	await assert.rejects(roster.manage("wake", "w2"), full);
+	await assert.rejects(roster.recover("w1", "restart"), full);
+	await assert.rejects(roster.recover("w1", "reset"), full);
+	assert.equal(ids.length, 7);
+	assert.equal(created.length, 7);
+
+	for (const id of ["w3", "w4", "w5", "w6"]) await roster.manage("release", id);
+	await assert.rejects(roster.manage("wake", "w2"), full, "one process still fills the new limit");
+	await roster.manage("release", "w7");
+	assert.equal((await roster.manage("wake", "w2")).aliveCount, 1);
+	roster.setLiveWorkerLimit(2);
+	assert.equal((await roster.manage("wake", "w1")).aliveCount, 2);
+});
+
 test("releasing the last worker leaves zero processes and permits an explicit wake or create", async () => {
 	const { roster, created, ids } = setup();
 	assert.equal((await roster.manage("create", undefined, undefined, undefined, "First worker")).workerId, "w1");

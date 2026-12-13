@@ -1,10 +1,9 @@
+import { DEFAULT_MAX_LIVE_WORKERS } from "./config.ts";
 import type { ChristinaRosterRow } from "./roster-types.ts";
 import type { WorkerLaunchOverrides } from "./worker/launch-settings.ts";
 import type { ChristinaWorkerManager } from "./worker/manager.ts";
 import type { WorkerSnapshot } from "./worker/types.ts";
 import { normalizeWorkerName } from "./worker-name.ts";
-
-const LIVE_WORKER_LIMIT = 6;
 
 // The factory stamps only newly constructed managers. Keep the exported name
 // stable, but never promote a retained v1 writer by rebinding its foreground:
@@ -75,6 +74,7 @@ export class ChristinaRoster {
 	private readonly queued = new Set<(error: Error) => void>();
 	private mutationTail = Promise.resolve();
 	private retired = false;
+	private liveWorkerLimit = DEFAULT_MAX_LIVE_WORKERS;
 	private readonly ids: Set<string>;
 	private names = new Map<string, string>();
 	private store: SlotStorage;
@@ -114,6 +114,11 @@ export class ChristinaRoster {
 
 	private checkManagerProtocol(entry: WorkerEntry): void {
 		entry.predecessor = entry.manager && !hasProtocol(entry.manager, TREE_INSTANCE_PROTOCOL) ? true : undefined;
+	}
+
+	/** A lower cap affects new admissions only; retained workers keep their processes and leases. */
+	setLiveWorkerLimit(limit = DEFAULT_MAX_LIVE_WORKERS): void {
+		this.liveWorkerLimit = limit;
 	}
 
 	rows(): ChristinaRosterRow[] {
@@ -292,7 +297,7 @@ export class ChristinaRoster {
 		return {
 			workers,
 			aliveCount,
-			limit: LIVE_WORKER_LIMIT,
+			limit: this.liveWorkerLimit,
 			...(workerId === undefined ? {} : { workerId }),
 		};
 	}
@@ -328,8 +333,8 @@ export class ChristinaRoster {
 			// A broken RPC connection is not proof that its OS process exited.
 			if (id !== excludeId && (transition || manager?.hasLiveProcess())) occupied++;
 		}
-		if (occupied >= LIVE_WORKER_LIMIT) {
-			throw new Error(`The christina worker process limit (${LIVE_WORKER_LIMIT}) has been reached.`);
+		if (occupied >= this.liveWorkerLimit) {
+			throw new Error(`The christina worker process limit (${this.liveWorkerLimit}) has been reached.`);
 		}
 	}
 

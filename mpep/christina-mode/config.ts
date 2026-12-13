@@ -16,6 +16,7 @@ import { configFilePath, ensureChristinaDirs } from "./paths.ts";
 import { fsyncDirectoryBestEffort } from "./storage-fs.ts";
 
 export const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const DEFAULT_MAX_LIVE_WORKERS = 6;
 export const DEFAULT_REMIND_INTERVAL_PERCENT = 25;
 export const DEFAULT_STALL_TIMEOUT_SECONDS = 600;
 
@@ -28,6 +29,8 @@ export interface ChristinaConfig {
 	thinking?: string;
 	/** Ordered, deduplicated candidate thinking levels configured in christina-mode.md. */
 	thinkings?: string[];
+	/** Per-session process cap. Released archives do not count toward it. */
+	maxLiveWorkers?: number;
 	remindIntervalPercent: number;
 	stallTimeoutSeconds: number;
 	christinaPrompt: string;
@@ -39,8 +42,16 @@ export interface ChristinaConfig {
 interface RawFrontmatter extends Record<string, unknown> {
 	model?: unknown;
 	thinking?: unknown;
+	max_live_workers?: unknown;
 	remind_interval_percent?: unknown;
 	stall_timeout_seconds?: unknown;
+}
+
+function liveWorkerSetting(locale: Locale): string {
+	const comment = locale === "zh-CN"
+		? `# 同一会话允许同时存活的最大员工进程数量（正整数，默认 ${DEFAULT_MAX_LIVE_WORKERS}）`
+		: `# Maximum live worker processes per session (positive integer, default ${DEFAULT_MAX_LIVE_WORKERS}).`;
+	return `${comment}\nmax_live_workers: ${DEFAULT_MAX_LIVE_WORKERS}`;
 }
 
 const DEFAULT_ZH_CONFIG_TEMPLATE = `---
@@ -55,6 +66,7 @@ const DEFAULT_ZH_CONFIG_TEMPLATE = `---
 #   - low
 model:
 thinking:
+${liveWorkerSetting("zh-CN")}
 # 每隔多少百分比的有效压缩窗口注入一次 <christina-mode-remind>（1~100；填 0 关闭周期提醒）
 remind_interval_percent: 25
 # 后台执行员工连续多少秒没有任何输出、工具执行或状态心跳时，触发一次异常检查提醒（填 0 关闭）
@@ -75,6 +87,7 @@ const DEFAULT_EN_CONFIG_TEMPLATE = `---
 #   - low
 model:
 thinking:
+${liveWorkerSetting("en")}
 # Inject <christina-mode-remind> every N% of the effective compaction window (1-100; 0 disables).
 remind_interval_percent: 25
 # Warn the foreground agent after N seconds of zero worker output/tool/heartbeat activity (0 disables).
@@ -82,7 +95,7 @@ stall_timeout_seconds: 600
 ---
 `;
 
-const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
+const buildZhChristinaPrompt = (maxLiveWorkers: number) => `<Christina_mode>
 
 ### [助手模式已激活]
 
@@ -104,7 +117,7 @@ const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
 - 员工编队与生命周期规则：
   - 开启或重新打开助手模式时，默认没有运行中的员工，历史员工须按需唤醒。正常热重载只保留原有进程，不补启动员工。每个员工拥有独立的上下文、会话档案、心跳监测与审批队列，且都具备与你同级的操作权限。
   - 你可以通过 \`christina_worker\` 按需**新增**员工、**查看**当前员工名册、**释放**暂时不用的员工进程，或**唤醒**已释放/历史存档的员工。
-  - 同一会话**最多同时存活 6 个员工进程**（磁盘存档数量不限）。可以按需释放所有空闲员工，**存活数可以降为 0**。
+  - 同一会话**最多同时存活 ${maxLiveWorkers} 个员工进程**（磁盘存档数量不限）。可以按需释放所有空闲员工，**存活数可以降为 0**。
   - 员工一旦被释放（或重启旧会话后尚未唤醒），必须先调用 \`christina_worker({ action: "wake", workerId })\` 将其拉起，才能向它发送消息或控制指令。
   - 多个员工**共享同一个工作目录**。同时调度多个员工时，务必合理拆分职责、错开要修改的文件，避免并发编辑同一文件引发覆盖冲突。
   - 员工配有心跳静默监测。收到心跳异常提醒时，先用 \`christina_status\` 查明是在正常执行耗时操作还是确实卡死，有确凿证据再考虑打断。
@@ -129,9 +142,9 @@ const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
 1. **\`christina_worker\`（管理员工名册与进程生命周期）**
    - \`action\`：
      - \`"list"\`：分页查看当前会话员工名册（\`workerId\`、\`name\`、运行/休眠状态、当前存活数与上限）以及 \`christina-mode.md\` 中配置的可选 \`model\` 与 \`thinking\` 列表（首项为默认启动项）；出现 \`data.pagination\` 时按提供的 \`cursor\` / \`nextAction\` 续读，不要把参数传给 \`create\` / \`release\` / \`wake\`。
-     - \`"create"\`：创建一个全新员工并启动其进程，自动分配新的底层工号 \`workerId\`（受“最多同时存活 6 个”限制）。**必须传入 \`name\` 参数**为其指定一个直观、符合职责且在当前会话内不重复的名字（后续工具调用仍一律使用 \`workerId\` 寻址）。**正常情况下请省略 \`model\` 与 \`thinking\` 参数，直接按默认配置拉起**；仅当上层用户明确要求定制新员工的模型或思考强度时，先调用 \`christina_worker({ action: "list" })\` 查看可选列表，再传入列表中的对应项（禁止传入列表之外的值；配置中留空的字段不可传参）。员工创建后其定制参数会被持久记住。
+     - \`"create"\`：创建一个全新员工并启动其进程，自动分配新的底层工号 \`workerId\`（受“最多同时存活 ${maxLiveWorkers} 个”限制）。**必须传入 \`name\` 参数**为其指定一个直观、符合职责且在当前会话内不重复的名字（后续工具调用仍一律使用 \`workerId\` 寻址）。**正常情况下请省略 \`model\` 与 \`thinking\` 参数，直接按默认配置拉起**；仅当上层用户明确要求定制新员工的模型或思考强度时，先调用 \`christina_worker({ action: "list" })\` 查看可选列表，再传入列表中的对应项（禁止传入列表之外的值；配置中留空的字段不可传参）。员工创建后其定制参数会被持久记住。
      - \`"release"\`：仅停止并释放指定 \`workerId\` 的后台进程，**完整保留其会话历史档案**以便日后按需唤醒（有待处理删除审批时不可直接释放）。
-     - \`"wake"\`：重新拉起处于已释放或未启动状态的历史 \`workerId\` 并恢复其原有会话档案（受“最多同时存活 6 个”限制）。
+     - \`"wake"\`：重新拉起处于已释放或未启动状态的历史 \`workerId\` 并恢复其原有会话档案（受“最多同时存活 ${maxLiveWorkers} 个”限制）。
 
 2. **\`christina_send\`（向指定员工下达指令或回复）**
    - \`workerId\`：必填，目标必须为当前**已存活**的员工（已释放或未拉起的员工必须先用 \`christina_worker\` 唤醒）。
@@ -172,7 +185,7 @@ const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
 const DEFAULT_ZH_REMIND_PROMPT =
 	"- 请注意，当前处于助手模式中：严格遵循助手职责、多员工调度与 `workerId` 规范工作。";
 
-const DEFAULT_EN_CHRISTINA_PROMPT = `<Christina_mode>
+const buildEnChristinaPrompt = (maxLiveWorkers: number) => `<Christina_mode>
 
 ### [Christina Mode Active]
 
@@ -194,7 +207,7 @@ const DEFAULT_EN_CHRISTINA_PROMPT = `<Christina_mode>
 - Worker Roster & Lifecycle Rules:
   - When Christina Mode is enabled or reopened, no workers are running by default; wake archived workers only when needed. A normal hot reload keeps existing processes without starting any new ones. Each worker has its own independent context, session archive, heartbeat monitor, and approval queue, and holds the same level of permissions as you.
   - Use \`christina_worker\` to **create** new workers, **list** the current roster, **release** an idle/unused worker process while keeping its archive, or **wake** a released/historical worker when needed.
-  - At most **6 worker processes** may be alive simultaneously in a session (on-disk archive count is unlimited). You can release all idle workers, leaving **zero live workers**.
+  - At most **${maxLiveWorkers} worker ${maxLiveWorkers === 1 ? "process" : "processes"}** may be alive simultaneously in a session (on-disk archive count is unlimited). You can release all idle workers, leaving **zero live workers**.
   - You must explicitly wake a released or dormant worker via \`christina_worker({ action: "wake", workerId })\` before sending messages or control commands to it.
   - All workers **share the same working directory**. When coordinating multiple workers concurrently, divide responsibilities cleanly and avoid having multiple workers edit the same files at the same time to prevent overwrite conflicts.
   - Each worker is monitored by a heartbeat silence detector. When you receive a heartbeat alert, inspect with \`christina_status\` first to confirm whether it is performing normal long-running work or actually hung, and only interrupt with solid evidence.
@@ -219,9 +232,9 @@ Collaborate with your background workers using these 5 tools; except for \`chris
 1. **\`christina_worker\` (Manage worker roster and process lifecycle)**
    - \`action\`:
      - \`"list"\`: Page through the session roster (\`workerId\`, \`name\`, live/released state, current alive count and limit), along with the configured candidate \`model\` and \`thinking\` lists from \`christina-mode.md\` (the first entry is the default). If \`data.pagination\` is returned, continue with the supplied \`cursor\` / \`nextAction\`; never pass pagination arguments to \`create\`, \`release\`, or \`wake\`.
-     - \`"create"\`: Spawn a new worker process with an auto-assigned underlying \`workerId\` (subject to the max 6 alive limit). **You must pass \`name\`** to give the worker an intuitive, role-matched name that is unique within the current session (subsequent tool calls still address the worker strictly by \`workerId\`). **By default, omit \`model\` and \`thinking\` so the worker launches with the default configuration.** Only when the upstream user explicitly requests a specific model or thinking level, inspect available options via \`christina_worker({ action: "list" })\` first and pass values from those lists (values outside the configured lists or for unconfigured fields are rejected). Custom parameters chosen at creation are persisted for that worker.
+     - \`"create"\`: Spawn a new worker process with an auto-assigned underlying \`workerId\` (subject to the ${maxLiveWorkers}-worker limit). **You must pass \`name\`** to give the worker an intuitive, role-matched name that is unique within the current session (subsequent tool calls still address the worker strictly by \`workerId\`). **By default, omit \`model\` and \`thinking\` so the worker launches with the default configuration.** Only when the upstream user explicitly requests a specific model or thinking level, inspect available options via \`christina_worker({ action: "list" })\` first and pass values from those lists (values outside the configured lists or for unconfigured fields are rejected). Custom parameters chosen at creation are persisted for that worker.
      - \`"release"\`: Stop and release the process of the specified \`workerId\` while **preserving its session archive on disk** for future wake-up (cannot release while a deletion approval is pending).
-     - \`"wake"\`: Restart and resume a previously released or dormant \`workerId\` from its preserved session archive (subject to the max 6 alive limit).
+     - \`"wake"\`: Restart and resume a previously released or dormant \`workerId\` from its preserved session archive (subject to the ${maxLiveWorkers}-worker limit).
 
 2. **\`christina_send\` (Send instructions or replies to a specific worker)**
    - \`workerId\`: Required. Target worker must currently be **alive** (wake released/dormant workers first via \`christina_worker\`).
@@ -268,10 +281,13 @@ export function getDefaultTemplate(locale: Locale = getLocale()): string {
 }
 
 /** Return the built-in system and reminder prompts for the requested locale. */
-export function getBuiltInPrompts(locale: Locale = getLocale()): { christinaPrompt: string; remindPrompt: string } {
+export function getBuiltInPrompts(
+	locale: Locale = getLocale(),
+	maxLiveWorkers = DEFAULT_MAX_LIVE_WORKERS,
+): { christinaPrompt: string; remindPrompt: string } {
 	return locale === "zh-CN"
-		? { christinaPrompt: DEFAULT_ZH_CHRISTINA_PROMPT, remindPrompt: DEFAULT_ZH_REMIND_PROMPT }
-		: { christinaPrompt: DEFAULT_EN_CHRISTINA_PROMPT, remindPrompt: DEFAULT_EN_REMIND_PROMPT };
+		? { christinaPrompt: buildZhChristinaPrompt(maxLiveWorkers), remindPrompt: DEFAULT_ZH_REMIND_PROMPT }
+		: { christinaPrompt: buildEnChristinaPrompt(maxLiveWorkers), remindPrompt: DEFAULT_EN_REMIND_PROMPT };
 }
 
 function inferPromptLocale(template: string, explicitLocale?: Locale): Locale {
@@ -312,9 +328,9 @@ export function loadChristinaConfig(): ChristinaConfig {
 	return synchronizeChristinaConfig(configFilePath(), getDefaultTemplate(locale), locale);
 }
 
-function readOrCreateConfig(filePath: string, template: string): string {
+function readOrCreateConfig(filePath: string, template: string): { source: string; raced?: boolean } {
 	try {
-		return fs.readFileSync(filePath, "utf8");
+		return { source: fs.readFileSync(filePath, "utf8") };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
@@ -334,28 +350,31 @@ function readOrCreateConfig(filePath: string, template: string): string {
 			fs.linkSync(staged, filePath);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			return fs.readFileSync(filePath, "utf8");
+			// Load a concurrent editor's version without trying to migrate it in this pass.
+			return { source: fs.readFileSync(filePath, "utf8"), raced: true };
 		}
 		if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync first christina config publication.");
-		return fs.readFileSync(filePath, "utf8");
+		return { source: fs.readFileSync(filePath, "utf8") };
 	} finally {
 		try { fs.unlinkSync(staged); } catch { /* An unpublished file cannot change the user config. */ }
 	}
 }
 
-/** Atomically rewrite a legacy config file so only the preserved YAML frontmatter remains. */
-function rewriteHeaderOnly(filePath: string, headerOnly: string): void {
+/** Publish the entire migration together, without clobbering edits made since the read. */
+function rewriteConfig(filePath: string, source: string, updated: string): void {
 	const dir = dirname(filePath);
 	const staged = join(dir, `.christina-config-${randomUUID()}.tmp`);
-	const mode = fs.statSync(filePath).mode;
-	const fd = fs.openSync(staged, "wx", mode);
+	const stat = fs.lstatSync(filePath);
+	if (!stat.isFile()) throw new Error("Expected a regular configuration file.");
+	const fd = fs.openSync(staged, "wx", stat.mode);
 	try {
 		try {
-			fs.writeFileSync(fd, headerOnly, "utf8");
+			fs.writeFileSync(fd, updated, "utf8");
 			fs.fsyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
 		}
+		if (fs.readFileSync(filePath, "utf8") !== source) throw new Error("Configuration changed during migration.");
 		fs.renameSync(staged, filePath);
 		fsyncDirectoryBestEffort(dir);
 	} finally {
@@ -363,10 +382,22 @@ function rewriteHeaderOnly(filePath: string, headerOnly: string): void {
 	}
 }
 
-/**
- * Initialize a YAML-only config file once, strip any legacy managed prompt body
- * while preserving the exact user YAML header, and always attach built-in prompts.
- */
+/** Insert only the missing setting, leaving comments, quoting, BOM and fences intact. */
+function addLiveWorkerSetting(header: string, locale: Locale): string {
+	const nl = /\r\n|[\r\n]/.exec(header)?.[0] ?? "\n";
+	const closing = header.lastIndexOf("---");
+	const setting = liveWorkerSetting(locale).replaceAll("\n", nl);
+	const updated = header.slice(0, closing) + setting + nl + header.slice(closing);
+
+	// Appending a block key is not valid for every YAML style (e.g. a flow map).
+	// Never publish a migration unless the new top-level key parses as intended.
+	if (parseFrontmatter<RawFrontmatter>(updated).frontmatter.max_live_workers !== DEFAULT_MAX_LIVE_WORKERS) {
+		throw new Error("Could not safely add max_live_workers to the YAML header.");
+	}
+	return updated;
+}
+
+/** Initialize the user config or migrate its header and legacy prompt body in one write. */
 export function synchronizeChristinaConfig(
 	filePath: string,
 	template: string,
@@ -374,7 +405,7 @@ export function synchronizeChristinaConfig(
 ): ChristinaConfig {
 	const resolvedLocale = inferPromptLocale(template, locale);
 	try {
-		const source = readOrCreateConfig(filePath, template);
+		const { source, raced } = readOrCreateConfig(filePath, template);
 		const local = splitHeader(source);
 		if (!local && /^(?:\uFEFF)?---[ \t]*(?:[\r\n]|$)/.test(source)) {
 			// An unterminated header has no safe body boundary. Do not discard user settings.
@@ -385,20 +416,23 @@ export function synchronizeChristinaConfig(
 				resolvedLocale,
 			);
 		}
-		if (local) {
-			let cleanupWarning: string | undefined;
-			if (local.body.trim().length > 0) {
-				const nl = /\r\n|[\r\n]/.exec(local.header)?.[0] ?? "\n";
-				const headerOnly = local.header + (/[\r\n]$/.test(local.header) ? "" : nl);
-				try {
-					rewriteHeaderOnly(filePath, headerOnly);
-				} catch (error) {
-					cleanupWarning = `Could not remove legacy prompt body from ${filePath}: ${(error as Error).message}`;
-				}
-			}
-			return parseChristinaConfigText(local.header, filePath, cleanupWarning, resolvedLocale);
+		if (!local || raced) return parseChristinaConfigText(source, filePath, undefined, resolvedLocale);
+
+		const { fields, warning } = readConfigHeader(local.header, filePath);
+		if (warning) return resolveConfig(fields, filePath, warning, resolvedLocale);
+
+		let migrationWarning: string | undefined;
+		try {
+			// Even an invalid explicit value belongs to the user. Warn at load time instead of replacing it.
+			const header = Object.hasOwn(fields, "max_live_workers")
+				? local.header
+				: addLiveWorkerSetting(local.header, resolvedLocale);
+			const updated = local.body.trim() ? header : header + local.body;
+			if (updated !== source) rewriteConfig(filePath, source, updated);
+		} catch (error) {
+			migrationWarning = `Could not migrate ${filePath}: ${(error as Error).message}`;
 		}
-		return parseChristinaConfigText(source, filePath, undefined, resolvedLocale);
+		return resolveConfig(fields, filePath, migrationWarning, resolvedLocale);
 	} catch (error) {
 		return parseChristinaConfigText(
 			template,
@@ -472,22 +506,34 @@ function parseStringOptionList(
 	return { values, warning };
 }
 
+function readConfigHeader(raw: string, filePath: string): { fields: RawFrontmatter; warning?: string } {
+	try {
+		const { frontmatter } = parseFrontmatter<RawFrontmatter>(raw);
+		if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) {
+			throw new Error("Expected a YAML mapping.");
+		}
+		return { fields: frontmatter };
+	} catch (error) {
+		return { fields: {}, warning: `Invalid YAML frontmatter in ${filePath}: ${(error as Error).message}` };
+	}
+}
+
 export function parseChristinaConfigText(
 	raw: string,
 	filePath: string,
 	initialWarning?: string,
 	locale: Locale = getLocale(),
 ): ChristinaConfig {
-	let warning = initialWarning;
-	let frontmatter: RawFrontmatter = {};
+	const { fields, warning } = readConfigHeader(raw, filePath);
+	return resolveConfig(fields, filePath, initialWarning ?? warning, locale);
+}
 
-	try {
-		const parsed = parseFrontmatter<RawFrontmatter>(raw);
-		frontmatter = parsed.frontmatter ?? {};
-	} catch (error) {
-		warning = warning ?? `Invalid YAML frontmatter in ${filePath}: ${(error as Error).message}`;
-	}
-
+function resolveConfig(
+	frontmatter: RawFrontmatter,
+	filePath: string,
+	warning: string | undefined,
+	locale: Locale,
+): ChristinaConfig {
 	const parsedModels = parseStringOptionList(frontmatter.model, "model", filePath);
 	warning = appendWarning(warning, parsedModels.warning);
 
@@ -504,6 +550,19 @@ export function parseChristinaConfigText(
 	const model = models[0];
 	const thinking = thinkings[0];
 
+	// A process count must be exact: never round, clamp, or coerce booleans or lists.
+	let maxLiveWorkers = DEFAULT_MAX_LIVE_WORKERS;
+	if (Object.hasOwn(frontmatter, "max_live_workers")) {
+		const raw = frontmatter.max_live_workers;
+		const value = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+		if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+			maxLiveWorkers = value;
+		} else {
+			warning = appendWarning(warning,
+				`Invalid max_live_workers in ${filePath}: expected a positive integer; using ${DEFAULT_MAX_LIVE_WORKERS}.`);
+		}
+	}
+
 	const remindIntervalPercent = parseBoundedNumber(
 		frontmatter.remind_interval_percent,
 		DEFAULT_REMIND_INTERVAL_PERCENT,
@@ -517,13 +576,14 @@ export function parseChristinaConfigText(
 		86_400,
 	);
 
-	const { christinaPrompt, remindPrompt } = getBuiltInPrompts(locale);
+	const { christinaPrompt, remindPrompt } = getBuiltInPrompts(locale, maxLiveWorkers);
 
 	return {
 		model,
 		models,
 		thinking,
 		thinkings,
+		maxLiveWorkers,
 		remindIntervalPercent,
 		stallTimeoutSeconds,
 		christinaPrompt,

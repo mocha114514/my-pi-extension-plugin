@@ -25,6 +25,10 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]] as c
 		assert.equal(other.slice(other.lastIndexOf("---") + 3).trim(), "");
 
 		const header = "\uFEFF---\r\n# My settings — do not regenerate\r\nmodel: custom/model\r\nthinking: high\r\nremind_interval_percent: 7\r\nstall_timeout_seconds: 73\r\n---\r\n";
+		const setting = template.match(/^# .+\nmax_live_workers: 6\n/m)?.[0];
+		assert.ok(setting);
+		assert.match(setting, locale === "zh-CN" ? /正整数/ : /positive integer/);
+		const migrated = header.replace(/---\r\n$/, setting.replaceAll("\n", "\r\n") + "---\r\n");
 		const builtIn = getBuiltInPrompts(locale);
 		writeFileSync(file, header + "\r\n<christina-mode>old single worker</christina-mode>");
 		const config = synchronizeChristinaConfig(file, template, locale);
@@ -33,6 +37,7 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]] as c
 		assert.equal(config.thinking, "high");
 		assert.equal(config.remindIntervalPercent, 7);
 		assert.equal(config.stallTimeoutSeconds, 73);
+		assert.equal(config.maxLiveWorkers, 6);
 		assert.match(config.christinaPrompt, /christina_worker/);
 		const navigate = config.christinaPrompt.split("\n").find((line) => line.includes('"navigate"')) ?? "";
 		assert.match(navigate, /entryId.*targetId.*sessionId.*expectedSessionId.*instanceId.*expectedInstanceId/);
@@ -48,16 +53,59 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]] as c
 		assert.match(config.remindPrompt, /workerId/);
 		assert.equal(config.christinaPrompt, builtIn.christinaPrompt);
 		assert.equal(config.remindPrompt, builtIn.remindPrompt);
-		// Legacy prompt body is stripped while user YAML header bytes stay intact.
-		assert.equal(readFileSync(file, "utf8"), header);
+		// Only the missing field and comment are inserted; the legacy prompt body is stripped.
+		assert.equal(readFileSync(file, "utf8"), migrated);
 
 		// Re-reading an already YAML-only file does not rewrite disk bytes.
 		const mtime = statSync(file).mtimeMs;
 		synchronizeChristinaConfig(file, template, locale);
-		assert.equal(readFileSync(file, "utf8"), header);
+		assert.equal(readFileSync(file, "utf8"), migrated);
 		assert.equal(statSync(file).mtimeMs, mtime);
 	});
 }
+
+test("configured limits affect all three worker instructions, not the number of status views", () => {
+	const raw = "---\nmax_live_workers: 12\n---\n";
+	for (const locale of ["en", "zh-CN"] as const) {
+		const config = parseChristinaConfigText(raw, "christina-mode.md", undefined, locale);
+		assert.equal(config.warning, undefined);
+		assert.equal(config.maxLiveWorkers, 12);
+		const prompt = config.christinaPrompt;
+		assert.match(prompt, /最多同时存活 12 个员工进程|12 worker processes/);
+		assert.match(prompt, /"create".*(?:最多同时存活 12 个|12-worker limit)/);
+		assert.match(prompt, /"wake".*(?:最多同时存活 12 个|12-worker limit)/);
+		assert.match(prompt, /共 6 个视图|6 mutually exclusive views/);
+	}
+});
+
+test("missing limits default silently; invalid explicit limits warn without rounding or coercion", () => {
+	const parse = (field: string) => parseChristinaConfigText(`---\n${field}\n---\n`, "christina-mode.md");
+	const absent = parse("model:");
+	assert.equal(absent.maxLiveWorkers, 6);
+	assert.equal(absent.warning, undefined);
+	assert.equal(parse("max_live_workers: 1").maxLiveWorkers, 1);
+	assert.equal(parse("max_live_workers: 100000").maxLiveWorkers, 100000);
+	for (const value of ["0", "-2", "1.5", "true", "[3]", "invalid", "", "9007199254740992"]) {
+		const config = parse(`max_live_workers: ${value}`);
+		assert.equal(config.maxLiveWorkers, 6, value);
+		assert.match(config.warning ?? "", /max_live_workers.*using 6/);
+		assert.equal(config.christinaPrompt, absent.christinaPrompt);
+	}
+});
+
+test("config migration preserves explicit keys and skips malformed YAML", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "christina-config-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "christina-mode.md");
+	for (const field of ['"max_live_workers": 9 # custom', "max_live_workers: 0", "model: [unfinished"]) {
+		const source = `---\n${field}\n---`;
+		writeFileSync(file, source);
+		const config = synchronizeChristinaConfig(file, en);
+		assert.equal(readFileSync(file, "utf8"), source);
+		assert.equal(config.maxLiveWorkers, field.includes("# custom") ? 9 : 6);
+		assert.equal(Boolean(config.warning), !field.includes("# custom"));
+	}
+});
 
 test("first publication stages a complete config and cannot replace a racing editor", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "christina-config-test-"));

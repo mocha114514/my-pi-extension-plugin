@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -359,10 +359,23 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const ephemeralW1 = await host.identity("w1");
 		assert.equal((await host.create("Ephemeral Two")).details.workerId, "w2");
 		const ephemeralW2 = await host.identity("w2");
+		const configFile = join(dir, "mpep-cache", "christina-mode", "christina-mode.md");
+		const defaultConfig = readFileSync(configFile, "utf8");
+		writeFileSync(configFile, "---\nmax_live_workers: 1\n---\n");
+		assert.equal((await host.manage("list")).details.limit, 6, "changes apply on reload, not during a turn");
 		await host.close("reload");
 		host = await open("reload", true);
 		assert.deepEqual(await host.identity("w1"), ephemeralW1);
 		assert.deepEqual(await host.identity("w2"), ephemeralW2, "a retained reload keeps both original worker processes");
+		const { details } = await host.manage("list");
+		assert.equal(details.aliveCount, 2);
+		assert.equal(details.limit, 1);
+		await assert.rejects(host.create("Over capacity"), /process limit \(1\)/);
+		prompt.systemPromptOptions.appendSystemPrompt = "";
+		await host.emit(prompt.type, prompt);
+		assert.match(prompt.systemPromptOptions.appendSystemPrompt, /最多同时存活 1 个员工进程|1 worker process\*\*/);
+		await host.emit("agent_settled", { type: "agent_settled", aborted: false });
+		writeFileSync(configFile, defaultConfig);
 
 		// An unavailable tool or a failed activation on reload is not a final exit.
 		const shuttingDown = getSharedLifecycle().fleet!;

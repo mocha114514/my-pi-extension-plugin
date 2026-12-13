@@ -744,6 +744,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			}
 			attachGlobalSignalHandlers();
 			if (config.warning) ctx.ui.notify(config.warning, "warning");
+			// Fresh and retained rosters must use the same config snapshot as the prompt.
+			current.roster.setLiveWorkerLimit(config.maxLiveWorkers);
 			current.bind(binding);
 			// A retained fleet keeps its original writers. A newly opened fleet
 			// only loads saved slots, including when reopening a parked archive.
