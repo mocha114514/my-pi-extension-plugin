@@ -13,14 +13,15 @@ async function revision(file) {
 	return [file.sha256, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-export async function matchesBinary(file) {
+export async function matchesBinary(file, signal) {
+	signal?.throwIfAborted();
 	try {
 		const before = await revision(file);
 		if (!before) return false;
 		if (verified.get(file.path) === before) return true;
 
 		const hash = createHash("sha256");
-		for await (const chunk of createReadStream(file.path)) hash.update(chunk);
+		for await (const chunk of createReadStream(file.path, { signal })) hash.update(chunk);
 		if (hash.digest("hex") !== file.sha256 || await revision(file) !== before) return false;
 		verified.set(file.path, before);
 		return true;
@@ -54,7 +55,7 @@ async function hasReceipt(path, stamp) {
 	}
 }
 
-export async function isReady(distribution, { forNotice = false } = {}) {
+export async function isReady(distribution, { forNotice = false, signal } = {}) {
 	if (!distribution.files.length) return false;
 	try {
 		const stamp = await pairRevision(distribution);
@@ -63,7 +64,7 @@ export async function isReady(distribution, { forNotice = false } = {}) {
 		if (forNotice && await hasReceipt(receipt, stamp)) return true;
 
 		for (const file of distribution.files) {
-			if (!await matchesBinary(file)) return false;
+			if (!await matchesBinary(file, signal)) return false;
 		}
 		if (await pairRevision(distribution) !== stamp) return false;
 		if (forNotice) await saveReceipt(receipt, stamp);
@@ -89,15 +90,16 @@ async function saveReceipt(path, stamp) {
 
 // The caller has already authenticated the bytes. Keep the staging file on
 // the same filesystem and only clean up a path exclusively created by us.
-export async function publish(path, data, mode) {
+export async function publish(path, data, mode, signal) {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	const handle = await open(temp, "wx", mode);
 	try {
 		try {
-			await handle.writeFile(data);
+			await handle.writeFile(data, { signal });
 		} finally {
 			await handle.close();
 		}
+		signal?.throwIfAborted();
 		await rename(temp, path);
 	} catch (error) {
 		await unlink(temp).catch(() => {});

@@ -1,6 +1,20 @@
 import type { en } from "./en.ts";
 
 export const zhCN = {
+  "ffmpeg.command": "检查或补齐 FFmpeg 和 ffprobe。下载中可用 /m-ffmpeg cancel 取消。",
+  "ffmpeg.retry": "随时可用 /m-ffmpeg 重新尝试。",
+  "ffmpeg.download": "是否一键下载 {tools}（约 {size} MiB）并校验 SHA-256？来源：GitHub 上的 Shaka 项目。\n下载中可用 /m-ffmpeg cancel 取消。",
+  "ffmpeg.permissions": "文件已通过校验，是否修复执行权限？无需下载。",
+  "ffmpeg.progress": "正在下载 {tool} · {percent}%",
+  "ffmpeg.ready": "FFmpeg 和 ffprobe 均已可用。",
+  "ffmpeg.installed": "FFmpeg 和 ffprobe 已通过校验，当前会话可直接使用。",
+  "ffmpeg.busy": "正在检查或下载 FFmpeg，稍后可用 /m-ffmpeg 查看状态。",
+  "ffmpeg.cancelled": "已取消 FFmpeg 补齐操作，可用 /m-ffmpeg 重试。",
+  "ffmpeg.failed": "FFmpeg 补齐失败：{reason}。",
+  "ffmpeg.network": "网络连接异常",
+  "ffmpeg.timeout": "下载超时",
+  "ffmpeg.storage": "请检查缓存目录权限及磁盘可用空间",
+  "ffmpeg.integrity": "文件大小、SHA-256 或可执行性校验未通过",
   "plugin.delete-guard.name": "删除操作审批",
   "plugin.delete-guard.desc": "每次删除独立审批：主 AI 等待用户批准，60 秒超时阻止；子代理不限时等待主 AI 审批",
   "deleteGuard.title": "删除操作需要你的批准",

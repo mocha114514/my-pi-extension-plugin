@@ -48,7 +48,7 @@ async function preview(file: string, signal?: AbortSignal) {
 
 ## 依赖与资源边界
 
-`cacheDir` 是 `getCacheDir()` 返回的 MPEP 缓存根目录，不是项目目录或 FFmpeg 所在目录。安装阶段由 `postinstall` 按 `ffmpeg/distribution/release.mjs` 固定的 Shaka 构建准备 `ffmpeg` 和 `ffprobe`，校验大小及 SHA-256，存放在 `<cacheDir>/dependencies/ffmpeg/<版本>/<平台-架构>/`。构造读取器不产生 I/O；运行时只解析并校验缓存中的二进制，缺失时按错误提示修复，不自动下载或回退到系统 `PATH`。
+`cacheDir` 是 `getCacheDir()` 返回的 MPEP 缓存根目录，不是项目目录或 FFmpeg 所在目录。安装阶段由 `postinstall` 按 `ffmpeg/distribution/release.mjs` 固定的 Shaka 构建准备 `ffmpeg` 和 `ffprobe`，校验大小及 SHA-256，存放在 `<cacheDir>/dependencies/ffmpeg/<版本>/<平台-架构>/`。构造读取器不产生 I/O；读取时只解析并校验缓存中的二进制，不自动下载或回退到系统 `PATH`。缺损时可按提示手动补齐，或在前台 Pi TUI 的启动提示或 `/m-ffmpeg` 命令中明确确认下载；校验成功后当前会话即可重试。
 
 共享层单次最多 128 个采样点，图片合计或单段音频输出最多 64 MiB。裁剪和输出尺寸须为正整数，单边最多 16384 像素，面积最多 `4096 × 4096` 像素。长视频优先少量 `count` 预览，再缩小区间或裁剪；精确帧号可能需要从头解码到最大序号。上层可按模型和上下文预算收紧限制。
 

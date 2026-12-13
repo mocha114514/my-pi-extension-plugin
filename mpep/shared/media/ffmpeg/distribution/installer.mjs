@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, mkdir } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readdir, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { matchesBinary, publish, recordInstallation } from "./cache.mjs";
+import { isReady, matchesBinary, publish, recordInstallation } from "./cache.mjs";
 import { distributionFor, manualInstructions } from "./release.mjs";
 
 // npm runs the workspace lifecycle before the root lifecycle. Delegate even on
@@ -35,43 +35,119 @@ export function installCacheDir(cwd, env, home) {
 	return resolve(env.INIT_CWD || cwd, agent, "mpep-cache");
 }
 
-// Hold at most one pinned asset (~51 MiB) at a time. Enforce the byte limit
-// even on chunked responses, and never stage unverified bytes on disk.
-async function download(file, windows, request) {
-	const response = await request(file.url, { signal: AbortSignal.timeout(180_000) });
+function ownerIsGone(pid) {
+	try {
+		process.kill(pid, 0); // Existence check only, not a signal.
+		return false;
+	} catch (error) {
+		return error.code === "ESRCH";
+	}
+}
+
+// The lock is shared by npm and all Pi processes using this release/target.
+// A unique owner name prevents two stale-lock cleaners from unlinking a new
+// owner's file. Never recursively remove the directory or evict a live PID.
+async function claimInstall(directory) {
+	const lock = join(directory, ".install-lock");
+	const busy = () => Object.assign(new Error("FFmpeg installation in progress"), { code: "INSTALL_BUSY" });
+	try {
+		await mkdir(lock);
+	} catch (error) {
+		if (error.code !== "EEXIST") throw error;
+		const info = await lstat(lock);
+		if (!info.isDirectory()) throw busy();
+		const entries = await readdir(lock);
+		if (entries.length === 0) {
+			// A hard exit can split mkdir/writeFile or unlink/rmdir.
+			if (Date.now() - info.mtimeMs < 60_000) throw busy();
+		} else {
+			const match = entries.length === 1 && /^(\d+)-[a-f0-9-]{36}$/.exec(entries[0]);
+			if (!match || !ownerIsGone(Number(match[1]))) throw busy();
+			await unlink(join(lock, entries[0])).catch(() => { throw busy(); });
+		}
+		// rmdir is nonrecursive: a live owner or unexpected entry blocks takeover.
+		await rmdir(lock).catch(() => { throw busy(); });
+		await mkdir(lock).catch(() => { throw busy(); });
+	}
+	const owner = join(lock, `${process.pid}-${randomUUID()}`);
+	try {
+		await writeFile(owner, "", { flag: "wx" });
+	} catch (error) {
+		await rmdir(lock).catch(() => {});
+		throw error;
+	}
+	return async () => {
+		await unlink(owner);
+		await rmdir(lock);
+	};
+}
+
+// Hold one pinned asset at a time. Only authenticated bytes reach disk.
+async function download(file, windows, request, { signal, onProgress }) {
+	const timeout = AbortSignal.timeout(180_000);
+	const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	onProgress?.(file.tool, 0);
+	const response = await request(file.url, { signal: abort });
 	if (!response.ok || !response.body) {
 		await response.body?.cancel();
-		throw new Error(`${file.tool}: HTTP ${response.status}`);
+		throw Object.assign(new Error(`${file.tool}: HTTP ${response.status}`), { status: response.status });
 	}
 
 	const data = Buffer.alloc(file.size);
 	const hash = createHash("sha256");
 	let size = 0;
+	let percent = 0;
 	for await (const chunk of response.body) {
-		if (size + chunk.byteLength > file.size) throw new Error(`${file.tool}: download exceeds pinned size`);
+		abort.throwIfAborted();
+		if (size + chunk.byteLength > file.size) {
+			throw Object.assign(new Error(`${file.tool}: download exceeds pinned size`), { code: "INTEGRITY" });
+		}
 		data.set(chunk, size);
 		hash.update(chunk);
 		size += chunk.byteLength;
-	}
-	if (size !== file.size || hash.digest("hex") !== file.sha256) {
-		throw new Error(`${file.tool}: size or SHA-256 mismatch`);
-	}
-	await publish(file.path, data, windows ? 0o600 : 0o700);
-}
-
-export async function installDistribution(distribution, request = fetch) {
-	const { directory, files, windows, target } = distribution;
-	if (!files.length) throw new Error(`Unsupported platform: ${target}`);
-	await mkdir(directory, { recursive: true });
-	for (const file of files) {
-		if (!await matchesBinary(file)) {
-			await download(file, windows, request);
-		} else if (!windows) {
-			// A manually copied binary may only be missing its execute bit.
-			await access(file.path, constants.X_OK).catch(() => chmod(file.path, 0o700));
+		const next = Math.floor(100 * size / file.size);
+		if (next >= percent + 5 || next === 100) {
+			percent = next;
+			onProgress?.(file.tool, percent);
 		}
 	}
-	await recordInstallation(distribution);
+	abort.throwIfAborted();
+	if (size !== file.size || hash.digest("hex") !== file.sha256) {
+		throw Object.assign(new Error(`${file.tool}: size or SHA-256 mismatch`), { code: "INTEGRITY" });
+	}
+	await publish(file.path, data, windows ? 0o600 : 0o700, signal);
+}
+
+export async function installDistribution(distribution, request = fetch, options = {}) {
+	const { directory, files, windows, target } = distribution;
+	const { signal, approved } = options;
+	if (!files.length) throw new Error(`Unsupported platform: ${target}`);
+	signal?.throwIfAborted();
+	// A valid, read-only installation needs no lock. Only the postinstall path
+	// needs this fast path: the interactive caller already checked readiness.
+	if (!approved && await isReady(distribution, { signal })) return recordInstallation(distribution);
+	await mkdir(directory, { recursive: true });
+	const release = await claimInstall(directory);
+	try {
+		for (const file of files) {
+			const valid = await matchesBinary(file, signal);
+			signal?.throwIfAborted();
+			if (!valid) {
+				// A sibling may have repaired a file during confirmation, or a new
+				// one may have become corrupt. Never exceed the approved set.
+				if (approved && !approved.includes(file.tool)) {
+					throw Object.assign(new Error("FFmpeg cache changed"), { code: "INTEGRITY" });
+				}
+				await download(file, windows, request, options);
+			} else if (!windows) {
+				await access(file.path, constants.X_OK).catch(() => chmod(file.path, 0o700));
+			}
+		}
+		signal?.throwIfAborted();
+		await recordInstallation(distribution);
+	} finally {
+		await release();
+	}
 }
 
 export async function postinstall({ cwd, env, home, request, warn }) {

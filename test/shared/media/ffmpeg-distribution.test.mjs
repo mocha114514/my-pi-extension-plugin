@@ -9,7 +9,8 @@ import {
 	deferToRoot, installCacheDir, installDistribution, postinstall,
 } from "../../../mpep/shared/media/ffmpeg/distribution/installer.mjs";
 import { distributionFor, manualInstructions } from "../../../mpep/shared/media/ffmpeg/distribution/release.mjs";
-import { notifyIfMissing, resolvePair } from "../../../mpep/shared/media/ffmpeg/distribution/runtime.mjs";
+import { resolvePair } from "../../../mpep/shared/media/ffmpeg/distribution/runtime.mjs";
+import { requestRepair } from "../../../mpep/shared/media/ffmpeg/distribution/interactive.mjs";
 
 // Native .mjs tests must load TypeScript exports through jiti, not ESM named imports.
 const jiti = createJiti(import.meta.url);
@@ -137,6 +138,17 @@ test("reject corrupt downloads before publication, reuse verified files and acce
 	}
 });
 
+test("complete postinstall reuse does not require a writable lock path", async t => {
+	const pair = tinyPair(await sandbox(t));
+	await mkdir(pair.directory, { recursive: true });
+	for (const file of pair.files) await writeFile(file.path, file.tool, { mode: 0o700 });
+	// Simulate an unavailable lock path portably, even on Windows and as root.
+	const lock = join(pair.directory, ".install-lock");
+	await writeFile(lock, "unavailable");
+	await installDistribution(pair, async () => assert.fail("Unexpected download"));
+	assert.equal(await readFile(lock, "utf8"), "unavailable");
+});
+
 test("skipped scripts: lookup stays offline and concurrent notices share one persistent claim", async t => {
 	const cache = await sandbox(t);
 	const pair = distributionFor(cache);
@@ -144,42 +156,240 @@ test("skipped scripts: lookup stays offline and concurrent notices share one per
 	await assert.rejects(resolveMediaBinaries(cache), { message: instructions });
 	assert.deepEqual(await readdir(cache), []);
 	const messages = [];
-	const show = () => notifyIfMissing(cache, message => messages.push(message), "en");
+	let dialogs = 0;
+	const show = () => requestRepair({
+		cacheDir: cache, automatic: true, locale: "en", signal: new AbortController().signal,
+		warn: message => messages.push(message),
+		confirm: async () => { dialogs++; return false; },
+	});
 	await Promise.all([show(), show()]);
 	await show();
 	assert.deepEqual(messages, [instructions]);
+	assert.equal(dialogs, pair.files.length ? 1 : 0);
 });
+
+// The real Pi extension starts a background operation. Observe its promise
+// instead of sleeping or waiting on the (intentionally nonblocking) hook.
+async function session(t, agent, pair, request) {
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	if (previous !== agent) {
+		process.env.PI_CODING_AGENT_DIR = agent;
+		t.after(() => {
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+		});
+	}
+	const { getCacheDir } = await jiti.import("../../../mpep/shared/paths.ts");
+	const cacheDir = join(agent, "mpep-cache");
+	assert.equal(getCacheDir(), cacheDir);
+	const { default: register } = await jiti.import("../../../mpep/shared/media/ffmpeg/distribution/notice.ts");
+	const handlers = new Map();
+	const pi = {
+		on: (event, handler) => handlers.set(event, handler),
+		registerCommand: (id, command) => handlers.set(id, command.handler),
+	};
+	const messages = [], dialogs = [], progress = [], jobs = [];
+	const ui = {
+		notify: (message, level) => messages.push({ message, level }),
+		confirm: async (title, message) => { dialogs.push({ title, message }); return false; },
+		setStatus: (_, value) => progress.push(value),
+	};
+	const context = { mode: "tui", hasUI: true, ui };
+	const reload = () => register(pi, options => {
+		const job = requestRepair(options, pair, request ?? (async () => { throw new Error("Unexpected network"); }));
+		jobs.push(job);
+		return job;
+	});
+	reload();
+	return {
+		messages, dialogs, progress, jobs, reload, ui,
+		start: (mode = "tui", hasUI = true) => handlers.get("session_start")({}, { mode, hasUI, ui }),
+		command: (args = "", ctx = context) => handlers.get("m-ffmpeg")(args, ctx),
+		shutdown: () => handlers.get("session_shutdown")({ reason: "reload" }, context),
+		async finish() {
+			assert.ok(jobs.length, "Expected a background check");
+			const result = await jobs.at(-1);
+			await new Promise(resolve => setImmediate(resolve));
+			return result.state;
+		},
+	};
+}
 
 test("only an interactive Pi session consumes the warning, including across reloads", async t => {
 	const agent = await sandbox(t);
-	// Redirect the SDK before importing the extension. No real settings or
-	// installed binaries should influence the session_start handler.
-	const previous = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = agent;
-	t.after(() => {
-		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previous;
-	});
-	const { getCacheDir } = await jiti.import("../../../mpep/shared/paths.ts");
-	assert.equal(getCacheDir(), join(agent, "mpep-cache"));
-	const { default: register } = await jiti.import("../../../mpep/shared/media/ffmpeg/distribution/notice.ts");
-	const handlers = new Map();
-	const pi = { on: (event, handler) => handlers.set(event, handler) };
-	const messages = [];
-	const ui = { notify: (message, level) => messages.push({ message, level }) };
-	const start = (mode, hasUI) => handlers.get("session_start")({}, { mode, hasUI, ui });
-
-	register(pi);
-	await start("rpc", true);
-	await start("print", false);
-	await start("tui", false);
-	assert.equal(messages.length, 0);
-	await start("tui", true);
-	register(pi);
-	await start("tui", true);
-	assert.equal(messages.length, 1);
-	assert.equal(messages[0].level, "warning");
-	for (const file of distributionFor(join(agent, "mpep-cache")).files) {
-		assert.ok(messages[0].message.includes(file.url) && messages[0].message.includes(file.path));
+	const pair = distributionFor(join(agent, "mpep-cache"));
+	const s = await session(t, agent);
+	await s.start("rpc", true);
+	await s.start("print", false);
+	await s.start("tui", false);
+	await s.command("", { mode: "rpc", hasUI: true, ui: s.ui });
+	for (const key of ["MPEP_CHRISTINA_WORKER", "MPEP_DELETE_GUARD_CHILD"]) {
+		const old = process.env[key];
+		try {
+			process.env[key] = key === "MPEP_CHRISTINA_WORKER" ? "1" : "child-guard.ts";
+			await s.start();
+			await s.command();
+		} finally {
+			if (old === undefined) delete process.env[key];
+			else process.env[key] = old;
+		}
 	}
+	assert.equal(s.jobs.length, 0);
+	assert.equal(s.messages.length, 0);
+	assert.deepEqual(await readdir(agent), []);
+	await mkdir(pair.directory, { recursive: true });
+	await writeFile(join(pair.directory, ".notice-shown"), "");
+	await s.start();
+	await s.finish();
+	s.reload();
+	await s.start();
+	await s.finish();
+	assert.equal(s.messages.length, 1);
+	assert.equal(s.messages[0].level, "warning");
+	assert.equal(s.dialogs.length, pair.files.length ? 1 : 0);
+	if (pair.files.length) {
+		const size = pair.files.reduce((sum, file) => sum + file.size, 0) / 1048576;
+		assert.ok(s.dialogs[0].message.includes(`${size.toFixed(1)} MiB`));
+		assert.ok(s.messages[0].message.includes("/m-ffmpeg"));
+	}
+	for (const file of pair.files) {
+		assert.ok(s.messages[0].message.includes(file.url) && s.messages[0].message.includes(file.path));
+	}
+});
+
+test("decline, retry by command, verify immediately and never fetch an intact sibling", async t => {
+	const agent = await sandbox(t);
+	const pair = tinyPair(join(agent, "mpep-cache"));
+	const [encoder, probe] = pair.files;
+	await mkdir(pair.directory, { recursive: true });
+	await writeFile(encoder.path, encoder.tool, { mode: 0o700 });
+	const urls = [];
+	const s = await session(t, agent, pair, async url => {
+		urls.push(url);
+		return new Response(probe.tool);
+	});
+	const resolveAgain = () => resolvePair(pair);
+	await assert.rejects(resolveAgain(), /ffprobe/);
+	await s.start();
+	await s.finish();
+	assert.ok(s.dialogs[0].title.includes(pair.target) && s.dialogs[0].title.includes("n8.1.2-2"));
+	assert.match(s.dialogs[0].message, /ffprobe/);
+	assert.doesNotMatch(s.dialogs[0].message, /ffmpeg \+ ffprobe/);
+	await s.command(); // Declining a manual retry must not fetch either.
+	await s.finish();
+	assert.deepEqual(urls, []);
+	s.ui.confirm = async () => true;
+	await s.command();
+	assert.equal(await s.finish(), "installed");
+	assert.deepEqual(await resolveAgain(), { ffmpeg: encoder.path, ffprobe: probe.path });
+	assert.deepEqual(urls, [probe.url]);
+	assert.ok(s.progress.some(value => value?.includes("100%")));
+	assert.equal(s.progress.at(-1), undefined);
+	assert.equal(s.messages.at(-1).level, "info");
+	s.ui.confirm = async () => { throw new Error("Already complete"); };
+	const before = s.messages.length;
+	await s.command();
+	assert.equal(await s.finish(), "ready");
+	assert.equal(s.messages.length, before + 1);
+	assert.deepEqual(urls, [probe.url]);
+});
+
+test("failure is sanitized, does not re-prompt, and a corrupt single asset remains repairable", async t => {
+	const agent = await sandbox(t);
+	const pair = tinyPair(join(agent, "mpep-cache"));
+	const [encoder, probe] = pair.files;
+	await mkdir(pair.directory, { recursive: true });
+	await writeFile(encoder.path, encoder.tool, { mode: 0o700 });
+	await writeFile(probe.path, "altered", { mode: 0o700 });
+	const urls = [];
+	const s = await session(t, agent, pair, async url => {
+		urls.push(url);
+		if (urls.length === 1) throw new Error("proxy-private-token");
+		return new Response(urls.length === 2 ? "badbyte" : probe.tool);
+	});
+	s.ui.confirm = async () => true;
+	await s.start();
+	assert.equal(await s.finish(), "network");
+	const warning = s.messages.at(-1);
+	assert.equal(warning.level, "warning");
+	assert.doesNotMatch(warning.message, /proxy-private-token/);
+	assert.ok(warning.message.includes(probe.path) && warning.message.includes(probe.url));
+	assert.equal(s.progress.at(-1), undefined);
+	await s.start();
+	assert.equal(await s.finish(), "quiet");
+	assert.equal(urls.length, 1);
+	await s.command();
+	assert.equal(await s.finish(), "integrity");
+	assert.equal(await readFile(probe.path, "utf8"), "altered");
+	await s.command();
+	assert.equal(await s.finish(), "installed");
+	assert.deepEqual(urls, [probe.url, probe.url, probe.url]);
+});
+
+test("parallel sessions share the install lock; shutdown aborts the transfer and frees it", async t => {
+	const agent = await sandbox(t);
+	const pair = tinyPair(join(agent, "mpep-cache"));
+	const started = Promise.withResolvers();
+	let calls = 0;
+	const first = await session(t, agent, pair, async (_, { signal }) => {
+		calls++;
+		started.resolve(signal);
+		return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+	});
+	const second = await session(t, agent, pair, async url => {
+		calls++;
+		return new Response(pair.files.find(file => file.url === url).tool);
+	});
+	first.ui.confirm = second.ui.confirm = async () => true;
+	await first.start();
+	const signal = await Promise.race([started.promise, first.jobs[0].then(() => assert.fail("Transfer did not start"))]);
+	await first.command();
+	assert.equal(first.jobs.length, 1);
+	await second.command();
+	assert.equal(await second.finish(), "busy");
+	assert.equal(calls, 1);
+	await first.shutdown();
+	assert.ok(signal.aborted);
+	assert.equal(first.progress.at(-1), undefined);
+	await second.command();
+	assert.equal(await second.finish(), "installed");
+	assert.equal(calls, 3);
+});
+
+test("a closed dialog leaves the offer available; command cancellation stops an active request", async t => {
+	const agent = await sandbox(t);
+	const pair = tinyPair(join(agent, "mpep-cache"));
+	const prompt = Promise.withResolvers();
+	const transfer = Promise.withResolvers();
+	const s = await session(t, agent, pair, async (_, { signal }) => {
+		transfer.resolve(signal);
+		return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+	});
+	s.ui.confirm = (_, __, { signal }) => {
+		prompt.resolve();
+		return new Promise(resolve => signal.addEventListener("abort", () => resolve(false), { once: true }));
+	};
+	await s.start();
+	await Promise.race([prompt.promise, s.jobs[0].then(() => assert.fail("No confirmation"))]);
+	await s.shutdown();
+	s.reload();
+	s.ui.confirm = async () => true;
+	await s.start();
+	const signal = await Promise.race([transfer.promise, s.jobs[1].then(() => assert.fail("Offer was lost"))]);
+	await s.command("cancel");
+	assert.ok(signal.aborted);
+	assert.equal(s.progress.at(-1), undefined);
+	assert.deepEqual(await readdir(pair.directory), [".download-offered"]);
+});
+
+test("unsupported platforms never offer a download", async t => {
+	const agent = await sandbox(t);
+	const s = await session(t, agent, distributionFor(join(agent, "mpep-cache"), "win32", "arm64"));
+	await s.start();
+	await s.finish();
+	await s.command();
+	await s.finish();
+	assert.equal(s.dialogs.length, 0);
+	assert.equal(s.messages.length, 2);
+	assert.ok(s.messages.every(({ message }) => message.includes("win32-arm64") && !message.includes("https://")));
 });
