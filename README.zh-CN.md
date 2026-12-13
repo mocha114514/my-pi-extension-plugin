@@ -12,10 +12,10 @@ MPEP 是一套 Pi 终端扩展，支持折叠工具输出、跟踪任务和多�
 
 ```bash
 # 安装
-pi install git:github.com/mocha114514/better-pi-appearance
+pi install git:github.com/mocha114514/my-pi-extension-plugin
 
 # 更新已有安装
-pi update git:github.com/mocha114514/better-pi-appearance
+pi update git:github.com/mocha114514/my-pi-extension-plugin
 ```
 
 - 输入 `/m-mng` 选择要启用的插件，再运行 `/reload` 使更改生效。
@@ -79,7 +79,7 @@ pi update git:github.com/mocha114514/better-pi-appearance
 ## 卸载与数据
 
 ```bash
-pi remove git:github.com/mocha114514/better-pi-appearance
+pi remove git:github.com/mocha114514/my-pi-extension-plugin
 ```
 
 MPEP 的偏好设置和用量记录保存在 `~/.pi/agent/mpep-cache/`。若设置了 `PI_CODING_AGENT_DIR`，则保存在该目录下的 `mpep-cache/`。项目级安装也共用这份用户数据。

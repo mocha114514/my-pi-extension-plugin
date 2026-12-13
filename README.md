@@ -12,10 +12,10 @@ Tool calls collapse automatically at the end of each turn; double-click the summ
 
 ```bash
 # Install
-pi install git:github.com/mocha114514/better-pi-appearance
+pi install git:github.com/mocha114514/my-pi-extension-plugin
 
 # Update an existing installation
-pi update git:github.com/mocha114514/better-pi-appearance
+pi update git:github.com/mocha114514/my-pi-extension-plugin
 ```
 
 - Open `/m-mng` to choose which extensions to enable, then run `/reload` to apply changes.
@@ -79,7 +79,7 @@ pi update git:github.com/mocha114514/better-pi-appearance
 ## Uninstall and data
 
 ```bash
-pi remove git:github.com/mocha114514/better-pi-appearance
+pi remove git:github.com/mocha114514/my-pi-extension-plugin
 ```
 
 MPEP stores preferences and usage history in `~/.pi/agent/mpep-cache/` (or `$PI_CODING_AGENT_DIR/mpep-cache/` if set). Project-local installs share this per-user directory.
