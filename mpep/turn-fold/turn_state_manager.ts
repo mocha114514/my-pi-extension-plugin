@@ -246,6 +246,26 @@ function ensureActiveGroup(state: MessageState): TurnState {
 	return activeGroup;
 }
 
+function observeText(state: MessageState, index: number, text: string): void {
+	if (state.blocks.has(index) || !text.trim()) return;
+	sealActiveGroup();
+	state.blocks.set(index, "text");
+	state.parts.push({ type: "text", index });
+}
+
+/**
+ * Pi applies later message_end replacements in place before notifying the TUI.
+ * Register new text at that boundary, just as history replay does. Replaying the
+ * entire assistant here would also reprocess activities and tool calls.
+ */
+export function observeFinalAssistantText(message: AssistantMessage): void {
+	const state = messages.get(message);
+	if (!state?.finished) return;
+	for (const [index, block] of message.content.entries()) {
+		if (block.type === "text") observeText(state, index, block.text);
+	}
+}
+
 /** Only protocol events allocate groups. Rendering never changes activity ownership. */
 export function observeAssistant(message: AssistantMessage, start = false): void {
 	let state = start ? undefined : (messages.get(message) ?? activeMessage);
@@ -275,16 +295,12 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 
 	for (let index = 0; index < message.content.length; index++) {
 		const block = message.content[index];
-		const existing = state.blocks.get(index);
 		if (block.type === "text") {
-			if (block.text.trim() && !existing) {
-				sealActiveGroup();
-				state.blocks.set(index, "text");
-				state.parts.push({ type: "text", index });
-			}
+			observeText(state, index, block.text);
 			continue;
 		}
 		if (block.type === "thinking" && !block.thinking.trim()) continue;
+		const existing = state.blocks.get(index);
 		if (existing) {
 			if (block.type === "thinking" && typeof existing !== "string" && existing.output !== block.thinking) {
 				existing.output = block.thinking;

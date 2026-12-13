@@ -23,6 +23,8 @@ interface ImageLinks extends TextContent {
 
 interface ImageResult {
     message?: AssistantMessage;
+    /** Native absolute paths of closed, successful writes. Never reconstructed from display text. */
+    savedPaths?: readonly string[];
     /** The caller can localize one notification without logging provider data or filesystem errors. */
     failed: number;
 }
@@ -105,7 +107,7 @@ export class ImageGenerationCollector {
             session.file,
             session.file ? undefined : ephemeralToken(manager, session.id),
         );
-        const links: string[] = [];
+        const savedPaths: string[] = [];
         let failed = 0;
         for (const { result } of images) {
             if (!current()) return { failed: 0 };
@@ -116,16 +118,17 @@ export class ImageGenerationCollector {
                     failed++;
                     continue;
                 }
-                // Match path-links' regular Markdown form. The generated basename
-                // is ASCII; the absolute href also works with spaces and Unicode.
-                links.push(`[${basename(path)}](<${pathToFileURL(path).href}>)`);
+                savedPaths.push(path);
             } catch {
                 // Keep both the provider text and any other successful images.
                 failed++;
             }
         }
         if (!current()) return { failed: 0 };
-        if (!links.length) return { failed };
+        if (!savedPaths.length) return { failed };
+
+        // The UI gets file URLs; only the internal receipt gets literal native paths.
+        const links = savedPaths.map(path => `[${basename(path)}](<${pathToFileURL(path).href}>)`);
 
         // Pi does not emit a text block for an image-only answer. Never borrow a
         // signed text block or a citation's sourceText to display local metadata.
@@ -134,7 +137,7 @@ export class ImageGenerationCollector {
             text: links.join("\n\n"),
             mpepImageGeneration: { version: 1 },
         };
-        return { message: { ...message, content: [...message.content, block] }, failed };
+        return { message: { ...message, content: [...message.content, block] }, savedPaths, failed };
     }
 
     /** Invalidate in-flight publications and drop pending bytes. Never remove saved images. */

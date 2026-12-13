@@ -2,7 +2,13 @@ import { InteractiveMode, type AgentSessionEvent, type SessionEntry } from "@ear
 import type { Component } from "@earendil-works/pi-tui";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 import { completeProcessFolds } from "./process_fold_state.ts";
-import { customEntryClaims, observeCustomEntry, observeCustomMessage, sealActiveGroup } from "./turn_state_manager.ts";
+import {
+	customEntryClaims,
+	observeCustomEntry,
+	observeCustomMessage,
+	observeFinalAssistantText,
+	sealActiveGroup,
+} from "./turn_state_manager.ts";
 
 type CustomEntry = Extract<SessionEntry, { type: "custom" }>;
 interface EntryComponent extends Component {
@@ -42,6 +48,9 @@ export function installEntryCapture(): () => void {
 		prototype,
 		"handleEvent",
 		function (next, event) {
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				observeFinalAssistantText(event.message);
+			}
 			// A SessionManager append also runs on Pi's boundary-preview clone. Claim
 			// only actual UI events, and leave already replayed entries to the rebuild.
 			if (event.type === "entry_appended" && !this.entriesRenderedByBoundaryCompaction.has(event.entry.id)) {

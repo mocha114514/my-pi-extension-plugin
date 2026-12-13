@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { Message } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+import type { TurnEndEvent } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 
 const loadImages = () => import("../../mpep/responses-openai-hosted-tools/image-generation/index.ts");
 const loadPi = () => import("@earendil-works/pi-ai");
@@ -38,15 +40,20 @@ function context(file?: string) {
 }
 
 async function fixture(t: TestContext) {
-    const parent = join(process.cwd(), "vb-test");
+    const parent = join(process.cwd(), "vb-test", "img-feedback");
     mkdirSync(parent, { recursive: true });
     const root = mkdtempSync(join(parent, "image-generation-"));
     const agent = join(root, "测试 (profile) #1");
-    const prior = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = agent;
+    // Keep Pi's provider availability checks off the network and away from
+    // ambient credentials, user profiles and cloud application-default files.
+    const prior = process.env;
+    process.env = {
+        HOME: root, USERPROFILE: root, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1",
+        GOOGLE_CLOUD_API_KEY: "offline-vertex", OPENAI_API_KEY: "offline-fixture",
+        PATH: prior.PATH, SystemRoot: prior.SystemRoot,
+    };
     t.after(() => {
-        if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
-        else process.env.PI_CODING_AGENT_DIR = prior;
+        process.env = prior;
         rmSync(root, { recursive: true, force: true });
     });
     const { getCacheDir } = await import("../../mpep/shared/paths.ts");
@@ -57,7 +64,7 @@ async function fixture(t: TestContext) {
     const images = new ImageGenerationCollector();
     const ctx = context(join(root, "session.jsonl"));
     const answer = (responseId: string): Assistant => ({ ...pi.fauxAssistantMessage([], { responseId }), ...route });
-    return { root, cache, ctx, images, answer, pi, restoreImageGeneration };
+    return { root, agent, cache, ctx, images, answer, pi, restoreImageGeneration };
 }
 
 function paths(message: Assistant | undefined): string[] {
@@ -173,6 +180,7 @@ test("only complete, recognized bytes are written; bad items never obscure succe
     const result = await images.apply(answer("resp"), ctx);
     assert.equal(result.failed, 5);
     const files = paths(result.message);
+    assert.deepEqual(result.savedPaths, files);
     assert.deepEqual(files.map(path => extname(path)), [".jpeg", ".gif", ".svg"]);
     assert.deepEqual(files.map(path => readFileSync(path).toString("base64")), [jpeg, gif, svg]);
     assert.equal(readdirSync(dirname(files[0])).length, 3);
@@ -282,4 +290,214 @@ test("redirected cache subdirectories fail closed without leaking bytes, paths o
     images.observe(event(completed("resp", image("ig"))), ctx);
     assert.deepEqual(await images.apply(answer("resp"), ctx), { failed: 1 });
     assert.deepEqual(readdirSync(outside), []);
+});
+
+interface Reply {
+    output?: unknown[];
+    tool?: boolean;
+    queue?: string;
+}
+
+/** Exercise the real 1.10 session, extension chain, turn boundaries and request
+ * projection. Only the provider stream and local fixture tool are synthetic. */
+async function offlineSession(t: TestContext, replies: Reply[]) {
+    const { root, agent, pi } = await fixture(t);
+    const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected network request"); });
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    const { default: hosted } = await import("../../mpep/responses-openai-hosted-tools/index.ts");
+    const { Type } = await import("typebox");
+    const modelRuntime = await sdk.ModelRuntime.create({
+        credentials: new pi.InMemoryCredentialStore(), modelsStore: new pi.InMemoryModelsStore(),
+        modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
+    });
+    const model = modelRuntime.getModels("openai").find(candidate => candidate.api === route.api);
+    assert.ok(model);
+    mkdirSync(agent, { recursive: true });
+    const models = [{ id: model.id, "openai-hosted-tools": { image_generation: true } }];
+    writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { openai: { models } } }), { flag: "wx" });
+    const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+    const resourceLoader = new sdk.DefaultResourceLoader({
+        cwd: root, agentDir: agent, settingsManager,
+        noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+        extensionFactories: [
+            api => {
+                api.on("turn_end", event => ({
+                    entries: [...event.entries, { type: "custom", customType: "prior-extension" }],
+                }));
+            },
+            hosted,
+        ],
+    });
+    await resourceLoader.reload();
+    const manager = sdk.SessionManager.inMemory(root);
+    const { session } = await sdk.createAgentSession({
+        cwd: root, agentDir: agent, modelRuntime, model, sessionManager: manager, settingsManager, resourceLoader,
+        tools: ["fixture"],
+        customTools: [{
+            name: "fixture", label: "Fixture", description: "Offline test", parameters: Type.Object({}),
+            async execute() { return { content: [{ type: "text", text: "tool completed" }], details: {} }; },
+        }],
+    });
+    t.after(() => {
+        session.dispose();
+        assert.equal(network.mock.callCount(), 0);
+    });
+    await session.bindExtensions({ mode: "print", onError: error => assert.fail(error.error) });
+    const requests: Message[][] = [];
+    session.agent.streamFunction = async (physical, context, options) => {
+        const index = requests.length;
+        requests.push(structuredClone(context.messages));
+        // An unexpected extra request terminates normally so that a regression
+        // fails the count assertion instead of endlessly generating more images.
+        const reply = replies[index];
+        const responseId = `resp_${index}`;
+        const stream = pi.createAssistantMessageEventStream();
+        const message = {
+            ...pi.fauxAssistantMessage(reply?.output ? [] : "done", { responseId, stopReason: "pending" }),
+            api: physical.api, provider: physical.provider, model: physical.id,
+        };
+        stream.push({ type: "start", partial: message });
+        if (reply?.queue) await session.followUp(reply.queue);
+        const raw = completed(responseId, ...(reply?.output ?? []));
+        await options?.onProviderStreamEvent?.(raw, physical);
+        await options?.onProviderStreamEvent?.(raw, physical);
+        if (reply?.tool) message.content.push(pi.fauxToolCall("fixture", {}));
+        message.stopReason = reply?.tool ? "toolUse" : "stop";
+        stream.push({ type: "done", reason: message.stopReason, message });
+        stream.end();
+        return stream;
+    };
+    const receipts = () => manager.getBranch().filter(entry => entry.type === "custom_message" &&
+        entry.customType === "mpep-image-generation-result");
+    return { session, manager, requests, receipts };
+}
+
+test("Pi feedback: one receipt per successful batch but only one automatic continuation", async t => {
+    const { session, manager, requests, receipts } = await offlineSession(t, [
+        { output: [image("one"), image("invalid", "bad"), image("two", webp)] },
+        { output: [image("fresh")] },
+        { output: [image("failed", null)] },
+    ]);
+    await session.prompt("initial");
+    assert.equal(requests.length, 2);
+    const answers = session.messages.filter(message => message.role === "assistant");
+    const files = paths(answers[0]);
+    assert.deepEqual(files.map(path => readFileSync(path).toString("base64")), [png, webp]);
+    const fresh = paths(answers[1]);
+    assert.equal(fresh.length, 1, "The guard must not disable saving on the feedback turn");
+    const receipt = receipts();
+    assert.equal(receipt.length, 2);
+    assert.ok(receipt[1].type === "custom_message" && receipt[1].display === false);
+    assert.equal(receipt[1].content, `Image generation succeeded. Saved locally:\n${fresh[0]}`);
+    assert.ok(receipt[0].type === "custom_message" && receipt[0].display === false);
+    const content = ["Image generation succeeded. Saved locally:", ...files].join("\n");
+    assert.equal(receipt[0].content, content);
+    const input = requests[1].at(-1);
+    assert.ok(input?.role === "user"); // Pi's native conversion of the custom entry.
+    assert.deepEqual(input.content, [{ type: "text", text: content }]);
+    const previous = requests[1].find(message => message.role === "assistant");
+    assert.deepEqual(previous?.content, []);
+    for (const excluded of ["mpepImageGeneration", "file:///", "private prompt", png, webp]) {
+        assert.ok(!JSON.stringify(requests[1]).includes(excluded));
+    }
+    assert.equal(manager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "prior-extension").length, 2);
+    await session.prompt("all failed");
+    assert.equal(requests.length, 3);
+    assert.equal(receipts().length, 2);
+});
+
+test("Pi feedback: a later batch reaches the ordinary tool continuation without a second wake-up", async t => {
+    const { session, requests, receipts } = await offlineSession(t, [
+        { output: [image("first")] },
+        { output: [image("second", webp)], tool: true },
+        {},
+    ]);
+    await session.prompt("generate and use tool");
+    assert.equal(requests.length, 3);
+    assert.equal(receipts().length, 2);
+    const answers = session.messages.filter(message => message.role === "assistant");
+    const [second] = paths(answers[1]);
+    assert.equal(readFileSync(second).toString("base64"), webp);
+    const tool = requests[2].at(-2);
+    assert.ok(tool?.role === "toolResult" && !tool.isError);
+    const receipt = requests[2].at(-1);
+    assert.ok(receipt?.role === "user");
+    assert.deepEqual(receipt.content, [
+        { type: "text", text: `Image generation succeeded. Saved locally:\n${second}` },
+    ]);
+});
+
+test("Pi feedback: share natural tool and queued turns, then rearm on delivered user input", async t => {
+    const { session, requests, receipts } = await offlineSession(t, [
+        { output: [image("with_tool")], tool: true }, {},
+        { output: [image("before_queue")], queue: "new request" },
+        { output: [image("after_queue")] }, {},
+    ]);
+    await session.prompt("use tool");
+    assert.equal(requests.length, 2);
+    const tool = requests[1].at(-2);
+    assert.ok(tool?.role === "toolResult" && !tool.isError);
+    assert.equal(requests[1].at(-1)?.role, "user");
+    assert.equal(receipts().length, 1);
+    await session.prompt("queue");
+    assert.equal(requests.length, 5);
+    assert.equal(receipts().length, 3);
+    const queued = requests[3].at(-1);
+    assert.ok(queued?.role === "user");
+    assert.deepEqual(queued.content, [{ type: "text", text: "new request" }]);
+    assert.equal(requests[4].at(-1)?.role, "user");
+});
+
+test("feedback is bound to a live successful turn, not a replay, retry, or switched session", async t => {
+    const { root, ctx, answer } = await fixture(t);
+    const { ImageFeedback } = await import("../../mpep/responses-openai-hosted-tools/image-generation/feedback.ts");
+    const feedback = new ImageFeedback();
+    const message = answer("resp");
+    const files = [join(root, "test.png")];
+    const boundary: TurnEndEvent = {
+        type: "turn_end", turnIndex: 0, message, messageEntryId: "entry", toolResults: [], toolResultEntryIds: [],
+        outcome: "completed", continue: true, entries: [{ type: "custom", customType: "earlier" }],
+        context: { contextEntries: [], contextMessages: [], llmMessages: [], pendingMessages: [], canContinue: false },
+    };
+    assert.equal(feedback.finish(boundary, ctx), undefined);
+    for (const outcome of ["aborted", "error"] as const) {
+        feedback.stage(message, files, ctx);
+        assert.equal(feedback.finish({ ...boundary, outcome }, ctx), undefined);
+        assert.equal(feedback.finish(boundary, ctx), undefined);
+    }
+    const controller = new AbortController();
+    const cancelled = { ...ctx, signal: controller.signal };
+    feedback.stage(message, files, cancelled);
+    controller.abort();
+    assert.equal(feedback.finish(boundary, cancelled), undefined);
+    feedback.stage(message, files, ctx);
+    ctx.sessionManager.getSessionFile = () => join(root, "switched.jsonl");
+    assert.equal(feedback.finish(boundary, ctx), undefined);
+    feedback.stage(message, files, ctx);
+    assert.equal(feedback.finish({ ...boundary, message: answer("other") }, ctx), undefined);
+    assert.equal(feedback.finish(boundary, { ...ctx, signal: new AbortController().signal }), undefined);
+    const first = feedback.finish(boundary, ctx);
+    assert.equal(first?.continue, true);
+    assert.equal(first?.entries?.[0], boundary.entries[0]);
+    assert.equal(first?.entries?.length, 2);
+    assert.equal(feedback.finish(boundary, ctx), undefined);
+    feedback.endRun(ctx);
+    const retry = { ...ctx, signal: new AbortController().signal };
+    const next = answer("fresh-id");
+    feedback.stage(next, files, retry);
+    const later = { ...boundary, message: next };
+    assert.equal(feedback.finish(later, retry), undefined);
+
+    // A new write can still be reported. Omit `continue` rather than returning
+    // false: Pi retains the earlier extension's true decision in this case.
+    const fresh = join(root, "next.png");
+    feedback.stage(next, [...files, fresh, fresh], retry);
+    feedback.stage(message, files, retry);
+    const second = feedback.finish(later, retry);
+    assert.equal(second?.continue, undefined);
+    assert.equal(second?.entries?.[0], boundary.entries[0]);
+    const receipt = second?.entries?.[1];
+    assert.ok(receipt?.type === "custom_message");
+    assert.equal(receipt.content, `Image generation succeeded. Saved locally:\n${fresh}`);
+    assert.equal(feedback.finish(later, retry), undefined);
 });

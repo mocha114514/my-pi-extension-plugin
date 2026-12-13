@@ -14,6 +14,7 @@ import {
     type HostedToolsModel,
     type HostedToolsRules,
 } from "./config.ts";
+import { ImageFeedback } from "./image-generation/feedback.ts";
 import { ImageGenerationCollector, restoreImageGeneration } from "./image-generation/index.ts";
 import { installHostedToolsRouting, type HostedVideoBridge } from "./request-routing.ts";
 import { installVideoTools } from "./video-tools.ts";
@@ -31,6 +32,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     let generation = 0;
     const collectors = new Map<string, CitationCollector>();
     const images = new ImageGenerationCollector();
+    const imageFeedback = new ImageFeedback();
     type Installed = Extract<ReturnType<typeof installHostedToolsRouting>, { status: "installed" }>;
     const routing = new Map<string, Installed>();
     const warned = new Set<string>();
@@ -41,11 +43,16 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         images.clear();
     };
 
+    const clearSessionResults = () => {
+        clearPendingResults();
+        imageFeedback.clear();
+    };
+
     const reset = () => {
         generation++;
         rules = inactiveRules;
         sessionId = undefined;
-        clearPendingResults();
+        clearSessionResults();
         for (const installation of routing.values()) installation.dispose();
         routing.clear();
         warned.clear();
@@ -55,7 +62,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const syncSession = (ctx: ExtensionContext) => {
         const currentId = ctx.sessionManager.getSessionId();
         if (sessionId === currentId) return;
-        clearPendingResults();
+        clearSessionResults();
         sessionId = currentId;
     };
 
@@ -159,6 +166,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     pi.on("message_end", async (event, ctx) => {
         syncSession(ctx);
         const message = event.message;
+        if (message.role === "user") imageFeedback.newInput(ctx.sessionManager);
         if (message.role !== "assistant") return;
         const flags = rules.forModel({ api: message.api, provider: message.provider, id: message.model });
         let current = message;
@@ -172,6 +180,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
             let failed: boolean;
             try {
                 const result = await images.apply(current, ctx);
+                if (result.savedPaths) imageFeedback.stage(current, result.savedPaths, ctx);
                 current = result.message ?? current;
                 failed = result.failed > 0;
             } catch {
@@ -182,9 +191,14 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         return current !== message ? { message: current } : undefined;
     });
 
-    // Request-local records must not survive an ended/aborted run or reload.
-    pi.on("agent_end", clearPendingResults);
-    pi.on("session_tree", clearPendingResults);
+    // Commit only after Pi has appended the assistant and all real tool results.
+    pi.on("turn_end", (event, ctx) => imageFeedback.finish(event, ctx));
+    pi.on("agent_end", (_event, ctx) => {
+        clearPendingResults();
+        imageFeedback.endRun(ctx);
+    });
+    pi.on("agent_settled", () => imageFeedback.clear());
+    pi.on("session_tree", clearSessionResults);
 
     // Install after the rule loader so bridge session hooks see the new session's flags.
     // Register attach_video and its listeners once, not on each session_start.
