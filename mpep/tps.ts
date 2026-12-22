@@ -6,7 +6,7 @@ import { isPluginEnabled } from "./manager/preferences.ts";
 export default function (pi: ExtensionAPI) {
 	if (!isPluginEnabled("tps")) return;
 
-	const emptyTotals = () => ({ elapsedMs: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 });
+	const emptyTotals = () => ({ elapsedMs: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 	let pending: ReturnType<typeof emptyTotals> | undefined;
 
 	pi.on("agent_start", () => {
@@ -14,7 +14,9 @@ export default function (pi: ExtensionAPI) {
 		pending ??= emptyTotals();
 	});
 
-	pi.on("message_end", ({ message }) => {
+	// All message_end handlers have run by this boundary, including those that
+	// replace usage. Count this turn's persisted assistant, never streaming snapshots.
+	pi.on("turn_end", ({ message }) => {
 		if (!pending || message.role !== "assistant") return;
 		const { durationMs, usage } = message;
 		if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs <= 0) return;
@@ -26,7 +28,6 @@ export default function (pi: ExtensionAPI) {
 		pending.output += usage.output;
 		pending.cacheRead += usage.cacheRead;
 		pending.cacheWrite += usage.cacheWrite;
-		pending.totalTokens += usage.totalTokens;
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
@@ -42,7 +43,7 @@ export default function (pi: ExtensionAPI) {
 			input: totals.input.toLocaleString(locale),
 			cacheRead: totals.cacheRead.toLocaleString(locale),
 			cacheWrite: totals.cacheWrite.toLocaleString(locale),
-			total: totals.totalTokens.toLocaleString(locale),
+			total: (totals.input + totals.output + totals.cacheRead + totals.cacheWrite).toLocaleString(locale),
 			elapsed: seconds < 1 ? `${totals.elapsedMs}ms` : formatCompactDuration(seconds),
 		}), "info");
 	});
