@@ -10,6 +10,7 @@ import { setEditorStatusSlot } from "./shared/editor-status-row.ts";
 import { isPluginEnabled } from "./manager/preferences.ts";
 import { showGitPreview } from "./statusline/git-preview.ts";
 import { installRadiusBilling } from "./statusline/billing.ts";
+import { createModelStatusCache, formatModelStatus } from "./statusline/model-status.ts";
 import { createSessionUsageCache } from "./statusline/session-usage.ts";
 import {
 	formatGitStatus,
@@ -103,10 +104,15 @@ export default function (pi: ExtensionAPI) {
 	/** Tracker of the currently mounted footer; null while the statusline is unmounted. */
 	let activeTracker: GitStatusTracker | null = null;
 	const sessionUsage = createSessionUsageCache();
+	const modelStatus = createModelStatusCache();
 	const billingLabel = installRadiusBilling(pi);
+	const invalidateStats = () => {
+		sessionUsage.invalidate();
+		modelStatus.invalidate();
+	};
 
 	pi.on("session_start", (_event, ctx) => {
-		sessionUsage.invalidate();
+		invalidateStats();
 		const ui = ctx.ui;
 		ui.setFooter((tui, _theme, footerData) => {
 			// Geometry of the git area in the last render, shared by refresh and preview clicks.
@@ -129,17 +135,13 @@ export default function (pi: ExtensionAPI) {
 					render(width: number): string[] {
 						if (width <= 0) return [""];
 
-						const model = ctx.model;
-						let label = model?.id || t("status.noModel");
-						if (model?.reasoning) {
-							const thinkingLevel = ctx.thinkingLevel || "off";
-							label += thinkingLevel === "off" ? ` • ${t("status.thinkingOff")}` : ` • ${thinkingLevel}`;
-						}
-						if (footerData.getAvailableProviderCount() > 1 && model) {
-							label = `(${model.provider}) ${label}`;
-						}
-
-						const text = truncateToWidth(label.replace(/[\r\n\t]/g, " "), width, "...".slice(0, width));
+						const text = formatModelStatus(
+							ctx.model,
+							ctx.thinkingLevel,
+							footerData.getAvailableProviderCount() > 1,
+							modelStatus.read(ctx).route,
+							width,
+						);
 						return [`${CYAN}${text}${RESET}`];
 					},
 				}),
@@ -187,7 +189,7 @@ export default function (pi: ExtensionAPI) {
 					const cumulativeStr = tokenParts.length > 0 ? tokenParts.join(" ") : "↑0 ↓0";
 
 					// ── 2. Context window stats (compact k format with alert colors) ──
-					const contextUsage = ctx.getContextUsage();
+					const contextUsage = modelStatus.read(ctx).context;
 					const usedTokens = contextUsage?.tokens;
 					const maxTokens = contextUsage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 					const pct = contextUsage?.percent;
@@ -274,7 +276,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// An append followed by navigation can restore the cached leaf before a render.
-	pi.on("session_tree", () => sessionUsage.invalidate());
+	pi.on("session_tree", invalidateStats);
+	pi.on("session_compact", invalidateStats);
+	pi.on("model_select", modelStatus.invalidate);
 
 	// A finished round usually means files just changed, so probe without waiting for the next poll.
 	pi.on("agent_settled", () => {
