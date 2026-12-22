@@ -1,6 +1,6 @@
 // HTML rendering for /m-export: blocks from collect.ts become a single self-contained page.
 import { readFileSync } from "node:fs";
-import { timestampText, type ExportBlock, type ExportItem, type ExportModel } from "./collect.ts";
+import { timestampText, type ExportBlock, type ExportItem, type ExportModel, type ExportToolResult } from "./collect.ts";
 
 /** Palette handed to the page: taken from the active Pi theme, with MPEP defaults as fallback. */
 export interface ExportPalette {
@@ -73,15 +73,38 @@ function head(label: string, counts: string, labels: ExportLabels, tag = ""): st
 	return `<button class="head" type="button"><span class="caret"></span><span class="label">${escapeHtml(label)}</span><span class="counts">${escapeHtml(counts)}</span>${tagHtml}${hintHtml(labels)}</button>`;
 }
 
+function contextHtml(context: ExportToolResult["context"], labels: ExportLabels): string {
+	return context ? `<span class="tag">${escapeHtml(labels[context])}</span>` : "";
+}
+
+function resultHtml(result: ExportToolResult, labels: ExportLabels): string {
+	const label = `<div class="label">${escapeHtml(labels.output)} ${contextHtml(result.context, labels)}</div>`;
+	const output = code(result.output || labels.empty, "out");
+	const nested = result.nestedCalls;
+	if (!nested) return label + output;
+
+	// The bounded Pi record includes status and optional arguments, never child outputs.
+	// Display it as data, including zero-call incomplete records and omitted argument sizes.
+	const tag = nested.complete ? "" : labels.incomplete;
+	const title = head(labels.nested, String(nested.calls.length), labels, tag);
+	return label + output + `<div class="item nested" data-fold="1" data-open="0">${title}` +
+		`<div class="body">${code(JSON.stringify(nested, null, 2))}</div></div>`;
+}
+
 function itemHtml(item: ExportItem, labels: ExportLabels): string {
 	if (item.kind === "text") return markdown(item.text);
 	if (item.kind === "thinking") {
 		return `<div class="item thinking" data-fold="1" data-open="0"><button class="head" type="button"><span class="caret"></span><span class="label">${escapeHtml(labels.thinking)}</span><span class="counts"></span>${hintHtml(labels)}</button><div class="body">${markdown(item.text)}</div></div>`;
 	}
 	const flags = `data-error="${item.isError ? 1 : 0}" data-pending="${item.pending ? 1 : 0}"`;
-	const outputLabel = item.pending ? labels.pending : labels.output;
-	const output = item.pending ? "" : code(item.output || labels.empty, "out");
-	return `<div class="item tool" data-fold="1" data-open="0" ${flags}><button class="head" type="button"><span class="caret"></span><span class="tool-name">${escapeHtml(item.name)}</span><span class="preview">${escapeHtml(item.preview)}</span>${hintHtml(labels)}</button><div class="body"><div class="label">${escapeHtml(labels.args)}</div>${code(item.args)}<div class="label">${escapeHtml(outputLabel)}</div>${output}</div></div>`;
+	const output = item.pending
+		? `<div class="label">${escapeHtml(labels.pending)}</div>`
+		: resultHtml(item, labels);
+	return `<div class="item tool" data-fold="1" data-open="0" ${flags}>` +
+		`<button class="head" type="button"><span class="caret"></span>` +
+		`<span class="tool-name">${escapeHtml(item.name)}</span>` +
+		`<span class="preview">${escapeHtml(item.preview)}</span>${hintHtml(labels)}</button>` +
+		`<div class="body"><div class="label">${escapeHtml(labels.args)}</div>${code(item.args)}${output}</div></div>`;
 }
 
 function runCounts(block: Extract<ExportBlock, { kind: "run" }>, labels: ExportLabels): string {
@@ -94,9 +117,9 @@ function runHtml(block: Extract<ExportBlock, { kind: "run" }>, labels: ExportLab
 	const answer = block.answer.map((text) => markdown(text)).join("");
 	const notice = block.notice ? `<div class="notice">${escapeHtml(block.notice)}</div>` : "";
 	const tail = answer || notice ? `<div class="tail">${answer ? `<div class="rule"></div>` : ""}${answer}${notice}</div>` : "";
-	if (!block.foldable) return `<section class="block run">${tail}</section>`;
+	if (!block.foldable) return `<section class="block run">${contextHtml(block.context, labels)}${tail}</section>`;
 	const items = block.items.map((item) => itemHtml(item, labels)).join("");
-	const tag = block.kept ? labels.keptTag : "";
+	const tag = [block.kept && labels.keptTag, block.context && labels[block.context]].filter(Boolean).join(" · ");
 	return `<section class="block run" data-fold="1" data-open="0" data-kept="${block.kept ? 1 : 0}">${head(labels.cookingProcess, runCounts(block, labels), labels, tag)}<div class="body">${items}</div>${tail}</section>`;
 }
 
@@ -105,14 +128,17 @@ function blockHtml(block: ExportBlock, labels: ExportLabels): string {
 		case "run":
 			return runHtml(block, labels);
 		case "user":
-			return `<section class="block user" id="b-${block.id}" data-user="1"><div class="meta"><span class="who">${escapeHtml(labels.user)}</span><time>${escapeHtml(timestampText(block.timestamp))}</time></div>${markdown(block.text)}</section>`;
+			return `<section class="block user" id="b-${escapeHtml(block.id)}" data-user="1"><div class="meta"><span class="who">${escapeHtml(labels.user)}</span><time>${escapeHtml(timestampText(block.timestamp))}</time>${contextHtml(block.context, labels)}</div>${markdown(block.text)}</section>`;
 		case "compaction":
 			return `<section class="block compaction" data-fold="1" data-open="0">${head(labels.compaction, labels.tokens.replace("{count}", block.tokensBefore.toLocaleString()), labels)}<div class="body">${markdown(block.summary)}</div></section>`;
 		case "branchSummary":
 			return `<section class="block summary" data-fold="1" data-open="0">${head(labels.branchSummary, timestampText(block.timestamp), labels)}<div class="body">${markdown(block.summary)}</div></section>`;
+		case "unmatched":
+			return `<section class="block summary" data-fold="1" data-open="0">` +
+				`${head(labels.unmatched, block.name, labels)}<div class="body">${resultHtml(block, labels)}</div></section>`;
 		case "custom": {
 			const visibility = block.hiddenInTerminal ? " data-hidden-message hidden" : "";
-			const tag = block.hiddenInTerminal ? labels.hiddenInTerminal : "";
+			const tag = [block.hiddenInTerminal && labels.hiddenInTerminal, block.context && labels[block.context]].filter(Boolean).join(" · ");
 			return `<section class="block custom" data-fold="1" data-open="0"${visibility}>${head(`${labels.custom} \u00b7 ${block.customType}`, timestampText(block.timestamp), labels, tag)}<div class="body">${code(block.text)}</div></section>`;
 		}
 	}
@@ -140,7 +166,7 @@ function tocHtml(blocks: readonly ExportBlock[], labels: ExportLabels): string {
 		.map((block, index) => {
 			const firstLine = block.text.split("\n").find((line) => line.trim()) ?? "";
 			const label = firstLine.length > 90 ? `${firstLine.slice(0, 90)}...` : firstLine;
-			return `<li><a href="#b-${block.id}" data-target="b-${block.id}"><span class="i">${index + 1}</span><span class="t">${escapeHtml(label)}</span><span class="time">${escapeHtml(timestampText(block.timestamp))}</span></a></li>`;
+			return `<li><a href="#b-${escapeHtml(block.id)}" data-target="b-${escapeHtml(block.id)}"><span class="i">${index + 1}</span><span class="t">${escapeHtml(label)}</span><span class="time">${escapeHtml(timestampText(block.timestamp))}</span></a></li>`;
 		})
 		.join("");
 	return items || `<li><span class="t">${escapeHtml(labels.empty)}</span></li>`;
@@ -182,7 +208,18 @@ export function renderExport(input: RenderInput): string {
 	const html = readTemplate("page.html");
 	const css = readTemplate("page.css").replace("{{THEME_VARS}}", () => themeVars(input.palette));
 	const js = readTemplate("page.js");
-	const body = input.model.blocks.map((block) => blockHtml(block, input.labels)).join("\n");
+	const sections = input.model.blocks.map(block => blockHtml(block, input.labels));
+	let hiddenToggle = "";
+	if (input.model.archive !== undefined) {
+		hiddenToggle = '<button type="button" id="toggle-hidden" aria-pressed="false" aria-controls="transcript">' +
+			`${escapeHtml(input.labels.showHiddenMessages)}</button>`;
+		// Keep the original branch searchable, but never feed it to Markdown or JavaScript.
+		sections.push(
+			'<section class="block archive" data-fold="1" data-open="0">' +
+				head(input.labels.records, "", input.labels) +
+				`<div class="body"><pre><code>${escapeHtml(input.model.archive)}</code></pre></div></section>`,
+		);
+	}
 	const replacements: Record<string, string> = {
 		LANG: escapeHtml(input.lang),
 		TITLE: escapeHtml(input.title),
@@ -191,10 +228,10 @@ export function renderExport(input: RenderInput): string {
 		TOC: tocHtml(input.model.blocks, input.labels),
 		EXPAND_ALL: escapeHtml(input.labels.expandAll),
 		COLLAPSE_ALL: escapeHtml(input.labels.collapseAll),
-		SHOW_HIDDEN_MESSAGES: escapeHtml(input.labels.showHiddenMessages),
+		HIDDEN_TOGGLE: hiddenToggle,
 		SEARCH: escapeHtml(input.labels.search),
 		STATS: escapeHtml(statsLine(input.model, input.labels)),
-		BODY: body,
+		BODY: sections.join("\n"),
 		KBD: escapeHtml(input.labels.kbd),
 		MD_LIB: inlineScript(input.markdownLib ?? ""),
 		MD_CJK_LIB: inlineScript(input.markdownCjkLib ?? ""),

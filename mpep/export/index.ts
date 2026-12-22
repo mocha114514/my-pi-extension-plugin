@@ -3,11 +3,11 @@
 // pre-compaction history on the same timeline.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
 import { readExportLibraries } from "./assets.ts";
-import { collectSession } from "./collect.ts";
+import { collectSession, type ExportMode } from "./collect.ts";
 import { openInBrowser } from "./open.ts";
 import { readPalette } from "./palette.ts";
 import { renderExport, type ExportLabels } from "./render.ts";
@@ -15,18 +15,45 @@ import { renderExport, type ExportLabels } from "./render.ts";
 const COMMAND = "m-export";
 
 interface CommandOptions {
+	mode: ExportMode;
 	path?: string;
 	open: boolean;
 }
 
-/** `/m-export [path] [--no-open]`: first bare argument wins as the output path. */
-function parseArguments(input: string): CommandOptions {
-	const options: CommandOptions = { open: true };
+/** Resolve consent before reading the branch, creating directories or launching a viewer. */
+export async function resolveExportOptions(
+	input: string,
+	ctx: Pick<ExtensionCommandContext, "hasUI" | "ui">,
+): Promise<CommandOptions | undefined> {
+	let mode: ExportMode | undefined;
+	let path: string | undefined;
+	let open = true;
 	for (const token of input.trim().split(/\s+/).filter(Boolean)) {
-		if (token === "--no-open") options.open = false;
-		else if (!options.path) options.path = token;
+		if (token === "--no-open") {
+			open = false;
+		} else if (token === "--share" || token === "--archive") {
+			const requested = token === "--share" ? "share" : "archive";
+			if (mode && mode !== requested) throw new Error(t("export.invalidArgs"));
+			mode = requested;
+		} else {
+			if (path !== undefined || token.startsWith("--")) throw new Error(t("export.invalidArgs"));
+			path = token;
+		}
 	}
-	return options;
+
+	if (!mode) {
+		if (!ctx.hasUI) {
+			ctx.ui.notify(t("export.modeRequired"), "warning");
+			return;
+		}
+		const share = t("export.share");
+		const archive = t("export.archive");
+		const selected = await ctx.ui.select(t("export.mode"), [share, archive]);
+		if (selected === share) mode = "share";
+		else if (selected === archive) mode = "archive";
+		else return;
+	}
+	return { path, open, mode };
 }
 
 function defaultOutputPath(cwd: string): string {
@@ -35,14 +62,19 @@ function defaultOutputPath(cwd: string): string {
 }
 
 /** Page labels. Terminal wording is reused so HTML and TUI read the same. */
-function pageLabels(locale: ReturnType<typeof getLocale>): ExportLabels {
-	const chinese = locale === "zh-CN";
+export function pageLabels(): ExportLabels {
 	return {
 		toc: t("export.toc"),
 		expandAll: t("export.expandAll"),
 		collapseAll: t("export.collapseAll"),
-		showHiddenMessages: chinese ? "显示隐藏消息" : "Show hidden messages",
-		hiddenInTerminal: chinese ? "在终端中隐藏" : "Hidden in terminal",
+		showHiddenMessages: t("export.showHiddenMessages"),
+		hiddenInTerminal: t("export.hiddenInTerminal"),
+		records: t("export.records"),
+		nested: t("export.nested"),
+		incomplete: t("export.incomplete"),
+		omitted: t("export.omitted"),
+		replaced: t("export.replaced"),
+		unmatched: t("export.unmatched"),
 		search: t("export.search"),
 		matches: t("export.matches", { count: "{count}" }),
 		noMatches: t("export.noMatches"),
@@ -73,24 +105,25 @@ export default function exportExtension(pi: ExtensionAPI): void {
 		description: t("export.description"),
 		handler: async (args, ctx) => {
 			try {
+				const options = await resolveExportOptions(args, ctx);
+				if (!options) return;
 				const entries = ctx.sessionManager.getBranch();
-				if (entries.length === 0) {
+				const model = collectSession(entries, options.mode);
+				if (!entries.length || (!model.blocks.length && !model.archive)) {
 					ctx.ui.notify(t("export.emptySession"), "warning");
 					return;
 				}
-				const options = parseArguments(args);
 				const cwd = ctx.sessionManager.getCwd();
 				const target = options.path ? resolve(cwd, options.path) : defaultOutputPath(cwd);
 				const lang = getLocale();
 				const html = renderExport({
-					model: collectSession(entries),
-					labels: pageLabels(lang),
+					model,
+					labels: pageLabels(),
 					title: t("export.pageTitle", { name: ctx.sessionManager.getSessionName() ?? ctx.sessionManager.getSessionId() }),
 					lang,
 					palette: readPalette(ctx.ui.theme),
 					...readExportLibraries(),
 				});
-				// Parent directories are created so `--path out/session.html` works on a fresh directory.
 				mkdirSync(dirname(target), { recursive: true });
 				writeFileSync(target, html, "utf8");
 				ctx.ui.notify(t("export.done", { path: target }), "info");

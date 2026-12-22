@@ -96,6 +96,8 @@
 	function addCopyButtons() {
 		transcript.querySelectorAll('pre').forEach(function (pre) {
 			if (pre.querySelector('.copy')) return;
+			// Capture only the code, before appending the copy control or search highlights.
+			var value = pre.textContent || '';
 			var button = document.createElement('button');
 			button.type = 'button';
 			button.className = 'copy';
@@ -106,7 +108,6 @@
 					button.textContent = text('copied', 'copied');
 					setTimeout(function () { button.textContent = text('copy', 'copy'); }, 1200);
 				};
-				var value = pre.innerText || pre.textContent || '';
 				if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(value).then(done, done);
 				else done();
 			});
@@ -209,11 +210,13 @@
 			: text('noMatches', 'no matches');
 	}
 
-	hiddenToggle.addEventListener('click', function () {
-		showHiddenMessages = !showHiddenMessages;
-		hiddenToggle.setAttribute('aria-pressed', String(showHiddenMessages));
-		applySearch();
-	});
+	if (hiddenToggle) {
+		hiddenToggle.addEventListener('click', function () {
+			showHiddenMessages = !showHiddenMessages;
+			hiddenToggle.setAttribute('aria-pressed', String(showHiddenMessages));
+			applySearch();
+		});
+	}
 
 	var searchTimer;
 	searchInput.addEventListener('input', function () {

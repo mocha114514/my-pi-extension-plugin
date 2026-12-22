@@ -2,22 +2,33 @@
 // the terminal's disclosure rules (see vb-doc/mpep/export/usage.md).
 //
 // Pure functions only: nothing here touches the live TUI, the fold state or the Pi prototypes.
+import type { AssistantMessage, NestedToolCalls } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+
+export type ExportMode = "share" | "archive";
+type ContextEdit = "omitted" | "replaced";
+
+export interface ExportToolResult {
+	name: string;
+	output: string;
+	isError: boolean;
+	context?: ContextEdit;
+	nestedCalls?: NestedToolCalls;
+}
+
+interface ToolItem extends ExportToolResult {
+	kind: "tool";
+	/** One-line argument digest, mirroring the terminal's tool rows. */
+	preview: string;
+	args: string;
+	pending: boolean;
+}
 
 /** Reasoning / text / tool row inside a run, i.e. what a collapsed run hides. */
 export type ExportItem =
 	| { kind: "thinking"; text: string }
 	| { kind: "text"; text: string }
-	| {
-			kind: "tool";
-			name: string;
-			/** One-line argument digest, mirroring the terminal's tool rows. */
-			preview: string;
-			args: string;
-			output: string;
-			isError: boolean;
-			pending: boolean;
-	  };
+	| ToolItem;
 
 export interface ExportToolCount {
 	name: string;
@@ -27,6 +38,7 @@ export interface ExportToolCount {
 export interface ExportRunBlock {
 	kind: "run";
 	id: string;
+	context?: ContextEdit;
 	/** Hidden while the disclosure is collapsed. */
 	items: ExportItem[];
 	/** Trailing answer kept outside the disclosure, same rule as the terminal. */
@@ -44,6 +56,7 @@ export interface ExportRunBlock {
 export interface ExportUserBlock {
 	kind: "user";
 	id: string;
+	context?: ContextEdit;
 	text: string;
 	timestamp: string;
 }
@@ -66,10 +79,11 @@ export interface ExportBranchSummaryBlock {
 export interface ExportCustomBlock {
 	kind: "custom";
 	id: string;
+	context?: ContextEdit;
 	customType: string;
 	text: string;
 	timestamp: string;
-	/** True when a custom message is marked hidden in Pi's transcript. */
+	/** Internal state and non-displayed custom messages are archive-only. */
 	hiddenInTerminal: boolean;
 }
 
@@ -78,7 +92,8 @@ export type ExportBlock =
 	| ExportUserBlock
 	| ExportCompactionBlock
 	| ExportBranchSummaryBlock
-	| ExportCustomBlock;
+	| ExportCustomBlock
+	| (ExportToolResult & { kind: "unmatched"; id: string });
 
 export interface ExportStats {
 	messages: number;
@@ -95,6 +110,8 @@ export interface ExportStats {
 export interface ExportModel {
 	blocks: ExportBlock[];
 	stats: ExportStats;
+	/** Complete ordered branch, never populated for a share. */
+	archive?: string;
 }
 
 interface UsageComponents {
@@ -113,7 +130,7 @@ interface RunDraft {
 	firstEntry: number;
 	lastEntry: number;
 	/** Last assistant message seen in the run: decides the answer split and the stop notice. */
-	lastAssistant?: Record<string, unknown>;
+	lastAssistant?: AssistantMessage;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -197,7 +214,7 @@ function trailingAnswers(content: readonly unknown[]): string[] {
 	return answers;
 }
 
-function stopNotice(message: Record<string, unknown>): string | undefined {
+function stopNotice(message: AssistantMessage): string | undefined {
 	const reason = message.stopReason;
 	if (reason !== "error" && reason !== "aborted" && reason !== "length") return undefined;
 	const error = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
@@ -225,21 +242,24 @@ function toolCounts(items: readonly ExportItem[]): ExportToolCount[] {
  * between user-like, compaction or summary boundaries. Runs overlapping a compaction's kept
  * range (from `firstKeptEntryId` up to, but not including, the compaction) carry the "kept" tag.
  */
-export function collectSession(entries: readonly SessionEntry[]): ExportModel {
+export function collectSession(entries: readonly SessionEntry[], mode: ExportMode): ExportModel {
 	const blocks: ExportBlock[] = [];
 	/** Runs that made it into the transcript: needed to tag the compaction-kept tail. */
 	const emitted: RunDraft[] = [];
-	const toolResults = new Map<string, Record<string, unknown>>();
+	// IDs can be reused. Only earlier calls from the current assistant message
+	// are eligible, even when several messages share a single visual fold.
+	const pending = new Map<string, ToolItem[]>();
+	const archive = mode === "archive";
 	const stats: ExportStats = { messages: 0, tools: 0, thinking: 0, compactions: 0, models: [], tokens: 0, cost: 0 };
 	let draft: RunDraft | undefined;
 
 	const entryIndex = new Map<string, number>();
-	for (let index = 0; index < entries.length; index++) entryIndex.set(entries[index].id, index);
-
-	for (const entry of entries) {
-		if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "toolResult") {
-			const result = entry.message;
-			if (typeof result.toolCallId === "string") toolResults.set(result.toolCallId, result);
+	const edits = new Map<string, ContextEdit>();
+	for (const [index, entry] of entries.entries()) {
+		entryIndex.set(entry.id, index);
+		// Context edits are append-only. Annotate the original, not the replacement.
+		if (archive && entry.type === "context_edit") {
+			edits.set(entry.targetId, entry.replacement === null ? "omitted" : "replaced");
 		}
 	}
 
@@ -272,16 +292,41 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 		}
 	};
 
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index];
+	// Filter before flushing so private state neither leaks into share HTML nor
+	// splits a visible run. Only the displayed content belongs in the timeline.
+	const addCustom = (
+		entry: SessionEntry,
+		message: { display: boolean; customType: string; content: unknown },
+	) => {
+		const hiddenInTerminal = message.display !== true;
+		if (hiddenInTerminal && !archive) return;
+		flush();
+		blocks.push({
+			kind: "custom",
+			id: entry.id,
+			customType: message.customType,
+			text: textOfContent(message.content),
+			timestamp: entry.timestamp,
+			hiddenInTerminal,
+			context: edits.get(entry.id),
+		});
+	};
+
+	for (const [index, entry] of entries.entries()) {
+		const context = edits.get(entry.id);
 		switch (entry.type) {
 			case "message": {
-				const message = entry.message as unknown;
-				if (!isRecord(message)) break;
-				const role = message.role;
-				if (role === "assistant") {
+				const message = entry.message;
+				if (!message) break;
+				if (message.role === "assistant") {
+					pending.clear();
+					// An edit targets a single response, not its neighboring responses.
+					if (context || draft?.block.context) flush();
 					draft ??= {
-						block: { kind: "run", id: entry.id, items: [], answer: [], kept: false, tools: [], thinking: 0, foldable: false },
+						block: {
+							kind: "run", id: entry.id, context, items: [], answer: [],
+							kept: false, tools: [], thinking: 0, foldable: false,
+						},
 						firstEntry: index,
 						lastEntry: index,
 					};
@@ -294,16 +339,19 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 						} else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
 							draft.block.items.push({ kind: "text", text: block.text });
 						} else if (block.type === "toolCall" && typeof block.id === "string") {
-							const result = toolResults.get(block.id);
-							draft.block.items.push({
+							const item: ToolItem = {
 								kind: "tool",
 								name: typeof block.name === "string" ? block.name : "tool",
 								preview: previewArgs(block.arguments),
 								args: stringifyArgs(block.arguments),
-								output: result ? textOfContent(result.content) : "",
-								isError: result?.isError === true,
-								pending: result === undefined,
-							});
+								output: "",
+								isError: false,
+								pending: true,
+							};
+							draft.block.items.push(item);
+							const queue = pending.get(block.id) ?? [];
+							queue.push(item);
+							pending.set(block.id, queue);
 							stats.tools += 1;
 						}
 					}
@@ -324,19 +372,58 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 					}
 					break;
 				}
-				if (role === "toolResult") {
-					if (draft) draft.lastEntry = index;
+				if (message.role === "toolResult") {
+					// Pi already includes nested usage in the parent result.
 					addUsage(stats, message.usage);
+					const result: ExportToolResult = {
+						name: message.toolName,
+						output: textOfContent(message.content),
+						isError: message.isError === true,
+						context,
+					};
+					if (archive && message.nestedCalls) result.nestedCalls = message.nestedCalls;
+					const queue = pending.get(message.toolCallId);
+					const match = queue?.findIndex(item => item.name === message.toolName) ?? -1;
+					if (queue && match >= 0) {
+						const [item] = queue.splice(match, 1);
+						Object.assign(item, result, { pending: false });
+						if (draft) draft.lastEntry = index;
+					} else {
+						// Keep the output where it arrived; never invent a call or borrow a future one.
+						flush();
+						blocks.push({ kind: "unmatched", id: entry.id, ...result });
+					}
 					break;
 				}
-				if (role === "system") break; // System prompt updates are hidden in the terminal.
+				if (message.role === "custom") {
+					addCustom(entry, message);
+					break;
+				}
+				if (message.role === "branchSummary" || message.role === "compactionSummary") {
+					pending.clear();
+					flush();
+					const summary = { id: entry.id, summary: message.summary, timestamp: entry.timestamp };
+					if (message.role === "branchSummary") {
+						blocks.push({ kind: "branchSummary", ...summary });
+					} else {
+						blocks.push({ kind: "compaction", tokensBefore: message.tokensBefore, ...summary });
+						stats.compactions += 1;
+					}
+					break;
+				}
+				// System updates and unrecognized extension roles are not user messages.
+				if (message.role !== "user" && message.role !== "bashExecution") break;
+				pending.clear();
 				flush();
-				const text =
-					role === "bashExecution"
-						? [`$ ${String(message.command ?? "")}`, textOfContent(message.output)].filter((line) => line.trim()).join("\n")
-						: textOfContent(message.content);
+				const bash = message.role === "bashExecution";
+				const text = bash
+					? [`$ ${message.command ?? ""}`, textOfContent(message.output)].filter(line => line.trim()).join("\n")
+					: textOfContent(message.content);
 				if (text.trim()) {
-					blocks.push({ kind: "user", id: entry.id, text, timestamp: entry.timestamp });
+					blocks.push({
+						kind: "user", id: entry.id, text, timestamp: entry.timestamp,
+						context: archive && bash && message.excludeFromContext ? "omitted" : context,
+					});
 					stats.messages += 1;
 				}
 				break;
@@ -346,6 +433,7 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				break;
 			}
 			case "compaction": {
+				pending.clear();
 				flush();
 				addUsage(stats, entry.usage);
 				// A compaction pointing to itself kept no earlier entries.
@@ -366,12 +454,14 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				break;
 			}
 			case "branch_summary": {
+				pending.clear();
 				flush();
 				addUsage(stats, entry.usage);
 				blocks.push({ kind: "branchSummary", id: entry.id, summary: entry.summary, timestamp: entry.timestamp });
 				break;
 			}
 			case "custom": {
+				if (!archive) break;
 				flush();
 				blocks.push({
 					kind: "custom",
@@ -379,22 +469,13 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 					customType: entry.customType,
 					text: stringifyArgs(entry.data),
 					timestamp: entry.timestamp,
-					hiddenInTerminal: false,
+					hiddenInTerminal: true,
 				});
 				break;
 			}
-			case "custom_message": {
-				flush();
-				blocks.push({
-					kind: "custom",
-					id: entry.id,
-					customType: entry.customType,
-					text: textOfContent(entry.content),
-					timestamp: entry.timestamp,
-					hiddenInTerminal: entry.display === false,
-				});
+			case "custom_message":
+				addCustom(entry, entry);
 				break;
-			}
 			default:
 				// model_change / thinking_level_change / label / session_info carry no transcript text.
 				break;
@@ -402,5 +483,5 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 	}
 	flush();
 
-	return { blocks, stats };
+	return archive ? { blocks, stats, archive: JSON.stringify(entries, null, 2) } : { blocks, stats };
 }
