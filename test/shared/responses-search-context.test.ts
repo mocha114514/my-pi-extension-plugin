@@ -170,6 +170,7 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 		getRegisteredNativeProvider: () => foreign,
 		getRegisteredProviderConfig: () => undefined,
 		getProvider: () => base,
+		hasConfiguredAuth: () => true,
 	} as unknown as ModelRegistry;
 	const selected = { ...model, api: "pi-virtual", id: "virtual" };
 	const runner = await runnerFor([ws, search], ["read_video"], registry, selected);
@@ -236,6 +237,92 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 	cleanupSessionResources(sessionId);
 	assert.equal(runtime.prepareRequest, original);
 	await check(false);
+});
+
+test("hosted video: an unauthenticated external A cannot suppress read_video on virtual route B", async (t) => {
+	const external = "fixture-a";
+	await setupProfile(t, external, [{ id: "native", "openai-hosted-tools": { video_read: true } }]);
+	// Registration queues availability checks for every built-in. Supply only
+	// synthetic state, including a dummy Vertex key to avoid ambient ADC probes.
+	const env = process.env;
+	process.env = {
+		PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agentDir, HOME: agentDir, USERPROFILE: agentDir,
+		GOOGLE_CLOUD_API_KEY: "offline-vertex",
+	};
+	t.after(() => { process.env = env; });
+	const network = t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected network request"));
+	const { InMemoryCredentialStore, InMemoryModelsStore } = await import("@earendil-works/pi-ai");
+	const { ModelRuntime, ModelRegistry } = await import("@earendil-works/pi-coding-agent");
+	const runtime = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
+		modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
+	});
+	t.after(() => runtime.dispose());
+	const registry = new ModelRegistry(runtime);
+	const b = runtime.getModels("openai").find(m => m.api === "openai-responses");
+	assert.ok(b);
+	await runtime.setRuntimeApiKey(b.provider, "sk-offline");
+	registry.registerProvider(external, {
+		api: "openai-responses", baseUrl: "https://fixture.invalid/v1",
+		models: [{ id: "native", name: "Native", reasoning: false, input: ["text"],
+			cost: b.cost, contextWindow: 32000, maxTokens: 1024 }],
+	});
+	const a = registry.find(external, "native");
+	assert.ok(a);
+	let target = a;
+	registry.registerVirtualModel({
+		provider: b.provider, id: "fixture-route", name: "Fixture route",
+		route: () => ({ model: target, thinkingLevel: "off" }),
+	});
+	await registry.refresh({ allowNetwork: false });
+	const virtual = registry.find(b.provider, "fixture-route");
+	assert.ok(virtual);
+	const resolve = () => runtime.resolveModel(virtual, [], { reason: "direct", thinkingLevel: "off" });
+	assert.equal(registry.hasConfiguredAuth(a), false);
+	await assert.rejects(resolve, /no credentials/);
+	const runner = await runnerFor([search], ["read_video", "attach_video"], registry, virtual);
+	await runner.emit({ type: "session_start", reason: "startup" });
+	t.after(async () => { await runner.emit({ type: "session_shutdown", reason: "quit" }); });
+	await runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
+	const context = () => runner.emitContext([{
+		role: "system", timestamp: 0, content: "",
+		toolsAdded: ["read_video", "attach_video"].map(name => ({ name, description: name, parameters: { type: "object" } })),
+	}]);
+
+	// Inspect what the real Responses adapter sends, not only the pre-route tool list.
+	target = b;
+	let names: string[] = [];
+	const reply = await registry.streamSimple(virtual, { messages: convertToLlm(await context()) }, {
+		maxRetries: 0,
+		fetch: async (input, init) => {
+			const body = await new Request(input, init).json() as { tools?: { name: string }[] };
+			names = body.tools?.map(tool => tool.name) ?? [];
+			const item = { type: "function_call", id: "fc_video", call_id: "call_video", name: "read_video", arguments: "{}" };
+			const events = [
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { status: "completed", output: [item] } },
+			];
+			return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		},
+	}).result();
+	assert.equal(reply.provider, b.provider);
+	assert.equal(reply.stopReason, "toolUse", reply.errorMessage ?? "Expected a tool call from B");
+	const call = reply.content.find(block => block.type === "toolCall");
+	assert.ok(call);
+	await runner.emitMessageEnd({ type: "message_end", message: reply });
+	const permission = await runner.emitToolCall({ type: "tool_call", toolName: call.name, toolCallId: call.id, input: {} });
+	assert.deepEqual({ names, blocked: permission?.block === true }, { names: ["read_video"], blocked: false });
+
+	// Once A can actually be chosen, keep the existing fail-closed policy.
+	await runtime.setRuntimeApiKey(external, "sk-offline-a");
+	target = a;
+	assert.equal((await resolve()).model.provider, external);
+	const [head] = await context();
+	assert.equal(head.role, "system");
+	assert.deepEqual(head.toolsAdded ?? [], []);
+	assert.equal(network.mock.callCount(), 0);
 });
 
 test("hosted images: publish image-only and mixed replies, then replay only the provider content", async (t) => {

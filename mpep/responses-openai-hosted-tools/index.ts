@@ -38,13 +38,16 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const warned = new Set<string>();
     let unregisterCleanup: (() => void) | undefined;
     // A virtual route may reach a foreign provider outside our dispatcher.
-    // Pi resolves it against the live chat catalog: a missing configured model
-    // cannot be the target and must not disable read_video on unrelated routes.
+    // Match Pi 1.11 resolveModel: the physical chat model must be present AND
+    // its provider must have configured auth. Recheck the snapshot per request
+    // so an unavailable route cannot disable read_video on unrelated models.
     const videoTools = installVideoTools(pi, () => rules, registry => {
         for (const provider of rules.videoProviders) {
             if (routing.get(provider)?.isCurrent()) continue;
             const models = registry.getProvider(provider)?.getModels();
-            if (models?.some(model => rules.forModel(model).video_read)) return true;
+            if (models?.some(model => rules.forModel(model).video_read && registry.hasConfiguredAuth(model))) {
+                return true;
+            }
         }
         return false;
     });
