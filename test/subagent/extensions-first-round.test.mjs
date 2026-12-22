@@ -183,9 +183,35 @@ test("Pi 1.8: a planned builtin is loaded despite disabled extension discovery",
 	assert.ok(!commands.some(command => command.name === "mcp"));
 });
 
+test("Pi 1.11: literal space variants keep their own identity, including hard links and the final entry", async t => {
+	const { cwd, mkdir } = sandbox(t);
+	const root = mkdir("literal\u00a0root");
+	const instanceDir = mkdir("private\u202fentry");
+	const bundled = join(root, "delete\u2009guard.ts");
+	const ascii = join(root, "delete guard.ts");
+	const alias = join(root, "same\u3000file.ts");
+	fs.writeFileSync(bundled, "export default () => {};");
+	fs.writeFileSync(ascii, "export default () => {};");
+	fs.linkSync(bundled, alias);
+	fs.writeFileSync(join(root, "package.json"), JSON.stringify({ pi: {
+		extensions: ["./delete guard.ts", "./same\u3000file.ts", "./delete\u2009guard.ts"],
+	} }));
+	const plan = await resolveSpawnExtensions([root], {
+		cwd, projectTrusted: false, instanceDir, guard: bundled,
+	});
+	assert.equal(plan.paths.at(-1), plan.finalGuard);
+	assert.equal(plan.paths.length, 2);
+	const manifest = JSON.parse(fs.readFileSync(join(plan.paths[0], "package.json"), "utf8"));
+	assert.deepEqual(manifest.pi.extensions, [ascii]);
+	assert.ok(plan.finalGuard.startsWith(fs.realpathSync.native(instanceDir)));
+	plan.assertUnchanged();
+	fs.appendFileSync(alias, "// replacement through hard link");
+	assert.throws(plan.assertUnchanged, /changed/);
+});
+
 test("Pi 1.8: mixed package reloads original resources and guard remains the final tool hook", { timeout: 40_000 }, async (t) => {
 	const { temp, cwd, agentDir, instanceDir, mkdir } = sandbox(t);
-	const pkg = mkdir("mixed");
+	const pkg = mkdir("mixed\u00a0package");
 	const alias = join(pkg, "guard-alias.ts");
 	const guardFixture = join(temp, "guard.ts");
 	// Place both names on the same volume, while invoking the real guard.

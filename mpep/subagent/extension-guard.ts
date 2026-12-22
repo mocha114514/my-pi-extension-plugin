@@ -11,7 +11,6 @@ import { verifyMcpBridge } from "./child-mcp-registry.ts";
 import { observeCommandWork } from "./command-work.ts";
 import { MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, mcpGenerations, readMcpNames, type McpDiagnostic, type McpGeneration } from "./mcp.ts";
 
-export const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const requireFromHere = createRequire(import.meta.url);
 
 export function makeGuardEntryMatcher(
@@ -26,9 +25,9 @@ export function makeGuardEntryMatcher(
 		const real = fs.realpathSync.native(file);
 		return process.platform === "win32" ? real.toLowerCase() === guardFile.toLowerCase() : real === guardFile;
 	};
-	return (entry: string): boolean => {
-		// The package resolver returns paths before the extension loader's Unicode-space normalization.
-		const file = entry.replace(PI_UNICODE_SPACES, " ");
+	// Pi 1.11 preserves interior spaces, including NBSP and narrow NBSP. A
+	// visually similar ASCII path may identify a completely different inode.
+	return (file: string): boolean => {
 		const info = watch(file);
 		if (!info?.isDirectory()) return isGuardFile(file, info);
 

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultPackageManager, getAgentDir, SettingsManager, type ResolvedPaths } from "@earendil-works/pi-coding-agent";
-import { makeGuardEntryMatcher, PI_UNICODE_SPACES } from "./extension-guard.ts";
+import { makeGuardEntryMatcher } from "./extension-guard.ts";
 import type { PreflightMailbox } from "./extension-preflight-assets.ts";
 import {
 	preflightRemoteExtension, UnconfirmedPreflightStop,
@@ -146,7 +146,7 @@ function planPackageProjection(source: string, resources: ResourcePaths, instanc
 function writeFinalGuardEntry(instanceDir: string, bundledGuard: string, projections: [string, string][], mailbox?: PreflightMailbox) {
 	// Pi's loader can resolve a junction/symlink before evaluating import.meta.url.
 	const entry = path.join(fs.realpathSync.native(instanceDir), `.delete-guard-${randomUUID()}.ts`);
-	if (entry !== entry.replace(PI_UNICODE_SPACES, " ").trim()) {
+	if (entry !== entry.trim()) {
 		throw new Error(`Pi cannot pass "${entry}" unchanged as the final delete-guard entry.`);
 	}
 	const specifier = JSON.stringify(pathToFileURL(bundledGuard).href);
@@ -248,7 +248,7 @@ async function resolveSpawnExtensionPlan(
 	};
 	const guardFile = fs.realpathSync.native(guard);
 	const guardStat = watch(guardFile);
-	if (!guardStat?.isFile() || guardFile !== guardFile.replace(PI_UNICODE_SPACES, " ").trim()) {
+	if (!guardStat?.isFile() || guardFile !== guardFile.trim()) {
 		throw new Error(`Pi cannot load "${guard}" as a concrete delete-guard file.`);
 	}
 	const isGuardEntry = makeGuardEntryMatcher(guardFile, guardStat, watch);
