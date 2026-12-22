@@ -1,5 +1,6 @@
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Component } from "@earendil-works/pi-tui";
+import { reconcileFinalLayout } from "./final_message_layout.ts";
 import {
 	completeProcessFolds,
 	registerProcessFoldMessage,
@@ -242,16 +243,21 @@ export function sealActiveGroup(): void {
 	group.refresh?.();
 }
 
+function createGroup(expanded = liveState.globalExpanded): TurnState {
+	const group: TurnState = {
+		id: ++nextGroupId,
+		tools: new Map(),
+		activities: [],
+		expanded,
+		sealed: false,
+	};
+	turnStates.set(group.id, group);
+	return group;
+}
+
 function ensureActiveGroup(state: MessageState): TurnState {
 	if (!activeGroup) {
-		activeGroup = {
-			id: ++nextGroupId,
-			tools: new Map(),
-			activities: [],
-			expanded: liveState.globalExpanded,
-			sealed: false,
-		};
-		turnStates.set(activeGroup.id, activeGroup);
+		activeGroup = createGroup();
 		state.parts.push({ type: "group", groupId: activeGroup.id });
 	}
 	return activeGroup;
@@ -264,15 +270,28 @@ function observeText(state: MessageState, index: number, text: string): void {
 	state.parts.push({ type: "text", index });
 }
 
-// Equal text indices alone are insufficient: two tools may have traded places
-// across an unchanged text block, or reasoning may have moved into a blank slot.
-function sameActivitySlots(state: MessageState, message: AssistantMessage): boolean {
+// Normal streaming ends with the same slots, possibly followed by extra text.
+// An insertion into a blank slot before an activity is not an append.
+function appendFinalText(state: MessageState): boolean {
+	const { content } = state.message;
+	let last = -1;
 	for (const [index, original] of state.blocks) {
-		if (original === "text") continue;
-		const block = message.content[index];
-		if (original.type === "tool") {
+		const block = content[index];
+		if (original === "text") {
+			if (block?.type !== "text" || !block.text.trim()) return false;
+		} else if (original.type === "tool") {
 			if (block?.type !== "toolCall" || block.id !== original.toolCallId) return false;
 		} else if (block?.type !== "thinking" || block.thinking !== original.output) return false;
+		last = Math.max(last, index);
+	}
+	for (const [index, block] of content.entries()) {
+		if (state.blocks.has(index)) continue;
+		if (block.type === "thinking" && !block.thinking.trim()) continue;
+		if (block.type !== "text" || (index < last && block.text.trim())) return false;
+	}
+	for (let index = last + 1; index < content.length; index++) {
+		const block = content[index];
+		if (block.type === "text") observeText(state, index, block.text);
 	}
 	return true;
 }
@@ -289,63 +308,15 @@ export function observeFinalAssistantText(message: AssistantMessage, streamingMe
 	if (!state?.finished) return;
 	messages.set(message, state);
 	state.message = message;
-	const textIndices = message.content.flatMap((block, index) =>
-		block.type === "text" && block.text.trim() ? [index] : [],
-	);
-	const previous = state.parts.filter((part) => part.type === "text");
-	const added = textIndices.slice(previous.length);
-	// An empty slot before a tool is an insertion, not an append. Keep the stream's
-	// block map intact for activity ownership; final text lives in the ordered parts.
-	const lastActivity = message.content.findLastIndex((block) => block.type !== "text");
-	if (
-		previous.every((part, index) => part.index === textIndices[index]) &&
-		added.every((index) => index > lastActivity && !state.blocks.has(index)) &&
-		sameActivitySlots(state, message)
-	) {
-		if (added.length) sealActiveGroup();
-		for (const index of added) state.parts.push({ type: "text", index });
-		return;
-	}
+	if (appendFinalText(state)) return;
 
-	// A replacement can remove reasoning or insert text before a tool. Old indices
-	// are no longer ownership keys. Keep the actual groups (including any tool
-	// results and extensions) and place them at their first surviving block.
-	// A group with no surviving block is still earlier work, not a final answer.
-	const groups = state.parts.filter((part) => part.type === "group");
-	const positions = new Map<number, number>();
-	const sourceBlocks = new Set(state.blocks.values());
-	const thoughts = new Map<string, number[]>();
-	for (const { groupId } of groups) {
-		for (const activity of turnStates.get(groupId)?.activities ?? []) {
-			// Only use this message's own thoughts. Adjacent messages may share a
-			// group, and identical reasoning can occur on either side of a text block.
-			if (activity.type !== "thinking" || !sourceBlocks.has(activity)) continue;
-			const owners = thoughts.get(activity.output) ?? [];
-			owners.push(groupId);
-			thoughts.set(activity.output, owners);
-		}
-	}
-	for (const [index, block] of message.content.entries()) {
-		if (block.type === "text") continue;
-		const owner = block.type === "toolCall" ? toolCallTurnMap.get(block.id) : thoughts.get(block.thinking)?.shift();
-		if (owner !== undefined && !positions.has(owner)) positions.set(owner, index);
-	}
-	const positionOf = (part: MessageState["parts"][number]) =>
-		part.type === "text" ? part.index : positions.get(part.groupId) ?? -1;
-	state.parts = [...groups, ...textIndices.map((index) => ({ type: "text" as const, index }))];
-	state.parts.sort((a, b) => positionOf(a) - positionOf(b));
-	const tail = state.parts.at(-1);
-	if (tail?.type === "text") {
-		sealActiveGroup();
-	} else if (tail && positions.has(tail.groupId) && message.stopReason === "toolUse" && isRunActive) {
-		// Tool results stay tied to their call IDs. Subsequent work, however, must
-		// continue the group that now follows the last text boundary.
-		const next = turnStates.get(tail.groupId);
-		if (next && next !== activeGroup) {
-			sealActiveGroup();
-			next.sealed = false;
-			activeGroup = next;
-		}
+	const tail = reconcileFinalLayout(state, turnStates, toolCallTurnMap, createGroup);
+	if (activeGroup !== tail) sealActiveGroup();
+	// As in history replay, only an unbroken trailing activity run can accept
+	// the next assistant's work. A cancellation or length stop is a hard cut.
+	if (tail && isRunActive && message.stopReason !== "aborted" && message.stopReason !== "length") {
+		tail.sealed = false;
+		activeGroup = tail;
 	}
 }
 
@@ -353,7 +324,14 @@ export function observeFinalAssistantText(message: AssistantMessage, streamingMe
 export function observeAssistant(message: AssistantMessage, start = false): void {
 	let state = start ? undefined : (messages.get(message) ?? activeMessage);
 	if (!state) {
-		state = { id: ++nextMessageId, message, parts: [], blocks: new Map(), finished: false };
+		state = {
+			id: ++nextMessageId,
+			message,
+			parts: [],
+			inheritedGroupId: activeGroup?.id,
+			blocks: new Map(),
+			finished: false,
+		};
 		registerProcessFoldMessage(state);
 		const candidates = timestamps.get(message.timestamp) ?? [];
 		candidates.push(state);

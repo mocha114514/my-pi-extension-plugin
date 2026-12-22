@@ -98,7 +98,9 @@ export interface MessageState {
 	id: number;
 	message: AssistantMessage;
 	parts: MessagePart[];
-	/** Original stream slots, kept even if the final UI message moves or removes a block. */
+	/** A preceding message owns this open group; do not emit a second header for it. */
+	inheritedGroupId?: number;
+	/** Visible block slots, remapped to the final indices after message_end. */
 	blocks: Map<number, ThinkingRecord | ToolActivity | "text">;
 	finished: boolean;
 	/** One failure per assistant response, even if message_end or rendering repeats. */

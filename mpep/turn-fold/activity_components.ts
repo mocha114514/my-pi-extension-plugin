@@ -355,7 +355,7 @@ export function installActivityComponents(): () => void {
 				render: (width) => originalRender.call(this, width),
 				handleMouse: (event) => originalMouse.call(this, event),
 				invalidate: () => this.invalidate(),
-			}, (event, line) => handleBlankTurnClick(event, line, turnId));
+			}, (event, line) => handleBlankTurnClick(event, line, toolCallTurnMap.get(id) ?? turnId));
 			// Native mouse dispatch runs first and retains its exact target/box
 			// coordinates. The fallback covers padding outside the child regions.
 			view = Object.assign(region, { setExpanded: (value: boolean) => originalExpanded.call(this, value) });

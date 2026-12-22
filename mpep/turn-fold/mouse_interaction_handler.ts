@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import { type Component, MouseRegion, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
-import { toggleToolExpanded, toggleTurnExpanded } from "./turn_state_manager.ts";
+import { getTurnId, toggleToolExpanded, toggleTurnExpanded } from "./turn_state_manager.ts";
 
 interface ClickTiming {
 	time: number;
@@ -94,7 +94,8 @@ export function createToolMouseRegion(component: Component, toolCallId: string, 
 		// Do not intercept press/drag: Pi's AltScreen uses them for OSC 8 links
 		// and text selection, and dispatches a click when neither consumed it.
 		if (event.button !== "left" || event.type !== "click") return undefined;
-		const blank = handleBlankTurnClick(event, line, turnId);
+		// This region may have been mounted before message_end split the tool run.
+		const blank = handleBlankTurnClick(event, line, getTurnId(toolCallId) ?? turnId);
 		if (blank) return blank;
 		// Mirror Pi's click-to-expand while keeping the captured tool state in sync.
 		toggleToolExpanded(toolCallId);

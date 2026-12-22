@@ -203,6 +203,198 @@ test("swapping tools around an unchanged text slot moves the live continuation, 
 	assert.notEqual(state.getTurnId("c"), state.getTurnId("b"));
 });
 
+const text = (text: string) => ({ type: "text" as const, text });
+const thought = (thinking: string) => ({ type: "thinking" as const, thinking });
+const call = (id: string) => ({ type: "toolCall" as const, name: "read", id, arguments: { path: id } });
+
+// Check actual settlement, including what escapes the outer disclosure, rather than
+// inferring the user-visible answer from the number of groups alone.
+function disclosure(
+	state: Awaited<ReturnType<typeof setup>>["state"],
+	views: { render(width: number): readonly string[] }[],
+) {
+	const render = () => views.flatMap((view) => view.render(96)).join("\n");
+	const collapsed = render();
+	assert.doesNotMatch(collapsed, /process-only|secret-/);
+	assert.equal(collapsed.match(/final-answer/g)?.length, 1);
+	state.setAllGlobalExpanded(true);
+	const summaries = render();
+	assert.doesNotMatch(summaries, /secret-/);
+	assert.equal(summaries.match(/process-only/g)?.length, 1);
+	for (const group of state.turnStates.values()) {
+		for (const activity of group.activities) {
+			if (activity.type === "thinking") activity.isExpanded = true;
+		}
+	}
+	const expanded = render();
+	return { collapsed, summaries, expanded };
+}
+
+test("rewriting reasoning text at message_end does not turn preceding process text into an answer", async (t) => {
+	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
+	const message = fauxAssistantMessage([text("process-only"), thought("secret-old"), text("final-answer")]);
+	let original: unknown;
+	const view = await finish(message, (final) => {
+		original = state.getMessageState(final)?.blocks.get(1);
+		final.content = [text("process-only"), thought("secret-new"), text("final-answer")];
+		Object.freeze(final.content);
+	});
+	view.setHideThinkingBlock(true);
+	state.endLiveCollection();
+	const live = disclosure(state, [view]);
+	assert.equal(state.getMessageState(message)?.blocks.get(1), original);
+	assert.deepEqual(live.expanded.match(/process-only|secret-\w+|final-answer/g), [
+		"process-only", "secret-new", "final-answer",
+	]);
+	state.syncFromSessionHistory([{ type: "message", message }]);
+	assert.deepEqual(live, disclosure(state, [new AssistantMessageComponent(message, true)]));
+});
+
+test("inserting text between two thoughts splits the summary and keeps both records expandable", async (t) => {
+	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
+	const message = fauxAssistantMessage([thought("secret-a"), thought("secret-b"), text("final-answer")]);
+	let first: unknown;
+	let second: unknown;
+	const view = await finish(message, (final) => {
+		const blocks = state.getMessageState(final)!.blocks;
+		first = blocks.get(0);
+		second = blocks.get(1);
+		final.content = [thought("secret-a"), text("process-only"), thought("secret-b"), text("final-answer")];
+	});
+	view.setHideThinkingBlock(true);
+	state.endLiveCollection();
+	const live = disclosure(state, [view]);
+	const groups = [...state.turnStates.values()];
+	assert.deepEqual(groups.map((group) => group.activities.length), [1, 1]);
+	assert.equal(groups[0].activities[0], first);
+	assert.equal(groups[1].activities[0], second);
+	assert.deepEqual(live.expanded.match(/process-only|secret-\w+|final-answer/g), [
+		"secret-a", "process-only", "secret-b", "final-answer",
+	]);
+	state.syncFromSessionHistory([{ type: "message", message }]);
+	assert.deepEqual(live, disclosure(state, [new AssistantMessageComponent(message, true)]));
+});
+
+test("a rewrite matching the next thought cannot steal its identity or manual expansion", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const message = fauxAssistantMessage([thought("secret-a"), thought("secret-b"), text("final-answer")]);
+	let opened: unknown;
+	await finish(message, (final) => {
+		const second = state.getMessageState(final)!.blocks.get(1);
+		assert.ok(second && second !== "text" && second.type === "thinking");
+		second.isExpanded = true;
+		opened = second;
+		final.content = [
+			Object.freeze(thought("secret-b")),
+			text("process-only"),
+			Object.freeze(thought("secret-b")),
+			text("final-answer"),
+		];
+	});
+	const blocks = state.getMessageState(message)!.blocks;
+	assert.equal(blocks.get(2), opened);
+	assert.notEqual(blocks.get(0), opened);
+	assert.equal(state.turnStates.size, 2);
+});
+
+test("splitting consecutive tool calls preserves results, IDs and the next assistant's group", async (t) => {
+	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
+	const message = fauxAssistantMessage([call("left"), call("right")], { stopReason: "toolUse", timestamp: 1 });
+	const result = (toolCallId: string) => ({
+		role: "toolResult",
+		toolCallId,
+		content: [text(toolCallId + " result")],
+		isError: false,
+	});
+	let rightRecord: unknown;
+	let rightActivity: unknown;
+	const view = await finish(message, (final) => {
+		const original = state.turnStates.get(state.getTurnId("right")!)!;
+		state.observeToolResult("right", result("right"), false, false);
+		rightRecord = original.tools.get("right");
+		rightActivity = original.activities[1];
+		final.content = [call("left"), text("process-only"), call("right")];
+	});
+	const left = state.turnStates.get(state.getTurnId("left")!)!;
+	const right = state.turnStates.get(state.getTurnId("right")!)!;
+	assert.notEqual(left.id, right.id);
+	assert.deepEqual([...left.tools.keys()], ["left"]);
+	assert.deepEqual([...right.tools.keys()], ["right"]);
+	assert.equal(right.activities[0], rightActivity);
+	assert.equal(right.tools.get("right"), rightRecord);
+	state.observeToolResult("left", result("left"), false, false);
+	state.observeToolResult("right", { content: [text("late partial")] }, true, false);
+	assert.equal(left.tools.get("left")?.output, "left result");
+	assert.equal(right.tools.get("right")?.output, "right result");
+	const next = fauxAssistantMessage([thought("secret-next"), text("final-answer")], { timestamp: 2 });
+	const follow = await finish(next);
+	assert.equal(right.activities.at(-1), state.getMessageState(next)?.blocks.get(0));
+	state.endLiveCollection();
+	const live = disclosure(state, [view, follow]);
+	assert.deepEqual(live.expanded.match(/read left|process-only|read right|secret-next|final-answer/g), [
+		"read left", "process-only", "read right", "secret-next", "final-answer",
+	]);
+	const history = [message, result("left"), result("right"), next];
+	state.syncFromSessionHistory(history.map((message) => ({ type: "message", message })));
+	assert.deepEqual(live, disclosure(state, [new AssistantMessageComponent(message), new AssistantMessageComponent(next)]));
+});
+
+test("a cached tool view follows its call when a late text boundary splits the group", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const { createToolMouseRegion } = await import("../../mpep/turn-fold/mouse_interaction_handler.ts");
+	const message = fauxAssistantMessage([call("left"), call("right")], { stopReason: "toolUse" });
+	let region: ReturnType<typeof createToolMouseRegion> | undefined;
+	await finish(message, (final) => {
+		region = createToolMouseRegion(
+			{ render: () => ["read right    "], invalidate() {} },
+			"right",
+			state.getTurnId("right")!,
+		);
+		final.content = [call("left"), text("process-only"), call("right")];
+	});
+	assert.ok(region);
+	state.setAllGlobalExpanded(true);
+	region.render(14);
+	region.handleMouse({
+		type: "click",
+		button: "left",
+		clickCount: 2,
+		shift: false,
+		alt: false,
+		ctrl: false,
+		x: 12,
+		y: 0,
+		screenX: 12,
+		screenY: 0,
+		width: 14,
+		height: 1,
+	});
+	assert.equal(state.turnStates.get(state.getTurnId("left")!)?.expanded, true);
+	assert.equal(state.turnStates.get(state.getTurnId("right")!)?.expanded, false);
+});
+
+test("a split inside a group anchored on the preceding message cannot move that message's activities", async (t) => {
+	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
+	const prior = fauxAssistantMessage(thought("secret-prior"), { timestamp: 1 });
+	const first = await finish(prior);
+	const original = state.getMessageState(prior)!.blocks.get(0);
+	const message = fauxAssistantMessage([thought("secret-a"), thought("secret-b"), text("final-answer")], { timestamp: 2 });
+	const second = await finish(message, (final) => {
+		final.content = [thought("secret-a"), text("process-only"), thought("secret-b"), text("final-answer")];
+	});
+	state.endLiveCollection();
+	const live = disclosure(state, [first, second]);
+	const groups = [...state.turnStates.values()];
+	assert.equal(groups[0].activities[0], original);
+	assert.deepEqual(groups.map((group) => group.activities.length), [2, 1]);
+	assert.deepEqual(state.getMessageState(prior)?.parts, [{ type: "group", groupId: groups[0].id }]);
+	assert.deepEqual(state.getMessageState(message)?.parts, [
+		{ type: "text", index: 1 }, { type: "group", groupId: groups[1].id }, { type: "text", index: 3 },
+	]);
+	state.syncFromSessionHistory([prior, message].map((message) => ({ type: "message", message })));
+	assert.deepEqual(live, disclosure(state, [new AssistantMessageComponent(prior), new AssistantMessageComponent(message)]));
+});
+
 test("the final UI event cannot overwrite an unrelated message sharing its timestamp", async (t) => {
 	const { state, finish, fauxAssistantMessage } = await setup(t);
 	const original = fauxAssistantMessage("original", { timestamp: 1 });
