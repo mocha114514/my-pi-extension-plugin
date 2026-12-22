@@ -50,6 +50,7 @@ import {
 	type ChristinaToolName,
 	type ChristinaWorkerNoticeEvent,
 } from "./protocol.ts";
+import { notifyRadiusPayg } from "../subagent/radius.ts";
 import { TREE_INSTANCE_PROTOCOL } from "./roster.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "./tools.ts";
 import { createChristinaBorderBadge, type ChristinaBorderBadgeHandle } from "./widget.ts";
@@ -708,6 +709,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				refresh: (manager: ChristinaWorkerManager) => refreshFleetWorker(
 					manager, config, sampleForegroundLaunch(liveContext(), pi).catalog, liveContext().isProjectTrusted(), verifyApiKeyForProvider,
 				),
+				radiusPayg: () => notifyRadiusPayg(liveContext()),
 				wake: sendWakeup,
 				reportUnreadError: (message: string) => liveContext().ui.notify(message, "error"),
 				changed: () => borderBadge?.sync(),

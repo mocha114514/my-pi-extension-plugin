@@ -14,6 +14,7 @@ import { StringDecoder } from "node:string_decoder";
 import { launchChristinaProcess, type ChristinaProcessContainment } from "./process-containment.ts";
 import { launchWindowsChristinaProcess } from "./process-windows.ts";
 import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
+import { RadiusReceiver } from "../subagent/radius.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
 import { AbortQueueChannel } from "./worker/abort-queue.ts";
@@ -130,6 +131,8 @@ export class ChristinaRpcClient {
 	private remoteCommands = new Map<string, RemoteCommand>();
 	readonly abortQueue = new AbortQueueChannel();
 	private listeners = new Set<(event: RpcEvent) => void>();
+	onRadiusPayg?: () => void;
+	private radius?: RadiusReceiver;
 	private guardChannel?: WorkerGuardChannel;
 	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
 	private exitListeners = new Set<(code: number | null) => void>();
@@ -282,6 +285,7 @@ export class ChristinaRpcClient {
 		if (this.preparing || this.alive || !this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous christina containment is still active.");
 		delete spawnEnv[GUARD_TOKEN_ENV];
 		this.guardChannel = this.env?.[DELETE_GUARD_CHILD_ENV] === "1" ? new WorkerGuardChannel() : undefined;
+		this.radius = this.guardChannel && new RadiusReceiver(this.guardChannel.token);
 		if (this.guardChannel) spawnEnv[GUARD_TOKEN_ENV] = this.guardChannel.token;
 		const previousWatch = this.processDrainWatch;
 		if (previousWatch) {
@@ -555,6 +559,7 @@ export class ChristinaRpcClient {
 
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (message.method === "notify" && typeof message.message === "string") {
+				if (this.radius?.receive(message.message, this.guardChannel?.ready ? this.onRadiusPayg : undefined)) return;
 				if (message.message.startsWith(GUARD_NOTICE)) {
 					this.guardChannel?.receive(message.message);
 					return;

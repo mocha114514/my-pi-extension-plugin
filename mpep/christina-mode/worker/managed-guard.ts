@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installManagedDeleteGuard } from "../../delete-guard/index.ts";
 import { installManagedRuntime } from "../../delete-guard/managed-runtime.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
+import { radiusPublisher } from "../../subagent/radius.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV } from "./guard-channel.ts";
 import { CHRISTINA_WORKER_ENV } from "./types.ts";
 
@@ -17,6 +18,7 @@ export default function workerGuard(pi: ExtensionAPI): void {
 	installManagedRuntime(pi, api => installManagedDeleteGuard(api, import.meta.url), {
 		entry,
 		worker: true,
+		attach: radiusPublisher(token),
 		prefix: token && GUARD_NOTICE + token + ":",
 	});
 }

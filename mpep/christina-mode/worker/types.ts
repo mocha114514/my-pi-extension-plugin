@@ -147,6 +147,7 @@ export interface OwnerLock {
 }
 
 export interface ChristinaWorkerHooks {
+	onRadiusPayg?(): void;
 	onWakeup(event: ChristinaWorkerEventPayload): void;
 	onStateChange(): void;
 	/** Record a terminal task synchronously. Older managers omit output; the returned callback only notifies. */

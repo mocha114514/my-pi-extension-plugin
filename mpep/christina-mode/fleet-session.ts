@@ -41,6 +41,7 @@ export interface ChristinaNoticeImportResult {
 }
 
 interface FleetBinding {
+	radiusPayg?(): void;
 	make(id: string, hooks: ChristinaWorkerHooks, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager;
 	refresh?(manager: ChristinaWorkerManager): void;
 	wake(notice: ChristinaNoticeEvent): void;
@@ -125,6 +126,9 @@ export class FleetSession {
 		};
 		Object.defineProperty(wake, MANAGER_UNREAD_HOOK, { value: true });
 		const manager = this.binding.make(id, {
+			onRadiusPayg: () => {
+				if (!this.retired && this.roster.owns(id, manager)) this.binding?.radiusPayg?.();
+			},
 			onWakeup: wake,
 			onRunCompletion: this.runCompletionHook(id, () => manager),
 			onStateChange: () => this.binding?.changed(),

@@ -164,6 +164,14 @@ test("idle relay reaches the original christina_approval; paging covers provenan
 	assert.equal(f.writes.length, 1);
 });
 
+test("unrecognized worker notifications are not model-visible activity or wakeups", () => {
+	const f = fixture();
+	f.notify("arbitrary UI text");
+	f.inject({ type: "extension_ui_request", id: "warning", method: "notify", notifyType: "warning", message: "fixture warning" });
+	assert.deepEqual(f.activity.recentItems, []);
+	assert.deepEqual(f.wakeups, []);
+});
+
 test("a reused direct ID needs fresh approval next turn without touching the relay", () => {
 	const f = fixture();
 	const one = child();

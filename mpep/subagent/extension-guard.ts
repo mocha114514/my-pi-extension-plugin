@@ -8,6 +8,7 @@ import { runnerEntries } from "../delete-guard/managed-proof.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 
 import { verifyMcpBridge } from "./child-mcp-registry.ts";
+import { radiusPublisher } from "./radius.ts";
 import { observeCommandWork } from "./command-work.ts";
 import { MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, mcpGenerations, readMcpNames, type McpDiagnostic, type McpGeneration } from "./mcp.ts";
 
@@ -97,6 +98,7 @@ export function installChildCapabilities(pi: ExtensionAPI, finalGuard: string, i
 	if (!isFinalEntry(finalGuard)) throw new Error("The managed delete guard is not the final CLI entry");
 	const token = process.env[CHILD_CAPABILITY_ENV];
 	delete process.env[CHILD_CAPABILITY_ENV];
+	const bindRadius = radiusPublisher(token);
 	const requiresMac = token?.startsWith("mac:") === true;
 	const requiresMcp = readMcpNames(process.env[MCP_SERVERS_ENV]).length > 0;
 	const reported = new Set<McpDiagnostic>();
@@ -108,6 +110,7 @@ export function installChildCapabilities(pi: ExtensionAPI, finalGuard: string, i
 		worker: false,
 		prefix: token && CHILD_CAPABILITY_NOTICE + token + ":",
 		attach(session, notify) {
+			bindRadius(session, notify);
 			if (token) observeCommandWork(session, token, notify);
 		},
 		begin(session, generation, notify) {

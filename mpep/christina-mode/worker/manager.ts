@@ -77,7 +77,6 @@ import {
 	isSamePath,
 	CHRISTINA_COMPACT_PREFIX,
 	sanitizeControlText,
-	truncateLine,
 	WORKER_LEASE_DIR,
 	type ModelDescriptor,
 	type PendingWorkerApproval,
@@ -491,6 +490,9 @@ export class ChristinaWorkerManager {
 		this.writeMeta(this.meta);
 		const client = createManagedRpcClient(this.meta.cwd, args, env);
 		this.client = client;
+		client.onRadiusPayg = () => {
+			if (this.client === client && !this.disposed) this.hooks.onRadiusPayg?.();
+		};
 		this.relays.bind(client, this.workerId);
 		this.startingClient = client;
 
@@ -673,14 +675,10 @@ export class ChristinaWorkerManager {
 			return true;
 		}
 		if (message.method === "notify" && typeof message.message === "string") {
-			const level = typeof message.notifyType === "string" ? message.notifyType : "info";
+			// Unknown UI strings are not extension-command results. Activity and
+			// prompt acknowledgements are both model-visible. The transport has
+			// already consumed any verified Radius transition on its UI-only path.
 			this.activity.touchHeartbeat();
-			this.activity.pushActivity({
-				type: "event",
-				text: `notify (${level}): ${truncateLine(message.message, 160)}`,
-				isError: level === "error",
-			});
-			this.prompt.onNotify?.(level, message.message);
 			return true;
 		}
 		const captured = this.approvals.tryCaptureDeletePrompt(message, respond);

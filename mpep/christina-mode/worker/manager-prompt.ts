@@ -1,6 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { RpcDeliveryUnknownError, type ChristinaRpcClient, type RpcEvent } from "../rpc-client.ts";
-import { sanitizeControlText } from "./types.ts";
 
 // A responsive get_state is not proof that Pi will acknowledge a particular prompt.
 const PROMPT_ACK_TIMEOUT_MS = 30_000;
@@ -55,7 +54,6 @@ class QueueObservation {
 /** Tracks the foreground wait, separate from the RPC transport's remote mutation fence. */
 export class WorkerPrompt {
 	onError?: (event: RpcEvent, formatted: string) => boolean;
-	onNotify?: (level: string, message: string) => void;
 	inflight?: { startedAt: number; abort: (reason: Error) => void };
 
 	private readonly queues = new WeakMap<object, QueueObservation>();
@@ -96,7 +94,6 @@ export class WorkerPrompt {
 			catch { /* An observational refresh cannot undo a prompt acknowledgement. */ }
 		};
 		let capturedExtError: string | undefined;
-		const capturedNotices: Array<{ level: string; message: string }> = [];
 		const waiter = (event: RpcEvent, errMsg: string): boolean => {
 			if (!commandName) return false;
 			if (event.event !== "command") return false;
@@ -105,9 +102,6 @@ export class WorkerPrompt {
 			}
 			if (!capturedExtError) capturedExtError = errMsg;
 			return true;
-		};
-		const notifyWaiter = (level: string, notifyMsg: string) => {
-			capturedNotices.push({ level, message: notifyMsg });
 		};
 		const dispatchController = new AbortController();
 		let dispatchError: Error | undefined;
@@ -123,7 +117,6 @@ export class WorkerPrompt {
 		};
 		this.inflight = dispatchMonitor;
 		this.onError = waiter;
-		this.onNotify = notifyWaiter;
 		try {
 			const data = await client.prompt(
 				trimmed, streamingBehavior, dispatchController.signal, PROMPT_ACK_TIMEOUT_MS,
@@ -142,8 +135,7 @@ export class WorkerPrompt {
 			}
 			disposition = acknowledged;
 			if (disposition === "handled" && !capturedExtError) {
-				// Give stdout event delivery a brief tick to surface any `extension_error`
-				// or `notify` emitted alongside an immediately handled extension slash command.
+				// Allow the correlated command error to arrive with its acknowledgement.
 				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 		} catch (error) {
@@ -165,16 +157,10 @@ export class WorkerPrompt {
 			if (this.onError === waiter) {
 				this.onError = undefined;
 			}
-			if (this.onNotify === notifyWaiter) {
-				this.onNotify = undefined;
-			}
 		}
 		if (capturedExtError) {
 			throw new Error(`Worker extension command failed: ${capturedExtError}`);
 		}
-		const noticesSuffix = capturedNotices.length > 0
-			? `\n${capturedNotices.map((n) => `[${n.level}] ${sanitizeControlText(n.message, 500)}`).join("\n")}`
-			: "";
 
 		if (disposition === "handled") {
 			// A handled extension command can switch the active session without
@@ -189,7 +175,7 @@ export class WorkerPrompt {
 			} finally {
 				if (timeout) clearTimeout(timeout);
 			}
-			return `Handled by a worker extension (check ${input.statusCall()} if it started a background turn).${noticesSuffix}`;
+			return `Handled by a worker extension (check ${input.statusCall()} if it started a background turn).`;
 		}
 		if (disposition === "queued") {
 			return `Worker queued a ${streamingBehavior} message (submitted text hint: ${this.queue(client).hint(trimmed)}). Delivery is not yet confirmed.`;

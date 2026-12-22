@@ -23,6 +23,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { notifyRadiusPayg } from "./radius.ts";
 import { attachRunner } from "./runner-lifecycle.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { registerSubagentResetCommand } from "./reset-command.ts";
@@ -346,6 +347,9 @@ export default function (pi: ExtensionAPI): void {
 						plan.assertCwd();
 					};
 					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, assertColdInputs, { id: next.sessionId, file: history });
+					nextClient.onRadiusPayg = () => {
+						if (!closed && ctx && pool === currentPool && instance.client === nextClient) notifyRadiusPayg(ctx);
+					};
 					currentPool.attachClient(instance, nextClient, history);
 					client = nextClient;
 					spawned = true;

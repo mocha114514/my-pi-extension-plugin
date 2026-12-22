@@ -27,6 +27,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { RadiusReceiver } from "./radius.ts";
 import { THINKING_LEVELS } from "./agents.ts";
 import { getPiInvocation } from "./pi-invocation.ts";
 import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } from "./command-work.ts";
@@ -230,6 +231,8 @@ export class RpcSubprocess {
 	private lastForwardEventAt = 0;
 	private runStartVersion = 0;
 	private activePromptId: string | undefined;
+	onRadiusPayg?: () => void;
+	private radius?: RadiusReceiver;
 	private capabilityToken: string | undefined;
 	private capabilityGeneration = 0;
 	// Unconfirmed preferences must never be interpreted as an opt-out.
@@ -350,6 +353,7 @@ export class RpcSubprocess {
 			const initialGuard = isPluginEnabled("delete-guard");
 			this.guardRequired = generation => generation === 1 ? initialGuard : isPluginEnabled("delete-guard");
 			this.capabilityToken = env[CHILD_CAPABILITY_ENV] = token;
+			this.radius = new RadiusReceiver(token);
 			if (invocation.requiresBashAdapter) env.MPEP_POSIX_BASH_ADAPTER_TOKEN = token;
 		}
 		const windows = this.windowsJob = process.platform === "win32" ? new WindowsProcessJob() : undefined;
@@ -625,6 +629,7 @@ export class RpcSubprocess {
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (message.method === "notify") {
 				if (this.handleCapabilityNotice(message.message) || this.handleMcpDiagnostic(message.message)) return;
+				if (this.radius?.receive(message.message, this.capabilitiesReady() ? this.onRadiusPayg : undefined)) return;
 				const work = readCommandWork(this.capabilityToken, message.message);
 				if (work) {
 					// Old async callbacks must not affect the next request's preflight watchdog.
