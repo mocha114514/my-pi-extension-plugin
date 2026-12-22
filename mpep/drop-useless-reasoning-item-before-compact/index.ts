@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { buildCleanupBoundaryResult } from "./filter.ts";
+import { buildCleanupBoundaryResult, isThinkingOnlyAssistantMessage } from "./filter.ts";
 
 /**
  * Omit unproductive thinking-only responses before subsequent compaction and
@@ -8,6 +8,19 @@ import { buildCleanupBoundaryResult } from "./filter.ts";
  */
 export default function dropUselessReasoningBeforeCompact(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("drop-useless-reasoning-item-before-compact")) return;
+
+	// A resumed session may compact before its first turn_end. Pi 1.11 has
+	// already chosen the retained boundary but passes this same preparation
+	// to its summarizer. Replace only the temporary input arrays: never edit
+	// the branch, message objects, cut point, usage, or recovery attempts.
+	pi.on("session_before_compact", ({ preparation }) => {
+		preparation.messagesToSummarize = preparation.messagesToSummarize.filter(
+			message => !isThinkingOnlyAssistantMessage(message),
+		);
+		preparation.turnPrefixMessages = preparation.turnPrefixMessages.filter(
+			message => !isThinkingOnlyAssistantMessage(message),
+		);
+	});
 
 	pi.on("turn_end", buildCleanupBoundaryResult);
 	// Pre-settlement covers the final boundary without requesting another run.
