@@ -157,21 +157,26 @@ export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHoo
 			} catch (error) { retireChild(error); }
 		};
 
-		// A reload builds a new runner on the same session before session_start.
-		const local = session as unknown as { _buildRuntime(...args: unknown[]): void };
-		const build = local._buildRuntime;
-		local._buildRuntime = (...args) => {
-			build.apply(session, args);
-			if (session !== current) return;
-			try { prepare(); } catch (error) { retireChild(error); }
-		};
 		const reload = session.reload.bind(session);
 		session.reload = async options => {
 			check();
 			const previous = session.extensionRunner;
 			begin();
-			try { await reload(options); }
-			catch (error) {
+			try {
+				// Pi 1.11 invokes this after rebuilding the runner and before emitting
+				// session_start. Do not pin the previous _buildRuntime on the instance:
+				// extensions loaded by this reload may install fresh lifecycle hooks.
+				await reload({
+					...options,
+					beforeSessionStart: async () => {
+						if (session !== current || session.extensionRunner === previous) {
+							throw new Error("Missing replacement managed RPC runner");
+						}
+						prepare();
+						await options?.beforeSessionStart?.();
+					},
+				});
+			} catch (error) {
 				// A busy-session refusal before invalidation may keep exactly the
 				// prior runner. Never recover a partially replaced registration.
 				try {

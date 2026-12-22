@@ -80,10 +80,11 @@ async function fixture(worker: boolean, decide: () => Promise<string> = async ()
 		_buildRuntime() { built = build(); },
 		async prompt() {}, async steer() {}, async followUp() {}, dispose() {},
 		async bindExtensions() { await built.runner.emit({ type: "session_start", reason: "startup" }); },
-		async reload() {
+		async reload(options?: Parameters<AgentSession["reload"]>[0]) {
 			await built.runner.emit({ type: "session_shutdown", reason: "reload" });
 			built.runner.invalidate();
 			this._buildRuntime();
+			await options?.beforeSessionStart?.();
 			await built.runner.emit({ type: "session_start", reason: "reload" });
 		},
 	};
@@ -107,7 +108,13 @@ for (const worker of [true, false]) {
 		decision = "deny";
 		assert.equal((await f.call()).block, true);
 		const old = f.built.runner;
-		await f.session.reload();
+		let calls = 0;
+		await f.session.reload({ beforeSessionStart() {
+			calls++;
+			assert.notEqual(f.built.runner, old);
+			assert.equal(f.frames().at(-1).phase, "loading");
+		} });
+		assert.equal(calls, 1);
 		assert.deepEqual(f.frames().slice(-2), [{ generation: 2, phase: "loading" }, { generation: 2, phase: "ready", guard: "registered" }]);
 		await assert.rejects(old.emitToolCall({ type: "tool_call", toolName: "fixture", toolCallId: "late", input: {} }), /replaced/);
 		assert.equal((await f.call()).block, true);

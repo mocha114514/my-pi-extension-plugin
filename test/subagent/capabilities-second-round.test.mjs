@@ -174,7 +174,13 @@ test("Pi 1.8: Bash changes only the built-in implementation; reload preserves ro
 	const inspect = async () => {
 		const offset = child.rows.length;
 		await child.rpc("prompt", { message: "/fixture-inspect" });
-		const row = await child.waitFor(() => child.rows.slice(offset).find(row => row.message?.startsWith?.("fixture:")));
+		// Pi can acknowledge a handled command even when a session_start or
+		// command handler failed. Report the originating event, not a later timeout.
+		const row = await child.waitFor(() => {
+			const failures = child.rows.filter(row => row.type === "extension_error");
+			assert.deepEqual(failures.map(({ event, error }) => ({ event, error })), []);
+			return child.rows.slice(offset).find(row => row.message?.startsWith?.("fixture:"));
+		});
 		return JSON.parse(row.message.slice("fixture:".length));
 	};
 	expectGeneration(1, "registered", { tool: "managed-local", user: "managed-local" });
