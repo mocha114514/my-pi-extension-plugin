@@ -34,8 +34,11 @@ export function collectFrames(output: ProcessOutput, plan: FramePlan, frames: Ma
 		}
 		const range = plan.interval;
 		if (range && (timestampSeconds < range.startSeconds || timestampSeconds >= range.endSeconds)) continue;
-		// Two nearby sample times can fall in the same VFR presentation interval.
-		frames.set(timestampSeconds, { timestampSeconds, mimeType: "image/jpeg", data });
+		// Time samples can share a presentation interval, but distinct requested
+		// ordinals can also carry identical PTS. Index mode decodes one sorted,
+		// deduplicated batch, so its packet order identifies the requested indices.
+		const key = plan.mode === "index" ? plan.points[count - 1] : timestampSeconds;
+		frames.set(key, { timestampSeconds, mimeType: "image/jpeg", data });
 	}
 	if (plan.mode === "index" && count !== plan.points.length) throw new RangeError("Frame index out of range");
 }

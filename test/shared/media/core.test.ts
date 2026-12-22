@@ -58,6 +58,22 @@ test("sampling uses half-open slots and rational source PTS, not nominal FPS", (
 	assert.throws(() => collectFrames({ data: image, stats: Buffer.from("1010 1/1000 6") }, plan, frames));
 });
 
+test("different exact ordinals with identical source PTS remain different frames", () => {
+	const plan = planFrames({ frameIndices: [7, 0, 7] });
+	const first = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
+	const second = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
+	const frames = new Map<number, MediaFrame>();
+	collectFrames({
+		data: Buffer.concat([first, second]),
+		stats: Buffer.from("40 1/1000 5\n40 1/1000 5\n"),
+	}, plan, frames);
+	assert.deepEqual([...frames.values()].map(frame => frame.timestampSeconds), [0.04, 0.04]);
+	assert.deepEqual([...frames.values()].map(frame => frame.data), [first, second]);
+	assert.throws(() => collectFrames({
+		data: first, stats: Buffer.from("40 1/1000 5\n"),
+	}, plan, new Map()), /Frame index out of range/);
+});
+
 test("PCM WAV reports actual RIFF size, sample layout and data length", () => {
 	const pcm = Buffer.alloc(400 * 2 * 2, 0x18);
 	const wav = wavFromPcm(pcm, 16000, 2);
