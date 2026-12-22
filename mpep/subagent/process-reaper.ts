@@ -1,14 +1,12 @@
 import { type ChildProcess, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { readLinuxStartClock } from "./posix-lease-identity.ts";
 import { type PosixProcessSupervisor } from "./posix-process-supervisor.ts";
-import { type WindowsProcessJob } from "./windows-process-job.ts";
+import { readWindowsStartId, type WindowsProcessJob } from "./windows-process-job.ts";
 
 export { recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
-const WINDOWS_ROOT = process.env.SystemRoot || "C:\\Windows";
 // Do not probe host files when Pi merely loads its manifest. Pin the
 // first backend decision (including a miss) for all subsequent snapshots;
 // /proc ticks and ps timestamps are not interchangeable PID identities.
@@ -127,17 +125,6 @@ function readUnixProcesses(): UnixProcess[] {
 	return rows;
 }
 
-function windowsStartIdCommand(pid: number): [string, string[]] {
-	return [path.join(WINDOWS_ROOT, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
-		"-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`,
-	]];
-}
-
-function parseWindowsStartId(out: string): string | undefined {
-	const startId = out.trim();
-	return /^\d+$/.test(startId) ? startId : undefined;
-}
-
 /** Query the OS for a PID's start ID, scoped to the procfs reader's clock on Linux. */
 export function readProcessStartId(pid: number): string | undefined {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
@@ -149,10 +136,7 @@ export function readProcessStartId(pid: number): string | undefined {
 			const clock = readLinuxStartClock() ?? "unknown";
 			return `${LINUX_SCOPED_ID_PREFIX}${clock}:${startId.slice(LINUX_ID_PREFIX.length)}`;
 		}
-		const [command, args] = windowsStartIdCommand(pid);
-		return parseWindowsStartId(execFileSync(command, args, {
-			encoding: "utf8", timeout: 2_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-		}));
+		return readWindowsStartId(pid);
 	} catch {
 		return undefined;
 	}

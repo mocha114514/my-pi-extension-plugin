@@ -335,6 +335,49 @@ public static class MpepProcessJob {
 
 const psFlags = ["-NoLogo", "-NoProfile", "-NonInteractive"];
 
+// Match the lease format and the range of DateTime.ToFileTimeUtc(). Never
+// round a 100 ns tick through a JS number before GetProcessTimes checks it.
+function validStartId(value: string): boolean {
+	return typeof value === "string" && /^[1-9]\d{14,18}$/.test(value) && BigInt(value) <= 2_650_467_743_999_999_999n;
+}
+
+type StartProbe = { id: string; failure?: never } | { id?: never; failure: string };
+
+function probeStartId(pid: number): StartProbe {
+	const query = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`;
+	try {
+		const id = execFileSync(powershell, [...psFlags, "-Command", query], {
+			encoding: "utf8", timeout: 2_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+		return validStartId(id) ? { id } : { failure: "invalid FILETIME" };
+	} catch (error) {
+		// execFileSync errors can include the command, stderr and partial stdout.
+		// Keep only the failure category; even numeric partial output is not proof.
+		const e = error as (NodeJS.ErrnoException & { status?: number; signal?: string }) | undefined;
+		if (typeof e?.code === "string" && /^E[A-Z0-9_]{1,31}$/.test(e.code)) return { failure: e.code };
+		if (Number.isInteger(e?.status)) return { failure: `exit status ${e?.status}` };
+		return { failure: e?.signal ? "interrupted" : "probe failed" };
+	}
+}
+
+// Lease reads are optional. The synchronous Job admission immediately following
+// a failed self read can report why it failed, but never use this as evidence.
+let ownerProbeFailure: string | undefined;
+
+export function readWindowsStartId(pid: number): string | undefined {
+	if (process.platform !== "win32" || !Number.isSafeInteger(pid) || pid <= 0) return;
+	const first = probeStartId(pid);
+	if (pid !== process.pid) return first.id;
+
+	// Only our own PID is pinned across attempts. A second sample of a foreign
+	// PID could observe a different process. Keep each PowerShell call bounded.
+	ownerProbeFailure = first.failure;
+	if (first.failure !== "ETIMEDOUT") return first.id;
+	const retry = probeStartId(pid);
+	ownerProbeFailure = retry.failure && `ETIMEDOUT; retry: ${retry.failure}`;
+	return retry.id;
+}
+
 function script(body: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
@@ -475,7 +518,10 @@ export class WindowsProcessJob {
 	}
 
 	invocation(command: string, args: string[], ownerStart: string, env: NodeJS.ProcessEnv) {
-		if (!/^\d+$/.test(ownerStart)) throw new Error("Cannot identify Windows subagent owner");
+		if (!validStartId(ownerStart)) {
+			const reason = !ownerStart && ownerProbeFailure ? ownerProbeFailure : "invalid FILETIME";
+			throw new Error(`Cannot identify Windows subagent owner: PowerShell ${reason}`);
+		}
 		const commandLine = [command, ...args].map(quote).join(" ");
 		if (commandLine.length + 1 > maxCreateProcessChars) {
 			throw new Error(`Windows RPC command line is ${commandLine.length + 1} UTF-16 code units including NUL; CreateProcessW allows ${maxCreateProcessChars}`);
