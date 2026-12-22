@@ -62,7 +62,12 @@ export default function ffmpegNotice(pi: ExtensionAPI, repair = requestRepair): 
 	}
 
 	// Never hold up extension startup while a person decides or a file transfers.
-	pi.on("session_start", (_event, ctx) => { void start(ctx, true); });
+	pi.on("session_start", (event, ctx) => {
+		// Pi restores the editor after reload handlers finish. A background
+		// confirm opened during that window could be covered indefinitely.
+		// Leave the offer unclaimed; manual repair is always available.
+		if (event.reason !== "reload") start(ctx, true);
+	});
 	pi.on("session_shutdown", async () => {
 		active?.controller.abort();
 		await active?.done;

@@ -203,7 +203,8 @@ async function session(t, agent, pair, request) {
 	reload();
 	return {
 		messages, dialogs, progress, jobs, reload, ui,
-		start: (mode = "tui", hasUI = true) => handlers.get("session_start")({}, { mode, hasUI, ui }),
+		start: (mode = "tui", hasUI = true, reason = "startup") =>
+			handlers.get("session_start")({ reason }, { mode, hasUI, ui }),
 		command: (args = "", ctx = context) => handlers.get("m-ffmpeg")(args, ctx),
 		shutdown: () => handlers.get("session_shutdown")({ reason: "reload" }, context),
 		async finish() {
@@ -214,6 +215,20 @@ async function session(t, agent, pair, request) {
 		},
 	};
 }
+
+test("reload cannot strand an automatic dialog or take the next offer; manual setup still works", async t => {
+	const agent = await sandbox(t);
+	const pair = tinyPair(join(agent, "mpep-cache"));
+	const s = await session(t, agent, pair);
+	await s.start("tui", true, "reload");
+	assert.equal(s.jobs.length, 0);
+	assert.deepEqual(await readdir(agent), []);
+	await s.command();
+	assert.equal(await s.finish(), "quiet");
+	assert.equal(s.dialogs.length, 1);
+	assert.ok(s.messages[0].message.includes(pair.files[0].path));
+	assert.ok(s.messages[0].message.includes(pair.files[0].url));
+});
 
 test("only an interactive Pi session consumes the warning, including across reloads", async t => {
 	const agent = await sandbox(t);
@@ -373,6 +388,8 @@ test("a closed dialog leaves the offer available; command cancellation stops an 
 	await Promise.race([prompt.promise, s.jobs[0].then(() => assert.fail("No confirmation"))]);
 	await s.shutdown();
 	s.reload();
+	await s.start("tui", true, "reload");
+	assert.equal(s.jobs.length, 1);
 	s.ui.confirm = async () => true;
 	await s.start();
 	const signal = await Promise.race([transfer.promise, s.jobs[1].then(() => assert.fail("Offer was lost"))]);
