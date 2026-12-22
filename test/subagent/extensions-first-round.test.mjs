@@ -153,7 +153,18 @@ test("Pi 1.8: the embedded preflight entry resolves through Pi's loader with clo
 	const physicalCwd = fs.realpathSync.native(cwd);
 	const job = { cwd: physicalCwd, cwdIdentity: stampStartupDirectory(fs.statSync(physicalCwd, { bigint: true })),
 		agentDir, source, projectTrusted: false, reply };
-	const entry = fileURLToPath(new URL("../../mpep/subagent/extension-preflight-embedded.mjs", import.meta.url));
+	// A standalone install has Pi's embedded SDK, not the repository's
+	// node_modules. Copy the actual entry and resolver byte-for-byte. An
+	// empty self-export map prevents native ESM from climbing out to a second
+	// SDK even when the test temp directory is inside this checkout. Only
+	// Pi's real extension loader can supply the missing package here.
+	const isolated = join(temp, "standalone");
+	fs.mkdirSync(isolated);
+	fs.writeFileSync(join(isolated, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", exports: {} }));
+	for (const file of ["extension-preflight-embedded.mjs", "extension-preflight-resolver.mjs"]) {
+		fs.copyFileSync(new URL("../../mpep/subagent/" + file, import.meta.url), join(isolated, file));
+	}
+	const entry = join(isolated, "extension-preflight-embedded.mjs");
 	const child = spawn(process.execPath, [join(piRoot, "dist", "bundle", "cli.js"), "--offline", "--mode", "rpc", "--no-session", "--no-approve",
 		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "-e", entry], {
 		cwd, windowsHide: true, timeout: 12_000, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_PACKAGE_DIR: piRoot,
@@ -163,7 +174,8 @@ test("Pi 1.8: the embedded preflight entry resolves through Pi's loader with clo
 	let diagnostic = "";
 	for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { diagnostic += chunk; });
 	child.stdin.end();
-	assert.equal((await closed)[0], 0, diagnostic);
+	const [code, signal] = await closed;
+	assert.equal(code, 0, `Embedded preflight exited (code=${code}, signal=${signal}): ${diagnostic}`);
 	assert.ok(fs.existsSync(reply), diagnostic);
 	const payload = JSON.parse(fs.readFileSync(reply, "utf8"));
 	assert.equal(payload.resolved?.extensions.length, 1, JSON.stringify(payload));
