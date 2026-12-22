@@ -914,15 +914,44 @@ export class RpcSubprocess {
 		return this.reaper?.hasConfirmedExit() ?? true;
 	}
 
-	/** Close RPC immediately, then wait for verified OS cleanup. Failure rejects. */
+	/** Pi 1.11 awaits runtime disposal (including retired credential writes)
+	 * on stdin EOF. Spend part of the existing stop budget before escalating;
+	 * stream closure is never a replacement for a verified tree drain. */
+	private async endRpc(proc: ChildProcess): Promise<number> {
+		const stdin = proc.stdin;
+		if (!stdin || stdin.destroyed || stdin.writableEnded || proc.exitCode !== null || proc.signalCode !== null) return 0;
+		const start = performance.now();
+		await new Promise<void>(resolve => {
+			const done = () => {
+				clearTimeout(timer);
+				proc.off("exit", done);
+				stdin.off("error", done);
+				resolve();
+			};
+			// Leave the native POSIX supervisor its 1.5s signal grace within
+			// the parent's 2s window, plus a polling margin.
+			const timer = setTimeout(done, 400);
+			proc.once("exit", done);
+			stdin.once("error", done);
+			try { stdin.end(); } catch { done(); }
+		});
+		return Math.min(400, Math.ceil(performance.now() - start));
+	}
+
+	/** Revoke RPC immediately, then wait for verified OS cleanup. Failure rejects. */
 	async stopAndConfirm(): Promise<void> {
 		if (!this.stopping) {
 			const reaper = this.reaper;
 			reaper?.capture();
-			if (process.platform !== "win32" && this.alive && this.rpcInputReleased) void this.abort().catch(() => undefined);
+			const proc = this.alive && this.rpcInputReleased ? this.proc : null;
+			if (proc) void this.abort().catch(() => undefined);
 			// Publish the operation before notifying exit listeners, which may
 			// themselves request teardown. A later stream close cannot cancel it.
-			this.stopping = Promise.resolve().then(() => reaper?.stop()).then(
+			this.stopping = Promise.resolve().then(async () => {
+				let elapsed = 0;
+				try { if (proc) elapsed = await this.endRpc(proc); }
+				finally { await reaper?.stop(elapsed); }
+			}).then(
 				() => { this.stopFailure = undefined; },
 				(error: unknown) => { throw this.recordStopFailure(error); },
 			).finally(() => { this.stopping = undefined; });

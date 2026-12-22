@@ -306,15 +306,15 @@ export class OwnedProcessReaper {
 		}
 	}
 
-	async stop(): Promise<void> {
+	async stop(eofMs = 0): Promise<void> {
 		if (this.hasConfirmedExit()) return;
 		if (this.posixSupervisor) {
-			await this.posixSupervisor.stop();
+			await this.posixSupervisor.stop(eofMs);
 			this.confirmed = true;
 			return;
 		}
 		if (this.windowsJob) {
-			await this.windowsJob.stop(this.child);
+			await this.windowsJob.stop(this.child, eofMs);
 			this.confirmed = true;
 			return;
 		}
@@ -325,7 +325,7 @@ export class OwnedProcessReaper {
 				if (leader) {
 					// Give Pi's handler a chance to close its own tool processes first.
 					this.signalUnix(leader, "SIGTERM");
-					const deadline = performance.now() + 1_500;
+					const deadline = performance.now() + 1_500 - eofMs;
 					while (performance.now() < deadline) {
 						await delay(100);
 						if (this.hasConfirmedExit()) return;

@@ -542,7 +542,7 @@ export class WindowsProcessJob {
 		this.wrapperConfirmed = true;
 	}
 
-	async stop(child: ChildProcess): Promise<void> {
+	async stop(child: ChildProcess, eofMs = 0): Promise<void> {
 		if (this.hasConfirmedExit(child)) return;
 		if (!this.launchAuthorized) {
 			this.cancelBeforeAuthorization(child);
@@ -561,7 +561,10 @@ export class WindowsProcessJob {
 			return this.requireWrapperExit(code);
 		}
 		try {
-			await run(powershell, reapArgs(this.identity.token), nativeOptions(this.receipt));
+			await run(powershell, reapArgs(this.identity.token), {
+				...nativeOptions(this.receipt),
+				timeout: options.timeout - eofMs,
+			});
 		} catch (error) {
 			if (!this.hasConfirmedExit(child)) throw error;
 		}

@@ -865,7 +865,7 @@ export class ChristinaRpcClient {
 		const totalBudgetMs = responsive ? responsiveTimeoutMs : unresponsiveTimeoutMs;
 		const deadline = Date.now() + totalBudgetMs;
 
-		// Pi 1.8 handles EOF by awaiting runtime disposal, including session abort,
+		// Pi 1.11 handles EOF by awaiting runtime disposal, including session abort,
 		// shutdown hooks, and pending credential writes. First request abort while
 		// the RPC channel is open, using the same stop deadline even if the probe failed.
 		if (this.alive) {

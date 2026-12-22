@@ -269,7 +269,7 @@ export class PosixProcessSupervisor {
 		catch { return false; } // Continue cancellation despite unavailable receipt I/O.
 	}
 
-	async stop(): Promise<void> {
+	async stop(eofMs = 0): Promise<void> {
 		if (this.canProveExit()) return;
 		if (!this.stopRequested && !this.finished) {
 			// Before go, EOF independently cancels the gate even if receipt I/O
@@ -278,7 +278,7 @@ export class PosixProcessSupervisor {
 			else this.writeCommand("T");
 		}
 		this.stopRequested = true;
-		const deadline = performance.now() + GRACE_MS;
+		const deadline = performance.now() + GRACE_MS - eofMs;
 		while (!this.finished && !this.forceRequested && performance.now() < deadline) {
 			if (this.canProveExit()) return;
 			await delay(POLL_MS);
