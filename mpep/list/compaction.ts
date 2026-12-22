@@ -80,18 +80,21 @@ export class ListCompaction {
 		this.queued.clear();
 	}
 
+	/** Recovery may redeliver a saved snapshot, never reconstruct one from the
+	 * session's current list: it may have been created later or on another branch. */
 	restore(ctx: ExtensionContext, state: ListState | undefined): void {
-		this.reset();
-		const compaction = ctx.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-		if (compaction && state) this.afterCompaction(compaction.id, state, ctx);
+		const latest = state && ctx.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		if (!latest) return this.reset();
+		this.install(latest.id, ctx);
 	}
 
 	afterCompaction(id: string, state: ListState | undefined, ctx: ExtensionContext): void {
-		if (!state) {
-			this.snapshot = undefined;
-			this.firstRequestPending = false;
-			return;
-		}
+		this.install(id, ctx, state);
+	}
+
+	/** Only a newly observed commit supplies a list that may seed a missing record. */
+	private install(id: string, ctx: ExtensionContext, atCompaction?: ListState): void {
+		this.reset();
 		const saved = ctx.sessionManager.getBranch().findLast(entry =>
 			entry.type === "custom" && entry.customType === LIST_SNAPSHOT_ENTRY &&
 			isRecord(entry.data) && entry.data.compactionId === id,
@@ -99,11 +102,12 @@ export class ListCompaction {
 		if (saved?.type === "custom") {
 			this.snapshot = parseSnapshot(saved.data);
 		} else {
+			if (!atCompaction) return;
 			const record: SnapshotRecord = {
 				schemaVersion: 1,
 				compactionId: id,
 				timestamp: Date.now(),
-				list: parseListState(state),
+				list: parseListState(atCompaction),
 			};
 			// Persist the immutable snapshot BEFORE queuing its message. A reload or
 			// process restart can recover delivery without losing the original text.

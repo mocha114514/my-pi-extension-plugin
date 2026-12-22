@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { CompactionCursor } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
 import { ListCompaction } from "./compaction.ts";
 import { LIST_STATE_ENTRY, ListStore } from "./store.ts";
@@ -22,9 +23,22 @@ export default function listExtension(pi: ExtensionAPI): void {
 	const compaction = new ListCompaction(pi);
 
 	const report = (ctx: ExtensionContext, error: unknown) => {
+		// Never project the previous binding's list after a failed restore.
+		compaction.reset();
 		ctx.ui.notify(t("list.restoreFailed", {
 			error: error instanceof Error ? error.message : String(error),
 		}), "error");
+	};
+
+	const cursor = new CompactionCursor();
+	const restoreBranch = (ctx: ExtensionContext) => {
+		cursor.bind(ctx);
+		try {
+			compaction.restore(ctx, store.read());
+			widget?.changed();
+		} catch (error) {
+			report(ctx, error);
+		}
 	};
 
 	const bind = (ctx: ExtensionContext) => {
@@ -32,12 +46,7 @@ export default function listExtension(pi: ExtensionAPI): void {
 		widget = undefined;
 		sessionId = ctx.sessionManager.getSessionId();
 		store.restore(ctx.sessionManager);
-		compaction.reset();
-		try {
-			compaction.restore(ctx, store.read());
-		} catch (error) {
-			report(ctx, error);
-		}
+		restoreBranch(ctx);
 		widget = installListWidget(ctx, listNumber => {
 			try { return store.read(listNumber); }
 			catch { return undefined; }
@@ -81,32 +90,35 @@ export default function listExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		if (!active) return;
-		try {
-			compaction.restore(ctx, getStore(ctx).read());
-			widget?.changed();
-		} catch (error) {
-			report(ctx, error);
-		}
+		if (sessionId !== ctx.sessionManager.getSessionId()) bind(ctx);
+		else restoreBranch(ctx);
 	});
-	pi.on("session_compact", (event, ctx) => {
-		if (!active) return;
+
+	// A boundary handoff can immediately continue OR go idle. Check both paths
+	// before projecting or retrying delivery of the previous snapshot.
+	const observeCompaction = (ctx: ExtensionContext) => {
+		const current = getStore(ctx);
+		const id = cursor.take(ctx);
+		if (!id) return;
 		try {
-			// Use the actual latest branch entry. Some Pi versions select the first
-			// matching summary for the event, which can reuse an older entry's ID.
-			const latest = ctx.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-			compaction.afterCompaction(latest?.id ?? event.compactionEntry.id, getStore(ctx).read(), ctx);
+			compaction.afterCompaction(id, current.read(), ctx);
 			widget?.changed();
 		} catch (error) {
 			report(ctx, error);
 		}
+	};
+	pi.on("session_compact", (_event, ctx) => {
+		if (active) observeCompaction(ctx);
 	});
 	pi.on("context", (event, ctx) => {
 		if (!active) return;
-		getStore(ctx);
+		observeCompaction(ctx);
 		return { messages: compaction.project(event.messages) };
 	});
 	pi.on("agent_settled", (_event, ctx) => {
-		if (active) compaction.onSettled(ctx);
+		if (!active) return;
+		observeCompaction(ctx);
+		compaction.onSettled(ctx);
 	});
 	pi.on("session_shutdown", () => {
 		// A session switch can reuse this extension instance. Unmount the old UI
