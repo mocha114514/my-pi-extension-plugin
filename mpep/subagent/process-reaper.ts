@@ -9,8 +9,16 @@ import { type WindowsProcessJob } from "./windows-process-job.ts";
 export { recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
 const WINDOWS_ROOT = process.env.SystemRoot || "C:\\Windows";
-const PS_BIN = ["/bin/ps", "/usr/bin/ps"].find((file) => fs.existsSync(file));
-const LINUX_PROC = process.platform === "linux" && fs.existsSync("/proc/self/stat");
+// Do not probe host files when Pi merely loads its manifest. Pin the
+// first backend decision (including a miss) for all subsequent snapshots;
+// /proc ticks and ps timestamps are not interchangeable PID identities.
+let procAvailable: boolean | undefined;
+let psBinary: string | null | undefined;
+
+function usesLinuxProc(): boolean {
+	return procAvailable ??= process.platform === "linux" && fs.existsSync("/proc/self/stat");
+}
+
 const NATIVE_POSIX = process.platform === "linux" || process.platform === "darwin";
 const POSIX_ID_PREFIX = "ps-utc:";
 const LINUX_ID_PREFIX = "proc:"; // Raw ticks are only for this reader's own snapshots.
@@ -64,8 +72,9 @@ function readLinuxProcess(pid: number): UnixProcess | undefined {
 /** Call only after proving this is the lease owner's Linux PID view. This
  * observes the host, not its writer, process group, or supervised tree. */
 export function linuxZombieOwner(pid: number): boolean {
-	if (!LINUX_PROC || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
+	if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
 	try {
+		if (!usesLinuxProc()) return false;
 		const row = readLinuxProcess(pid);
 		// A zombie thread-group leader can still have live sibling threads.
 		return row?.ended === true && row.threads === 1;
@@ -73,8 +82,11 @@ export function linuxZombieOwner(pid: number): boolean {
 }
 
 function readPs(...selection: string[]): UnixProcess[] {
-	if (!PS_BIN) throw new Error("Cannot inspect child processes: ps is unavailable");
-	const out = execFileSync(PS_BIN, [...selection, "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "state=", "-o", "lstart="], {
+	if (psBinary === undefined && process.platform !== "win32") {
+		psBinary = ["/bin/ps", "/usr/bin/ps"].find(file => fs.existsSync(file)) ?? null;
+	}
+	if (!psBinary) throw new Error("Cannot inspect child processes: ps is unavailable");
+	const out = execFileSync(psBinary, [...selection, "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "state=", "-o", "lstart="], {
 		encoding: "utf8",
 		timeout: 500,
 		// The same PID must have the same identifier across parent/child locales and time zones.
@@ -89,7 +101,7 @@ function readPs(...selection: string[]): UnixProcess[] {
 }
 
 function readUnixProcess(pid: number): UnixProcess | undefined {
-	if (LINUX_PROC) return readLinuxProcess(pid);
+	if (usesLinuxProc()) return readLinuxProcess(pid);
 	try {
 		return readPs("-p", String(pid)).find((row) => row.pid === pid);
 	} catch (error) {
@@ -99,7 +111,7 @@ function readUnixProcess(pid: number): UnixProcess | undefined {
 }
 
 function readUnixProcesses(): UnixProcess[] {
-	if (!LINUX_PROC) return readPs("-e");
+	if (!usesLinuxProc()) return readPs("-e");
 	const rows: UnixProcess[] = [];
 	for (const name of fs.readdirSync("/proc")) {
 		if (!/^\d+$/.test(name)) continue;
@@ -132,7 +144,7 @@ export function readProcessStartId(pid: number): string | undefined {
 	try {
 		if (process.platform !== "win32") {
 			const startId = readUnixProcess(pid)?.startId;
-			if (!startId || !LINUX_PROC) return startId;
+			if (!startId || !usesLinuxProc()) return startId;
 			// Version even unscoped ticks so older readers do not treat them as raw proc IDs.
 			const clock = readLinuxStartClock() ?? "unknown";
 			return `${LINUX_SCOPED_ID_PREFIX}${clock}:${startId.slice(LINUX_ID_PREFIX.length)}`;
@@ -245,7 +257,7 @@ export class OwnedProcessReaper {
 			// A child cannot predate its parent. This also rejects stale parentage
 			// if /proc entries were sampled across a fork and PID reuse.
 			const parent = owned.get(row.ppid);
-			if (LINUX_PROC && parent && BigInt(row.startId.slice(LINUX_ID_PREFIX.length)) <
+			if (usesLinuxProc() && parent && BigInt(row.startId.slice(LINUX_ID_PREFIX.length)) <
 				BigInt(parent.startId.slice(LINUX_ID_PREFIX.length))) return;
 			owned.set(row.pid, row);
 			this.known.set(row.pid, row.startId);

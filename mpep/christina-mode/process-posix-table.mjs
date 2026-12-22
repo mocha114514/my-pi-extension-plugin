@@ -4,7 +4,9 @@ import * as fs from "node:fs";
 const pidPattern = /^[1-9]\d{0,9}$/;
 const maxPid = 0x7fffffff;
 const procMagic = 0x9fa0;
-const ps = ["/bin/ps", "/usr/bin/ps"].find(fs.existsSync);
+// Resolve only for the generic POSIX fallback. Cache absence as well as
+// success so repeated scans cannot switch binaries during a release.
+let fallbackPs;
 
 export function parseLinuxPosixStat(raw, expectedPid) {
 	return parseLinuxRow(raw, expectedPid, false);
@@ -164,7 +166,10 @@ export function readPosixProcessTable() {
 	if (process.platform === "linux") return linuxProcessTable();
 	if (process.platform === "win32") return;
 	const darwin = process.platform === "darwin";
-	const binary = darwin ? "/bin/ps" : ps;
+	if (!darwin && fallbackPs === undefined) {
+		fallbackPs = ["/bin/ps", "/usr/bin/ps"].find(fs.existsSync) ?? null;
+	}
+	const binary = darwin ? "/bin/ps" : fallbackPs;
 	if (!binary) return;
 	if (darwin) {
 		try {
