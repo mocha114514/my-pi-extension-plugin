@@ -14,6 +14,15 @@ if (!existsSync(sessionFile)) {
 	writeFileSync(sessionFile, JSON.stringify({ type: "session", version: 3, cwd: process.cwd(), id, timestamp: new Date().toISOString() }) + "\n");
 }
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+// Simulate the two private startup frames; no Pi plugins or tools are loaded.
+const guardToken = process.env.MPEP_CHRISTINA_GUARD_TOKEN;
+if (guardToken) {
+	for (const phase of ["loading", "ready"]) {
+		const payload = { phase, generation: 1, ...(phase === "ready" && { guard: "registered" }) };
+		send({ type: "extension_ui_request", id: "guard-" + phase, method: "notify",
+			message: "mpep:christina-guard:v1:" + guardToken + ":" + JSON.stringify(payload) });
+	}
+}
 createInterface({ input: process.stdin }).on("line", (line) => {
 	const request = JSON.parse(line);
 	const state = { sessionId: id, sessionFile, isStreaming: false, isCompacting: false, pendingMessageCount: 0,

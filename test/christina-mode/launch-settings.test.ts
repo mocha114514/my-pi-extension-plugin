@@ -152,6 +152,11 @@ test("SDK host flags cannot affect worker trust, tools, resource discovery, or c
 			assert.equal(launch.args.includes(flag), false, flag);
 		}
 		assert.equal(launch.args.some(arg => arg.endsWith("unrelated-host-script.ts")), false);
+		const last = launch.args.lastIndexOf("--extension");
+		assert.ok(last >= 0, "SDK launches need a dedicated guard even with auto-discovery");
+		assert.equal(launch.args[last + 1], fileURLToPath(new URL("../../mpep/christina-mode/worker/managed-guard.ts", import.meta.url)));
+		assert.equal(launch.env.MPEP_DELETE_GUARD_CHILD, "1");
+		assert.equal(launch.env.MPEP_CHRISTINA_WORKER, "1");
 		assert.ok(launch.args.some(arg => /christina-mode[\\/]index\.ts$/.test(arg)), "the worker's own extension remains enabled");
 	} finally {
 		process.argv = previous;

@@ -1,3 +1,5 @@
+import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
+import { CHRISTINA_WORKER_ENV } from "./types.ts";
 import { WINDOWS_RELEASE_RPC_TIMEOUT_MS } from "../process-windows-scan.ts";
 import { ChristinaRpcClient } from "../rpc-client.ts";
 import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "./release-authority.ts";
@@ -7,6 +9,9 @@ const admissions = new WeakMap<ChristinaRpcClient, ReturnType<typeof newReleaseA
 
 /** Pair the signing authority with the actual client, never with a mutable slot ID. */
 export function createManagedRpcClient(cwd: string, args: string[], env: Record<string, string>): ChristinaRpcClient {
+	if (env[CHRISTINA_WORKER_ENV] !== "1" || env[DELETE_GUARD_CHILD_ENV] !== "1") {
+		throw new Error("Missing managed worker supervision markers");
+	}
 	const { publicKey, authorize } = newReleaseAuthority();
 	const client = new ChristinaRpcClient(cwd, args, { ...env, [RELEASE_PUBLIC_KEY_ENV]: publicKey });
 	admissions.set(client, authorize);

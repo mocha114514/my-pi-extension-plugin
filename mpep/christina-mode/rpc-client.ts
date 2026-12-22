@@ -14,6 +14,8 @@ import { StringDecoder } from "node:string_decoder";
 import { launchChristinaProcess, type ChristinaProcessContainment } from "./process-containment.ts";
 import { launchWindowsChristinaProcess } from "./process-windows.ts";
 import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
+import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
+import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
 import { AbortQueueChannel } from "./worker/abort-queue.ts";
 import { waitWithSignal } from "./worker/manager-queue.ts";
 import { inspectPiRuntime } from "./worker/pi-runtime.ts";
@@ -128,6 +130,7 @@ export class ChristinaRpcClient {
 	private remoteCommands = new Map<string, RemoteCommand>();
 	readonly abortQueue = new AbortQueueChannel();
 	private listeners = new Set<(event: RpcEvent) => void>();
+	private guardChannel?: WorkerGuardChannel;
 	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
 	private exitListeners = new Set<(code: number | null) => void>();
 	private processExitListeners = new Set<() => void>();
@@ -277,6 +280,9 @@ export class ChristinaRpcClient {
 			spawnEnv.PI_CODING_AGENT_DIR = anchorAgentDir(spawnEnv.PI_CODING_AGENT_DIR);
 		}
 		if (this.preparing || this.alive || !this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous christina containment is still active.");
+		delete spawnEnv[GUARD_TOKEN_ENV];
+		this.guardChannel = this.env?.[DELETE_GUARD_CHILD_ENV] === "1" ? new WorkerGuardChannel() : undefined;
+		if (this.guardChannel) spawnEnv[GUARD_TOKEN_ENV] = this.guardChannel.token;
 		const previousWatch = this.processDrainWatch;
 		if (previousWatch) {
 			this.notifyProcessDrainIfConfirmed(previousWatch);
@@ -343,7 +349,7 @@ export class ChristinaRpcClient {
 			for (;;) {
 				try {
 					await this.sendWithTimeout({ type: "get_state" }, 5_000);
-					return;
+					break;
 				} catch (error) {
 					if (!this.alive) {
 						throw new Error(`Worker RPC process exited during startup. ${this.stderrText()}`.trim());
@@ -351,6 +357,11 @@ export class ChristinaRpcClient {
 					if (Date.now() > deadline) throw error;
 					await new Promise((resolve) => setTimeout(resolve, 250));
 				}
+			}
+			// Pi binds extensions before accepting RPC. A missing proof at this
+			// boundary is not a transient startup timeout and must not be retried.
+			if (this.guardChannel && !this.guardChannel.ready) {
+				throw new Error("Worker did not confirm the managed deletion approval chain.");
 			}
 		} catch (error) {
 			// Clean up this exact launch, including a throwing PID publisher or
@@ -544,6 +555,10 @@ export class ChristinaRpcClient {
 
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (message.method === "notify" && typeof message.message === "string") {
+				if (message.message.startsWith(GUARD_NOTICE)) {
+					this.guardChannel?.receive(message.message);
+					return;
+				}
 				if (this.abortQueue.receive(message.message)) return;
 				if (message.message.startsWith(TREE_CHANNEL_PREFIX)) {
 					// The local channel capability is private and never forwarded as worker activity.
@@ -647,6 +662,9 @@ export class ChristinaRpcClient {
 		const stdin = this.proc?.stdin;
 		if (!stdin?.writable || !this.alive || this.hasExited()) return Promise.reject(new Error("Worker RPC process is not running"));
 		if (signal?.aborted) return Promise.reject(new Error("Operation aborted."));
+		if (this.guardChannel && !this.guardChannel.ready && command.type !== "get_state" && command.type !== "abort" && command.type !== "abort_bash") {
+			return Promise.reject(new Error("Worker deletion approval chain is not ready."));
+		}
 		if (this.remoteCommands.size >= 4096) {
 			return Promise.reject(new Error("Worker has too many unacknowledged requests; inspect or restart it."));
 		}

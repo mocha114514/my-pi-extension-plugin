@@ -239,13 +239,6 @@ export function buildInheritedCliArgs(
 	const rmDir = path.join(mpepRoot, "christina-mode");
 
 	if (noExtensions || extensions.length > 0) {
-		if (isPluginEnabled("delete-guard")) {
-			const dgEntry = path.join(mpepRoot, "delete-guard", "index.ts");
-			const dgDir = path.join(mpepRoot, "delete-guard");
-			if (!extensions.some((ext) => path.isAbsolute(ext) && (isSamePath(ext, dgEntry) || isSamePath(ext, dgDir)))) {
-				args.push("-e", dgEntry);
-			}
-		}
 		if (isPluginEnabled("turn-notify")) {
 			const tnEntry = path.join(mpepRoot, "turn-notify", "index.ts");
 			const tnDir = path.join(mpepRoot, "turn-notify");
@@ -257,6 +250,11 @@ export function buildInheritedCliArgs(
 	if (!extensions.some((ext) => path.isAbsolute(ext) && (isSamePath(ext, rmEntry) || isSamePath(ext, rmDir)))) {
 		args.push("-e", rmEntry);
 	}
+
+	// The dedicated entry also attests an explicit opt-out. SDK hosts need
+	// this even without CLI extensions; discovery is neither proof of loading
+	// nor the final tool_call order in Pi 1.11.
+	args.push("--extension", path.join(mpepRoot, "christina-mode", "worker", "managed-guard.ts"));
 
 	if (modelTarget?.kind === "structured") {
 		const { provider, modelId } = modelTarget;

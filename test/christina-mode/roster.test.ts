@@ -148,6 +148,16 @@ test("each takeover checks the actual manager stamp and recovery replaces only t
 	assert.equal(await roster.useWorker("w1", manager => manager, "tree identity"), current);
 });
 
+test("a v2 writer may still be inspected but cannot inherit v3 guard admission", async () => {
+	const { roster, created } = setup(["w1"]);
+	await roster.manage("wake", "w1");
+	const previous = Object.assign(created[0]!, { [Symbol.for("mpep.christina-mode.tree-instance-protocol.v2")]: true });
+	ChristinaRoster.adopt(roster, () => assert.fail("adoption must not spawn a replacement"));
+	assert.equal(await roster.useWorker("w1", manager => manager, "tree provenance"), previous);
+	await assert.rejects(roster.useWorker("w1", () => assert.fail("must not dispatch"),
+		"deletion approval relay and queue-safe dispatch"), /explicitly restart/i);
+});
+
 test("a retained tree-v1 peer keeps its inspection lease but only a verified replacement can take new work", async () => {
 	// Use the literal key from the previous release, not today's exported symbol.
 	const v1 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v1");

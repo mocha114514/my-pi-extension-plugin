@@ -202,6 +202,15 @@ const ctx = {
 		shutdown = true;
 	},
 };
+// Simulate the two private startup frames; no Pi plugins or tools are loaded.
+const guardToken = process.env.MPEP_CHRISTINA_GUARD_TOKEN;
+if (guardToken) {
+	for (const phase of ["loading", "ready"]) {
+		const payload = { phase, generation: 1, ...(phase === "ready" && { guard: "registered" }) };
+		send({ type: "extension_ui_request", id: "guard-" + phase, method: "notify",
+			message: "mpep:christina-guard:v1:" + guardToken + ":" + JSON.stringify(payload) });
+	}
+}
 createInterface({ input: process.stdin }).on("line", async line => {
 	const req = JSON.parse(line);
 	if (!req.id) return;

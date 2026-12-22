@@ -9,7 +9,9 @@ import { normalizeWorkerName } from "./worker-name.ts";
 // stable, but never promote a retained v1 writer by rebinding its foreground:
 // v2 also owns child deletion relays and queue-safe dispatch.
 const TREE_V1 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v1");
-export const TREE_INSTANCE_PROTOCOL = Symbol.for("mpep.christina-mode.tree-instance-protocol.v2");
+const TREE_V2 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v2");
+// v3 requires live, per-launch approval-chain verification before dispatch.
+export const TREE_INSTANCE_PROTOCOL = Symbol.for("mpep.christina-mode.tree-instance-protocol.v3");
 
 function hasProtocol(manager: ChristinaWorkerManager, key: symbol): boolean {
 	return Object.getOwnPropertyDescriptor(manager, key)?.value === true;
@@ -18,7 +20,7 @@ function hasProtocol(manager: ChristinaWorkerManager, key: symbol): boolean {
 /** Retained writers can finish earlier work, not receive fresh dispatches.
  * Allow only proofs they can still provide. Unknown requirements fail closed. */
 function supportsRetainedProof(manager: ChristinaWorkerManager, proof: string): boolean {
-	if (!hasProtocol(manager, TREE_V1)) return false;
+	if (!hasProtocol(manager, TREE_V1) && !hasProtocol(manager, TREE_V2)) return false;
 	switch (proof) {
 		case "tree provenance": return true;
 		case "navigation receipt identity": return typeof manager.readNavigationReceipt === "function";
