@@ -1,7 +1,8 @@
 // Let Pi render the whole inline run. Suppress only inherited foreground inside
 // link labels so the native theme.link wrapper supplies the visible color.
 
-import { Markdown } from "@earendil-works/pi-tui";
+import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { decodePathHref, PATH_HREF_PREFIX, tagFileSpellings } from "./paths.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 
 const patchSlot = Symbol.for("mpep.path-links.link-color");
@@ -14,10 +15,12 @@ interface InlineStyleContext {
 
 interface InlineToken {
 	type: string;
+	href?: string;
 	tokens?: InlineToken[];
 }
 
 interface MarkdownInternals {
+	theme: MarkdownTheme;
 	getDefaultInlineStyleContext(): InlineStyleContext;
 	renderInlineTokens(tokens: InlineToken[], styleContext?: InlineStyleContext): string;
 }
@@ -32,27 +35,73 @@ function withoutForeground(context: InlineStyleContext): InlineStyleContext {
 	};
 }
 
-export function installMarkdownLinkColor(): () => void {
+interface LinkScope {
+	fullscreen(): boolean;
+}
+
+export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 	patches[patchSlot]?.();
 	const linkLabels = new WeakSet<InlineToken[]>();
 	const unwrap = wrapMethod<MarkdownInternals, Parameters<MarkdownInternals["renderInlineTokens"]>, string>(
 		Markdown.prototype,
 		"renderInlineTokens",
 		function (next, tokens, styleContext) {
-			// The native link case calls this method recursively with its label tokens.
-			// Change that call's style, not the surrounding token order or link output.
-			const added: InlineToken[][] = [];
 			const context = linkLabels.has(tokens)
 				? withoutForeground(styleContext ?? this.getDefaultInlineStyleContext())
 				: styleContext;
+			if (!tokens.some((token) => token.type === "link")) return next(tokens, context);
+
+			// Pi renders the label *before* resolving its href. Resolve once here so
+			// a missing target keeps exactly the surrounding text's foreground.
+			// The scoped theme is private to this synchronous call, never installed
+			// on the shared theme or written into Pi's cached Markdown tokens.
+			const theme = this.theme;
+			const fullscreen = scope?.fullscreen() ?? false;
+			const resolved = new Map<string, string | undefined>();
+			const added: InlineToken[][] = [];
+			const spellings = new Map<string, string[]>();
 			for (const token of tokens) {
-				if (token.type !== "link" || !token.tokens || linkLabels.has(token.tokens)) continue;
+				if (token.type !== "link" || token.href === undefined) continue;
+				const href = token.href;
+				if (!resolved.has(href)) {
+					// Never opt unknown URI schemes into terminal activation. The
+					// private protocol is meaningful only with our local opener attached.
+					let url: string | undefined;
+					if (href.startsWith(PATH_HREF_PREFIX)) {
+						if (fullscreen && decodePathHref(href)) url = href;
+					} else {
+						const native = theme.resolveLink ? theme.resolveLink(href) : href;
+						if (native && /^(https?|mailto|file):/i.test(native)) url = native;
+					}
+					resolved.set(href, url);
+				}
+				const url = resolved.get(href);
+				if (!url) continue;
+				if (fullscreen && /^file:/i.test(url)) {
+					const names = spellings.get(url) ?? [];
+					names.push(href);
+					spellings.set(url, names);
+				}
+				if (!token.tokens || linkLabels.has(token.tokens)) continue;
 				linkLabels.add(token.tokens);
 				added.push(token.tokens);
 			}
+			this.theme = {
+				...theme,
+				resolveLink: (href) => resolved.has(href) ? resolved.get(href) : theme.resolveLink?.(href),
+				linkUrl: (text) => {
+					// When showLinkUrls is enabled, print the original path, not
+					// our percent-encoded transport address.
+					const href = text.slice(2, -1);
+					const path = href.startsWith(PATH_HREF_PREFIX) ? decodePathHref(href) : undefined;
+					return theme.linkUrl(path ? " (" + path + ")" : text);
+				},
+			};
 			try {
-				return next(tokens, context);
+				const rendered = next(tokens, context);
+				return spellings.size ? tagFileSpellings(rendered, spellings) : rendered;
 			} finally {
+				this.theme = theme;
 				for (const label of added) linkLabels.delete(label);
 			}
 		},

@@ -373,11 +373,22 @@ export function readStreamSelection(
 	columns: ColumnFn,
 ): string | undefined {
 	if (selection.end.row < selection.start.row) return undefined;
-	const copied: string[] = [];
+	const slices: string[] = [];
+	let hasLinks = false;
 	for (let row = selection.start.row; row <= selection.end.row; row++) {
-		copied.push(streamCopy(lines[row] ?? "", row, selection, columns));
+		const line = lines[row] ?? "";
+		const range = columns(line, row, selection);
+		const slice = sliceByColumn(line, range.start, Math.max(0, range.end - range.start), true);
+		slices.push(slice);
+		if (slice.includes("\x1b]8;")) hasLinks = true;
 	}
-	const text = copied.join("\n");
+	// With no prose markers Pi's printed target can start on the next row.
+	// Let the link expander see both, but explicitly close each row's OSC 8:
+	// sliceByColumn can stop just before its closing sequence.
+	const selected = hasLinks && expanders[EXPANDER] && slices.length > 1
+		? expandCopiedText(slices.join("\x1b]8;;\x07\n")).split("\n")
+		: slices.map(expandCopiedText);
+	const text = selected.map((line) => line.trimEnd()).join("\n");
 	return text.length === 0 ? undefined : text;
 }
 

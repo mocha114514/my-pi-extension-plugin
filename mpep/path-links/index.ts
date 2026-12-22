@@ -19,20 +19,24 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	let theme: () => Pick<Theme, "fg"> = () => ({ fg: (_key, text) => text });
 	const disposeCopy = patchSelectionCopy();
 	const disposeEditor = installEditorPathChips(() => theme());
-	const disposeLinkColor = installMarkdownLinkColor();
 	let interaction: ReturnType<typeof installPathLinkInteraction> | undefined;
 	let renderer: TUI | undefined;
+	const fullscreen = () => !!renderer && !!interaction?.attach(renderer);
+	const disposeLinkColor = installMarkdownLinkColor({ fullscreen });
+	let active = true;
 
 	pi.registerMarkdownTransformer((markdown, context) => {
-		if (context.messageType === "assistant-thinking") return markdown;
+		if (!active || context.messageType === "assistant-thinking") return markdown;
 		if (!getCapabilities().hyperlinks) return markdown;
 		// The widget supplies Pi's stable reference, which follows renderer switches.
 		// Emit a private href only once an opener is attached to the current renderer.
-		const mode = renderer && interaction?.attach(renderer) ? "fullscreen" : "regular";
+		const mode = fullscreen() ? "fullscreen" : "regular";
 		return transformPathMarkdown(markdown, mode);
 	});
 
 	const dispose = () => {
+		if (!active) return;
+		active = false;
 		interaction?.dispose();
 		interaction = undefined;
 		renderer = undefined;
@@ -44,12 +48,16 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	installations[SLOT] = dispose;
 
 	pi.on("session_start", (_event, ctx) => {
+		if (!active) return;
 		interaction?.dispose();
 		interaction = undefined;
 		renderer = undefined;
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 		theme = () => ctx.ui.theme;
-		interaction = installPathLinkInteraction({ theme: () => ctx.ui.theme });
+		interaction = installPathLinkInteraction({
+			theme: () => ctx.ui.theme,
+			cwd: () => ctx.sessionManager.getCwd(),
+		});
 		ctx.ui.setWidget(BRIDGE, (tui) => {
 			renderer = tui;
 			interaction?.attach(tui);

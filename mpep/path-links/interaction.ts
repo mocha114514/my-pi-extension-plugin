@@ -61,7 +61,11 @@ class PathPreview implements Component {
 	}
 }
 
-export function installPathLinkInteraction(options: { theme(): PathTheme }): { attach(tui: TUI): boolean; dispose(): void } {
+export function installPathLinkInteraction(options: {
+	theme(): PathTheme;
+	cwd?(): string;
+	openPath?: typeof openLocalPath;
+}): { attach(tui: TUI): boolean; dispose(): void } {
 	const attachments = new Map<TuiAltScreen, () => void>();
 	let disposed = false;
 
@@ -138,8 +142,8 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 			// Pi owns click/drag arbitration and opens standard URLs (including file:).
 			if (!url.startsWith(PATH_HREF_PREFIX)) return next(url);
 			const source = decodePathHref(url);
-			const target = source && resolvePrivatePathTarget(source);
-			if (target) void openLocalPath(target).catch(() => {});
+			const target = source && resolvePrivatePathTarget(source, options.cwd?.());
+			if (target) void (options.openPath ?? openLocalPath)(target).catch(() => {});
 		});
 
 		attachments.set(tui, () => {

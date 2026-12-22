@@ -16,7 +16,7 @@ const INLINE_MARKER = /`+|\$\$|\\(?:\(|\[)|\$/g;
 const PENDING_MATH = /\\[A-Za-z]+|[_^=+*/<>()[\]|±≤≥≠≈∈→⇒∞∫∑√-]/;
 const MD_LINK = /!?\[(?:[^\[\]\\]|\\.)*\]\((?:<[^>]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g;
 const ANGLE_AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*>/g;
-const OSC8 = /\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+const OSC8 = /\x1b\]8;([^;]*);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 const DATE_TOKEN = /^\d{1,4}(\/\d{1,2}){1,2}$/;
 
 export type CollapseMode = "all" | "absolute-images";
@@ -40,9 +40,13 @@ export function decodePathHref(href: string | undefined): string | undefined {
 	if (!href) return undefined;
 	if (href.startsWith(PATH_HREF_PREFIX)) {
 		try {
-			return decodeURIComponent(href.slice(PATH_HREF_PREFIX.length));
+			const encoded = href.slice(PATH_HREF_PREFIX.length);
+			const source = decodeURIComponent(encoded);
+			// Only accept our single, canonical encoding. Never reinterpret an
+			// invalid escape as a different literal path in the system opener.
+			return encodeURIComponent(source) === encoded && isLocalSource(source) ? source : undefined;
 		} catch {
-			return href.slice(PATH_HREF_PREFIX.length);
+			return undefined;
 		}
 	}
 	if (/^file:/i.test(href)) {
@@ -308,7 +312,8 @@ export function collapseLineVisual(
 }
 
 function replacementFor(token: CollapsibleToken, mode: PathMarkdownMode): string {
-	return token.kind === "url" ? toWebMarkdownLink(token.text) : toMarkdownLink(token.text, mode);
+	if (token.kind === "url") return /^ftp:/i.test(token.text) ? token.text : toWebMarkdownLink(token.text);
+	return toMarkdownLink(token.text, mode);
 }
 
 interface InlineSegment {
@@ -392,20 +397,26 @@ const EXPLICIT_LINK = /(!?)\[((?:[^\[\]\\]|\\.)*)\]\((<[^>]+>|[^)\s]+)((?:\s+"[^
 const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WIN_DRIVE = /^[A-Za-z]:[\\/]/;
 const GIT_BASH_DRIVE = /^\/[A-Za-z]:[\\/]/;
-const LINE_SUFFIX = /:\d+(?::\d+)?$/;
+const LINE_SUFFIX = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/;
 
-/** Resolve a private href to a filesystem path, never a URL or a launcher option. */
-export function resolvePrivatePathTarget(source: string): string | undefined {
-	if (!source || /[\x00-\x1f\x7f]/.test(source)) return undefined;
-	if (!IS_WINDOWS && (WIN_DRIVE.test(source) || source.startsWith("\\\\") || source.startsWith("~\\"))) {
-		return undefined;
-	}
+// Private links are strictly local paths, not arbitrary schemes or network
+// shares. Keep this check at both the renderer and the actual activation sink.
+function isLocalSource(source: string): boolean {
+	if (!source || source !== source.trim() || /[\x00-\x1f\x7f-\x9f]/.test(source)) return false;
+	if (/^[\\/]{2}/.test(source)) return false;
+	if (!IS_WINDOWS && (WIN_DRIVE.test(source) || source.startsWith("~\\"))) return false;
 	if (IS_WINDOWS && GIT_BASH_DRIVE.test(source)) source = source.slice(1);
 	const path = source.replace(LINE_SUFFIX, "");
-	if (!path || (!WIN_DRIVE.test(path) && URI_SCHEME.test(path))) return undefined;
-	// A Windows root-relative spelling would silently pick the current drive.
-	if (IS_WINDOWS && /^[\\/]/.test(path) && !/^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(path)) return undefined;
-	return resolve(resolveOpenTarget(path));
+	if (!path || (URI_SCHEME.test(path) && !WIN_DRIVE.test(path))) return false;
+	if (IS_WINDOWS && (/^[\\/]/.test(path) || path.replace(WIN_DRIVE, "").includes(":"))) return false;
+	return true;
+}
+
+export function resolvePrivatePathTarget(source: string, cwd = process.cwd()): string | undefined {
+	if (!isLocalSource(source)) return undefined;
+	if (IS_WINDOWS && GIT_BASH_DRIVE.test(source)) source = source.slice(1);
+	const target = resolve(cwd, resolveOpenTarget(source.replace(LINE_SUFFIX, "")));
+	return /^[\\/]{2}/.test(target) ? undefined : target;
 }
 
 /** Use a native file target where possible, or a private link for lossless fullscreen copy. */
@@ -434,24 +445,10 @@ export function encodePathHref(source: string, mode: PathMarkdownMode): string |
 	return href && href.length <= MAX_HREF_LENGTH ? href : undefined;
 }
 
-/** Repaired destination for an explicit link, or undefined to leave it as-is. */
-function normalizeLinkDestination(raw: string, mode: PathMarkdownMode): string | undefined {
-	const dest = raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw;
-	if (!dest || /^[#?]/.test(dest)) return undefined;
-	// `[x](www.example.com)` is a web link missing its scheme, not a path.
-	if (/^www\./i.test(dest)) {
-		const href = normalizeWebUrl(dest);
-		return href.length <= MAX_HREF_LENGTH ? markdownDestination(href) : undefined;
-	}
-	// Drive checks precede scheme checks: `D:\x` is a path even though it begins with `D:`.
-	if (!WIN_DRIVE.test(dest) && URI_SCHEME.test(dest)) return undefined;
-	if (!dest.startsWith("~") && !/[\\/]/.test(dest)) return undefined;
-	const href = encodePathHref(dest, mode);
-	return href && markdownDestination(href);
-}
-
-/** Normalize local-path destinations of explicit markdown links, in place. */
-export function normalizeExplicitLinks(line: string, mode: PathMarkdownMode = "fullscreen"): string {
+// Pi 1.11 owns explicit file links: its resolver uses the session cwd, checks
+// existence and understands line numbers. Do not pre-encode them as file: or
+// private URLs. Only repair a www destination missing its web scheme.
+export function normalizeExplicitLinks(line: string): string {
 	if (!line || !line.includes("](")) return line;
 	const edits: Array<{ start: number; end: number; text: string }> = [];
 	for (const segment of splitInline(line)) {
@@ -459,8 +456,11 @@ export function normalizeExplicitLinks(line: string, mode: PathMarkdownMode = "f
 		for (const match of segment.raw.matchAll(EXPLICIT_LINK)) {
 			const start = segment.start + (match.index ?? 0);
 			if (match[1] === "!" || isEscaped(line, start)) continue;
-			const dest = normalizeLinkDestination(match[3] ?? "", mode);
-			if (dest === undefined) continue;
+			const raw = match[3]!.replace(/^<(.+)>$/, "$1");
+			if (!/^www\./i.test(raw)) continue;
+			const href = normalizeWebUrl(raw);
+			if (href.length > MAX_HREF_LENGTH) continue;
+			const dest = markdownDestination(href);
 			edits.push({
 				start,
 				end: start + match[0].length,
@@ -538,30 +538,109 @@ export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode =
 				return line;
 			}
 		}
-		return normalizeExplicitLinks(transformLine(line, mode), mode);
+		return normalizeExplicitLinks(transformLine(line, mode));
 	}).join("\n");
 }
 
-function emitChunk(chunk: string, active: string | undefined, strip: (value: string) => string): string {
-	const visible = strip(chunk);
-	if (!visible) return "";
-	return decodePathHref(active) ?? (isWebHref(active) ? (active as string) : visible);
+/** Pi turns a file spelling into a file: URL, losing the original relative
+ * form and line suffix. Keep that spelling in OSC 8's optional id parameter,
+ * which Pi carries through slicing/wrapping. It never selects the click target.
+ */
+export function tagFileSpellings(value: string, spellings: Map<string, string[]>): string {
+	return value.replace(OSC8, (sequence, params: string, href: string) => {
+		if (params || !href) return sequence;
+		const raw = spellings.get(href)?.shift();
+		if (!raw || raw === href || raw.length > MAX_HREF_LENGTH) return sequence;
+		const id = Buffer.from(raw).toString("base64url");
+		return sequence.replace("\x1b]8;;", "\x1b]8;id=mpep-file-" + id + ";");
+	});
 }
 
-/** Replace visible short names of OSC 8 links with the original href/path. */
+interface CopyTarget {
+	copy: string;
+	display: string;
+}
+
+function copyTarget(params: string, href: string): CopyTarget | undefined {
+	const path = decodePathHref(href);
+	if (path && href.startsWith(PATH_HREF_PREFIX)) return { copy: path, display: path };
+	if (path) {
+		const id = /^id=mpep-file-([A-Za-z0-9_-]+)$/.exec(params);
+		if (id) {
+			const raw = Buffer.from(id[1]!, "base64url").toString("utf8");
+			if (raw && !/[\x00-\x1f\x7f-\x9f]/.test(raw)) return { copy: raw, display: raw };
+		}
+		return { copy: path, display: href };
+	}
+	return isWebHref(href) ? { copy: href, display: href } : undefined;
+}
+
+// Match only an entire target printed by Pi. A terminal fold can replace a
+// space or split a word, with arbitrary padding on either side of the newline.
+function printedTargetLength(text: string, display: string): number {
+	const exact = " (" + display + ")";
+	if (text.startsWith(exact)) return exact.length;
+	const open = /^[ \t\n]+\(/.exec(text);
+	if (!open || !text.includes("\n")) return 0;
+	let pos = open[0].length;
+	for (const char of display + ")") {
+		if (text[pos] === " " || text[pos] === "\n") {
+			const fold = /^[ \t]*\n[ \t]*/.exec(text.slice(pos));
+			if (fold) {
+				pos += fold[0].length;
+				if (char === " ") continue;
+			}
+		}
+		if (!text.startsWith(char, pos)) return 0;
+		pos += char.length;
+	}
+	return pos;
+}
+
+/** Keep a selected label plus Pi's printed target as visible text. A label
+ * selected on its own still expands, even when the selected slice has no
+ * closing OSC. Do not deduplicate equal addresses in independent links.
+ */
 export function expandPathLinks(ansi: string, strip: (value: string) => string): string {
 	if (!ansi.includes("\x1b]8;")) return strip(ansi);
-	let result = "";
-	// Track the active target of each visible chunk, including links reopened by
-	// Pi when it slices or wraps an ANSI-bearing line.
-	const stack: string[] = [];
+	const chunks: { text: string; target?: CopyTarget }[] = [];
+	const append = (text: string, target?: CopyTarget) => {
+		if (!text) return;
+		const last = chunks.at(-1);
+		if (last && !target && !last.target) {
+			last.text += text;
+			return;
+		}
+		// Pi closes and reopens OSC 8 on wrapped lines. Treat the intervening
+		// padding and one row boundary as a continuation, not another link.
+		const prior = chunks.at(-2);
+		if (target && last && !last.target && /^[ \t]*\n[ \t]*$/.test(last.text) &&
+			prior?.target?.copy === target.copy && prior.target.display === target.display) {
+			prior.text += text;
+			chunks.pop();
+			return;
+		}
+		chunks.push({ text, target });
+	};
+	let active: CopyTarget | undefined;
 	let last = 0;
-	for (const match of allMatches(ansi, OSC8)) {
-		result += emitChunk(ansi.slice(last, match.index ?? 0), stack.at(-1), strip);
-		if (match[1]) stack.push(match[1]);
-		else stack.pop();
-		last = (match.index ?? 0) + match[0].length;
+	for (const match of ansi.matchAll(OSC8)) {
+		const text = strip(ansi.slice(last, match.index));
+		append(text, active);
+		active = match[2] ? copyTarget(match[1]!, match[2]) : undefined;
+		last = match.index + match[0].length;
 	}
-	result += emitChunk(ansi.slice(last), stack.at(-1), strip);
-	return result;
+	append(strip(ansi.slice(last)), active);
+	return chunks.map(({ text, target }, index) => {
+		if (!target || !text) return text;
+		const following = chunks[index + 1];
+		if (following && !following.target) {
+			const length = printedTargetLength(following.text, target.display);
+			if (length) {
+				following.text = following.text.slice(length);
+				return text + " (" + target.display + ")";
+			}
+		}
+		return target.copy;
+	}).join("");
 }
