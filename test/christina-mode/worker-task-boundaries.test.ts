@@ -12,6 +12,7 @@ import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/abort-queue.ts";
 import { WorkerAbort } from "../../mpep/christina-mode/worker/manager-abort.ts";
 import compactForewarn from "../../mpep/compact-forewarn/index.ts";
+import { registerTurnNotifications } from "../../mpep/turn-notify/index.ts";
 import { decodeWorkerTaskBoundary, registerWorkerTaskBoundaries, type WorkerTaskBoundary } from "../../mpep/christina-mode/worker/task-boundaries.ts";
 
 // Use a real Pi agent/session and a local synthetic stream. Same-text inputs must
@@ -86,7 +87,7 @@ test("real Pi worker splits follow-ups, does not split steers, and leaves shared
 
 type Outcome = "success" | "failure" | "cancel" | "handled" | "native" | "abort-preflight"
 	| "native-arrival" | "native-cancel" | "abort-starting" | "abort-rejected" | "abort-external"
-	| "cancel-queued" | "handled-queued";
+	| "cancel-queued" | "handled-queued" | "boundary" | "boundary-continue";
 
 /** Run the real tool, Pi's settlement/compaction hooks and both queues. Only
  * model output and the summary are synthetic. Short history exercises Pi's
@@ -106,12 +107,16 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 	const settingsManager = SettingsManager.inMemory({
 		compaction: { enabled: native, keepRecentTokens: outcome === "failure" ? 20_000 : 1 },
 	});
+	const notifications: string[] = [];
 	const preflight = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const resourceLoader = new DefaultResourceLoader({
 		cwd, agentDir: cwd, settingsManager, noExtensions: true, noContextFiles: true,
 		noSkills: true, noPromptTemplates: true, noThemes: true,
 		extensionFactories: [
+			// Match the package order: notification settlement runs BEFORE forewarn.
+			// This observer never claims the worker's notice or launches a sound helper.
+			pi => registerTurnNotifications(pi, (_title, body) => notifications.push(body)),
 			...(worker ? [registerWorkerTaskBoundaries] : []), compactForewarn,
 			pi => {
 				let starts = 0;
@@ -121,6 +126,18 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 						await release.promise;
 					}
 				});
+				if (outcome === "boundary" || outcome === "boundary-continue") {
+					// Boundary drafts are committed without session_compact or compaction_start.
+					let handedOff = false;
+					pi.on("turn_end", () => {
+						if (handedOff) return;
+						handedOff = true;
+						return {
+							entries: [{ type: "compaction", summary: "handoff", firstKeptEntryId: null }],
+							continue: outcome === "boundary-continue",
+						};
+					});
+				}
 				pi.on("session_before_compact", async ({ preparation }) => {
 					if (outcome === "native-arrival") {
 						preflight.resolve();
@@ -182,6 +199,8 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 		} } as ExtensionUIContext,
 		onError: err => errors.push(err.error),
 	});
+	assert.ok(session.getActiveToolNames().includes("request_compaction"));
+	assert.ok(!session.getCallableToolNames().includes("request_compaction"), "codemode must not swallow terminate");
 	const inputs: string[] = [];
 	const compactions: string[] = [];
 	let settlements = 0;
@@ -297,7 +316,14 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 	await tick();
 	await session.waitForIdle();
 	assert.deepEqual(errors, []);
-	assert.deepEqual(compactions, [native ? "threshold" : "manual"]);
+	const boundary = outcome === "boundary" || outcome === "boundary-continue";
+	assert.deepEqual(compactions, boundary ? [] : [native ? "threshold" : "manual"]);
+	if (boundary) {
+		assert.equal(sessionManager.getBranch().filter(entry => entry.type === "compaction").length, 1);
+		assert.equal(turns, 2);
+	}
+	const completed = boundary || ["success", "failure", "native", "native-arrival"].includes(outcome);
+	assert.equal(notifications.length, completed ? 1 : 0, `unexpected completion notice: ${outcome}`);
 	if (stranded) {
 		assert.equal(session.pendingMessageCount, 2);
 		assert.deepEqual(inputs, ["A"]);
@@ -305,9 +331,21 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 	}
 	assert.equal(session.pendingMessageCount, 0);
 	// An unmodified Pi may process both queued user messages in one turn.
-	if (worker && !abortStart) assert.equal(turns, inputs.length);
+	if (worker && !abortStart && !boundary) assert.equal(turns, inputs.length);
 	return { inputs, phases, settlements, lastAborted };
 }
+
+test("C5: a committed boundary fulfills the queued request without a second compaction", async t => {
+	const { inputs, phases } = await compactionRun(t, "boundary");
+	assert.match(inputs[1], /completed successfully/);
+	assert.deepEqual(phases, ["start", "accepted", "resume", "start"]);
+});
+
+test("C5: explicit boundary continuation suppresses the extra worker wake", async t => {
+	const { inputs, phases } = await compactionRun(t, "boundary-continue");
+	assert.deepEqual(inputs, ["A"]);
+	assert.deepEqual(phases, ["start", "accepted", "continued"]);
+});
 
 for (const outcome of ["cancel-queued", "handled-queued", "native-cancel"] as const) {
 	test(`C12: ${outcome} leaves both real follow-ups intact for explicit withdrawal`, { timeout: 10_000 }, async t => {

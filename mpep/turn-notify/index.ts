@@ -1,5 +1,6 @@
 import type { ExtensionAPI, MessageEndEvent, SessionCompactFailedEvent } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../shared/compaction-request.ts";
 import { formatCompactDuration } from "../shared/duration.ts";
 import { t } from "../shared/i18n/index.ts";
 import { notifyTurnComplete } from "./notify.ts";
@@ -8,34 +9,60 @@ import { ensureBubbleSound } from "./sound.ts";
 const PLUGIN_ID = "turn-notify";
 const CHRISTINA_WORKER_ENV = "MPEP_CHRISTINA_WORKER";
 
-/**
- * Cross-plugin slot published by compact-forewarn while a compaction request is
- * queued and waiting for the session to go idle (plugins cannot import each
- * other, so a globalThis symbol is the established channel). Read-only here: this
- * plugin never sets or clears it.
- */
-const COMPACT_PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
+type Outcome = "completed" | "failed" | "truncated" | "aborted";
+type Notifier = (title: string, body: string) => void;
 
-/**
- * Agent lifecycle handler pair, with the notifier injected for testability.
- * The elapsed time is measured from the first agent_start and reported only
- * when Pi has no retry, compaction retry, or queued follow-up left to run.
- */
-export function createTurnNotify(
-	notify: (title: string, body: string, soundPath?: string) => void,
-) {
-	let startMs: number | null = null;
-	let outcome: "completed" | "failed" | "aborted" | undefined;
+/** One clock per logical reply. Pi retries inside the run, whereas forewarn
+ * resumes with a separate user prompt after an intermediate settlement. */
+export function createTurnNotify(notify: Notifier, now = Date.now) {
+	let startMs: number | undefined;
+	let outcome: Outcome | undefined;
+	let held: CompactionRequest | undefined;
+	let resumeText: string | undefined;
+	let resumeInput = false;
+
+	const reset = () => {
+		startMs = undefined;
+		outcome = undefined;
+		held = undefined;
+		resumeText = undefined;
+		resumeInput = false;
+	};
+
 	return {
+		reset,
+		handoff(signal: CompactionHandoff) {
+			if (signal.kind === "hold") {
+				held = signal.request;
+				resumeText = undefined;
+				resumeInput = false;
+			} else if (held === signal.request) {
+				if (signal.kind === "resume") resumeText = signal.text;
+				else if (signal.kind === "continued") held = undefined;
+				else reset();
+			}
+		},
+		input(source: string, text: string) {
+			resumeInput = source === "extension" && resumeText === text;
+		},
+		beforeAgentStart(prompt: string | undefined) {
+			// A cancelled, intercepted or superseded resume may never start.
+			// Only a matching extension prompt may inherit the old clock. Native
+			// retries do not go through before_agent_start again.
+			const inherit = held && resumeInput && resumeText === prompt;
+			const previous = startMs;
+			reset();
+			if (inherit) startMs = previous;
+		},
 		agentStart() {
-			// Retries can emit another agent_start before agent_settled. Keep the original clock.
-			startMs ??= Date.now();
+			startMs ??= now();
+			outcome = undefined;
 		},
 		messageEnd({ message }: MessageEndEvent) {
 			if (message.role !== "assistant") return;
-			// The latest response wins: a successful retry replaces the earlier failure.
 			switch (message.stopReason) {
 				case "error": outcome = "failed"; break;
+				case "length": outcome = "truncated"; break;
 				case "aborted": outcome = "aborted"; break;
 				case "pending":
 				case "deferred": outcome = undefined; break;
@@ -43,39 +70,60 @@ export function createTurnNotify(
 			}
 		},
 		compactionFailed(event: SessionCompactFailedEvent) {
-			// An overflow recovery can fail after the last assistant message.
-			if (startMs === null || event.reason !== "overflow") return;
+			if (startMs === undefined) return;
 			if (event.aborted) outcome = "aborted";
-			else if (event.errorMessage) outcome = "failed";
+			else if (event.reason === "overflow" && event.errorMessage && outcome !== "truncated") outcome = "failed";
 		},
 		agentSettled(aborted = false) {
-			// Cancellation wins even if compaction is queued. Never carry it into the next run.
-			if (aborted || outcome === "aborted") {
-				startMs = null;
+			if (aborted || outcome === "aborted") return reset();
+			if (held) {
 				outcome = undefined;
 				return;
 			}
-			// The compaction extension will resume the work in a new run. Keep its
-			// original clock, but don't let this run's result stand in for the next reply.
-			if ((globalThis as unknown as Record<symbol, boolean | undefined>)[COMPACT_PENDING_SLOT]) {
-				outcome = undefined;
-				return;
-			}
-			const seconds = startMs === null ? null : (Date.now() - startMs) / 1000;
 			const result = outcome;
-			startMs = null;
-			outcome = undefined;
-			if (result === undefined) return;
-
-			const body = seconds === null
-				? t(result === "failed" ? "turnNotify.failed" : "turnNotify.body")
-				: t(result === "failed" ? "turnNotify.failedWithSeconds" : "turnNotify.bodyWithSeconds", {
-					elapsed: formatCompactDuration(seconds),
-				});
-			// Synthesized bubble chime from the cache; undefined falls back to system sounds.
-			notify(t("turnNotify.title"), body, ensureBubbleSound());
+			const seconds = startMs === undefined ? undefined : (now() - startMs) / 1000;
+			reset();
+			if (!result) return;
+			const elapsed = seconds === undefined ? undefined : formatCompactDuration(seconds);
+			let body: string;
+			if (result === "truncated") {
+				body = elapsed === undefined ? t("turnNotify.truncated") : t("turnNotify.truncatedWithSeconds", { elapsed });
+			} else if (result === "failed") {
+				body = elapsed === undefined ? t("turnNotify.failed") : t("turnNotify.failedWithSeconds", { elapsed });
+			} else {
+				body = elapsed === undefined ? t("turnNotify.body") : t("turnNotify.bodyWithSeconds", { elapsed });
+			}
+			notify(t("turnNotify.title"), body);
 		},
 	};
+}
+
+/** Observe, never claim, the request. Pi can share its bus between sessions. */
+export function registerTurnNotifications(pi: ExtensionAPI, notify: Notifier, now = Date.now): void {
+	const handler = createTurnNotify(notify, now);
+	let detach: (() => void) | undefined;
+	pi.on("session_start", (_event, ctx) => {
+		detach?.();
+		handler.reset();
+		const manager = ctx.sessionManager;
+		detach = pi.events.on(COMPACTION_HANDOFF, value => {
+			const signal = value as CompactionHandoff;
+			if (signal?.request?.sessionManager !== manager || signal.request.sessionId !== manager.getSessionId()) return;
+			handler.handoff(signal);
+		});
+	});
+	pi.on("session_shutdown", () => {
+		detach?.();
+		detach = undefined;
+		handler.reset();
+	});
+	pi.on("session_tree", handler.reset);
+	pi.on("input", event => handler.input(event.source, event.text));
+	pi.on("before_agent_start", event => handler.beforeAgentStart(event.messageType === "user" ? event.prompt : undefined));
+	pi.on("agent_start", handler.agentStart);
+	pi.on("message_end", handler.messageEnd);
+	pi.on("session_compact_failed", handler.compactionFailed);
+	pi.on("agent_settled", event => handler.agentSettled(event.aborted));
 }
 
 /**
@@ -88,11 +136,5 @@ export default function turnNotify(pi: ExtensionAPI): void {
 	// only the foreground Christina session chimes when reporting back to the user.
 	if (process.env[CHRISTINA_WORKER_ENV] === "1") return;
 	if (!isPluginEnabled(PLUGIN_ID)) return;
-	const handler = createTurnNotify(notifyTurnComplete);
-	pi.on("agent_start", handler.agentStart);
-	pi.on("message_end", handler.messageEnd);
-	pi.on("session_compact_failed", handler.compactionFailed);
-	pi.on("agent_settled", (event) => {
-		handler.agentSettled(event.aborted);
-	});
+	registerTurnNotifications(pi, (title, body) => notifyTurnComplete(title, body, ensureBubbleSound()));
 }

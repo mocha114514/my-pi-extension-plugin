@@ -61,20 +61,21 @@ export class NativeCompactionContinuation {
 		this.lastTurn = { stopReason: message.stopReason, requestedCompaction };
 	}
 
-	observeCompaction(event: CompactionCompletion, requestQueued: boolean): void {
-		// Duplicate completion events must not disarm the already queued notice.
-		if (event.id === this.lastCompactionId) return;
+	observeCompaction(event: CompactionCompletion, requestQueued: boolean): boolean {
+		if (event.id === this.lastCompactionId) return this.pendingCompactionId === event.id;
 		this.lastCompactionId = event.id;
 
 		const native = event.reason === "threshold" || event.reason === "overflow";
-		if (!native || event.willRetry !== false) {
+		const requestedBoundary = event.reason === "boundary" && requestQueued;
+		if ((!native && !requestedBoundary) || event.willRetry !== false) {
 			this.cancel();
-			return;
+			return false;
 		}
 
-		const unfinished = this.lastTurn?.stopReason === "length" ||
+		const unfinished = (native && this.lastTurn?.stopReason === "length") ||
 			(requestQueued && this.lastTurn?.requestedCompaction === true);
 		this.pendingCompactionId = unfinished ? event.id : undefined;
+		return unfinished;
 	}
 
 	takeNoticeAtSettlement(event: Settlement, issuedAt: string): string | undefined {

@@ -2,7 +2,14 @@ import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@eare
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { COMPACTION_REQUEST, type CompactionRequest, type CompactionSignal } from "../shared/compaction-request.ts";
+import {
+	COMPACTION_HANDOFF,
+	COMPACTION_REQUEST,
+	CompactionCursor,
+	type CompactionHandoff,
+	type CompactionRequest,
+	type CompactionSignal,
+} from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
 import { buildCompactionCompletedNotice, NativeCompactionContinuation } from "./continuation.ts";
 
@@ -80,6 +87,27 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	let deferredOnly: (() => boolean) | undefined;
 	let nativeOutcome: "completed" | "aborted" | undefined;
 	const nativeContinuation = new NativeCompactionContinuation();
+	const cursor = new CompactionCursor();
+	let checkFinalText = false;
+
+	// The legacy pending slot covers the compaction itself, not the gap between
+	// its completion and the resumed run. Publish that gap separately so a
+	// notification observer never has to take Christina's one-shot claim.
+	let held: CompactionRequest | undefined;
+	const signalHandoff = (signal: CompactionHandoff) => pi.events.emit(COMPACTION_HANDOFF, signal);
+	const hold = (ctx: ExtensionContext) => {
+		const request = { sessionManager: ctx.sessionManager, sessionId: ctx.sessionManager.getSessionId() };
+		held = request;
+		signalHandoff({ kind: "hold", request });
+		return request;
+	};
+	const release = (kind: "cancelled" | "continued" | "resume", text?: string) => {
+		const request = held;
+		held = undefined;
+		if (!request) return;
+		if (kind === "resume" && text !== undefined) signalHandoff({ kind, request, text });
+		else signalHandoff({ kind: kind === "continued" ? "continued" : "cancelled", request });
+	};
 
 	const resetCompactionRequest = () => {
 		pending = false;
@@ -95,6 +123,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		deferredOnly = undefined;
 		nativeOutcome = undefined;
 		resetCompactionRequest();
+		release(reason === "continued" ? "continued" : "cancelled");
 		if (request) emit({ kind: "cancelled", request, reason });
 	};
 
@@ -102,7 +131,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	// the first claimant can take this notice, and only while resume is emitted.
 	let offered: string | undefined;
 	const accept = (ctx: ExtensionContext) => {
-		const request = { sessionManager: ctx.sessionManager, sessionId: ctx.sessionManager.getSessionId() };
+		const request = hold(ctx);
 		current = request;
 		let open = true;
 		emit({
@@ -138,6 +167,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (deferredOnly && !taken) return cancel("failed");
 		current = undefined;
 		deferredOnly = undefined;
+		release("resume", text);
 		if (!taken) pi.sendUserMessage(text, { deliverAs: "followUp" });
 	};
 
@@ -195,6 +225,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 
 	pi.registerTool({
 		name: TOOL_NAME,
+		// Only an outer tool result participates in Pi's terminate decision.
+		// Keep this declaration reachable directly even in codemode-only mode.
+		exposure: "model-only",
 		label: "Request Compaction",
 		description:
 			"Trigger context compaction. Callable at any time; prefer clean boundaries such as completed milestones " +
@@ -247,11 +280,15 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", () => {
+	const bindBranch = (ctx: ExtensionContext) => {
+		cursor.bind(ctx);
 		armed = false;
+		checkFinalText = false;
 		cancel("aborted");
 		nativeContinuation.reset();
-	});
+	};
+	pi.on("session_start", (_event, ctx) => bindBranch(ctx));
+	pi.on("session_tree", (_event, ctx) => bindBranch(ctx));
 
 	pi.on("session_shutdown", () => cancel("aborted"));
 	pi.on("agent_start", () => {
@@ -276,17 +313,22 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		nativeContinuation.recordTurn(event.message, TOOL_NAME);
 		if (event.message.role !== "assistant") return;
 
-		// Pi persists the whole tool batch before turn_end. Earlier per-tool
-		// execution events can see a usage estimate that omits those results.
-		if (event.toolResults.length > 0) {
-			checkForewarning(ctx, true);
-		} else if (event.message.stopReason === "stop" &&
-			!event.message.content.some((block) => block.type === "toolCall")) {
-			checkForewarning(ctx, false);
-		}
+		// A tool batch needs steering before Pi polls the queue. A final text
+		// reply does not: defer its estimate until all turn_end context edits
+		// (including thinking-only omissions) have actually been committed.
+		checkFinalText = event.toolResults.length === 0 && event.message.stopReason === "stop" &&
+			!event.message.content.some(block => block.type === "toolCall");
+		if (event.toolResults.length > 0) checkForewarning(ctx, true);
 	});
+	pi.on("agent_end", (_event, ctx) => {
+		observeCompaction(ctx, "boundary", false);
+		if (checkFinalText) checkForewarning(ctx, false);
+		checkFinalText = false;
+	});
+	pi.on("context", (_event, ctx) => observeCompaction(ctx, "boundary", false));
 
 	pi.on("agent_settled", (event, ctx) => {
+		observeCompaction(ctx, "boundary", false);
 		if (event.aborted || nativeOutcome === "aborted") {
 			nativeContinuation.cancel();
 			cancel("aborted");
@@ -304,7 +346,11 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (nativeOutcome === "completed" && current) {
 			if (notice) resume(current, notice);
 			else cancel("continued");
-		} else if (notice) pi.sendUserMessage(notice, { deliverAs: "followUp" });
+		} else if (notice) {
+			nativeOutcome = undefined;
+			release("resume", notice);
+			pi.sendUserMessage(notice, { deliverAs: "followUp" });
+		} else if (nativeOutcome) cancel("continued");
 	});
 
 	function checkForewarning(ctx: ExtensionContext, steer: boolean): void {
@@ -334,22 +380,23 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		);
 	}
 
-	// Any successful compaction (ours, /compact, threshold, or overflow) resets
-	// the forewarn flag so the extension can warn again as usage climbs back up.
-	// Failure and cancellation leave `armed` unchanged.
-	pi.on("session_compact", (event) => {
-		// Native compaction can preempt a queued request before ctx.compact()
-		// starts; capture that case before clearing the cross-plugin slot.
+	// A draft committed by turn_end/agent_before_settle has no session_compact
+	// event in Pi 1.11. It fulfils a queued request but does not itself imply
+	// a recovery retry. If Pi continues, message_start cancels the extra wake.
+	function observeCompaction(ctx: ExtensionContext, reason: string, willRetry: boolean): void {
+		const id = cursor.take(ctx);
+		if (!id) return;
 		const requestQueued = pending && !compactionStarted;
-		if (requestQueued) nativeOutcome = "completed";
-		nativeContinuation.observeCompaction({
-			id: event.compactionEntry.id,
-			reason: event.reason,
-			willRetry: event.willRetry,
-		}, requestQueued);
+		const supplement = nativeContinuation.observeCompaction({ id, reason, willRetry }, requestQueued);
+		if (requestQueued || supplement) {
+			nativeOutcome = "completed";
+			if (!held) hold(ctx);
+		}
 		armed = false;
+		checkFinalText = false;
 		resetCompactionRequest();
-	});
+	}
+	pi.on("session_compact", (event, ctx) => observeCompaction(ctx, event.reason, event.willRetry));
 	pi.on("session_compact_failed", (event) => {
 		nativeContinuation.cancel();
 		// Pi reports ctx.compact() as manual and emits this event before onError.

@@ -26,26 +26,46 @@ export function buildNotificationCommands(
 }
 
 /**
- * Fires the platform's native notification with sound. Every step degrades
- * silently and falls back to the terminal bell, so a broken notification
- * stack can never interrupt the session.
+ * Fire a native notification. Only an unsuccessful audio path falls back
+ * to the terminal bell; popup-only failures must not double the chime.
  */
 export function notifyTurnComplete(title: string, body: string, soundPath?: string): void {
-	for (const { command, args } of buildNotificationCommands(title, body, soundPath)) launch(command, args);
+	dispatchNotification(buildNotificationCommands(title, body, soundPath));
 }
 
-/** Spawns a detached, stdio-ignored helper; rings the bell if it cannot start. */
-function launch(command: string, args: string[]): void {
-	try {
-		// detached lets the notifier survive the session's process group on POSIX,
-		// but on Windows it spawns console apps (powershell.exe) with DETACHED_PROCESS,
-		// which makes them exit before running anything. unref() alone suffices there.
-		const child = spawn(command, args, { detached: process.platform !== "win32", stdio: "ignore", windowsHide: true });
-		child.on("error", ringBell);
-		child.unref();
-	} catch {
-		ringBell();
-	}
+type Helper = Pick<ReturnType<typeof spawn>, "once" | "unref">;
+type Launch = (command: string, args: string[]) => Helper;
+
+function launch(command: string, args: string[]): Helper {
+	// DETACHED_PROCESS can make PowerShell exit before showing the toast.
+	return spawn(command, args, { detached: process.platform !== "win32", stdio: "ignore", windowsHide: true });
+}
+
+/** A single helper owns sound, or the last command is a separate player and
+ * the popup is silent. A failed popup must not ring over a successful player.
+ * Spawn errors and close can both fire for one failure; settle only once. */
+export function dispatchNotification(
+	commands: NotificationCommand[],
+	start: Launch = launch,
+	bell: () => void = ringBell,
+): void {
+	let settled = false;
+	const finishSound = (success: boolean) => {
+		if (settled) return;
+		settled = true;
+		if (!success) bell();
+	};
+	commands.forEach(({ command, args }, index) => {
+		const audible = index === commands.length - 1;
+		try {
+			const child = start(command, args);
+			child.once("error", () => { if (audible) finishSound(false); });
+			if (audible) child.once("close", code => finishSound(code === 0));
+			child.unref();
+		} catch {
+			if (audible) finishSound(false);
+		}
+	});
 }
 
 /** Last-resort audible signal when no native notifier is available. */
@@ -67,6 +87,7 @@ function ringBell(): void {
 function windowsCommand(title: string, body: string, soundPath?: string): NotificationCommand {
 	const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
 	const script = [
+		"$ErrorActionPreference = 'Stop'",
 		`$title = ${literal(title)}; $body = ${literal(body)}`,
 		`$soundPath = ${soundPath ? literal(soundPath) : "$null"}`,
 		"try {",
@@ -85,15 +106,15 @@ function windowsCommand(title: string, body: string, soundPath?: string): Notifi
 		"} catch {",
 		"\tAdd-Type -AssemblyName System.Windows.Forms",
 		"\tAdd-Type -AssemblyName System.Drawing",
-		"\t[System.Media.SystemSounds]::Asterisk.Play()",
 		"\t$icon = New-Object System.Windows.Forms.NotifyIcon",
 		"\t$icon.Icon = [System.Drawing.SystemIcons]::Information",
 		"\t$icon.BalloonTipTitle = $title",
 		"\t$icon.BalloonTipText = $body",
 		"\t$icon.Visible = $true",
 		"\t$icon.ShowBalloonTip(4000)",
-		"\tStart-Sleep -Seconds 5",
-		"\t$icon.Dispose()",
+		"\t[System.Media.SystemSounds]::Asterisk.Play()",
+		"\ttry { Start-Sleep -Seconds 5; $icon.Dispose() } catch {}",
+		"\texit 0",
 		"}",
 	].join("\n");
 	const encoded = Buffer.from(script, "utf16le").toString("base64");
@@ -119,14 +140,14 @@ function macOSCommands(title: string, body: string, soundPath?: string): Notific
 }
 
 /**
- * Linux notification via notify-send (libnotify). With a custom soundPath the hint is
- * dropped (to avoid double playback) and paplay plays the WAV; without one the
- * sound-name hint plus a best-effort paplay of the freedesktop "complete" sound is used.
+ * Linux: paplay owns the only audible path, including the default chime.
+ * Suppress the desktop daemon's own sound to avoid a second notification.
  */
 function linuxCommands(title: string, body: string, soundPath?: string): NotificationCommand[] {
-	const popup: NotificationCommand = soundPath
-		? { command: "notify-send", args: ["--app-name=Pi", title, body] }
-		: { command: "notify-send", args: ["--app-name=Pi", "--hint=string:sound-name:complete", title, body] };
+	const popup: NotificationCommand = {
+		command: "notify-send",
+		args: ["--app-name=Pi", "--hint=boolean:suppress-sound:true", title, body],
+	};
 	const sound: NotificationCommand = soundPath
 		? { command: "paplay", args: [soundPath] }
 		: { command: "paplay", args: ["/usr/share/sounds/freedesktop/stereo/complete.oga"] };
