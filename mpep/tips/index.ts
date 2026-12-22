@@ -8,6 +8,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { CompactionCursor } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
 import {
@@ -127,7 +128,18 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	// Pending reminder reason for idle-time changes (session start, model switch, /m-tips);
 	// flushed on the next before_agent_start so rapid pre-prompt changes coalesce into one notice.
 	let pendingReason: string | null = null;
-	let retryReminder: TipsReminder | undefined;
+	const cursor = new CompactionCursor();
+	let bridge: TipsReminder | undefined;
+
+	// A retained pre-compaction reminder may still be live; a context_edit can
+	// also remove or replace it. Compare the actual projection, not log offsets.
+	const needsReminder = (ctx: ExtensionContext): boolean => {
+		const latest = ctx.sessionManager.buildSessionProjection().messages.findLast(
+			message => message.role === "custom" && message.customType === REMINDER_TYPE,
+		);
+		if (latest?.role !== "custom") return state.tips.length > 0;
+		return extractTipsSection(latest.content) !== renderTipsSection(state);
+	};
 	const listeners = new Set<() => void>();
 	const notifyPanels = () => {
 		for (const listener of listeners) listener();
@@ -172,7 +184,8 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	const bind = (ctx: ExtensionContext, model = ctx.model): boolean => {
 		sessionId = ctx.sessionManager.getSessionId();
 		currentModel = modelKey(model);
-		retryReminder = undefined;
+		cursor.bind(ctx);
+		bridge = undefined;
 		firedMilestones.clear();
 		state = emptyState();
 		const entry = ctx.sessionManager.getEntries().findLast(candidate =>
@@ -191,8 +204,9 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		state = resolveTemplates(ctx, currentModel);
 		if (!entry || migrated || state !== previous) persist();
 		notifyPanels();
-		// A changed resume must also withdraw old reminders when the new set is empty.
-		return entry ? migrated || state !== previous : state.tips.length > 0;
+		// A panel edit can be durable before its passive notice is sent. Reload
+		// must recover that pending delivery even if no template changed.
+		return needsReminder(ctx);
 	};
 
 	const ensureBound = (ctx: ExtensionContext) => {
@@ -202,17 +216,6 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 			if (bind(ctx)) pendingReason = "Tips templates were automatically matched";
 		}
 	};
-
-	const activeBranchSlice = (ctx: ExtensionContext) => {
-		const branch = ctx.sessionManager.getBranch();
-		const lastCompaction = branch.findLastIndex(entry => entry.type === "compaction");
-		return lastCompaction >= 0 ? branch.slice(lastCompaction + 1) : branch;
-	};
-
-	const hasInjectedReminder = (ctx: ExtensionContext): boolean =>
-		activeBranchSlice(ctx).some(
-			candidate => candidate.type === "custom_message" && candidate.customType === REMINDER_TYPE,
-		);
 
 	/**
 	 * Direct delivery path for mid-run updates, milestones, and compaction.
@@ -234,6 +237,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	/** Persist a new snapshot and notify open panels before delivering or staging a notice. */
 	const commitState = (next: TipsState) => {
 		pi.appendEntry(ENTRY_TYPE, next);
+		bridge = undefined;
 		state = next;
 		notifyPanels();
 	};
@@ -368,7 +372,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		if (!active) return;
 		pendingReason = null;
 		if (bind(ctx)) {
-			pendingReason = "This is the session-start reminder: tips templates were automatically matched";
+			pendingReason = "Session reminders were restored or updated for the current environment";
 		}
 	});
 	pi.on("model_select", (event, ctx) => {
@@ -398,8 +402,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		if (!pendingReason) return;
 		const reason = pendingReason;
 		pendingReason = null;
-		// Never emit a withdrawal notice if this branch has never received a tips reminder.
-		if (state.tips.length === 0 && !hasInjectedReminder(ctx)) return;
+		if (!needsReminder(ctx)) return;
 		injectReminder(reason, true);
 	});
 	pi.on("before_agent_start", (_event, ctx) => {
@@ -408,8 +411,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		if (!pendingReason) return;
 		const reason = pendingReason;
 		pendingReason = null;
-		// Never emit a withdrawal notice if this branch has never received a tips reminder.
-		if (state.tips.length === 0 && !hasInjectedReminder(ctx)) return;
+		if (!needsReminder(ctx)) return;
 		return {
 			message: {
 				customType: REMINDER_TYPE,
@@ -420,27 +422,10 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		if (!active) return;
-		retryReminder = undefined;
 		ensureBound(ctx);
-		const activeEntries = activeBranchSlice(ctx);
-		const latestReminder = activeEntries.findLast(
-			entry => entry.type === "custom_message" && entry.customType === REMINDER_TYPE,
-		);
-		if (!latestReminder || latestReminder.type !== "custom_message") {
-			// Crossing back past the only reminder leaves the branch without one.
-			if (state.tips.length > 0) {
-				pendingReason ??= "Tips reminders were staged for this session branch";
-			} else {
-				pendingReason = null;
-			}
-			return;
-		}
-		if (extractTipsSection(latestReminder.content) !== renderTipsSection(state)) {
-			// Crossing back past a newer reminder leaves stale tips on this branch.
-			pendingReason ??= "Session tips differ from the latest reminder on this branch";
-		} else {
-			pendingReason = null;
-		}
+		cursor.bind(ctx);
+		bridge = undefined;
+		pendingReason = needsReminder(ctx) ? "Session tips were restored for this branch" : null;
 	});
 	pi.on("session_shutdown", () => {
 		// A session switch can reuse this extension instance; drop the old binding
@@ -448,35 +433,50 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		sessionId = undefined;
 		currentModel = undefined;
 		pendingReason = null;
-		retryReminder = undefined;
+		bridge = undefined;
 		state = emptyState();
 		firedMilestones.clear();
 		notifyPanels();
 	});
-	pi.on("tool_execution_end", (_event, ctx) => {
-		if (!active) return;
+	pi.on("turn_end", (event, ctx) => {
+		// Unlike tool_execution_end, this sees the complete persisted batch and
+		// also covers text-only turns. Never issue milestones for failed attempts.
+		if (!active || event.outcome !== "completed" || event.message.role !== "assistant") return;
 		ensureBound(ctx);
 		checkMilestones(ctx);
 	});
-	pi.on("session_compact", (event, ctx) => {
-		if (!active) return;
+
+	const observeCompaction = (ctx: ExtensionContext) => {
 		ensureBound(ctx);
+		if (!cursor.take(ctx)) return;
 		firedMilestones.clear();
 		pendingReason = null;
-		const reminder = injectReminder("This is the post-compaction reminder: the context was just compacted");
-		// Pi queues passive messages while streaming, but an overflow retry can
-		// request the model before it flushes that queue. Bridge the same notice
-		// into those requests without starting a turn or rewriting history.
-		retryReminder = event.willRetry ? reminder : undefined;
+		const withdraw = state.tips.length === 0 && needsReminder(ctx);
+		bridge = injectReminder("This is the post-compaction reminder: the context was just compacted", withdraw);
+	};
+	pi.on("session_compact", (_event, ctx) => {
+		if (active) observeCompaction(ctx);
 	});
 	pi.on("context", (event, ctx) => {
-		const reminder = retryReminder;
-		if (!active || !reminder || sessionId !== ctx.sessionManager.getSessionId()) return;
+		if (!active) return;
+		observeCompaction(ctx);
+		// Both threshold continuation and overflow retry can run before Pi
+		// flushes passive messages. Supply the same notice in projection only,
+		// until the durable copy arrives; never enqueue a second delivery.
+		const reminder = bridge;
+		if (!reminder) return;
 		if (event.messages.some(message => message.role === "custom" &&
-			message.customType === reminder.customType && message.content === reminder.content)) return;
+			message.customType === reminder.customType && message.content === reminder.content)) {
+			bridge = undefined;
+			return;
+		}
 		return { messages: [...event.messages, reminder] };
 	});
-	pi.on("agent_settled", () => { retryReminder = undefined; });
+	pi.on("agent_settled", (_event, ctx) => {
+		if (!active) return;
+		observeCompaction(ctx);
+		bridge = undefined;
+	});
 
 	const dispose = () => {
 		if (!active) return;
