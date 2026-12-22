@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { access, lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { hasLocalPaths } from "./release.mjs";
 
 // A revision can avoid repeat hashing in this process. Never trust a writable
 // on-disk receipt to authorize execution or reuse during installation.
@@ -56,7 +57,7 @@ async function hasReceipt(path, stamp) {
 }
 
 export async function isReady(distribution, { forNotice = false, signal } = {}) {
-	if (!distribution.files.length) return false;
+	if (!hasLocalPaths(distribution) || !distribution.files.length) return false;
 	try {
 		const stamp = await pairRevision(distribution);
 		if (!stamp) return false;

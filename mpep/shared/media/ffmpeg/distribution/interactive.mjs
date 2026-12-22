@@ -2,7 +2,7 @@ import { access, mkdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isReady, matchesBinary } from "./cache.mjs";
 import { installDistribution } from "./installer.mjs";
-import { distributionFor, manualInstructions, RELEASE } from "./release.mjs";
+import { distributionFor, hasLocalPaths, manualInstructions, RELEASE } from "./release.mjs";
 import { resolvePair } from "./runtime.mjs";
 
 // .notice-shown belongs to the old, text-only warning. An independent claim
@@ -36,8 +36,13 @@ function failure(error) {
 
 export async function requestRepair(options, distribution = distributionFor(options.cacheDir), request = fetch) {
 	const { automatic, signal, locale, warn, confirm, onProgress } = options;
-	const marker = join(distribution.directory, ".download-offered");
 	const manual = manualInstructions(distribution, locale);
+	if (!hasLocalPaths(distribution)) {
+		// Even looking up the offer marker could contact a network share.
+		if (!automatic && !signal.aborted) warn(manual, false);
+		return { state: "quiet" };
+	}
+	const marker = join(distribution.directory, ".download-offered");
 	try {
 		if (automatic && (volatileClaims.has(marker) || await access(marker).then(() => true, () => false))) {
 			return { state: "quiet" };

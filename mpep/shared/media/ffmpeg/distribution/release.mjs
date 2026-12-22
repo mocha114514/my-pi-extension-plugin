@@ -1,4 +1,4 @@
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 // Shaka build 2 of FFmpeg 8.1.2. Pin GitHub's per-asset size and SHA-256, not
 // the MD5s in the release notes or a checksum fetched alongside the download.
@@ -34,10 +34,22 @@ const builds = {
 	},
 };
 
+// Apply the same lexical gate before touching the cache and before spawning.
+// A network path must not be probed, downloaded to, or advertised as ready.
+export function isLocalExecutable(path) {
+	return isAbsolute(path) && !/^[\\/]{2}/.test(path);
+}
+
+export function hasLocalPaths({ directory, files }) {
+	return isLocalExecutable(directory) && files.every(file => isLocalExecutable(file.path));
+}
+
 export function distributionFor(cacheDir, platform = process.platform, arch = process.arch) {
 	const target = `${platform}-${arch}`;
-	const directory = resolve(cacheDir, "dependencies", "ffmpeg", RELEASE, target);
 	const windows = platform === "win32";
+	// Keep the rejected spelling: POSIX resolve() would collapse a leading //.
+	if (/^[\\/]{2}/.test(cacheDir)) return { directory: cacheDir, target, windows, files: [] };
+	const directory = resolve(cacheDir, "dependencies", "ffmpeg", RELEASE, target);
 	const build = builds[target];
 	const files = build ? ["ffmpeg", "ffprobe"].map(tool => {
 		const [size, sha256] = build[tool];
@@ -54,10 +66,15 @@ function shellQuote(path) {
 	return `'${path.replaceAll("'", "'\\''")}'`;
 }
 
-// The installer, Pi notice and runtime errors must all point to the same files.
-export function manualInstructions({ target, windows, files }, locale = "en") {
+// Full paths belong in user-facing instructions, never in tool errors.
+export function manualInstructions(distribution, locale = "en") {
+	const { target, windows, files } = distribution;
 	const label = `MPEP: FFmpeg + ffprobe ${RELEASE} (${target})`;
 	const zh = locale === "zh-CN";
+	if (!hasLocalPaths(distribution)) {
+		return zh ? `${label} 需要本地缓存目录。请使用本地 --agent-dir。`
+			: `${label} requires a local cache. Use a local --agent-dir.`;
+	}
 	if (!files.length) {
 		return zh ? `${label} 不支持此平台，媒体功能不可用。` : `${label} is unsupported. Media features are unavailable.`;
 	}

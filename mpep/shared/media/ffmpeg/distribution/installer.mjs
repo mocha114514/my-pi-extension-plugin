@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, readdir, rmdir, unlink, writeFile } from "
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isReady, matchesBinary, publish, recordInstallation } from "./cache.mjs";
-import { distributionFor, manualInstructions } from "./release.mjs";
+import { distributionFor, hasLocalPaths, isLocalExecutable, manualInstructions } from "./release.mjs";
 
 // npm runs the workspace lifecycle before the root lifecycle. Delegate even on
 // a cold cache: a failed request must not start again in the second hook.
@@ -121,6 +121,7 @@ async function download(file, windows, request, { signal, onProgress }) {
 export async function installDistribution(distribution, request = fetch, options = {}) {
 	const { directory, files, windows, target } = distribution;
 	const { signal, approved } = options;
+	if (!hasLocalPaths(distribution)) throw new Error("FFmpeg requires a local cache");
 	if (!files.length) throw new Error(`Unsupported platform: ${target}`);
 	signal?.throwIfAborted();
 	// A valid, read-only installation needs no lock. Only the postinstall path

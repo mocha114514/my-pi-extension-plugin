@@ -8,7 +8,9 @@ import { createJiti } from "jiti";
 import {
 	deferToRoot, installCacheDir, installDistribution, postinstall,
 } from "../../../mpep/shared/media/ffmpeg/distribution/installer.mjs";
-import { distributionFor, manualInstructions } from "../../../mpep/shared/media/ffmpeg/distribution/release.mjs";
+import {
+	distributionFor, hasLocalPaths, isLocalExecutable, manualInstructions,
+} from "../../../mpep/shared/media/ffmpeg/distribution/release.mjs";
 import { resolvePair } from "../../../mpep/shared/media/ffmpeg/distribution/runtime.mjs";
 import { requestRepair } from "../../../mpep/shared/media/ffmpeg/distribution/interactive.mjs";
 
@@ -61,6 +63,35 @@ test("the five pinned pairs use direct, platform-specific assets and standard lo
 	}
 	assert.equal(hashes.size, 10);
 	assert.match(manualInstructions(distributionFor(cache, "win32", "arm64")), /unsupported/);
+});
+
+test("distribution and spawn reject the same non-local paths without probing a share", () => {
+	for (const root of ["//host/share", "\\\\host\\share"]) {
+		const pair = distributionFor(root, "win32", "x64");
+		assert.equal(hasLocalPaths(pair), false);
+		assert.equal(isLocalExecutable(root + "/ffmpeg.exe"), false);
+		assert.match(manualInstructions(pair), /local cache/);
+		assert.doesNotMatch(manualInstructions(pair), /https:|host\/share/);
+	}
+});
+
+test("non-executable paths prevent readiness, installation and repair before cache access", async t => {
+	const cache = await sandbox(t);
+	const pair = tinyPair(cache);
+	pair.files[0].path = "ffmpeg";
+	assert.equal(hasLocalPaths(pair), false);
+	const warn = [];
+	const request = async () => assert.fail("unexpected download");
+	await assert.rejects(resolvePair(pair), /\/m-ffmpeg/);
+	await assert.rejects(installDistribution(pair, request), /local cache/);
+	const result = await requestRepair({
+		automatic: false, locale: "en", signal: new AbortController().signal,
+		warn: message => warn.push(message),
+		confirm: async () => assert.fail("unexpected dialog"),
+	}, pair, request);
+	assert.equal(result.state, "quiet");
+	assert.match(warn[0], /local cache/);
+	assert.deepEqual(await readdir(cache), []);
 });
 
 test("standalone and Git hooks resolve the Pi agent directory rather than the checkout", () => {

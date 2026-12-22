@@ -1,6 +1,8 @@
 import { isReady } from "./cache.mjs";
 import { distributionFor } from "./release.mjs";
 
+export { isLocalExecutable } from "./release.mjs";
+
 // Runtime has no dependency on the installer. Recheck on every request so a
 // manual repair works in the same session, without relying on an npm marker.
 export async function resolvePair(distribution, signal) {

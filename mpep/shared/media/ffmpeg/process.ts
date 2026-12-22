@@ -1,5 +1,5 @@
 import childProcess from "node:child_process";
-import { isAbsolute } from "node:path";
+import { isLocalExecutable } from "./distribution/runtime.mjs";
 
 const MAX_ACTIVE = 2;
 const MAX_WAITING = 32;
@@ -83,7 +83,7 @@ export async function runMediaProcess(
 	signal?: AbortSignal,
 ): Promise<ProcessOutput> {
 	checkAbort(signal);
-	if (!isAbsolute(binary) || /^[\\/]{2}/.test(binary)) throw new Error("Invalid local media executable");
+	if (!isLocalExecutable(binary)) throw new Error("Invalid local media executable");
 	if (maxBytes <= 0) throw new RangeError("Media output limit exceeded");
 
 	return new Promise((resolve, reject) => {
