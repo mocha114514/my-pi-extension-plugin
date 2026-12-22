@@ -9,6 +9,7 @@ import { t } from "./shared/i18n/index.ts";
 import { setEditorStatusSlot } from "./shared/editor-status-row.ts";
 import { isPluginEnabled } from "./manager/preferences.ts";
 import { showGitPreview } from "./statusline/git-preview.ts";
+import { installRadiusBilling } from "./statusline/billing.ts";
 import { createSessionUsageCache } from "./statusline/session-usage.ts";
 import {
 	formatGitStatus,
@@ -102,6 +103,7 @@ export default function (pi: ExtensionAPI) {
 	/** Tracker of the currently mounted footer; null while the statusline is unmounted. */
 	let activeTracker: GitStatusTracker | null = null;
 	const sessionUsage = createSessionUsageCache();
+	const billingLabel = installRadiusBilling(pi);
 
 	pi.on("session_start", (_event, ctx) => {
 		sessionUsage.invalidate();
@@ -225,7 +227,10 @@ export default function (pi: ExtensionAPI) {
 						`${YELLOW}${cacheParts.join(" ")}${RESET}`,
 						`${contextColor}${contextText}${RESET}`,
 					];
-					if (cost) usageParts.push(`${YELLOW}$${cost.toFixed(3)}${RESET}`);
+					const billing = billingLabel(ctx);
+					if (cost || billing) {
+						usageParts.push(`${YELLOW}$${cost.toFixed(3)}${billing ? ` ${billing}` : ""}${RESET}`);
+					}
 					const line2Left = usageParts.join(` ${GRAY}•${RESET} `);
 
 					const line1 = composeLeftRight(line1Left, gitText, width);
