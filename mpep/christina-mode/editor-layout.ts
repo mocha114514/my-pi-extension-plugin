@@ -1,5 +1,6 @@
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, type Component } from "@earendil-works/pi-tui";
+import { ScrollView, type Component } from "@earendil-works/pi-tui";
+import { readRenderedChildLayout } from "../shared/rendered-child-layout.ts";
 
 export interface Rect {
 	x: number;
@@ -12,6 +13,7 @@ export interface LayoutBox {
 	component: Component;
 	rect: Rect;
 	clip: Rect;
+	lines?: readonly string[];
 	lineOffset?: number;
 	children: readonly LayoutBox[];
 }
@@ -24,42 +26,6 @@ interface EditorFrame {
 	clip: Rect;
 }
 
-interface ContainerChildLines {
-	width: number;
-	children: readonly Component[];
-	parts: readonly (readonly string[])[];
-}
-
-function renderedChildHeights(container: Container, width: number): readonly number[] | undefined {
-	// The editor dock is a layout leaf. Use its painted child geometry rather
-	// than rendering again, which can mutate editor and mouse state.
-	const lines = Reflect.get(container, "childLines") as ContainerChildLines | undefined;
-	if (!lines || lines.width !== width || lines.children.length !== container.children.length ||
-		lines.parts.length !== lines.children.length ||
-		!lines.children.every((child, index) => child === container.children[index])) return undefined;
-	return lines.parts.map(part => part.length);
-}
-
-function findInRenderedContainer(component: Component, x: number, y: number, width: number, clip: Rect): EditorFrame | undefined {
-	if (component instanceof CustomEditor) return { editor: component, x, y, width, clip };
-	if (!(component instanceof Container) || component instanceof ScrollView) return undefined;
-
-	const heights = renderedChildHeights(component, width);
-	if (!heights) return undefined;
-	let childY = y + heights.reduce((total, height) => total + height, 0);
-	for (let index = heights.length - 1; index >= 0; index--) {
-		const height = heights[index]!;
-		childY -= height;
-		if (height <= 0) continue;
-		const top = Math.max(clip.y, childY);
-		const bottom = Math.min(clip.y + clip.height, childY + height);
-		if (top >= bottom) continue;
-		const found = findInRenderedContainer(component.children[index]!, x, childY, width, { ...clip, y: top, height: bottom - top });
-		if (found) return found;
-	}
-	return undefined;
-}
-
 export function findChristinaEditorFrame(box: LayoutBox): EditorFrame | undefined {
 	if (box.clip.height <= 0 || box.clip.width <= 0 || box.component instanceof ScrollView) return undefined;
 	for (let index = box.children.length - 1; index >= 0; index--) {
@@ -68,5 +34,20 @@ export function findChristinaEditorFrame(box: LayoutBox): EditorFrame | undefine
 	}
 	if (box.children.length > 0) return undefined;
 	const { x, y, width } = box.rect;
-	return findInRenderedContainer(box.component, x, y - (box.lineOffset ?? 0), width, box.clip);
+	// The allocated rect can be shorter than the dock's rendered output. Validate
+	// against the complete leaf, then apply Pi's cursor-following offset and clip.
+	if (!Array.isArray(box.lines)) return undefined;
+	const leaves = readRenderedChildLayout(box.component, width, box.lines.length);
+	if (!leaves) return undefined;
+	for (let index = leaves.length - 1; index >= 0; index--) {
+		const { component, row, height } = leaves[index]!;
+		if (!(component instanceof CustomEditor)) continue;
+		const editorY = y - (box.lineOffset ?? 0) + row;
+		const top = Math.max(box.clip.y, editorY);
+		const bottom = Math.min(box.clip.y + box.clip.height, editorY + height);
+		if (top < bottom) {
+			return { editor: component, x, y: editorY, width, clip: { ...box.clip, y: top, height: bottom - top } };
+		}
+	}
+	return undefined;
 }

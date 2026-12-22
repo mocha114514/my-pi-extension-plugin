@@ -1,9 +1,9 @@
 import { wrapMethod } from "../shared/method-wrappers.ts";
+import { readTranscriptLayout } from "../shared/rendered-child-layout.ts";
 import { t } from "../shared/i18n/index.ts";
 import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
-	Container,
 	HStack,
 	type OverlayHandle,
 	ScrollView,
@@ -36,7 +36,7 @@ interface LayoutBox {
 }
 
 // Pi exposes widget and overlay APIs, but not the interactive transcript layout or its turn anchors.
-// Keep the Pi 1.9 fullscreen renderer access in this adapter.
+// Keep the Pi 1.11 fullscreen renderer access in this adapter.
 interface FullscreenInternals {
 	layoutRoot?: Component;
 	currentLayout?: {
@@ -52,17 +52,6 @@ interface FullscreenInternals {
 
 interface RootInternals {
 	entries: StackEntry[];
-}
-
-interface ContainerChildLines {
-	readonly width: number;
-	readonly children: readonly Component[];
-	readonly parts: readonly (readonly string[])[];
-	readonly lines: readonly string[];
-}
-
-interface RenderedContainerInternals {
-	childLines?: ContainerChildLines;
 }
 
 export interface NavigatorOptions {
@@ -98,7 +87,7 @@ class ViewportAttachment {
 	private readonly keys = new WeakMap<Component, number>();
 	private nextKey = 0;
 	private anchors: readonly TurnAnchor[] = [];
-	private indexedOutput: { width: number; lines: readonly string[] } | undefined;
+	private indexedOutput: { document: Component; width: number; lines: readonly string[] } | undefined;
 	private railHasRoom = true;
 	private panelRect: Rect | undefined;
 	private preview: OverlayHandle | undefined;
@@ -148,12 +137,12 @@ class ViewportAttachment {
 			this.scrollbar = mode;
 			syncScrollbar();
 		});
-		const render = this.internals.doRender;
-		this.replace(this.internals, "doRender", () => {
+		// The timer can observe the same renderer with or without the rail installed.
+		this.restorers.push(wrapMethod<TuiAltScreen, [], void>(tui, "doRender", (next) => {
 			syncScrollbar();
-			render.call(tui);
+			next();
 			if (!this.disposed) this.sync();
-		});
+		}));
 		const unwrapInput = wrapMethod<TuiAltScreen, [data: string], ReturnType<FullscreenInternals["handleViewportInput"]>>(
 			tui, "handleViewportInput", (next, data) => {
 				this.observeInput(data);
@@ -184,14 +173,14 @@ class ViewportAttachment {
 		this.internals.requestViewRender();
 	}
 
-	private indexTurns(width: number, height: number): TurnAnchor[] {
+	private indexTurns(document: Component, width: number, lines: readonly string[]): TurnAnchor[] {
 		const anchors: TurnAnchor[] = [];
-		const visit = (component: Component, row: number, renderedHeight: number): boolean => {
-			if (renderedHeight === 0) return true;
+		// OSC 133 starts also belong to assistant messages; only trust painted components.
+		for (const { component, row } of readTranscriptLayout(document, width, lines) ?? []) {
 			let text: string | undefined;
 			if (component instanceof UserMessageComponent) {
 				text = (component as unknown as { text?: string }).text;
-				if (typeof text !== "string") return false;
+				if (typeof text !== "string") return [];
 			} else if (component instanceof SkillInvocationMessageComponent) {
 				const skill = (component as unknown as { skillBlock?: { name: string; userMessage?: string } }).skillBlock;
 				// Pi adds a separate user component for paired skills; that is the turn anchor.
@@ -204,31 +193,9 @@ class ViewportAttachment {
 					this.keys.set(component, key);
 				}
 				anchors.push({ key, text, row });
-				return true;
 			}
-			// Only plain vertical containers concatenate child rows without adding their own offsets.
-			if (!(component instanceof Container) || component.render !== Container.prototype.render) return true;
-			const layout = (component as unknown as RenderedContainerInternals).childLines;
-			if (
-				layout?.width !== width ||
-				layout.children.length !== component.children.length ||
-				layout.parts.length !== layout.children.length ||
-				layout.children.some((child, index) => child !== component.children[index]) ||
-				layout.lines.length !== renderedHeight ||
-				layout.parts.reduce((sum, part) => sum + part.length, 0) !== renderedHeight
-			)
-				return false;
-			let offset = row;
-			for (let index = 0; index < layout.children.length; index++) {
-				const childHeight = layout.parts[index]!.length;
-				if (!visit(layout.children[index]!, offset, childHeight)) return false;
-				offset += childHeight;
-			}
-			return true;
-		};
-		// Reuse the exact rendered heights; OSC 133 starts also belong to assistant messages.
-		const document = this.scrollView.children[0];
-		return document && visit(document, 0, height) ? anchors : [];
+		}
+		return anchors;
 	}
 
 	private sync(): void {
@@ -253,11 +220,19 @@ class ViewportAttachment {
 		}
 		const lines = scrollBox.scrollContentLines;
 		const width = this.scrollView.getContentWidth(scrollBox.rect.width);
-		if (lines && (lines !== this.indexedOutput?.lines || width !== this.indexedOutput?.width)) {
+		const document = this.scrollView.children[0];
+		if (!document || !Array.isArray(lines)) {
+			this.indexedOutput = undefined;
+			this.anchors = [];
+			this.selection = undefined;
+		} else if (
+			!this.indexedOutput || lines !== this.indexedOutput.lines ||
+			width !== this.indexedOutput.width || document !== this.indexedOutput.document
+		) {
 			// The viewport reuses this exact transcript array on scroll-only frames. A new
 			// array can also signal changed turn boundaries at the same total line count.
-			this.anchors = this.indexTurns(width, lines.length);
-			this.indexedOutput = { width, lines };
+			this.anchors = this.indexTurns(document, width, lines);
+			this.indexedOutput = { document, width, lines };
 			if (this.selection) {
 				const { key } = this.selection;
 				const index = this.anchors.findIndex((anchor) => anchor.key === key);

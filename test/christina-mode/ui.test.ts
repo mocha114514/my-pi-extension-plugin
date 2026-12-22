@@ -423,8 +423,14 @@ test("fullscreen hover uses the rendered dock cache without measuring or copying
 		const { x, y } = f.label();
 		const cached = Reflect.get(f.editorContainer, "childLines");
 		assert.deepEqual(cached.children, f.editorContainer.children);
-		assert.equal(cached.parts[0].length, 3);
-		assert.equal(Reflect.get(f.nested, "childLines").children[0], f.editor);
+		assert.equal(cached.entries[0].kind, "lines");
+		assert.equal(cached.entries[0].lines.length, 3);
+		assert.equal(cached.entries[1].kind, "nested");
+		const nested = cached.entries[1].childLines;
+		assert.equal(nested, Reflect.get(f.nested, "childLines"));
+		assert.equal(nested.children[0], f.editor);
+		assert.equal(nested.entries[0].kind, "lines");
+		assert.equal(cached.height, 3 + nested.height);
 		const measurements = f.dockMeasurements();
 		assert.equal(findChristinaEditorFrame(layout())?.y, y - 2);
 		assert.equal(f.dockMeasurements(), measurements);
@@ -441,6 +447,29 @@ test("fullscreen hover uses the rendered dock cache without measuring or copying
 		// Same width and number of children, but no longer the same painted dock.
 		f.editorContainer.children[0] = { render: () => [], invalidate() {} };
 		assert.equal(findChristinaEditorFrame(layout()), undefined);
+	} finally {
+		badge.dispose();
+		f.tui.stop();
+	}
+});
+
+test("fullscreen hover clips the rendered editor when the dock cannot fit its prefix", () => {
+	const f = tuiFixture(true);
+	const badge = createChristinaBorderBadge(f.ctx, {
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], onClick() {},
+	})!;
+	try {
+		f.terminal.rows = 6;
+		f.setDockPrefixHeight(8);
+		f.tui.renderNow();
+		const { root } = Reflect.get(f.tui, "currentLayout");
+		const frame = findChristinaEditorFrame(root);
+		assert.equal(frame?.editor, f.editor);
+		assert.ok(frame && frame.y < f.terminal.rows - 1);
+		assert.equal(frame.clip.y + frame.clip.height, f.terminal.rows);
+		assert.doesNotMatch(f.screen().join("\n"), /Christina Mode/);
+		f.terminal.mouse(35, f.terminal.columns - 6, f.terminal.rows - 1);
+		assert.equal(f.tui.hasOverlay(), false);
 	} finally {
 		badge.dispose();
 		f.tui.stop();

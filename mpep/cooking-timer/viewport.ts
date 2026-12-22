@@ -3,7 +3,8 @@ import {
 	type SessionEntry,
 	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Container, type ScrollView, type TUI } from "@earendil-works/pi-tui";
+import type { Component, ScrollView, TUI } from "@earendil-works/pi-tui";
+import { readTranscriptLayout, type RenderedLeaf } from "../shared/rendered-child-layout.ts";
 import { type AssistantMessage, type CookedTurn, timingForTurn, nearestTurn, type TurnAnchor, userText } from "./history.ts";
 
 interface Rect { x: number; y: number; width: number; height: number }
@@ -14,24 +15,25 @@ interface LayoutBox {
 	children: LayoutBox[];
 	scrollContentLines?: readonly string[];
 }
-interface ContainerChildLines {
-	readonly width: number;
-	readonly children: readonly Component[];
-	readonly parts: readonly (readonly string[])[];
-	readonly lines: readonly string[];
-}
-type RenderedMessage = { top: number; bottom: number } & (
-	| { role: "user"; text: string }
-	| { role: "assistant"; message: AssistantMessage }
-);
 
-// Pi 1.6.x exposes no transcript-geometry extension API. Confine the read-only
-// internal access to this module, and use only the host's completed render caches.
-function readViewport(reference: TUI): { atEnd: boolean; center: number; messages: RenderedMessage[] } | undefined {
+// Match messages only once for a given branch and painted document. Scroll-only
+// frames change the focus row, not the relationship between messages and turns.
+const indices = new WeakMap<readonly CookedTurn[], {
+	entries: readonly SessionEntry[];
+	leaves: readonly RenderedLeaf[];
+	anchors: TurnAnchor[];
+}>();
+
+export function selectViewportTurn(
+	reference: TUI,
+	entries: readonly SessionEntry[],
+	turns: readonly CookedTurn[],
+): CookedTurn | undefined {
 	const tui = reference.valueOf() as TUI & {
 		currentLayout?: { root: LayoutBox; primaryScrollView?: ScrollView };
 	};
-	if (tui.mode !== "fullscreen") return undefined;
+	// Regular terminals own their scrollback, so only the latest duration is known.
+	if (tui.mode !== "fullscreen") return turns.findLast((turn) => timingForTurn(turn) !== undefined);
 	const layout = tui.currentLayout;
 	const scroll = layout?.primaryScrollView;
 	if (!layout || !scroll) return undefined;
@@ -45,60 +47,28 @@ function readViewport(reference: TUI): { atEnd: boolean; center: number; message
 	};
 	const box = find(layout.root);
 	if (!box || box.clip.height <= 0) return undefined;
-	const width = scroll.getContentWidth(box.rect.width);
-	const messages: RenderedMessage[] = [];
-	const visit = (component: Component, row: number, height: number): boolean => {
-		if (height <= 0) return true;
-		if (component instanceof UserMessageComponent) {
-			const text = (component as unknown as { text?: string }).text;
-			if (typeof text !== "string") return false;
-			messages.push({ role: "user", text, top: row + Math.min(1, height - 1), bottom: row + Math.max(0, height - 2) });
-			return true;
-		}
-		if (component instanceof AssistantMessageComponent) {
-			const message = (component as unknown as { lastMessage?: AssistantMessage }).lastMessage;
-			if (message) messages.push({ role: "assistant", message, top: row + Math.min(1, height - 1), bottom: row + height - 1 });
-			return true;
-		}
-		// Tools, custom renderers and summaries have their own offsets. Do not infer
-		// message identities from their text or from OSC markers shared by both roles.
-		if (!(component instanceof Container) || component.render !== Container.prototype.render) return true;
-		const cached = (component as unknown as { childLines?: ContainerChildLines }).childLines;
-		if (
-			cached?.width !== width ||
-			cached.children.length !== component.children.length ||
-			cached.parts.length !== cached.children.length ||
-			cached.children.some((child, index) => child !== component.children[index]) ||
-			cached.lines.length !== height ||
-			cached.parts.reduce((sum, part) => sum + part.length, 0) !== height
-		) return false;
-		let offset = row;
-		for (let index = 0; index < cached.children.length; index++) {
-			const childHeight = cached.parts[index]!.length;
-			if (!visit(cached.children[index]!, offset, childHeight)) return false;
-			offset += childHeight;
-		}
-		return true;
-	};
+	const lines = box.scrollContentLines;
 	const document = scroll.children[0];
-	const contentHeight = box.scrollContentLines?.length ?? 0;
-	const valid = document && visit(document, 0, contentHeight);
-	return {
-		// Same maxTop rule as turn-navigator: a short final round cannot pull the
-		// viewport center out of a long previous reply while follow/scroll sits at end.
-		atEnd: scroll.scrollTop >= Math.max(0, contentHeight - scroll.viewportHeight),
-		center: scroll.scrollTop + box.clip.y - box.rect.y + (box.clip.height - 1) / 2,
-		messages: valid ? messages : [],
-	};
+	if (!document || !Array.isArray(lines)) return undefined;
+	// At the end, even a short or unfinished last round owns the label.
+	if (scroll.scrollTop >= Math.max(0, lines.length - scroll.viewportHeight)) return turns.at(-1);
+
+	const leaves = readTranscriptLayout(document, scroll.getContentWidth(box.rect.width), lines);
+	if (!leaves) return undefined;
+	let index = indices.get(turns);
+	if (index?.entries !== entries || index.leaves !== leaves) {
+		index = { entries, leaves, anchors: indexTurns(leaves, entries, turns) };
+		indices.set(turns, index);
+	}
+	const center = scroll.scrollTop + box.clip.y - box.rect.y + (box.clip.height - 1) / 2;
+	return nearestTurn(index.anchors, center);
 }
 
-export function selectViewportTurn(reference: TUI, entries: readonly SessionEntry[], turns: readonly CookedTurn[]): CookedTurn | undefined {
-	const viewport = readViewport(reference);
-	// Regular terminals own their scrollback; Pi has no coordinates for that scroll position.
-	if (!viewport) return turns.findLast((turn) => timingForTurn(turn) !== undefined);
-	// Last round on the branch, including unfinished user prompts. The widget leaves
-	// the label blank when timingForTurn is undefined instead of inheriting an older duration.
-	if (viewport.atEnd) return turns.at(-1);
+function indexTurns(
+	leaves: readonly RenderedLeaf[],
+	entries: readonly SessionEntry[],
+	turns: readonly CookedTurn[],
+): TurnAnchor[] {
 	const records = entries.filter((entry) => entry.type === "message");
 	const positions = new Map(records.map((entry, index) => [entry.message, index]));
 	const users = new Map(turns.flatMap((turn) => turn.start.type === "message" ? [[turn.start.message, turn] as const] : []));
@@ -107,25 +77,33 @@ export function selectViewportTurn(reference: TUI, entries: readonly SessionEntr
 	let before = records.length;
 	// Match backwards, constrained by actual assistant object identities. This keeps
 	// repeated user prompts aligned after compaction, forks and partial transcript rebuilds.
-	for (let index = viewport.messages.length - 1; index >= 0; index--) {
-		const rendered = viewport.messages[index];
+	for (let index = leaves.length - 1; index >= 0; index--) {
+		const { component, row, height } = leaves[index]!;
 		let turn: CookedTurn | undefined;
-		if (rendered.role === "assistant") {
-			const position = positions.get(rendered.message);
+		const top = row + Math.min(1, height - 1);
+		let bottom = row + height - 1;
+		if (component instanceof AssistantMessageComponent) {
+			const message = Reflect.get(component, "lastMessage") as AssistantMessage | undefined;
+			if (!message) continue;
+			const position = positions.get(message);
 			if (position === undefined || position >= before) continue;
 			before = position;
-			const candidate = assistants.get(rendered.message);
+			const candidate = assistants.get(message);
 			if (timingForTurn(candidate) !== undefined) turn = candidate;
-		} else {
+		} else if (component instanceof UserMessageComponent) {
+			const text = Reflect.get(component, "text");
+			if (typeof text !== "string") return [];
+			// Exclude the user message's bottom padding, but keep short anchors nonempty.
+			bottom = Math.max(top, bottom - 1);
 			for (let position = before - 1; position >= 0; position--) {
 				const message = records[position].message;
-				if (message.role !== "user" || userText(message) !== rendered.text) continue;
+				if (message.role !== "user" || userText(message) !== text) continue;
 				before = position;
 				turn = users.get(message);
 				break;
 			}
 		}
-		if (turn) anchors.push({ turn, top: rendered.top, bottom: rendered.bottom });
+		if (turn) anchors.push({ turn, top, bottom });
 	}
-	return nearestTurn(anchors.reverse(), viewport.center);
+	return anchors.reverse();
 }

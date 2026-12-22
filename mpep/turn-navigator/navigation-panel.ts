@@ -47,7 +47,12 @@ export class NavigationPanel implements Component {
 	}
 
 	update(anchors: readonly TurnAnchor[], active: number, height: number): boolean {
-		if (height === this.height && active === this.active && sameAnchors(this.anchors, anchors)) return false;
+		if (height === this.height && active === this.active && sameAnchors(this.anchors, anchors)) {
+			// Changed reply text can leave every anchor in place. Retain the new
+			// index so subsequent scroll frames compare by identity, not by value.
+			this.anchors = anchors;
+			return false;
+		}
 		const countChanged = anchors.length !== this.anchors.length;
 		if (countChanged) this.entries = navigationMarkers(anchors.length);
 		if (height !== this.height || countChanged) this.band = navigationBand(height, anchors.length);
