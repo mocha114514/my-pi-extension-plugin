@@ -1,5 +1,5 @@
 import { t } from "../shared/i18n/index.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	mkdir,
 	open,
@@ -35,14 +35,38 @@ export type Prices = Record<(typeof priceFields)[number], number>;
 export interface ModelTarget {
 	provider: string;
 	model: string;
+	/** Set only when every contributing bucket identifies the same direct chat API. */
+	chatApi?: string;
 }
+
+type ChatRegistry = Pick<ExtensionContext["modelRegistry"], "find" | "getError">;
+
+/** Registry.find is Pi's chat-only lookup. Never infer a chat from a models[] id alone. */
+function chatModel(registry: ChatRegistry, target: ModelTarget) {
+	if (!target.chatApi || target.chatApi === "pi-virtual" || !target.provider || !target.model || registry.getError()) {
+		throw new Error(t("price.ambiguousTarget"));
+	}
+	const model = registry.find(target.provider, target.model);
+	if (!model || model.provider !== target.provider || model.id !== target.model ||
+		(model.type ?? "chat") !== "chat" || model.api !== target.chatApi) {
+		throw new Error(t("price.ambiguousTarget"));
+	}
+	return model;
+}
+
+// Keep only a revision, never the contents of a credentials-bearing file, in a draft.
+function revision(text: string | undefined): string {
+	return text === undefined ? "missing" : createHash("sha256").update(text).digest("hex");
+}
+
 export interface PriceDraft {
 	prices: Prices;
 	tiered: boolean;
+	revision: string;
 }
 export interface PriceActions {
 	load(target: ModelTarget): Promise<PriceDraft>;
-	save(target: ModelTarget, prices: Prices): Promise<void>;
+	save(target: ModelTarget, prices: Prices, revision: string): Promise<void>;
 }
 
 export function parsePrice(value: string): number | undefined {
@@ -54,7 +78,7 @@ export function parsePrice(value: string): number | undefined {
 
 function document(text: string): Node {
 	const errors: ParseError[] = [];
-	const tree = parseTree(text, errors);
+	const tree = parseTree(text, errors, { allowTrailingComma: true });
 	if (!tree || tree.type !== "object" || errors.length)
 		throw new Error(t("price.invalidJson"));
 	// Duplicate properties make a path ambiguous between parsers; never edit such a document.
@@ -80,9 +104,16 @@ function paths(
 ): { custom?: JSONPath; override: JSONPath; write: JSONPath } {
 	const provider = ["providers", target.provider];
 	const models = findNodeAtLocation(tree, [...provider, "models"]);
-	const matches = (models?.children ?? []).flatMap((model, index) =>
-		findNodeAtLocation(model, ["id"])?.value === target.model ? [index] : [],
-	);
+	if (models && models.type !== "array") throw new Error(t("price.invalidModel"));
+	const matches = (models?.children ?? []).flatMap((model, index) => {
+		if (findNodeAtLocation(model, ["id"])?.value !== target.model) return [];
+		const type = findNodeAtLocation(model, ["type"]);
+		if (type?.value === "image" || type?.value === "classifier") return [];
+		if (type && type.value !== "chat") throw new Error(t("price.ambiguousTarget"));
+		const api = findNodeAtLocation(model, ["api"]) ?? findNodeAtLocation(tree, [...provider, "api"]);
+		if (api && api.value !== target.chatApi) throw new Error(t("price.ambiguousTarget"));
+		return [index];
+	});
 	if (matches.length > 1)
 		throw new Error(t("price.duplicateModels"));
 	const custom = matches.length
@@ -115,9 +146,17 @@ async function readConfig(file: string): Promise<string | undefined> {
 export async function loadPrices(
 	file: string,
 	target: ModelTarget,
-	fallback?: Prices & { tiers?: unknown[] },
+	registry: ChatRegistry,
 ): Promise<PriceDraft> {
-	const original = await readConfig(file);
+	return priceDraft(await readConfig(file), target, registry);
+}
+
+export function priceDraft(
+	original: string | undefined,
+	target: ModelTarget,
+	registry: ChatRegistry,
+): PriceDraft {
+	const fallback = chatModel(registry, target).cost;
 	const tree = document((original ?? "{}").replace(/^\uFEFF/, ""));
 	const { custom, override } = paths(tree, target);
 	const prices = {} as Prices;
@@ -138,6 +177,7 @@ export async function loadPrices(
 		(custom ? findNodeAtLocation(tree, [...custom, "tiers"]) : undefined);
 	return {
 		prices,
+		revision: revision(original),
 		tiered: tiers
 			? Boolean(tiers.children?.length)
 			: Boolean(fallback?.tiers?.length),
@@ -163,21 +203,20 @@ async function writePending(
 	return pending;
 }
 
-export async function savePrices(
-	file: string,
+/** Validate the draft against the current catalog and document before staging any write. */
+export function updatedPriceDocument(
+	original: string | undefined,
 	target: ModelTarget,
 	prices: Prices,
-): Promise<boolean> {
+	registry: ChatRegistry,
+	expectedRevision: string,
+): string {
+	chatModel(registry, target);
 	for (const field of priceFields) {
 		if (!Number.isFinite(prices[field]) || prices[field] < 0)
 			throw new Error(t("price.nonNegative", { field: t(`column.${field}`) }));
 	}
-	try {
-		file = await realpath(file);
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") throw error;
-	}
-	const original = await readConfig(file);
+	if (revision(original) !== expectedRevision) throw new Error(t("price.changed"));
 	const bom = original?.startsWith("\uFEFF") ? "\uFEFF" : "";
 	let text = (original ?? "{}\n").slice(bom.length);
 	const tree = document(text);
@@ -196,7 +235,23 @@ export async function savePrices(
 		);
 	}
 	document(text);
-	const updated = bom + text;
+	return bom + text;
+}
+
+export async function savePrices(
+	file: string,
+	target: ModelTarget,
+	prices: Prices,
+	registry: ChatRegistry,
+	expectedRevision: string,
+): Promise<boolean> {
+	try {
+		file = await realpath(file);
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT") throw error;
+	}
+	const original = await readConfig(file);
+	const updated = updatedPriceDocument(original, target, prices, registry, expectedRevision);
 	if (updated === original) return false;
 	await mkdir(dirname(file), { recursive: true });
 	const mode = original === undefined ? 0o600 : (await stat(file)).mode & 0o777;
@@ -205,6 +260,7 @@ export async function savePrices(
 	try {
 		if (original !== undefined)
 			backup = await writePending(`${file}.usage-backup`, original, 0o600);
+		chatModel(registry, target);
 		if ((await readConfig(file)) !== original)
 			throw new Error(t("price.changed"));
 		if (backup) await rename(backup, `${file}.usage-backup`);

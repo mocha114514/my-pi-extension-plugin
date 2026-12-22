@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { emptyTotals, report } from "./data.ts";
 import type { ModelTarget } from "./pricing.ts";
-import { isModelUsage } from "./session-usage.ts";
+import { isModelUsage, pricingApi } from "./session-usage.ts";
 import { type Bucket, fields, type Progress, type Totals } from "./types.ts";
 
 export const columns = [
@@ -97,11 +97,21 @@ export function modelRows(
 	for (const bucket of buckets) {
 		const modelUsage = isModelUsage(bucket.kind);
 		const modelKey = modelUsage ? `${bucket.provider}/${bucket.model}` : "Tools/summaries";
+		const chatApi = pricingApi(bucket.kind);
 		const row = grouped.get(modelKey) ?? {
 			...emptyTotals(),
 			modelKey,
-			...(modelUsage ? { target: { provider: bucket.provider, model: bucket.model } } : {}),
+			...(modelUsage ? { target: { provider: bucket.provider, model: bucket.model, chatApi } } : {}),
 		};
+		// A visible model row may combine multiple dates or request aliases.
+		// The whole row must agree; never let the first bucket authorize the rest.
+		if (row.target && (
+			row.target.chatApi !== chatApi ||
+			row.target.provider !== bucket.provider ||
+			row.target.model !== bucket.model
+		)) {
+			row.target.chatApi = undefined;
+		}
 		for (const field of fields) row[field] += bucket[field];
 		grouped.set(modelKey, row);
 	}

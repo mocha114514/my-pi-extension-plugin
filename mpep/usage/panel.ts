@@ -129,6 +129,7 @@ export class UsagePanel implements Component {
 				this.options.editPrice?.({
 					provider: model.provider,
 					model: model.model,
+					chatApi: model.chatApi,
 				});
 		}
 		return { handled: true };

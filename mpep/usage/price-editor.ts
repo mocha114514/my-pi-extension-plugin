@@ -50,6 +50,7 @@ export class PriceEditor implements Component, Focusable {
 		[];
 	private pending: Promise<void>;
 	private initial: Prices | undefined;
+	private revision = "";
 	private scrollOffset = 0;
 	private maxScroll = 0;
 	private revealField = true;
@@ -60,6 +61,7 @@ export class PriceEditor implements Component, Focusable {
 			.load(options.target)
 			.then((draft) => {
 				this.initial = draft.prices;
+				this.revision = draft.revision;
 				this.tiered = draft.tiered;
 				for (const [index, field] of priceFields.entries())
 					this.inputs[index].setValue(String(draft.prices[field]));
@@ -117,7 +119,7 @@ export class PriceEditor implements Component, Focusable {
 		this.error = "";
 		this.options.redraw();
 		this.pending = this.options.actions
-			.save(this.options.target, prices)
+			.save(this.options.target, prices, this.revision)
 			.then(() => {
 				if (!this.disposed) this.options.close();
 			})

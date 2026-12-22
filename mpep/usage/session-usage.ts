@@ -7,10 +7,17 @@ import type { Bucket, UsageRow } from "./types.ts";
 import { fields } from "./types.ts";
 
 const SESSION_KIND_PREFIX = "session:";
+// Keep the original bucket schema. Older assistant rows, provider aliases and
+// standalone charges do not prove which chat catalog entry priced the request.
+const CHAT_KIND_PREFIX = "assistant:chat:";
 type SessionReader = ExtensionContext["sessionManager"];
 
 export function isModelUsage(kind: string): boolean {
-	return kind === "assistant" || kind.startsWith(SESSION_KIND_PREFIX);
+	return kind === "assistant" || kind.startsWith(CHAT_KIND_PREFIX) || kind.startsWith(SESSION_KIND_PREFIX);
+}
+
+export function pricingApi(kind: string): string | undefined {
+	return kind.startsWith(CHAT_KIND_PREFIX) ? kind.slice(CHAT_KIND_PREFIX.length) || undefined : undefined;
 }
 
 export function makeUsageRow(
@@ -58,7 +65,13 @@ export function sessionUsageSample(entry: unknown): SessionSample | undefined {
 				? message.timestamp : timestamp;
 			if (message.role === "assistant" && typeof message.provider === "string" && typeof message.model === "string") {
 				const model = typeof message.responseModel === "string" ? message.responseModel : message.model;
-				row = makeUsageRow(message.usage, "assistant", message.provider, model, time);
+				// Pi groups by the concrete response, but may price the requested alias instead.
+				// Only a direct, catalog-priced chat request provides an unambiguous edit target.
+				const direct = model === message.model && typeof message.api === "string" && message.api &&
+					message.api !== "pi-virtual" && isObject(message.usage) && isObject(message.usage.cost) &&
+					message.usage.cost.totalFromProvider !== true;
+				const kind = direct ? CHAT_KIND_PREFIX + message.api : "assistant";
+				row = makeUsageRow(message.usage, kind, message.provider, model, time);
 			} else if (message.role === "toolResult") {
 				row = makeUsageRow(message.usage, "tool", "Tools", "summaries", time);
 			}

@@ -25,14 +25,9 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		if (activeContext) await refreshPrices(pi, activeContext);
 	});
 	const ui = new UsageUI((ctx) => ({
-		load: (target) =>
-			loadPrices(
-				modelsFile,
-				target,
-				ctx.modelRegistry.find(target.provider, target.model)?.cost,
-			),
-		save: async (target, prices) => {
-			await savePrices(modelsFile, target, prices);
+		load: (target) => loadPrices(modelsFile, target, ctx.modelRegistry),
+		save: async (target, prices, revision) => {
+			await savePrices(modelsFile, target, prices, ctx.modelRegistry, revision);
 			try {
 				await sync.refreshLocal();
 			} finally {
