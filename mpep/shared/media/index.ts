@@ -3,14 +3,14 @@ import { resolveMediaBinaries } from "./ffmpeg/distribution/index.ts";
 import { localMediaPath } from "./ffmpeg/input.ts";
 import { probeFile, type SourceInfo } from "./ffmpeg/probe.ts";
 import { checkAbort, waitForSetup, withMediaSlot } from "./ffmpeg/process.ts";
-import type { MediaReader } from "./types.ts";
+import type { MediaReader, VideoReader } from "./types.ts";
 import { decodeFrames } from "./video/read.ts";
 import { planFrames } from "./video/sampling.ts";
 
 export type * from "./types.ts";
 
 /** cacheDir is the MPEP cache root. Construction performs no I/O or installation. */
-export function createMediaReader(cacheDir: string): MediaReader {
+export function createMediaReader(cacheDir: string): MediaReader & VideoReader {
 	function read<T>(
 		path: string,
 		signal: AbortSignal | undefined,
@@ -29,6 +29,15 @@ export function createMediaReader(cacheDir: string): MediaReader {
 	return {
 		probe(path, signal) {
 			return read(path, signal, (_, __, source) => source.probe);
+		},
+		readVideo(path, select, signal) {
+			return read(path, signal, async (ffmpeg, file, source) => {
+				const selection = select(source.probe);
+				const frames = selection
+					? await decodeFrames(ffmpeg, file, source, planFrames(selection), signal)
+					: [];
+				return { source: source.probe, frames };
+			});
 		},
 		async readFrames(path, options, signal) {
 			checkAbort(signal);

@@ -1,11 +1,10 @@
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { MediaFrame, MediaProbe, MediaReader } from "../shared/media/types.ts";
+import type { MediaFrame, MediaProbe, VideoReader } from "../shared/media/types.ts";
+import { resolveVideoPath } from "./path.ts";
 import { MAX_FRAMES, parseRequest, planFrames, videoParameters } from "./request.ts";
 
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
-/** No audio decoder or provider state is needed for this tool. */
-export type VideoReader = Pick<MediaReader, "probe" | "readFrames">;
 
 interface VideoDetails extends MediaProbe {
 	timestamps: number[];
@@ -63,20 +62,20 @@ export function createVideoTool(getReader: () => VideoReader): ToolDefinition<ty
 		async execute(_id, input, signal, _update, ctx) {
 			signal ??= ctx.signal;
 			signal?.throwIfAborted();
-			const { path, options } = parseRequest(input, ctx.cwd);
-			const reader = getReader();
-			const source = await reader.probe(path, signal);
+			const { path, options } = parseRequest(input);
+			const file = await resolveVideoPath(path, ctx.cwd, signal);
 			signal?.throwIfAborted();
-			if (!source.width || !source.height) throw new Error("This file has no video stream.");
+			const { source, frames } = await getReader().readVideo(file, probe => {
+				signal?.throwIfAborted();
+				if (!probe.width || !probe.height) throw new Error("This file has no video stream.");
+				return options && planFrames(options, probe);
+			}, signal);
+			signal?.throwIfAborted();
 			if (!options) return resultFor(source, []);
-
-			const selection = planFrames(options, source);
-			const frames = await reader.readFrames(path, selection, signal);
-			signal?.throwIfAborted();
 			if (!frames.length) throw new Error("No frames were returned for this selection.");
 			if (frames.length > MAX_FRAMES) throw new Error(`The reader exceeded the ${MAX_FRAMES}-frame limit.`);
 			// Input limits apply before deduplication; the reader returns each requested index once.
-			if ("frameIndices" in selection && frames.length !== new Set(selection.frameIndices).size) {
+			if (options.frameIndices && frames.length !== new Set(options.frameIndices).size) {
 				throw new Error("Not all exact frame indices were available. Check the requested frame numbers.");
 			}
 			return resultFor(source, frames);

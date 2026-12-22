@@ -48,6 +48,16 @@ export interface MediaAudio {
 	data: Buffer;
 }
 
+/** A selection that needs source dimensions or duration can share the same probe
+ * and read slot with the decoder. No probe or path is cached across requests. */
+export interface VideoReader {
+	readVideo(
+		path: string,
+		select: (source: MediaProbe) => ReadFramesOptions | undefined,
+		signal?: AbortSignal,
+	): Promise<{ source: MediaProbe; frames: MediaFrame[] }>;
+}
+
 export interface MediaReader {
 	probe(path: string, signal?: AbortSignal): Promise<MediaProbe>;
 	/** Returns display-oriented frames in time order. Sample slots sharing a frame return it once. */

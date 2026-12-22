@@ -2,35 +2,37 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import test from "node:test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import type { MediaFrame, ReadFramesOptions } from "../../mpep/shared/media/types.ts";
+import type { MediaFrame, MediaReader, ReadFramesOptions, VideoReader } from "../../mpep/shared/media/types.ts";
 import { MAX_FRAMES, type VideoInput } from "../../mpep/video-reader/request.ts";
-import { createVideoTool, type VideoReader } from "../../mpep/video-reader/tool.ts";
+import { createVideoTool } from "../../mpep/video-reader/tool.ts";
 
 // The paths are lexical only. No actual videos, profile, cache or decoder are used.
-const cwd = resolve("virtual-pi-workspace");
+const cwd = resolve(process.platform === "win32" ? "C:/virtual-pi-workspace" : "/virtual-pi-workspace");
 const filename = resolve(cwd, "footage", "sample clip.mp4");
 const source = { durationSeconds: 10, width: 1920, height: 1080, sourceFps: 24, hasAudio: true };
 const image = (timestampSeconds: number): MediaFrame => ({
 	timestampSeconds, mimeType: "image/jpeg", data: Buffer.from([0xff, 0xd8, 0xff]),
 });
 
-function fixture(overrides: Partial<VideoReader> = {}) {
+function fixture(
+	overrides: Partial<Pick<MediaReader, "probe" | "readFrames">> = {},
+	expectedPath = filename,
+) {
 	const events: string[] = [];
 	const reads: ReadFramesOptions[] = [];
 	const signals: (AbortSignal | undefined)[] = [];
 	const reader: VideoReader = {
-		async probe(path, signal) {
+		async readVideo(path, select, signal) {
 			events.push("probe");
-			assert.equal(path, filename);
+			assert.equal(path, expectedPath);
 			signals.push(signal);
-			return overrides.probe ? overrides.probe(path, signal) : source;
-		},
-		async readFrames(path, options, signal) {
+			const probe = overrides.probe ? await overrides.probe(path, signal) : source;
+			const options = select(probe);
+			if (!options) return { source: probe, frames: [] };
 			events.push("read");
-			assert.equal(path, filename);
 			reads.push(options);
-			signals.push(signal);
-			return overrides.readFrames ? overrides.readFrames(path, options, signal) : [image(3.125)];
+			const frames = overrides.readFrames ? await overrides.readFrames(path, options, signal) : [image(3.125)];
+			return { source: probe, frames };
 		},
 	};
 	const tool = createVideoTool(() => {
@@ -41,7 +43,7 @@ function fixture(overrides: Partial<VideoReader> = {}) {
 	// must be able to use the ordinary Pi tool with no interactive dependencies.
 	const ctx = { cwd, hasUI: false, mode: "print" } as ExtensionToolContext;
 	function execute(input: Partial<VideoInput> = {}, signal?: AbortSignal) {
-		return tool.execute("call", { path: "@footage/sample\u202fclip.mp4", ...input }, signal, undefined, ctx);
+		return tool.execute("call", { path: "footage/sample clip.mp4", ...input }, signal, undefined, ctx);
 	}
 	return { tool, execute, signals, reads, events };
 }
@@ -57,6 +59,12 @@ test("read_video: path alone requests metadata only, using Pi's cwd and no model
 	assert.equal(content.length, 1);
 	assert.equal(content[0].type, "text");
 	assert.match(content[0].text, /10 s.*1920x1080.*24.*Audio track: present \(not included\)/s);
+});
+
+test("read_video: a leading @ is part of the path passed to the media reader", async () => {
+	const path = "@footage/sample clip.mp4";
+	const { execute } = fixture({}, resolve(cwd, path));
+	await execute({ path });
 });
 
 test("read_video: a headless session can request metadata and frames without any UI", async () => {
@@ -75,7 +83,7 @@ test("read_video: original frame timestamps immediately precede the correspondin
 	const signal = new AbortController().signal;
 	const { content, details } = await execute({ path: filename, timestamps: [1, 2.7] }, signal);
 	assert.deepEqual(events, ["reader", "probe", "read"]);
-	assert.deepEqual(signals, [signal, signal]);
+	assert.deepEqual(signals, [signal]);
 	assert.deepEqual(reads, [{ timestamps: [1, 2.7] }]);
 	assert.deepEqual(details, { ...source, timestamps: [1.03456789, 2.75] });
 	assert.deepEqual(content.slice(1), [
@@ -128,7 +136,7 @@ test("read_video: the default output cap uses cropped dimensions, never the whol
 test("read_video: malformed or conflicting selections fail before media access", async () => {
 	const { execute, events } = fixture();
 	const invalid: Partial<VideoInput>[] = [
-		{ path: "  " }, { path: "https://example.invalid/a.mp4" }, { path: "@" },
+		{ path: "  " }, { path: "https://example.invalid/a.mp4" }, { path: "file://host/share/a.mp4" },
 		{ path: "clip.mp4\0other.mp4" }, { path: "\\\\host\\share\\a.mp4" },
 		{ timestamps: [] }, { timestamps: [-1] }, { timestamps: [Infinity] },
 		{ frameIndices: [0.5] }, { frameIndices: [-1] }, { frameIndices: Array(MAX_FRAMES + 1).fill(0) },

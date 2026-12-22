@@ -1,6 +1,3 @@
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import type { MediaProbe, ReadFramesOptions } from "../shared/media/types.ts";
@@ -55,38 +52,14 @@ export type VideoInput = Static<typeof videoParameters>;
 type FrameOptions = Omit<VideoInput, "path">;
 const validator = Compile(videoParameters);
 
-// Pi's read tool normalizes @file, Unicode spaces, shell drive paths, ~ and file URLs.
-// Resolve just the requested path, relative to the current session rather than the process.
-function localPath(input: string, cwd: string): string {
-	let path = input.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
-	if (path.startsWith("file://")) {
-		const url = new URL(path);
-		if (url.hostname) throw new Error("read_video requires a local file, not a remote URL.");
-		path = fileURLToPath(url);
-	} else if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
-		throw new Error("read_video requires a local file path, not a URL or stream.");
-	}
-	if (!path.trim() || path.includes("\0") || /^[\\/]{2}/.test(path)) {
-		throw new Error("Invalid local video path.");
-	}
-	if (process.platform === "win32" && !path.includes("\\")) {
-		path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/|$)/i, (_, drive: string) => `${drive.toUpperCase()}:/`);
-	}
-	if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
-		path = join(homedir(), path.slice(2));
-	}
-	return resolve(cwd, path);
-}
-
 // Pi validates before tool_call handlers, which may then edit the arguments. Validate
 // the final input and keep the selection stable while awaiting the metadata probe.
-export function parseRequest(input: VideoInput, cwd: string): { path: string; options?: FrameOptions } {
+export function parseRequest(input: VideoInput): { path: string; options?: FrameOptions } {
 	if (!validator.Check(input)) {
 		const [problem] = validator.Errors(input);
 		throw new Error(`Invalid read_video arguments at ${problem.instancePath || "/"}: ${problem.message}`);
 	}
-	const { path: rawPath, ...options } = structuredClone(input);
-	const path = localPath(rawPath, cwd);
+	const { path, ...options } = structuredClone(input);
 	const { timestamps, frameIndices, fps, count, startSeconds, endSeconds, crop, size } = options;
 	const selectors = [timestamps, frameIndices, fps, count].filter(value => value !== undefined);
 	if (selectors.length > 1) throw new Error("Choose only one of timestamps, frameIndices, fps or count.");
