@@ -38,6 +38,7 @@ export function setupUserBubble(): () => void {
 	// Own a selection-copy holder so the bubble markers are stripped before the
 	// frame is written even when the markdown enhancer is disabled.
 	const releaseSelection = installSelectionCopy();
+	let active = true;
 
 	const proto = UserMessageComponent.prototype as unknown as Pick<
 		UserMessageComponent,
@@ -70,7 +71,7 @@ export function setupUserBubble(): () => void {
 		markdown.invalidate();
 
 		this.clear();
-		const bubbleBox = new UserBubbleBox(this.outputPad, formatBorder);
+		const bubbleBox = new UserBubbleBox(this.outputPad, formatBorder, () => active);
 		bubbleBox.addChild(markdown);
 		this.addChild(bubbleBox);
 	};
@@ -78,6 +79,7 @@ export function setupUserBubble(): () => void {
 	const installedRebuild = proto.rebuild;
 
 	const dispose = () => {
+		active = false;
 		releaseSelection();
 		if (proto.rebuild === installedRebuild) {
 			proto.rebuild = originalRebuild;

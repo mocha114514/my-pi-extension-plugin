@@ -1,5 +1,5 @@
 import { type Component, truncateToWidth, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
-import { decorateFrame, type FramePiece } from "../shared/selection-markers.ts";
+import { allocSelectionBlockId, decorateFrame, type FramePiece, stripSelectionMarkers } from "../shared/selection-markers.ts";
 
 /**
  * Bubble box container that wraps child components in a rounded border
@@ -7,10 +7,14 @@ import { decorateFrame, type FramePiece } from "../shared/selection-markers.ts";
  */
 export class UserBubbleBox implements Component {
 	children: Component[] = [];
+	// Keep the raw document identical across paints, including Pi's resize-anchor cache.
+	private readonly frameId = allocSelectionBlockId();
+	private readonly markersActive: () => boolean;
 	private outputPad: number;
 	private borderFn: (text: string) => string;
 
-	constructor(outputPad = 1, borderFn?: (text: string) => string) {
+	constructor(outputPad = 1, borderFn?: (text: string) => string, markersActive = () => true) {
+		this.markersActive = markersActive;
 		this.outputPad = outputPad;
 		this.borderFn = borderFn ?? ((text: string) => text);
 	}
@@ -84,9 +88,15 @@ export class UserBubbleBox implements Component {
 		if (this.children.length === 0 || width <= 0) return [];
 
 		const { pad, boxWidth, contentWidth, parts, framed } = this.layout(width);
-		const childLines = parts.flat();
+		// Signal shutdown uninstalls the copy hooks before Pi dumps the mounted transcript.
+		// Strip child metadata too: the original Markdown may still hold a cached marked row.
+		const active = this.markersActive();
+		const childLines = active ? parts.flat() : parts.flat().map(stripSelectionMarkers);
 		if (!framed) {
-			return childLines.map((line) => visibleWidth(line) <= width ? line : truncateToWidth(line, width, ""));
+			const lines = childLines.map((line) => visibleWidth(line) <= width ? line : truncateToWidth(line, width, ""));
+			// Pi prepends both OSC 133 zones. On a single row the closing zone would hide the prompt prefix.
+			if (lines.length === 1) lines.push("");
+			return lines;
 		}
 		if (childLines.length === 0) childLines.push("");
 
@@ -131,6 +141,9 @@ export class UserBubbleBox implements Component {
 			partCount: 1,
 		});
 
-		return decorateFrame(pieces, boxWidth).map((line) => margin + line + margin);
+		const lines = active
+			? decorateFrame(pieces, boxWidth, undefined, this.frameId)
+			: pieces.map((piece) => piece.line);
+		return lines.map((line) => margin + line + margin);
 	}
 }

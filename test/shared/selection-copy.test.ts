@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import test from "node:test";
 import {
 	CURSOR_MARKER,
@@ -11,7 +12,13 @@ import {
 import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
 import { readFullscreenLines } from "../../mpep/shared/fullscreen-lines.ts";
 import { installSelectionCopy } from "../../mpep/shared/selection-copy.ts";
-import { decorateFrame, markWrapLines, SELECTION_MARKER_PREFIX } from "../../mpep/shared/selection-markers.ts";
+import {
+	decorateFrame,
+	markWrapLines,
+	parseSelectionMarkers,
+	SELECTION_MARKER_PREFIX,
+} from "../../mpep/shared/selection-markers.ts";
+import { planSelection } from "../../mpep/shared/selection-plan.ts";
 import { UserBubbleBox } from "../../mpep/user-bubble/bubble_component.ts";
 
 const RESET = "\x1b[0m\x1b]8;;\x07";
@@ -98,7 +105,66 @@ test("regular: a changed edge re-diffs its unchanged successor, but a broken gro
 	assert.ok(terminal.take().includes(`${CLEAR}tail`));
 });
 
-test("regular: fresh bubble IDs do not replay history, and cached edges survive a real redraw", (t) => {
+test("bubbles retain raw frame identity across redraws without merging identical prompts", () => {
+	const bubble = () => {
+		const box = new UserBubbleBox();
+		box.addChild({ render: () => ["repeat"], invalidate() {} });
+		return box;
+	};
+	const first = bubble();
+	const lines = first.render(20);
+	const id = parseSelectionMarkers(lines[0]!).frame?.id;
+	assert.notEqual(id, undefined);
+	assert.deepEqual(first.render(20), lines);
+	first.invalidate();
+	assert.equal(parseSelectionMarkers(first.render(12)[0]!).frame?.id, id);
+	assert.deepEqual(first.render(20), lines);
+	const other = bubble().render(20);
+	assert.notEqual(parseSelectionMarkers(other[0]!).frame?.id, id);
+	const both = [...lines, ...other];
+	const plan = planSelection(
+		both,
+		{ start: { row: 0, col: 0 }, end: { row: both.length - 1, col: 19 } },
+		() => ({ start: 0, end: 20 }),
+	);
+	assert.deepEqual(plan?.lines, ["repeat", "repeat"]);
+});
+
+test("a mounted Pi prompt keeps narrow OSC 133 zones and drops even cached nested markers after disposal", async (t) => {
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = resolve("vb-test/selection-copy", `agent-${process.pid}`);
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+	});
+	const { initTheme, UserMessageComponent } = await import("@earendil-works/pi-coding-agent");
+	const { setupUserBubble } = await import("../../mpep/user-bubble/patcher.ts");
+	initTheme("dark");
+	const dispose = setupUserBubble();
+	t.after(dispose);
+	const prompt = new UserMessageComponent("hi");
+	const narrow = prompt.render(4);
+	assert.ok(narrow[0]!.startsWith("\x1b]133;A\x07"));
+	assert.ok(narrow.at(-1)!.startsWith("\x1b]133;B\x07\x1b]133;C\x07"));
+	const box = prompt.children[0];
+	assert.ok(box instanceof UserBubbleBox);
+	const cached = markWrapLines(["hi"], "hi");
+	box.clear();
+	box.addChild({ render: () => cached, invalidate() {} });
+	assert.ok(prompt.render(20).join("").includes(PRIVATE_OSC));
+	// On a signal Pi disposes extensions before the final regular-screen repaint.
+	dispose();
+	prompt.invalidate();
+	for (const width of [20, 4]) {
+		const transcript = prompt.render(width).join("");
+		assert.ok(!transcript.includes(PRIVATE_OSC));
+		assert.ok(transcript.startsWith("\x1b]133;A\x07"));
+		assert.match(stripTerminalSequences(transcript), /hi/);
+	}
+	assert.ok(cached[0]!.includes(PRIVATE_OSC), "the child cache was not mutated");
+});
+
+test("regular: stable bubble IDs do not replay history, and cached edges survive a real redraw", (t) => {
 	t.after(installSelectionCopy());
 	const terminal = new RecordingTerminal(16, 2);
 	const tui = new TuiMainScreen(terminal);

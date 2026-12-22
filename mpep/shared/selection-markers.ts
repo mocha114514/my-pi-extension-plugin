@@ -124,8 +124,13 @@ export function markTableLine(
  * `sourceLines` is the unwrapped text, one entry per source line, so a multi-line
  * copy can put soft-wrapped visual lines back together when the line is fully selected.
  */
-export function decorateFrame(pieces: readonly FramePiece[], frameWidth: number, sourceLines?: readonly string[]): string[] {
-	const id = allocSelectionBlockId();
+export function decorateFrame(
+	pieces: readonly FramePiece[],
+	frameWidth: number,
+	sourceLines?: readonly string[],
+	// A long-lived frame can reuse its own ID. Never share one between equal-looking messages.
+	id = allocSelectionBlockId(),
+): string[] {
 	const source = sourceLines ? osc(`s|${id}|${encodeJson(sourceLines)}`) : "";
 	return pieces.map((piece, index) => {
 		const role = piece.role === "body" ? "b" : piece.role === "bottom" ? "u" : "t";
