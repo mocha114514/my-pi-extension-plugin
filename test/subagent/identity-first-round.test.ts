@@ -81,11 +81,18 @@ test("only a proven and idle v2 mailbox moves; old lease paths stay fenced", (t)
 	// A different host process cannot migrate under our live lease. Load the
 	// entry through jiti directly: the register hook only exposes a default
 	// wrapper and would spin up another loader thread for this one import.
+	// Match Pi's CLI: give Jiti the installed bundled SDK, rather than loading
+	// the entire unbundled SDK graph in each short-lived process. The lease,
+	// PID probes, migration and durable storage barriers all remain real.
 	const fromOtherProcess = () => {
 		const script = `
 import { createJiti } from "jiti";
-const jiti = createJiti(${JSON.stringify(import.meta.url)});
+const sdk = await import(new URL("./bundle/index.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
+const jiti = createJiti(${JSON.stringify(import.meta.url)}, {
+	virtualModules: { "@earendil-works/pi-coding-agent": sdk },
+});
 const { migrateLegacyMainSession } = await jiti.import(${JSON.stringify(moduleURL)});
+console.error("Migration module loaded at " + Math.round(performance.now()) + " ms");
 console.log(JSON.stringify(migrateLegacyMainSession(${JSON.stringify(identity)}, "move")));
 		`;
 		const child = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
@@ -93,7 +100,7 @@ console.log(JSON.stringify(migrateLegacyMainSession(${JSON.stringify(identity)},
 			encoding: "utf8",
 			timeout: 15_000,
 		});
-		assert.equal(child.status, 0, child.stderr || String(child.error));
+		assert.equal(child.status, 0, [child.error, child.signal, child.stderr].filter(Boolean).join("\n"));
 		return JSON.parse(child.stdout);
 	};
 	assert.deepEqual(fromOtherProcess(), [{ layout: "v2", key: "move", state: "busy" }]);
