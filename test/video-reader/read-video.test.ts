@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import test from "node:test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { Compile } from "typebox/compile";
 import type { MediaFrame, MediaReader, ReadFramesOptions, VideoReader } from "../../mpep/shared/media/types.ts";
 import { MAX_FRAMES, type VideoInput } from "../../mpep/video-reader/request.ts";
 import { createVideoTool } from "../../mpep/video-reader/tool.ts";
@@ -53,7 +54,10 @@ test("read_video: path alone requests metadata only, using Pi's cwd and no model
 	assert.equal(tool.name, "read_video");
 	assert.equal(tool.exposure ?? "direct", "direct");
 	assert.equal(tool.defaultActive ?? true, true);
-	const { content, details } = await execute();
+	const { content, details, structuredContent } = await execute();
+	assert.ok(tool.outputSchema);
+	assert.ok(Compile(tool.outputSchema).Check(structuredContent));
+	assert.deepEqual(structuredContent, { ...source, frames: [] });
 	assert.deepEqual(events, ["reader", "probe"]);
 	assert.deepEqual(details, { ...source, timestamps: [] });
 	assert.equal(content.length, 1);
@@ -78,10 +82,23 @@ test("read_video: a headless session can request metadata and frames without any
 
 test("read_video: original frame timestamps immediately precede the corresponding Pi image blocks", async () => {
 	const first = image(1.03456789);
-	const second: MediaFrame = { ...image(2.75), mimeType: "image/png", data: Buffer.from([0, 1, 2]) };
-	const { execute, reads, signals, events } = fixture({ readFrames: async () => [first, second] });
+	const second: MediaFrame = {
+		...image(2.75), mimeType: "image/png",
+		data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+	};
+	const { tool, execute, reads, signals, events } = fixture({ readFrames: async () => [first, second] });
 	const signal = new AbortController().signal;
-	const { content, details } = await execute({ path: filename, timestamps: [1, 2.7] }, signal);
+	const { content, details, structuredContent } = await execute({ path: filename, timestamps: [1, 2.7] }, signal);
+	// Pi's nested caller takes only structuredContent when outputSchema exists.
+	assert.ok(tool.outputSchema);
+	assert.ok(Compile(tool.outputSchema).Check(structuredContent));
+	assert.deepEqual(structuredContent, {
+		...source,
+		frames: [
+			{ type: "image", mimeType: "image/jpeg", data: "/9j/", timestampSeconds: 1.03456789 },
+			{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=", timestampSeconds: 2.75 },
+		],
+	});
 	assert.deepEqual(events, ["reader", "probe", "read"]);
 	assert.deepEqual(signals, [signal]);
 	assert.deepEqual(reads, [{ timestamps: [1, 2.7] }]);
@@ -90,8 +107,17 @@ test("read_video: original frame timestamps immediately precede the correspondin
 		{ type: "text", text: "Image 1/2 — source timestamp: 1.03456789 s" },
 		{ type: "image", mimeType: "image/jpeg", data: "/9j/" },
 		{ type: "text", text: "Image 2/2 — source timestamp: 2.75 s" },
-		{ type: "image", mimeType: "image/png", data: "AAEC" },
+		{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
 	]);
+});
+
+test("read_video: unavailable FPS is unknown, not zero frames per second", async () => {
+	const { execute } = fixture({ probe: async () => ({ ...source, sourceFps: 0 }) });
+	const result = await execute();
+	assert.equal(result.content[0].type, "text");
+	assert.match(result.content[0].text, /Source FPS: unknown/);
+	assert.equal(result.details.sourceFps, 0);
+	assert.deepEqual(result.structuredContent, { ...source, sourceFps: null, frames: [] });
 });
 
 test("read_video: repeated indices need one frame, but distinct indices must all be present", async () => {
