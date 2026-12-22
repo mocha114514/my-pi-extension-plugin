@@ -17,10 +17,11 @@ export function deferToRoot(cwd, env) {
 		&& relative(prefix, cwd) === "mpep";
 }
 
-// Pi's Git install omits the SDK and dev dependencies. Mirror Pi 1.10's
-// getAgentDir()/normalizePath here only; --agent-dir is passed through the
-// environment. At runtime the extension uses shared/paths.ts directly.
-export function installCacheDir(cwd, env, home) {
+// Git installs omit the SDK. Mirror Pi's expansion for absolute profiles only:
+// npm's cwd and INIT_CWD can both be the checkout, not the parent Pi's cwd.
+// Pi passes --agent-dir as an absolute path; a relative environment override
+// must wait for the running extension, which knows the actual profile.
+export function installCacheDir(env, home) {
 	let agent = env.PI_CODING_AGENT_DIR;
 	if (!agent) return resolve(home, ".pi", "agent", "mpep-cache");
 	if (process.platform === "win32" && !agent.includes("\\")) {
@@ -32,7 +33,9 @@ export function installCacheDir(cwd, env, home) {
 	} else if (agent.startsWith("file://")) {
 		agent = fileURLToPath(agent);
 	}
-	return resolve(env.INIT_CWD || cwd, agent, "mpep-cache");
+	if (!isLocalExecutable(agent)) return undefined;
+	if (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(agent)) return undefined;
+	return resolve(agent, "mpep-cache");
 }
 
 function ownerIsGone(pid) {
@@ -153,7 +156,12 @@ export async function installDistribution(distribution, request = fetch, options
 
 export async function postinstall({ cwd, env, home, request, warn }) {
 	if (deferToRoot(cwd, env)) return;
-	const distribution = distributionFor(installCacheDir(cwd, env, home));
+	const cacheDir = installCacheDir(env, home);
+	if (!cacheDir) {
+		warn("MPEP: FFmpeg setup needs an absolute local agent directory. Run /m-ffmpeg in the Pi TUI.");
+		return;
+	}
+	const distribution = distributionFor(cacheDir);
 	try {
 		await installDistribution(distribution, request);
 	} catch (error) {

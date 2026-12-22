@@ -96,13 +96,27 @@ test("non-executable paths prevent readiness, installation and repair before cac
 
 test("standalone and Git hooks resolve the Pi agent directory rather than the checkout", () => {
 	const home = resolve("fake-home");
-	const cwd = join(home, "checkout");
 	const agent = join(home, "custom agent");
-	assert.equal(installCacheDir(cwd, {}, home), join(home, ".pi", "agent", "mpep-cache"));
-	for (const value of [agent, "~/custom agent", pathToFileURL(agent).href, "custom agent"]) {
-		const env = { PI_CODING_AGENT_DIR: value, INIT_CWD: home };
-		assert.equal(installCacheDir(cwd, env, home), join(agent, "mpep-cache"));
+	assert.equal(installCacheDir({}, home), join(home, ".pi", "agent", "mpep-cache"));
+	for (const value of [agent, "~/custom agent", pathToFileURL(agent).href]) {
+		const env = { PI_CODING_AGENT_DIR: value, INIT_CWD: join(home, "checkout") };
+		assert.equal(installCacheDir(env, home), join(agent, "mpep-cache"));
 	}
+});
+
+test("a relative agent override never installs into npm's working directory", async t => {
+	const home = await sandbox(t);
+	const env = { PI_CODING_AGENT_DIR: "relative-agent", INIT_CWD: join(home, "checkout") };
+	const warnings = [];
+	assert.equal(installCacheDir(env, home), undefined);
+	await postinstall({
+		cwd: join(home, "package"), env, home,
+		warn: message => warnings.push(message),
+		request: async () => assert.fail("unexpected request"),
+	});
+	assert.deepEqual(await readdir(home), []);
+	assert.equal(warnings.length, 1);
+	assert.match(warnings[0], /\/m-ffmpeg/);
 });
 
 test("a failed installation is nonfatal and the workspace hook never doubles the request", async t => {
@@ -126,7 +140,7 @@ test("a failed installation is nonfatal and the workspace hook never doubles the
 	await postinstall({ ...options, cwd: child, env });
 	assert.equal(warnings.length, 0);
 	await postinstall({ ...options, cwd, env: { ...env, npm_package_name: "my-pi-extension-plugin" } });
-	const pair = distributionFor(installCacheDir(cwd, env, home));
+	const pair = distributionFor(installCacheDir(env, home));
 	assert.equal(requests, pair.files.length ? 1 : 0);
 	assert.equal(warnings.length, 1);
 	assert.ok(warnings[0].includes(manualInstructions(pair)));
