@@ -4,7 +4,7 @@
  */
 
 import type { FetchFunction } from "@earendil-works/pi-ai";
-
+import { acceptedInterruption, guardFallback, TERMINAL_EVENTS } from "./response-lifecycle.ts";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	ResponsesWsError,
@@ -14,16 +14,6 @@ import {
 	type WsRequestContext,
 } from "./ws-client.ts";
 
-const TERMINAL_EVENTS = new Set([
-	"response.completed",
-	"response.incomplete",
-	"response.failed",
-]);
-// Pi 1.11 decides whether to replay the whole turn by matching the assistant's
-// error text. Never append raw socket errors (including their cause or status)
-// to this outcome: the server already accepted the work and may still finish it.
-const ACCEPTED_INTERRUPTION =
-	"The server accepted the Responses request, but its result was lost. Automatic resubmission was suppressed.";
 const encoder = new TextEncoder();
 
 type ResponseMessage = Extract<ResponsesStreamMessage, { type: "message" }>["message"];
@@ -36,20 +26,27 @@ export function createWsFetch(
 	context: WsRequestContext,
 	httpFetch: FetchFunction = globalThis.fetch,
 ): FetchFunction {
-	let useHttp = false;
+	let httpRoute: FetchFunction | undefined;
 	let accepted = false;
+	const fallback: FetchFunction = async (input, init) => {
+		const response = await httpFetch(input, init);
+		const signal = linkSignals([context.signal, init?.signal ?? (input instanceof Request ? input.signal : undefined)]);
+		return guardFallback(response, signal, () => { accepted = true; });
+	};
 	return async (input, init) => {
-		// This fetch belongs to one model call. HTTP attempts keep Pi's retry
-		// policy. Even a repeated SDK fetch cannot re-send an accepted WS create.
-		if (useHttp) return httpFetch(input, init);
-		if (accepted) return failedResponse(new ResponsesWsError(ACCEPTED_INTERRUPTION));
+		// Acknowledgement on either transport commits this logical create. HTTP
+		// errors before that point retain Pi's native status and retry policy.
+		if (accepted) return failedResponse(acceptedInterruption());
+		if (httpRoute) return httpRoute(input, init);
 		const request = new Request(input, init);
 		const stop = linkSignals([request.signal, context.signal]);
 		let lease: WsLease | undefined;
+		let eligible = false;
 		try {
 			if (stop?.aborted) throw abortedError(stop);
 			// Preserve the finalized SDK request, including its body, for the original HTTP fetch.
 			const payload = await readCreatePayload(request.clone());
+			eligible = true;
 			lease = await pool.acquire(new URL(request.url), request.headers, { ...context, signal: stop });
 			if (stop?.aborted) throw abortedError(stop);
 
@@ -69,11 +66,11 @@ export function createWsFetch(
 			lease?.release(false, !rejection && lease.interrupted.aborted && !stop?.aborted);
 			if (stop?.aborted) throw abortedError(stop);
 			if (rejection) return failedResponse(rejection);
-			if (accepted) return failedResponse(new ResponsesWsError(ACCEPTED_INTERRUPTION));
-			// No response was exposed to the SDK. Return the actual HTTP response so
-			// Pi keeps its native status, headers, parser, and HTTP retry behavior.
-			useHttp = true;
-			return httpFetch(request, { signal: stop });
+			if (accepted) return failedResponse(acceptedInterruption());
+			// Unsupported requests were never WS creates. Do not observe their
+			// HTTP bodies. A real fallback keeps its guard across SDK retries.
+			httpRoute = eligible ? fallback : httpFetch;
+			return httpRoute(request, { signal: stop });
 		}
 	};
 }
@@ -97,7 +94,7 @@ function streamWsResponse(
 			// losing an accepted result. Only the latter suppresses Pi's turn retry.
 			const failure = stop?.aborted || error instanceof WsProviderRejection
 				? redactLeaseError(lease, error)
-				: new ResponsesWsError(ACCEPTED_INTERRUPTION);
+				: acceptedInterruption();
 			failStream(controller, failure);
 		}
 	};
