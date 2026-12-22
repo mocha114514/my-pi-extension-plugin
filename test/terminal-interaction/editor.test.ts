@@ -220,6 +220,34 @@ test("terminal-interaction: wheel on ordinary and projected rows, with and witho
 	assert.equal(editor.getCursor().line, 4);
 });
 
+for (const action of ["paste", "cut"]) {
+	test("terminal-interaction: no-op wheel keeps pending " + action + ", actual scroll invalidates it", async (t) => {
+		const { editor, draw, copied } = fixture(t);
+		editor.onPasteImage = () => { setImmediate(() => editor.insertTextAtCursor("pasted")); };
+		const pending = (text: string, delta: number) => {
+			editor.setText(text);
+			editor.handleInput(ctrlA);
+			draw();
+			editor.handleInput(action === "paste" ? ctrlV : ctrlX);
+			return editor.handleMouse(mouse("wheel", 2, 1, 48, delta));
+		};
+		const result = action === "paste" ? "pasted" : "";
+		const tall = "a\nb\nc\nd\ne\nf\ng";
+		assert.equal(pending("short", -1), undefined, "chat receives the wheel");
+		await tick();
+		const shortResult = editor.getText();
+		assert.deepEqual(pending(tall, 1), { handled: true, render: false }, "bottom edge");
+		await tick();
+		const edgeResult = editor.getText();
+		assert.equal(pending(tall, -1)?.render, true);
+		await tick();
+		assert.equal(editor.getCursor().line, 5);
+		assert.equal(editor.getText(), tall, "a stale callback must not mutate the editor");
+		if (action === "cut") assert.deepEqual(copied, ["short", tall, tall]);
+		assert.deepEqual([shortResult, edgeResult], [result, result]);
+	});
+}
+
 test("terminal-interaction: setText clears stale internal and drag selections; late clipboard callbacks cannot edit a new buffer", async (t) => {
 	const { editor, draw, terminal } = fixture(t);
 	editor.setText("before");
@@ -273,6 +301,32 @@ test("terminal-interaction: selection paste is atomic, including paths and large
 	editor.handleInput("\x1a");
 	assert.equal(editor.getExpandedText(), payload, "undo restores the marker and its payload");
 });
+
+for (const [kind, payload] of [
+	["lines", Array.from({ length: 11 }, (_, i) => "line " + i).join("\n")],
+	["chars", "a".repeat(1001)],
+] as const) {
+	test("terminal-interaction: literal paste id survives large replacement and undo (" + kind + ")", (t) => {
+		const { editor } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+		const literal = "[paste #1]";
+		const submitted: string[] = [];
+		editor.onSubmit = (text) => { submitted.push(text); };
+		const replace = () => {
+			editor.handleInput(ctrlA);
+			editor.handleInput("\x1b[200~" + payload + "\x1b[201~");
+			assert.match(editor.getText(), /^\[paste #1 /);
+		};
+		editor.setText(literal);
+		replace();
+		editor.handleInput("\x1a");
+		assert.equal(editor.getText(), literal);
+		assert.equal(editor.getExpandedText(), literal);
+		// Submission clears Pi's undo history, so exercise it on a second paste.
+		replace();
+		editor.handleInput("\r");
+		assert.deepEqual(submitted, [payload]);
+	});
+}
 
 test("terminal-interaction: extension shortcuts win, remapped clear confirms twice and Escape cancels", (t) => {
 	const { editor, tui } = fixture(t, { "app.clear": "alt+x", "app.message.copy": "ctrl+r" });

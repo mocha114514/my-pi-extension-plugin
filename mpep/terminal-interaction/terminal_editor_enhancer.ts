@@ -94,6 +94,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	private ctrlCPending: { timer: NodeJS.Timeout } | null = null;
 	private internalSelection: InternalSelection | null = null;
 	private latestClipboardRequest: symbol | undefined;
+	private pasteIdsBeforeInput?: ReadonlySet<number>;
 	private version = 0;
 	private disposed = false;
 
@@ -290,12 +291,12 @@ export class StylizedDesignEditor extends CustomEditor {
 		const mergedLine = prefix + suffix;
 
 		lines.splice(range.startLine, range.endLine - range.startLine + 1, mergedLine);
-		// Do not leave a removed paste's payload available to a subsequently
-		// typed literal marker. Keep other ids stable, including the new marker
-		// Pi may already have allocated for a replacement paste.
+		// Only old markers can be removed. Pi registers a large paste before
+		// insertion, so a literal in the old selection may now match its new id.
 		if (range.selectedText.includes("[paste #")) {
 			for (const match of range.selectedText.matchAll(/\[paste #(\d+)\b/g)) {
 				const id = Number(match[1]);
+				if (this.pasteIdsBeforeInput && !this.pasteIdsBeforeInput.has(id)) continue;
 				if (!lines.some((line) => line.includes("[paste #" + id + " ") || line.includes("[paste #" + id + "]"))) {
 					this.insertionInternals.pastes.delete(id);
 				}
@@ -535,7 +536,13 @@ export class StylizedDesignEditor extends CustomEditor {
 			this.version++;
 			// A paste chunk can itself look like a shortcut. Only the Editor's
 			// bracketed-paste decoder should see it, not CustomEditor's shortcuts.
-			return Editor.prototype.handleInput.call(this, data);
+			const previous = this.pasteIdsBeforeInput;
+			this.pasteIdsBeforeInput = new Set(this.insertionInternals.pastes.keys());
+			try {
+				return Editor.prototype.handleInput.call(this, data);
+			} finally {
+				this.pasteIdsBeforeInput = previous;
+			}
 		}
 		if (data.startsWith("\x1b") && isKeyRelease(data)) return;
 		const tui = this.selectionTui;
@@ -622,7 +629,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	 */
 	override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type === "press" || event.type === "click" || event.type === "wheel") {
-			this.version++;
+			if (event.type !== "wheel") this.version++;
 			this.cancelExit();
 		}
 		const baseResult = super.handleMouse(event);
@@ -665,6 +672,9 @@ export class StylizedDesignEditor extends CustomEditor {
 			// when the user keeps spinning the wheel inside the input box.
 			return { handled: true, render: false };
 		}
+		// A wheel passed to chat or consumed at the edge leaves pending clipboard
+		// requests valid. Only a real scroll can remap screen selection coordinates.
+		this.version++;
 		internals.scrollOffset = newOffset;
 
 		// Drag the cursor along by one line when the scroll would push it out of the viewport.
