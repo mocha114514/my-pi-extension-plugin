@@ -1,7 +1,7 @@
 import { getAgentDir, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { open, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { bucketKey, dateFormatter, isObject, rowBucket } from "./data.ts";
+import { bucketKey, dateFormatter, isLocalPricingApi, isObject, rowBucket } from "./data.ts";
 import { errorCode } from "./storage.ts";
 import type { Bucket, UsageRow } from "./types.ts";
 import { fields } from "./types.ts";
@@ -17,7 +17,9 @@ export function isModelUsage(kind: string): boolean {
 }
 
 export function pricingApi(kind: string): string | undefined {
-	return kind.startsWith(CHAT_KIND_PREFIX) ? kind.slice(CHAT_KIND_PREFIX.length) || undefined : undefined;
+	if (!kind.startsWith(CHAT_KIND_PREFIX)) return undefined;
+	const api = kind.slice(CHAT_KIND_PREFIX.length);
+	return isLocalPricingApi(api) ? api : undefined;
 }
 
 export function makeUsageRow(
@@ -67,8 +69,8 @@ export function sessionUsageSample(entry: unknown): SessionSample | undefined {
 				const model = typeof message.responseModel === "string" ? message.responseModel : message.model;
 				// Pi groups by the concrete response, but may price the requested alias instead.
 				// Only a direct, catalog-priced chat request provides an unambiguous edit target.
-				const direct = model === message.model && typeof message.api === "string" && message.api &&
-					message.api !== "pi-virtual" && isObject(message.usage) && isObject(message.usage.cost) &&
+				const direct = model === message.model && isLocalPricingApi(message.api) &&
+					isObject(message.usage) && isObject(message.usage.cost) &&
 					message.usage.cost.totalFromProvider !== true;
 				const kind = direct ? CHAT_KIND_PREFIX + message.api : "assistant";
 				row = makeUsageRow(message.usage, kind, message.provider, model, time);

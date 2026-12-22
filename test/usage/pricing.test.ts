@@ -86,6 +86,47 @@ test("duplicate chat targets, duplicate keys, stale drafts and changed registry 
 	assert.throws(() => priceDraft("{}", target, registry), { message: translate("price.ambiguousTarget") });
 });
 
+test("pi-messages usage stays reportable without authorizing local prices, even for same-name models", async t => {
+	const { target, prices } = await setup(t);
+	const { sessionUsageSample } = await import("../../mpep/usage/session-usage.ts");
+	const { modelRows } = await import("../../mpep/usage/table.ts");
+	const { rowBucket, dateFormatter } = await import("../../mpep/usage/data.ts");
+	const bucket = (api: string, sameName: boolean, explicitFalse: boolean) => rowBucket(sessionUsageSample({
+		type: "message", timestamp: "2026-01-01T00:00:00Z", id: "reply",
+		message: {
+			role: "assistant", provider: target.provider, api, model: target.model,
+			...(sameName ? { responseModel: target.model } : {}),
+			usage: { ...prices, cost: { total: 0.25, ...(explicitFalse ? { totalFromProvider: false } : {}) } },
+		},
+	})!.row, dateFormatter("UTC"));
+
+	for (const sameName of [false, true]) {
+		for (const explicitFalse of [false, true]) {
+			const local = bucket(target.chatApi, sameName, explicitFalse);
+			assert.deepEqual(modelRows([local], [])[0].target, target);
+			const remote = bucket("pi-messages", sameName, explicitFalse);
+			const [row] = modelRows([remote], []);
+			assert.deepEqual([row.modelKey, row.calls, row.cost, row.tokens], ["p/m", 1, 0.25, 10]);
+			assert.equal(remote.kind, "assistant");
+			assert.equal(row.target?.chatApi, undefined);
+			assert.equal(modelRows([local, remote], [])[0].target?.chatApi, undefined);
+		}
+	}
+	// Older versions may already have stored this incorrect provenance in a ledger.
+	const legacy = { ...bucket("pi-messages", false, false), kind: "assistant:chat:pi-messages" };
+	assert.equal(modelRows([legacy], [])[0].target?.chatApi, undefined);
+});
+
+test("a matching pi-messages registry entry cannot authorize saving or loading a price draft", async t => {
+	const { priceDraft, updatedPriceDocument, target, prices, model, registry, translate } = await setup(t);
+	const draft = priceDraft("{}", target, registry);
+	const remote = { ...target, chatApi: "pi-messages" };
+	model.api = remote.chatApi;
+	const error = { message: translate("price.ambiguousTarget") };
+	assert.throws(() => updatedPriceDocument("{}", remote, prices, registry, draft.revision), error);
+	assert.throws(() => priceDraft("{}", remote, registry), error);
+});
+
 test("response aliases remain reportable but cannot authorize a price edit, even in mixed rows", async t => {
 	const { priceDraft, registry, translate, target, prices } = await setup(t);
 	const { sessionUsageSample } = await import("../../mpep/usage/session-usage.ts");

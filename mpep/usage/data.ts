@@ -6,6 +6,15 @@ export function isObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * pi-messages forwards the server's usage verbatim. A missing or false
+ * totalFromProvider flag says nothing about pricing by the local catalog.
+ * Apply this rule to new samples, previously tagged rows and draft writes.
+ */
+export function isLocalPricingApi(api: unknown): api is string {
+	return typeof api === "string" && api.length > 0 && api !== "pi-messages" && api !== "pi-virtual";
+}
+
 export function emptyTotals(): Totals {
 	return {
 		calls: 0,

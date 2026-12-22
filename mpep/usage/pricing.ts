@@ -23,6 +23,7 @@ import {
 	type ParseError,
 	parseTree,
 } from "jsonc-parser";
+import { isLocalPricingApi } from "./data.ts";
 import { errorCode } from "./storage.ts";
 
 export const priceFields = [
@@ -43,7 +44,7 @@ type ChatRegistry = Pick<ExtensionContext["modelRegistry"], "find" | "getError">
 
 /** Registry.find is Pi's chat-only lookup. Never infer a chat from a models[] id alone. */
 function chatModel(registry: ChatRegistry, target: ModelTarget) {
-	if (!target.chatApi || target.chatApi === "pi-virtual" || !target.provider || !target.model || registry.getError()) {
+	if (!isLocalPricingApi(target.chatApi) || !target.provider || !target.model || registry.getError()) {
 		throw new Error(t("price.ambiguousTarget"));
 	}
 	const model = registry.find(target.provider, target.model);
