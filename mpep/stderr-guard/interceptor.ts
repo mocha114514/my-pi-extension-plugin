@@ -1,7 +1,7 @@
 // Captures terminal-bound stderr while Pi is rendering the interactive UI.
 
 import type { TUI } from "@earendil-works/pi-tui";
-import { stderrBuffer } from "./buffer.ts";
+import type { StderrLogBuffer } from "./buffer.ts";
 import { isStderrModalActive, showStderrModal } from "./modal.ts";
 import { dismissStderrToast, showStderrToast } from "./toast.ts";
 
@@ -11,7 +11,7 @@ const patches = globalThis as unknown as Record<symbol, (() => void) | undefined
 type WriteCallback = (error?: Error | null) => void;
 
 function isTuiRendering(tui: TUI): boolean {
-	// Pi 1.9 has no public running-state getter. Its interactive TUI proxy forwards
+	// Pi 1.11 has no public running-state getter. Its interactive TUI proxy forwards
 	// reads to the current renderer, including after a regular/fullscreen switch.
 	// ownsTerminal excludes pre-start; stopped flips at the start of stop(), before
 	// terminal cleanup can throw and before uncaughtCrash prints to stderr.
@@ -19,11 +19,14 @@ function isTuiRendering(tui: TUI): boolean {
 	return state.ownsTerminal === true && state.stopped === false;
 }
 
-export function installStderrInterceptor(getTui: () => TUI | undefined): () => void {
+export function installStderrInterceptor(
+	getTui: () => TUI | undefined,
+	stderrBuffer: StderrLogBuffer,
+	stderr = process.stderr,
+): () => void {
 	// Restore the previous guard before capturing the write method to avoid stacking.
 	patches[patchSlot]?.();
 
-	const stderr = process.stderr;
 	if (stderr.isTTY !== true) return () => {};
 
 	const originalDescriptor = Object.getOwnPropertyDescriptor(stderr, "write");
@@ -42,9 +45,12 @@ export function installStderrInterceptor(getTui: () => TUI | undefined): () => v
 		}
 
 		const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+		// A standalone BEL is a terminal signal (including turn-notify's fallback),
+		// not a log line. Preserve the original bytes, callback and backpressure.
+		if (text === "\x07") return Reflect.apply(originalWrite, this, arguments);
 		const addedCount = stderrBuffer.append(text);
 		if (addedCount > 0 && !isStderrModalActive()) {
-			showStderrToast(tui, () => showStderrModal(tui), addedCount);
+			showStderrToast(tui, () => showStderrModal(tui, stderrBuffer), addedCount);
 		}
 
 		const callback = typeof encodingOrCb === "function" ? encodingOrCb : cb;

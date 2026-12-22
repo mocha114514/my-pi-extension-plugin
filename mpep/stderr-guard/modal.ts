@@ -8,39 +8,40 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	matchesKey,
-	stripTerminalSequences,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { getLocale } from "../shared/i18n/index.ts";
-import { stderrBuffer } from "./buffer.ts";
+import type { StderrLogBuffer } from "./buffer.ts";
+
+const CLOSE_LABEL = "[Esc/q] Close";
 
 export interface StderrModalOptions {
+	buffer: StderrLogBuffer;
 	tui: TUI;
 	onClose: () => void;
 }
 
 export class StderrModalComponent implements Component {
+	private readonly buffer: StderrLogBuffer;
 	private readonly tui: TUI;
 	private readonly onClose: () => void;
 	private handle?: OverlayHandle;
 	private scrollOffset = 0;
-	private viewportHeight = 20;
-	private viewportWidth = 80;
+	private viewportHeight = 0;
+	private closeColumn: number | undefined;
 	private isDisposed = false;
 	private isCopying = false;
 	private copyStatus?: string;
 	private unsubscribeBuffer?: () => void;
 
 	constructor(options: StderrModalOptions) {
+		this.buffer = options.buffer;
 		this.tui = options.tui;
 		this.onClose = options.onClose;
 
-		// Initial scroll position: tail by default (show latest logs)
-		this.scrollToBottom();
-
 		// Update if new logs arrive while modal is open
-		this.unsubscribeBuffer = stderrBuffer.subscribe(() => {
+		this.unsubscribeBuffer = this.buffer.subscribe(() => {
 			this.scrollToBottom();
 			this.tui.requestRender();
 		});
@@ -51,96 +52,75 @@ export class StderrModalComponent implements Component {
 	}
 
 	private scrollToBottom(): void {
-		const count = stderrBuffer.getCount();
+		const count = this.buffer.getCount();
 		this.scrollOffset = Math.max(0, count - this.viewportHeight);
 	}
 
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		if (this.isDisposed) return [];
+		if (this.isDisposed || width <= 0) return [];
 
-		const entries = stderrBuffer.getEntries();
-		const terminalRows = this.tui.terminal.rows || 30;
-		const terminalCols = this.tui.terminal.columns || 100;
-
-		// Modal dimensions: 85% of terminal width and 80% of terminal height
-		const modalWidth = Math.max(40, Math.min(130, Math.floor(terminalCols * 0.85)));
-		const modalHeight = Math.max(12, Math.min(45, Math.floor(terminalRows * 0.80)));
-		this.viewportWidth = modalWidth - 4; // 2 cols border, 2 cols padding
-		this.viewportHeight = modalHeight - 4; // Top border/header, bottom border/footer
-
+		// Pi allocates the overlay width, including any clamping after a resize.
+		// Keep at least one log row even when the usual chrome cannot fit.
+		const rows = this.tui.terminal.rows;
+		const height = Math.min(rows, Math.max(12, Math.min(45, Math.floor(rows * 0.8))));
+		const header = height >= 2 && width >= 16;
+		const footer = height >= 3 && header;
+		const columns = height >= 4 && width >= 26;
+		const entries = this.buffer.getEntries();
+		const atTail = this.viewportHeight === 0 || this.scrollOffset + this.viewportHeight >= entries.length;
+		this.viewportHeight = height - Number(header) - Number(footer) - Number(columns);
 		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
-		this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset));
+		this.scrollOffset = atTail ? maxOffset : Math.min(maxOffset, this.scrollOffset);
 
 		const lines: string[] = [];
-
-		// Colors
-		const borderStyle = "\x1b[38;5;244m"; // Muted gray
-		const titleStyle = "\x1b[1;38;5;214m"; // Amber bold
-		const metaStyle = "\x1b[38;5;246m"; // Gray
-		const hotkeyStyle = "\x1b[1;37m"; // Bold white
-		const timeStyle = "\x1b[38;5;242m"; // Dim timestamp
+		const border = "\x1b[38;5;244m";
+		const title = "\x1b[1;38;5;214m";
+		const meta = "\x1b[38;5;246m";
+		const time = "\x1b[38;5;242m";
 		const reset = "\x1b[0m";
+		const edge = (top: boolean, left: string, right: string) => {
+			const room = width - 2 - visibleWidth(right);
+			const label = truncateToWidth(left, room, "…");
+			const rule = "─".repeat(room - visibleWidth(label));
+			return `${border}${top ? "╭" : "╰"}${top ? title : meta}${label}${reset}` +
+				`${border}${rule}${top ? meta : title}${right}${reset}` +
+				`${border}${top ? "╮" : "╯"}${reset}`;
+		};
 
-		// 1. Top Border with Title & Close Action
-		const titleText = ` 📟 Captured stderr Logs (${entries.length} lines) `;
-		const actionsText = ` [c] Copy  [x] Clear  [Esc/q] Close `;
-		const topContentWidth = visibleWidth(titleText) + visibleWidth(actionsText);
-		const topFillerWidth = Math.max(0, modalWidth - 2 - topContentWidth);
-		const topBorder = `${borderStyle}╭${reset}${titleStyle}${titleText}${reset}${borderStyle}${"─".repeat(topFillerWidth)}${reset}${metaStyle}${actionsText}${reset}${borderStyle}╮${reset}`;
-		lines.push(topBorder);
-
-		// 2. Subtitle / Column header
-		const subHeader = `${borderStyle}│${reset} ${metaStyle}${"TIME".padEnd(9)} ${"LOG CONTENT".padEnd(this.viewportWidth - 10)}${reset} ${borderStyle}│${reset}`;
-		lines.push(truncateToWidth(subHeader, modalWidth, `${borderStyle}│${reset}`));
-
-		// 3. Log Lines Viewport
-		const visibleSlice = entries.slice(this.scrollOffset, this.scrollOffset + this.viewportHeight);
-
-		for (let i = 0; i < this.viewportHeight; i++) {
-			const entry = visibleSlice[i];
-			let lineContent = "";
-
-			if (entry) {
-				const timePart = `${timeStyle}${entry.timeStr}${reset} `;
-				const availableLogWidth = Math.max(10, this.viewportWidth - 10);
-				const logPart = truncateToWidth(entry.plain, availableLogWidth, "…");
-				lineContent = `${timePart}${logPart}`;
-			} else if (entries.length === 0 && i === 2) {
-				lineContent = `${metaStyle}  (No stderr output captured yet. System is clean.)${reset}`;
-			}
-
-			// Scrollbar indicator calculation
-			let scrollbarChar = " ";
-			if (entries.length > this.viewportHeight) {
-				const thumbStart = Math.floor((this.scrollOffset / entries.length) * this.viewportHeight);
-				const thumbHeight = Math.max(1, Math.floor((this.viewportHeight / entries.length) * this.viewportHeight));
-				if (i >= thumbStart && i < thumbStart + thumbHeight) {
-					scrollbarChar = `${metaStyle}█${reset}`;
-				} else {
-					scrollbarChar = `${borderStyle}│${reset}`;
-				}
-			}
-
-			const paddedLine = ` ${truncateToWidth(lineContent, this.viewportWidth, "")} `;
-			// Ensure strict column alignment
-			const currentVisWidth = visibleWidth(paddedLine);
-			const filler = currentVisWidth < modalWidth - 3 ? " ".repeat(modalWidth - 3 - currentVisWidth) : "";
-			const row = `${borderStyle}│${reset}${paddedLine}${filler}${scrollbarChar}${borderStyle}│${reset}`;
-			lines.push(row);
+		this.closeColumn = undefined;
+		if (header) {
+			const keys = width >= 54 ? " [c] Copy  [x] Clear  " : "";
+			this.closeColumn = width - 1 - visibleWidth(CLOSE_LABEL);
+			lines.push(edge(true, ` 📟 Captured stderr Logs (${entries.length} lines) `, keys + CLOSE_LABEL));
+		}
+		if (columns) {
+			lines.push(`${border}│${reset} ${meta}TIME      ${"LOG CONTENT".padEnd(width - 14)}${reset} ${border}│${reset}`);
 		}
 
-		// 4. Bottom Footer with Navigation instructions
-		const scrollPercent = entries.length > 0 ? Math.round(((this.scrollOffset + Math.min(entries.length, this.viewportHeight)) / entries.length) * 100) : 100;
-		const footerRight = ` [${scrollPercent}%] `;
-		const footerLeft = this.copyStatus
-			? truncateToWidth(` ${this.copyStatus} `, modalWidth - 2 - visibleWidth(footerRight), "…")
-			: ` ↑/↓: Scroll • PgUp/PgDn: Page • c: Copy • Esc/q: Close `;
-		const bottomFiller = Math.max(0, modalWidth - 2 - visibleWidth(footerLeft) - visibleWidth(footerRight));
-		const bottomBorder = `${borderStyle}╰${reset}${metaStyle}${footerLeft}${reset}${borderStyle}${"─".repeat(bottomFiller)}${reset}${titleStyle}${footerRight}${reset}${borderStyle}╯${reset}`;
-		lines.push(bottomBorder);
-
+		const thumbHeight = Math.max(1, Math.floor(this.viewportHeight ** 2 / Math.max(1, entries.length)));
+		const thumbTop = maxOffset ? Math.round(this.scrollOffset / maxOffset * (this.viewportHeight - thumbHeight)) : 0;
+		for (let row = 0; row < this.viewportHeight; row++) {
+			const entry = entries[this.scrollOffset + row];
+			const prefix = columns && entry ? `${time}${entry.timeStr}${reset}  ` : "";
+			const empty = !entries.length && row === Math.min(2, this.viewportHeight - 1);
+			const text = entry?.plain ?? (empty ? "(No stderr output captured yet. System is clean.)" : "");
+			if (!header) {
+				lines.push(truncateToWidth(text, width, "…"));
+				continue;
+			}
+			const content = truncateToWidth(prefix + text, width - 4, "…");
+			const padding = " ".repeat(width - 4 - visibleWidth(content));
+			const thumb = maxOffset > 0 && row >= thumbTop && row < thumbTop + thumbHeight;
+			lines.push(`${border}│${reset} ${content}${padding}${border}${thumb ? "█" : " "}│${reset}`);
+		}
+		if (footer) {
+			const lastVisible = Math.min(entries.length, this.scrollOffset + this.viewportHeight);
+			const percent = entries.length ? Math.round(lastVisible / entries.length * 100) : 100;
+			const hint = this.copyStatus ?? "↑/↓: Scroll • PgUp/PgDn: Page • c: Copy • Esc/q: Close";
+			lines.push(edge(false, ` ${hint} `, ` [${percent}%] `));
+		}
 		return lines;
 	}
 
@@ -166,14 +146,14 @@ export class StderrModalComponent implements Component {
 
 		// Clear logs trigger
 		if (data === "x" || data === "X") {
-			stderrBuffer.clear();
+			this.buffer.clear();
 			this.copyStatus = undefined;
 			this.scrollOffset = 0;
 			this.tui.requestRender();
 			return true;
 		}
 
-		const entries = stderrBuffer.getEntries();
+		const entries = this.buffer.getEntries();
 		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
 
 		// Up
@@ -224,7 +204,7 @@ export class StderrModalComponent implements Component {
 
 	private async copyLogs(): Promise<void> {
 		if (this.isCopying) return;
-		const text = stderrBuffer.toPlainText();
+		const text = this.buffer.toPlainText();
 		if (!text) return;
 
 		this.isCopying = true;
@@ -249,7 +229,7 @@ export class StderrModalComponent implements Component {
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
 		if (this.isDisposed) return { handled: false };
 
-		const entries = stderrBuffer.getEntries();
+		const entries = this.buffer.getEntries();
 		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
 
 		// Mouse wheel scrolling
@@ -262,16 +242,14 @@ export class StderrModalComponent implements Component {
 			}
 		}
 
-		// Click inside or close button
-		if (event.type === "click" || (event.type === "release" && event.button === "left")) {
-			// If clicking on top right [Esc/q] Close area, dismiss
-			if (event.y === 0 && event.x >= this.viewportWidth - 10) {
-				this.dispose();
-				return { handled: true };
-			}
-			return { handled: true };
+		// The close hit area follows the rendered label, not the nominal terminal width.
+		if (
+			(event.type === "click" || event.type === "release") && event.button === "left" &&
+			event.y === 0 && this.closeColumn !== undefined &&
+			event.x >= this.closeColumn && event.x < this.closeColumn + visibleWidth(CLOSE_LABEL)
+		) {
+			this.dispose();
 		}
-
 		return { handled: true };
 	}
 
@@ -294,10 +272,11 @@ export class StderrModalComponent implements Component {
  */
 let activeModal: StderrModalComponent | undefined;
 
-export function showStderrModal(tui: TUI): void {
+export function showStderrModal(tui: TUI, buffer: StderrLogBuffer): void {
 	if (activeModal) return;
 
 	const modal = new StderrModalComponent({
+		buffer,
 		tui,
 		onClose: () => {
 			activeModal = undefined;
@@ -306,6 +285,9 @@ export function showStderrModal(tui: TUI): void {
 
 	const handle = tui.showOverlay(modal, {
 		anchor: "center",
+		width: "85%",
+		minWidth: 40,
+		maxHeight: "100%",
 	});
 	modal.setHandle(handle);
 	activeModal = modal;

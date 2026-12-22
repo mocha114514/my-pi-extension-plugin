@@ -95,6 +95,3 @@ export class StderrLogBuffer {
 		return () => this.listeners.delete(listener);
 	}
 }
-
-/** Global singleton buffer instance */
-export const stderrBuffer = new StderrLogBuffer();

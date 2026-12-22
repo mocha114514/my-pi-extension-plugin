@@ -5,7 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
-import { stderrBuffer } from "./buffer.ts";
+import { StderrLogBuffer } from "./buffer.ts";
 import { installStderrInterceptor } from "./interceptor.ts";
 import { dismissStderrModal, showStderrModal } from "./modal.ts";
 
@@ -14,17 +14,21 @@ const BRIDGE_WIDGET_KEY = "mpep.stderr-guard.tui-bridge";
 export default function stderrGuard(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("stderr-guard")) return;
 
+	// Pi may reuse the module across same-cwd sessions. A new factory must
+	// never inherit the previous session's logs, even before session_start.
+	const stderrBuffer = new StderrLogBuffer();
 	let activeTui: TUI | undefined;
 	let releaseUi: (() => void) | undefined;
 
 	pi.on("session_start", (_event, ctx) => {
 		releaseUi?.();
+		stderrBuffer.clear();
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 
 		// Pi disposes widgets on UI reset. The empty widget adds no lines below the editor.
 		ctx.ui.setWidget(BRIDGE_WIDGET_KEY, (tui) => {
 			activeTui = tui;
-			const uninstall = installStderrInterceptor(() => activeTui);
+			const uninstall = installStderrInterceptor(() => activeTui, stderrBuffer);
 			const dispose = () => {
 				if (releaseUi !== dispose) return;
 				releaseUi = undefined;
@@ -53,7 +57,7 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 				return;
 			}
 
-			showStderrModal(activeTui);
+			showStderrModal(activeTui, stderrBuffer);
 		},
 	});
 }
