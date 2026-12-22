@@ -85,18 +85,20 @@ export interface TurnAnchor {
 }
 
 export function nearestTurn(anchors: readonly TurnAnchor[], center: number): CookedTurn | undefined {
-	let nearest: CookedTurn | undefined;
-	let distance = Number.POSITIVE_INFINITY;
-	for (const anchor of anchors) {
-		// Distance to the text area, not its midpoint: a long visible reply remains selected.
-		const next = Math.max(anchor.top - center, center - anchor.bottom, 0);
-		// Anchors are in document order; exact ties prefer the following round.
-		if (next <= distance) {
-			distance = next;
-			nearest = anchor.turn;
-		}
+	// Painted message ranges are ordered and disjoint. Only the ranges on
+	// either side of the focus row can win; exact ties favor the later one.
+	let low = 0;
+	let high = anchors.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (anchors[mid]!.bottom < center) low = mid + 1;
+		else high = mid;
 	}
-	return nearest;
+	const previous = anchors[low - 1];
+	const next = anchors[low];
+	if (!next) return previous?.turn;
+	if (!previous || next.top - center <= center - previous.bottom) return next.turn;
+	return previous.turn;
 }
 
 /** Seconds carry into minutes, hours and days; keep all lower units visible. */

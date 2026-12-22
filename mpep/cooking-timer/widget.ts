@@ -1,9 +1,10 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { t } from "../shared/i18n/index.ts";
 import { type Component, type TUI, truncateToWidth } from "@earendil-works/pi-tui";
 import { createEditorStatus } from "./editor-status.ts";
 import { collectTurns, formatElapsed, timingForTurn } from "./history.ts";
 import { selectViewportTurn } from "./viewport.ts";
+import { createViewportSync } from "./viewport-sync.ts";
 
 const TIMING_LABELS = {
 	completed: "timer.cooked",
@@ -16,36 +17,63 @@ export function createCookedWidget(tui: TUI, ctx: ExtensionContext, working: () 
 	let reserveRow = false;
 	let pending = false;
 	let disposed = false;
+	let embedded = false;
+	let branch: {
+		leaf: SessionEntry | undefined;
+		entries: readonly SessionEntry[];
+		turns: ReturnType<typeof collectTurns>;
+	} | undefined;
 	const border = createEditorStatus(tui, () => !working() && text ? ctx.ui.theme.fg("dim", text) : "");
-	return {
-		render(width) {
-			if (disposed) return [];
-			const embedded = border.sync();
-			if (working()) return [];
-			if (!pending) {
-				pending = true;
-				// Widget measurement can precede transcript layout. Read once after the
-				// entire render finishes, so resize/folding/navigation use the same geometry.
-				queueMicrotask(() => {
-					pending = false;
-					if (disposed || working()) return;
-					const entries = ctx.sessionManager.getBranch();
-					const turns = collectTurns(entries);
-					const timing = timingForTurn(selectViewportTurn(tui, entries, turns));
-					const next = timing ? t(TIMING_LABELS[timing.outcome], { elapsed: formatElapsed(timing.elapsedMs / 1000) }) : "";
-					// Keep the dock height stable while browsing unknown/incomplete rounds;
-					// otherwise adding this line can itself change the center-nearest round.
-					const nextReserve = turns.length > 0;
-					if (next === text && nextReserve === reserveRow) return;
-					text = next;
-					reserveRow = nextReserve;
-					tui.requestRender();
-				});
+	const viewport = createViewportSync(tui, schedule);
+
+	function schedule() {
+		if (pending || disposed || working()) return;
+		pending = true;
+		// Measurement may precede transcript layout. Coalesce all measurements and
+		// the fullscreen frame hook into one read of the completed layout.
+		queueMicrotask(() => {
+			pending = false;
+			if (disposed || working()) return;
+			const leaf = ctx.sessionManager.getLeafEntry();
+			if (!branch || branch.leaf !== leaf) {
+				const entries = ctx.sessionManager.getBranch();
+				branch = { leaf, entries, turns: collectTurns(entries) };
 			}
+			const timing = timingForTurn(selectViewportTurn(tui, branch.entries, branch.turns));
+			const next = timing ? t(TIMING_LABELS[timing.outcome], { elapsed: formatElapsed(timing.elapsedMs / 1000) }) : "";
+			// A missing duration must not resize the dock and shift the viewport center.
+			const nextReserve = branch.turns.length > 0;
+			if (next === text && nextReserve === reserveRow) return;
+			const resized = !embedded && nextReserve !== reserveRow;
+			text = next;
+			reserveRow = nextReserve;
+			if (resized) tui.requestRender();
+			else viewport.repaint(widget, embedded);
+		});
+	}
+
+	const widget = {
+		render(width: number) {
+			if (disposed) return [];
+			viewport.sync();
+			embedded = border.sync();
+			if (working()) return [];
+			schedule();
 			return reserveRow && !embedded ? [text ? truncateToWidth(` ${ctx.ui.theme.fg("dim", text)}`, Math.max(1, width)) : ""] : [];
 		},
 		invalidate() {},
-		refresh() { text = ""; tui.requestRender(); },
-		dispose() { disposed = true; text = ""; border.dispose(); },
+		refresh() {
+			branch = undefined;
+			text = "";
+			tui.requestRender();
+		},
+		dispose() {
+			disposed = true;
+			branch = undefined;
+			text = "";
+			viewport.dispose();
+			border.dispose();
+		},
 	};
+	return widget;
 }
