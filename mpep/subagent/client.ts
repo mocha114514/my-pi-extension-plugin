@@ -32,6 +32,7 @@ import { getPiInvocation } from "./pi-invocation.ts";
 import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } from "./command-work.ts";
 export { getPiInvocation, isStandalonePi } from "./pi-invocation.ts";
 import { setTimeout as delay } from "node:timers/promises";
+import { isPluginEnabled } from "../manager/preferences.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE, type ChildCapabilities } from "./extension-guard.ts";
 import { MCP_DIAGNOSTICS, MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, readMcpNames, type McpDiagnostic } from "./mcp.ts";
@@ -231,6 +232,8 @@ export class RpcSubprocess {
 	private activePromptId: string | undefined;
 	private capabilityToken: string | undefined;
 	private capabilityGeneration = 0;
+	// Unconfirmed preferences must never be interpreted as an opt-out.
+	private guardRequired: (generation: number) => boolean = () => true;
 	private childCapabilities: ChildCapabilities | undefined;
 	private readonly requiresMcp: boolean;
 	private readonly mcpDiagnosticCodes = new Set<McpDiagnostic>();
@@ -319,6 +322,13 @@ export class RpcSubprocess {
 	}
 
 	private spawnProcess(signal: AbortSignal): ChildProcess {
+		// A managed writer must never silently downgrade to a raw RPC client
+		// when a launch plan loses its final entry or its child marker.
+		const guard = this.env?.[DELETE_GUARD_CHILD_ENV];
+		const last = this.args.lastIndexOf("--extension");
+		if (this.expectedSession && (!guard || !path.isAbsolute(guard) || last < 0 || this.args[last + 1] !== guard)) {
+			throw new RpcProtocolError("Missing final managed delete-guard entry in subagent launch plan");
+		}
 		const invocation = getPiInvocation(this.args);
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
@@ -337,6 +347,8 @@ export class RpcSubprocess {
 		delete env.MPEP_POSIX_BASH_ADAPTER_TOKEN;
 		if (this.env?.[DELETE_GUARD_CHILD_ENV] || invocation.requiresBashAdapter) {
 			const token = `${invocation.requiresBashAdapter ? "mac" : "guard"}:${randomUUID()}`;
+			const initialGuard = isPluginEnabled("delete-guard");
+			this.guardRequired = generation => generation === 1 ? initialGuard : isPluginEnabled("delete-guard");
 			this.capabilityToken = env[CHILD_CAPABILITY_ENV] = token;
 			if (invocation.requiresBashAdapter) env.MPEP_POSIX_BASH_ADAPTER_TOKEN = token;
 		}
@@ -539,6 +551,9 @@ export class RpcSubprocess {
 			if (phase === "ready" && this.capabilityGeneration > 0 && generation === this.capabilityGeneration &&
 				!this.childCapabilities && (guard === "registered" || guard === "disabled") && validBash &&
 				mcp === (this.requiresMcp ? "filtered" : undefined)) {
+				// A fresh launch must match the parent's opt-in. On reload sample the
+				// current preference again so an explicit disable remains effective.
+				if (this.guardRequired(generation) !== (guard === "registered")) throw new Error("Managed deletion guard mismatch");
 				this.childCapabilities = { guard, bash: bash ?? null, ...(mcp === "filtered" ? { mcp } : {}) };
 				return true;
 			}

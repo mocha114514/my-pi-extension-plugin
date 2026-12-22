@@ -346,6 +346,7 @@ export default pi => {
 test("RPC readiness is required at startup and invalidated until the next generation is verified", async t => {
 	const client = new RpcSubprocess(process.cwd(), []);
 	const token = client.capabilityToken = "mac:test-client";
+	client.guardRequired = generation => generation === 1;
 	client.alive = true;
 	const proc = client.proc = { unref() {}, stdin: { write() { assert.fail("Readiness failure must not dispatch work"); } } };
 	t.mock.method(client, "sendWithTimeout", async () => ({ sessionId: "fixture", isStreaming: false, isCompacting: false, pendingMessageCount: 0 }));
@@ -363,6 +364,22 @@ test("RPC readiness is required at startup and invalidated until the next genera
 	await assert.rejects(client.verifySession({ id: "fixture" }), /did not confirm/);
 	notice(2, "ready", { guard: "disabled", bash: { tool: "external", user: "extension-hook" } });
 	await client.verifySession({ id: "fixture" });
+});
+
+test("an enabled launch cannot publish or use a disabled guard capability", () => {
+	const client = new RpcSubprocess(process.cwd(), []);
+	client.alive = true;
+	const token = client.capabilityToken = "guard:fixture";
+	const failures = [];
+	client.onExit((_code, error) => failures.push(error));
+	for (const phase of ["loading", "ready"]) {
+		const data = { generation: 1, phase, guard: "disabled", bash: null };
+		client.handleLine(JSON.stringify({ type: "extension_ui_request", id: phase, method: "notify",
+			message: CHILD_CAPABILITY_NOTICE + token + ":" + JSON.stringify(data) }));
+	}
+	assert.equal(client.alive, false);
+	assert.equal(client.childCapabilities, undefined);
+	assert.match(failures[0].message, /invalid subagent extension capabilities/);
 });
 
 test("managed Bash handles missing streams, spawn errors and signal status on both output paths", async t => {

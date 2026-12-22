@@ -6,6 +6,7 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { DELETE_GUARD_CHILD_ENV, type DeleteApprovalRequest } from "../shared/delete-approval.ts";
 import { t } from "../shared/i18n/index.ts";
 import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
+import { provideManagedGuard } from "./managed-proof.ts";
 import { detectDeletion } from "./detection.ts";
 
 interface RunnerGuard {
@@ -17,7 +18,7 @@ interface RunnerGuard {
 	warnAboutOrder: (ctx: ExtensionContext) => void;
 }
 
-// Pi 1.10 creates a new ModelRegistry wrapper per AgentSession._buildRuntime,
+// Pi 1.11 creates a new ModelRegistry wrapper per AgentSession._buildRuntime,
 // even on reload with the same session manager. All contexts from that runner
 // share the wrapper, unlike the separate APIs passed to extension factories.
 type RunnerGuards = WeakMap<ExtensionContext["modelRegistry"], RunnerGuard | null>;
@@ -60,7 +61,12 @@ function managedEntry(): string | undefined {
 	const entry = process.env[DELETE_GUARD_CHILD_ENV];
 	const finalExtension = process.argv.lastIndexOf("--extension");
 	// An inherited marker alone must not suppress a normal Pi's manual guard.
-	return entry && entry !== "1" && finalExtension >= 0 && process.argv[finalExtension + 1] === entry ? entry : undefined;
+	if (!entry || finalExtension < 0) return;
+	const actual = process.argv[finalExtension + 1];
+	if (entry !== "1") return actual === entry ? entry : undefined;
+	if (process.env.MPEP_CHRISTINA_WORKER !== "1" || !actual) return;
+	const worker = fileURLToPath(new URL("../christina-mode/worker/managed-guard.ts", import.meta.url));
+	return actual === worker ? actual : undefined;
 }
 
 interface RunnerExtension {
@@ -142,10 +148,10 @@ export default function deleteGuard(pi: ExtensionAPI): void {
 export function installManagedDeleteGuard(pi: ExtensionAPI, entryUrl: string): void {
 	const entry = fileURLToPath(entryUrl);
 	if (managedEntry() !== entry) return;
-	registerDeleteGuard(pi, true, entry);
+	registerDeleteGuard(pi, true, entry, true);
 }
 
-function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): void {
+function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, managed = false): void {
 	if (!isPluginEnabled("delete-guard")) return;
 	const owner = Symbol();
 
@@ -178,15 +184,21 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 		return guard;
 	};
 
-	pi.on("tool_call", async (event, ctx) => {
+	// Receipt for this exact dispatch object, never a remembered decision
+	// or permission for another invocation with the same provider call ID.
+	const observed = new WeakSet<object>();
+	const attach = () => pi.on("tool_call", async (event, ctx) => {
 		try {
 			const guard = bind(ctx);
 			// Only a duplicate can defer to another handler. A retired runner
 			// has no approver, but still allows ordinary non-deletion calls.
-			if (guard === undefined) return;
-			guard?.warnAboutOrder(ctx);
+			if (guard === undefined) return managed ? blocked("Managed deletion guard lost ownership.") : undefined;
+			if (!managed) guard?.warnAboutOrder(ctx);
 			const intent = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
-			if (!intent) return;
+			if (!intent) {
+				if (managed && guard) observed.add(event);
+				return;
+			}
 			if (guard === null) return blocked("Deletion blocked: this runner has shut down. Nothing was executed.");
 			const { lifetime, queue } = guard;
 			const { parentToolCallId } = event;
@@ -217,6 +229,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 					return blocked(`Deletion was not approved${reasonSuffix} Nothing was executed. ${doNotBypass}`);
 				}
 				if (JSON.stringify(event.input) !== originalInput) return blocked("Tool arguments changed during approval. The changed command was not approved.");
+				if (managed) observed.add(event);
 				return;
 			}
 
@@ -255,10 +268,21 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): v
 		}
 	});
 
+	if (managed) {
+		provideManagedGuard(pi, {
+			attach,
+			consume: event => observed.delete(event),
+			owns(registry) {
+				const guard = installations.get(registry);
+				return guard?.owner === owner && !guard.lifetime.signal.aborted;
+			},
+		});
+	} else attach();
+
 	pi.on("session_start", (_event, ctx) => { bind(ctx, true); });
 	// Pi emits this after session_start handlers finish, including on reload.
 	pi.on("resources_discover", (_event, ctx) => {
-		bind(ctx)?.warnAboutOrder(ctx);
+		if (!managed) bind(ctx)?.warnAboutOrder(ctx);
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		const key = ctx.modelRegistry;

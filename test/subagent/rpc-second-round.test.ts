@@ -51,7 +51,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 	const sessionId = instance.meta.sessionId;
 	const sessionFile = path.join(instance.dir, `fixture_${sessionId}.jsonl`);
 	const client = new RpcSubprocess(root, [], undefined, undefined, { id: sessionId, file: fresh ? undefined : sessionFile });
-	if (token) Object.assign(client, { capabilityToken: token, childCapabilities: { guard: "disabled", bash: null } });
+	if (token) Object.assign(client, { capabilityToken: token, childCapabilities: { guard: "registered", bash: null } });
 	pool.attachClient(instance, client);
 	const wire = client as unknown as { handleData(text: string): void; handleClose(code: number): void; proc: object };
 	const send = (frame: object) => wire.handleData(`${JSON.stringify(frame)}\n`);
@@ -104,7 +104,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 		exit: () => wire.handleClose(0),
 		onSeal: (callback: NonNullable<typeof seal>) => { seal = callback; },
 		capability(phase: "loading" | "ready" | "replaced", generation = 1) {
-			const payload = { phase, generation, guard: "disabled", bash: null };
+			const payload = { phase, generation, guard: "registered", bash: null };
 			send({ type: "extension_ui_request", id: randomUUID(), method: "notify",
 				message: `${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify(payload)}` });
 		},
