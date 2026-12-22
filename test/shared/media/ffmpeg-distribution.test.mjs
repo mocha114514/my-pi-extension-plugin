@@ -134,7 +134,8 @@ test("reject corrupt downloads before publication, reuse verified files and acce
 	assert.deepEqual(await resolvePair(pair), expected);
 	if (!pair.windows) {
 		await chmod(probe.path, 0o600);
-		await assert.rejects(resolvePair(pair), /chmod u\+x/);
+		await assert.rejects(resolvePair(pair), /\/m-ffmpeg/);
+		assert.match(manualInstructions(pair), /chmod u\+x/);
 	}
 });
 
@@ -153,7 +154,12 @@ test("skipped scripts: lookup stays offline and concurrent notices share one per
 	const cache = await sandbox(t);
 	const pair = distributionFor(cache);
 	const instructions = manualInstructions(pair);
-	await assert.rejects(resolveMediaBinaries(cache), { message: instructions });
+	await assert.rejects(resolveMediaBinaries(cache), error => {
+		assert.match(error.message, /FFmpeg.*\/m-ffmpeg/);
+		assert.ok(!error.message.includes(cache));
+		assert.doesNotMatch(error.message, /https:|chmod|dependencies/);
+		return true;
+	});
 	assert.deepEqual(await readdir(cache), []);
 	const messages = [];
 	let dialogs = 0;
