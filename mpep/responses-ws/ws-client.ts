@@ -110,8 +110,6 @@ export interface WsLease {
 	events: AsyncIterableIterator<ResponsesStreamMessage>;
 	/** Fails this lease on physical connection loss, including an unread body. */
 	readonly interrupted: AbortSignal;
-	/** Upgrade response headers, filled once the handshake completes. */
-	readonly responseHeaders: Headers;
 	send(payload: Record<string, unknown>): void;
 	/** Scrub transport error text, including immutable nested SDK errors. */
 	redactErrorMessage(message: string): string;
@@ -131,16 +129,11 @@ export class ResponsesWsError extends Error {
 
 type PlatformSocket = WebSocket;
 
-interface UpgradeResponse {
-	headers?: Record<string, string | string[] | undefined>;
-}
-
 interface PoolEntry {
 	key: string;
 	sessionId?: string;
 	socket: ResponsesWS;
 	agent?: HttpsProxyAgent<string>;
-	responseHeaders: Headers;
 	secrets: string[];
 	openedAt: number;
 	state: "connecting" | "leased" | "idle" | "recovering" | "closed";
@@ -160,7 +153,6 @@ interface PoolEntry {
 	onError: (error: unknown) => void;
 	onClose: () => void;
 	onReconnected: () => void;
-	onUpgrade: (response: UpgradeResponse) => void;
 	onTraffic: () => void;
 }
 
@@ -317,7 +309,6 @@ export class ResponsesWsPool {
 			sessionId: context.sessionId,
 			socket,
 			agent,
-			responseHeaders: new Headers(),
 			secrets,
 			openedAt: this.now(),
 			state: "connecting",
@@ -330,7 +321,6 @@ export class ResponsesWsPool {
 			onError: () => undefined,
 			onClose: () => undefined,
 			onReconnected: () => undefined,
-			onUpgrade: () => undefined,
 			onTraffic: () => undefined,
 		};
 		entry = owned;
@@ -360,9 +350,6 @@ export class ResponsesWsPool {
 			owned.recovering = false;
 			owned.failed = false;
 			if (owned.state === "recovering") this.park(owned);
-		};
-		owned.onUpgrade = (response) => {
-			copyUpgradeHeaders(response?.headers, owned.responseHeaders);
 		};
 		owned.onTraffic = () => {
 			// Neither an idle nor a recovering socket owns a business response.
@@ -395,7 +382,6 @@ export class ResponsesWsPool {
 		entry.heartbeat?.stop();
 		entry.heartbeat = undefined;
 		entry.physical = raw;
-		entry.responseHeaders = new Headers();
 		const current = () => entry.state !== "closed" && entry.physical === raw;
 		const onOpen = () => {
 			if (!current()) return;
@@ -413,18 +399,13 @@ export class ResponsesWsPool {
 			if (!current() || !entry.hasOpened || entry.state === "connecting") return;
 			this.interrupt(entry);
 		};
-		const onUpgrade = (response: UpgradeResponse) => {
-			if (current()) entry.onUpgrade(response);
-		};
 		raw.on("open", onOpen);
 		raw.on("error", onFault);
 		raw.on("close", onFault);
-		raw.on("upgrade", onUpgrade);
 		entry.detachPhysical = () => {
 			raw.off("open", onOpen);
 			raw.off("error", onFault);
 			raw.off("close", onFault);
-			raw.off("upgrade", onUpgrade);
 		};
 		if (raw.readyState === READY_STATE_OPEN) onOpen();
 	}
@@ -569,7 +550,6 @@ export class ResponsesWsPool {
 		return {
 			events,
 			interrupted: interruption.signal,
-			responseHeaders: entry.responseHeaders,
 			redactErrorMessage: (message) => redact(message, entry.secrets),
 			send: (payload) => this.sendOnLease(entry, generation, payload),
 			release: (reusable, recoverConnection = false) => {
@@ -800,8 +780,8 @@ function openExactSocket(
 			}
 			const adapter = super._createSocket(exactUrl, forwarded);
 			this.url = exactUrl;
-			// Bind before upgrade/open: reconnected fires too late to capture
-			// handshake metadata and must not leave old-socket heartbeat hooks.
+			// Bind before open: reconnected fires too late to start the new
+			// heartbeat and detach the old physical socket's listeners.
 			onSocket(adapter.platformSocket as PlatformSocket);
 			return adapter;
 		}
@@ -1017,25 +997,6 @@ function asConnectionError(error: unknown, secrets: readonly string[]): Response
 		return new ResponsesWsError("Responses WebSocket connection failed.");
 	}
 	return new ResponsesWsError(`Responses WebSocket connection failed: ${cleaned}`);
-}
-
-function copyUpgradeHeaders(
-	source: Record<string, string | string[] | undefined> | undefined,
-	target: Headers,
-): void {
-	if (!source) {
-		return;
-	}
-	for (const [name, value] of Object.entries(source)) {
-		if (typeof value === "string") {
-			target.set(name, value);
-		} else if (Array.isArray(value)) {
-			target.delete(name);
-			for (const item of value) {
-				target.append(name, item);
-			}
-		}
-	}
 }
 
 function platformSocket(socket: ResponsesWS): PlatformSocket | undefined {

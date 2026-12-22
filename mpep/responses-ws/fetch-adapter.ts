@@ -19,8 +19,11 @@ const TERMINAL_EVENTS = new Set([
 	"response.incomplete",
 	"response.failed",
 ]);
-const PRELUDE_EVENTS = new Set(["response.created", "response.queued", "response.in_progress"]);
-const MAX_PRELUDE_EVENTS = 32;
+// Pi 1.11 decides whether to replay the whole turn by matching the assistant's
+// error text. Never append raw socket errors (including their cause or status)
+// to this outcome: the server already accepted the work and may still finish it.
+const ACCEPTED_INTERRUPTION =
+	"The server accepted the Responses request, but its result was lost. Automatic resubmission was suppressed.";
 const encoder = new TextEncoder();
 
 type ResponseMessage = Extract<ResponsesStreamMessage, { type: "message" }>["message"];
@@ -34,9 +37,12 @@ export function createWsFetch(
 	httpFetch: FetchFunction = globalThis.fetch,
 ): FetchFunction {
 	let useHttp = false;
+	let accepted = false;
 	return async (input, init) => {
-		// This fetch is scoped to one model call, including any Pi HTTP retries.
+		// This fetch belongs to one model call. HTTP attempts keep Pi's retry
+		// policy. Even a repeated SDK fetch cannot re-send an accepted WS create.
 		if (useHttp) return httpFetch(input, init);
+		if (accepted) return failedResponse(new ResponsesWsError(ACCEPTED_INTERRUPTION));
 		const request = new Request(input, init);
 		const stop = linkSignals([request.signal, context.signal]);
 		let lease: WsLease | undefined;
@@ -49,25 +55,21 @@ export function createWsFetch(
 
 			const idleMs = positive(context.timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
 			lease.send(payload);
-			// WS upgrade is not a response to response.create. Wait for actual output
-			// (or a terminal event) before returning to the SDK. Lifecycle metadata
-			// alone does not commit a response. Bound the buffered metadata regardless.
-			const buffered: ResponseMessage[] = [];
-			while (buffered.length < MAX_PRELUDE_EVENTS) {
-				const message = await nextResponseMessage(lease, stop, idleMs, () => false);
-				if (!message) break;
-				buffered.push(message);
-				if (!PRELUDE_EVENTS.has(message.type)) break;
-			}
+			// An upgrade/open alone says nothing about this create. The first
+			// response event (even created, queued or in_progress) commits it.
+			// Return immediately so Pi's SDK leaves its HTTP retry boundary and
+			// its request timer cannot turn a later stall into a fresh fetch.
+			const first = await nextResponseMessage(lease, stop, idleMs, () => false);
+			if (!first) throw new ResponsesWsError("Missing Responses acknowledgement.");
+			accepted = true;
 			if (stop?.aborted) throw abortedError(stop);
-			return streamWsResponse(lease, stop, idleMs, buffered);
+			return streamWsResponse(lease, stop, idleMs, first);
 		} catch (error) {
 			const rejection = error instanceof WsProviderRejection && lease ? redactLeaseError(lease, error) : undefined;
 			lease?.release(false, !rejection && lease.interrupted.aborted && !stop?.aborted);
 			if (stop?.aborted) throw abortedError(stop);
-			if (rejection) {
-				return wsResponse(new ReadableStream({ start: (controller) => failStream(controller, rejection) }));
-			}
+			if (rejection) return failedResponse(rejection);
+			if (accepted) return failedResponse(new ResponsesWsError(ACCEPTED_INTERRUPTION));
 			// No response was exposed to the SDK. Return the actual HTTP response so
 			// Pi keeps its native status, headers, parser, and HTTP retry behavior.
 			useHttp = true;
@@ -80,8 +82,9 @@ function streamWsResponse(
 	lease: WsLease,
 	stop: AbortSignal | undefined,
 	idleMs: number,
-	buffered: ResponseMessage[],
+	first: ResponseMessage,
 ): Response {
+	let buffered: ResponseMessage | undefined = first;
 	let finished = false;
 	let controller: ReadableStreamDefaultController<Uint8Array>;
 	const finish = (reusable: boolean, error?: unknown, recoverConnection = false) => {
@@ -89,7 +92,14 @@ function streamWsResponse(
 		finished = true;
 		stop?.removeEventListener("abort", onCallerAbort);
 		lease.release(reusable && !stop?.aborted, recoverConnection && !stop?.aborted);
-		if (error !== undefined) failStream(controller, redactLeaseError(lease, error));
+		if (error !== undefined) {
+			// Keep explicit provider refusals and caller cancellation distinct from
+			// losing an accepted result. Only the latter suppresses Pi's turn retry.
+			const failure = stop?.aborted || error instanceof WsProviderRejection
+				? redactLeaseError(lease, error)
+				: new ResponsesWsError(ACCEPTED_INTERRUPTION);
+			failStream(controller, failure);
+		}
 	};
 	const onCallerAbort = () => finish(false, abortedError(stop));
 
@@ -102,7 +112,8 @@ function streamWsResponse(
 		async pull(streamController) {
 			if (finished) return;
 			try {
-				const message = buffered.shift() ?? await nextResponseMessage(lease, stop, idleMs, () => finished);
+				const message = buffered ?? await nextResponseMessage(lease, stop, idleMs, () => finished);
+				buffered = undefined;
 				if (finished || !message) return;
 				// Once fetch returned a WS response, all failures stay on its body.
 				// Never start a second transport after exposing any WS output to Pi.
@@ -119,6 +130,10 @@ function streamWsResponse(
 			finish(false);
 		},
 	}, { highWaterMark: 0 }));
+}
+
+function failedResponse(error: ResponsesWsError): Response {
+	return wsResponse(new ReadableStream({ start: (controller) => controller.error(error) }));
 }
 
 function wsResponse(body: ReadableStream<Uint8Array>): Response {
@@ -196,7 +211,11 @@ async function nextResponseMessage(
 		const event = await nextEvent(lease.events, stop, idleMs);
 		if (isFinished()) return undefined;
 		if (event.type === "error") {
-			throw describeSdkError(event.error);
+			// ResponsesWS emits both socket faults and API refusals here. Only
+			// the latter carry a server event, even if its message is empty.
+			const error = describeSdkError(event.error);
+			if (event.error.error?.type === "error") throw new WsProviderRejection(error.message);
+			throw error;
 		}
 		if (event.type === "raw") {
 			throw new ResponsesWsError("Responses WebSocket received a non-JSON frame.");
@@ -213,7 +232,8 @@ async function nextResponseMessage(
 		}
 		if (event.type !== "message") continue;
 		if (event.message.type === "error") {
-			throw describeSdkError(event.message);
+			const rejection = describeSdkError(event.message);
+			throw new WsProviderRejection(rejection.message);
 		}
 		return event.message;
 	}

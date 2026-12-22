@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+import type { ResponsesStreamMessage, WsLease } from "../../mpep/responses-ws/ws-client.ts" with { "resolution-mode": "import" };
+
+const url = "https://fixture.invalid/v1/responses";
+const post = { method: "POST", body: JSON.stringify({ model: "fixture", stream: true, input: [] }) };
+const message = (type: string) => ({ type: "message", message: { type, response: { id: "resp_1" } } });
+const close = { type: "close" };
+const reject = { type: "message", message: { type: "error", error: { code: "invalid", message: "Rejected secret" } } };
+const stall = Symbol("stall");
+
+/** No SDK socket or network. A stalled read settles only through the adapter's own idle or abort path. */
+async function transport(frames: unknown[], signal?: AbortSignal, timeoutMs = 1000) {
+    const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
+    const sent: unknown[] = [];
+    const released: boolean[] = [];
+    const http: Request[] = [];
+    const events: AsyncIterableIterator<ResponsesStreamMessage> = {
+        [Symbol.asyncIterator]() { return this; },
+        async next() {
+            const frame = frames.shift();
+            if (frame === stall) return new Promise<IteratorResult<ResponsesStreamMessage>>(() => {});
+            if (frame instanceof Error) throw frame;
+            if (!frame) return { done: true, value: undefined };
+            return { done: false, value: frame as ResponsesStreamMessage };
+        },
+    };
+    const lease: WsLease = {
+        events,
+        interrupted: new AbortController().signal,
+        send: payload => { sent.push(payload); },
+        release: reusable => { released.push(reusable); },
+        redactErrorMessage: text => text.replaceAll("secret", "[filtered]"),
+    };
+    const fetch = createWsFetch({ async acquire() { return lease; } }, {
+        provider: "fixture", signal, timeoutMs,
+    }, async (input, init) => {
+        http.push(new Request(input, init));
+        return new Response("HTTP fallback", { status: 429, headers: { "retry-after": "1" } });
+    });
+    return { fetch, sent, released, http };
+}
+
+test("WS: open without acknowledgement still permits HTTP fallback and regular HTTP retries", async () => {
+    for (const failure of [close, stall, new Error("socket hang up"), { type: "reconnecting" }]) {
+        const f = await transport([{ type: "open" }, failure], undefined, 10);
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const response = await f.fetch(url, post);
+            assert.equal(response.status, 429);
+            assert.equal(response.headers.get("retry-after"), "1");
+            assert.equal(await response.text(), "HTTP fallback");
+            assert.equal(await f.http[attempt].text(), post.body);
+        }
+        assert.equal(f.sent.length, 1);
+        assert.deepEqual(f.released, [false]);
+    }
+});
+
+test("WS: acknowledgement commits even without output, including disconnects, EOF and idle expiry", async () => {
+    const { isRetryableAssistantError, fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+    for (const kind of ["response.created", "response.queued", "response.in_progress", "response.output_item.added"]) {
+        for (const failure of [close, stall, undefined, new Error("503 connection lost"), { type: "reconnected" }]) {
+            const f = await transport([message(kind), failure], undefined, 10);
+            const response = await f.fetch(url, post);
+            assert.equal(response.headers.get("x-mpep-transport"), "websocket");
+            const reader = response.body!.getReader();
+            assert.ok(new TextDecoder().decode((await reader.read()).value).includes(kind));
+            await assert.rejects(reader.read(), (error: Error) => {
+                assert.match(error.message, /server accepted/i);
+                assert.equal(isRetryableAssistantError({
+                    ...fauxAssistantMessage(""), stopReason: "error", errorMessage: error.message,
+                }), false);
+                return true;
+            });
+            const repeated = await f.fetch(url, post);
+            await assert.rejects(repeated.text(), /server accepted/i);
+            assert.equal(f.sent.length, 1);
+            assert.deepEqual(f.released, [false]);
+            assert.equal(f.http.length, 0);
+        }
+    }
+});
+
+test("WS: caller aborts and provider rejections never become HTTP fallback or ambiguous acceptance", async () => {
+    for (const accepted of [false, true]) {
+        const lead = accepted ? [message("response.created")] : [];
+        const rejected = await transport([...lead, reject]);
+        const response = await rejected.fetch(url, post);
+        await assert.rejects(response.text(), /invalid: Rejected \[filtered\]/);
+        assert.deepEqual(rejected.released, [false]);
+        assert.equal(rejected.http.length, 0);
+
+        const owner = new AbortController();
+        const cancelled = await transport([...lead, stall], owner.signal);
+        const pending = cancelled.fetch(url, post);
+        if (accepted) await pending;
+        else while (!cancelled.sent.length) await new Promise(resolve => setImmediate(resolve));
+        owner.abort();
+        await assert.rejects(pending.then(value => value.text()), /aborted/i);
+        assert.deepEqual(cancelled.released, [false]);
+        assert.equal(cancelled.http.length, 0);
+    }
+});
+
+test("WS: SDK socket errors and explicit server errors share a channel but not a retry policy", async () => {
+    const { WebSocketError } = await import("openai/resources/responses/internal-base");
+    const interrupted = { type: "error", error: new WebSocketError("socket timeout 503", null) };
+    const refused = {
+        type: "error",
+        error: new WebSocketError("server error", {
+            type: "error", message: "Rejected secret", code: "invalid", param: null, sequence_number: 1,
+        }),
+    };
+    const unconfirmed = await transport([interrupted]);
+    assert.equal((await unconfirmed.fetch(url, post)).status, 429);
+    assert.equal(unconfirmed.http.length, 1);
+    const accepted = await transport([message("response.queued"), interrupted]);
+    await assert.rejects((await accepted.fetch(url, post)).text(), /server accepted/i);
+    assert.equal(accepted.http.length, 0);
+    for (const frames of [[refused], [message("response.in_progress"), refused]]) {
+        const f = await transport(frames);
+        await assert.rejects((await f.fetch(url, post)).text(), /invalid: Rejected \[filtered\]/);
+        assert.equal(f.http.length, 0);
+    }
+});
+
+test("WS: normal terminal responses are forwarded once and release a reusable lease", async () => {
+    for (const kind of ["response.completed", "response.incomplete", "response.failed"]) {
+        const f = await transport([message("response.created"), message(kind)]);
+        const body = await (await f.fetch(url, post)).text();
+        assert.deepEqual(body.trim().split("\n\n").map(line => JSON.parse(line.slice(6)).type), ["response.created", kind]);
+        assert.deepEqual(f.released, [true]);
+        assert.equal(f.http.length, 0);
+    }
+});
+
+test("WS: real Pi 1.11 adapter and turn retry policy do not replay an accepted transport failure", async () => {
+    const { retryAssistantCall, isRetryableAssistantError, normalizeContext } = await import("@earendil-works/pi-ai");
+    const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
+    const model = {
+        api: "openai-responses", provider: "fixture", id: "fixture", name: "Fixture", baseUrl: "https://fixture.invalid/v1",
+        input: ["text"], reasoning: false, contextWindow: 32000, maxTokens: 1024,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    } satisfies Model<"openai-responses">;
+    for (const failure of [close, stall, new Error("WebSocket error: 503 timeout")]) {
+        const f = await transport([message("response.created"), failure], undefined, 15);
+        let turns = 0;
+        let attempts = 0;
+        const response = await retryAssistantCall(async () => {
+            turns++;
+            return streamSimple(model, normalizeContext({ messages: [] }), {
+                apiKey: "offline", maxRetries: 2,
+                fetch: (...args) => { attempts++; return f.fetch(...args); },
+            }).result();
+        }, { enabled: true, maxRetries: 2, baseDelayMs: 1 }, undefined);
+        assert.equal(response.stopReason, "error");
+        assert.match(response.errorMessage ?? "", /server accepted/i);
+        assert.equal(isRetryableAssistantError(response), false);
+        assert.deepEqual([turns, attempts, f.sent.length, f.http.length], [1, 1, 1, 0]);
+    }
+});
