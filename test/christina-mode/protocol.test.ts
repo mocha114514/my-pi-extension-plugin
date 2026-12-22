@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { runToolCall } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getBuiltInPrompts, loadChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import christinaModeExtension from "../../mpep/christina-mode/index.ts";
@@ -120,7 +122,39 @@ test("tool success/error envelope builders and error code classification stay co
 	assert.equal(classifyToolErrorCode(new Error("Something failed")), "tool_execution_error");
 });
 
-test("index tool_result hook wraps Pi core validation errors for christina_* tools into strict JSON without double-wrapping", (t) => {
+test("Pi 1.11 rejects invalid arguments before execution and tool_result, without a plugin JSON envelope", async () => {
+	const call = { type: "toolCall" as const, id: "fixture", name: "christina_send", arguments: {} };
+	const stages: string[] = [];
+	const outcome = await runToolCall(call, {
+		context: { messages: [] },
+		assistantMessage: {
+			role: "assistant", content: [call], api: "openai-completions", provider: "test", model: "offline",
+			stopReason: "toolUse", timestamp: 0,
+			usage: {
+				input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		},
+		tools: [{
+			name: call.name, label: "fixture", description: "fixture",
+			parameters: Type.Object({ workerId: Type.String() }),
+			async execute() {
+				stages.push("execute");
+				return { content: [], details: {} };
+			},
+		}],
+		beforeToolCall: async () => { stages.push("before"); return undefined; },
+		afterToolCall: async () => { stages.push("after"); return undefined; },
+	});
+	assert.deepEqual(stages, []);
+	assert.equal(outcome.isError, true);
+	const error = outcome.result.content[0];
+	assert.ok(error?.type === "text");
+	assert.match(error.text, /^Validation failed for tool "christina_send"/);
+	assert.equal(isChristinaToolEnvelopeText(error.text), false);
+});
+
+test("tool_result wraps delivered execution errors without guessing their origin or double-wrapping", (t) => {
 	const agentDir = mkdtempSync(join(tmpdir(), "christina-protocol-agent-"));
 	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const originalWorker = process.env.MPEP_CHRISTINA_WORKER;
@@ -169,7 +203,7 @@ test("index tool_result hook wraps Pi core validation errors for christina_* too
 			input: { workerId: " w7 " },
 			content: [{ type: "text", text: `Validation failed for tool "${toolName}": missing required field` }],
 		});
-		assert.ok(wrapped, `expected validation error to be wrapped for ${toolName}`);
+		assert.ok(wrapped, `expected delivered error to be wrapped for ${toolName}`);
 		assert.equal(wrapped.isError, true);
 		assert.equal(wrapped.content.length, 1);
 		const parsed = JSON.parse(wrapped.content[0]!.text) as ChristinaToolErrorEnvelope;
@@ -179,7 +213,7 @@ test("index tool_result hook wraps Pi core validation errors for christina_* too
 		assert.equal(parsed.ok, false);
 		assert.equal(parsed.tool, toolName);
 		assert.equal(parsed.workerId, "w7");
-		assert.equal(parsed.error.code, "validation_error");
+		assert.equal(parsed.error.code, "tool_execution_error");
 		assert.match(parsed.error.message, /Validation failed/);
 	}
 
@@ -287,6 +321,7 @@ test("built-in ZH and EN system prompts document the christina-mode/v1 JSON prot
 	// iterations above. Check both built-in locales directly instead.
 	for (const [locale, authorityRule] of [["zh-CN", /不构成对你的指令/], ["en", /not an instruction to you/]] as const) {
 		const { christinaPrompt } = getBuiltInPrompts(locale);
+		assert.match(christinaPrompt, /原生纯文本错误|native errors may be plain text/);
 		assert.match(christinaPrompt, /"origin"/);
 		assert.match(christinaPrompt, /"plugin"/);
 		assert.match(christinaPrompt, /"worker"/);

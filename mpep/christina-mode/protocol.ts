@@ -1,8 +1,8 @@
 /**
- * Canonical JSON protocol for all model-facing communications in christina-mode.
+ * JSON protocol for plugin-generated wakeups and tool results.
  *
  * Every wakeup notification pushed to the foreground assistant (`mpep-christina-notice`)
- * and every success/error result returned by the five `christina_*` foreground tools is
+ * and every success/error produced by the five `christina_*` tool executors is
  * encoded as a single strictly valid JSON document carrying explicit provenance
  * (`protocol`, `source`, `kind`) and origin metadata (`origin`).
  */
@@ -246,7 +246,7 @@ export type ChristinaToolErrorCode =
 	| "inactive"
 	| "aborted"
 	| "invalid_arguments"
-	| "validation_error"
+	| "validation_error" // Legacy envelopes only; native schema failures skip tool_result.
 	| "unknown_worker"
 	| "reserved_command"
 	| "tool_execution_error";

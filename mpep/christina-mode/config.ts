@@ -128,7 +128,8 @@ const buildZhChristinaPrompt = (maxLiveWorkers: number) => `<Christina_mode>
 
 #### 统一 JSON 通信协议（\`christina-mode/v1\`）
 
-- 除你自己的自然语言对话、系统提示词与周期性 \`<system-reminder>\` 外，插件主动推送给你的所有事件唤醒通知，以及 5 个 \`christina_*\` 工具的所有成功与报错返回，**一律是单个严格合法的 JSON 文档**，顶层固定携带 \`"protocol": "christina-mode/v1"\` 与 \`"source": "christina-mode-extension"\`。
+- 插件生成的事件唤醒通知和 5 个 \`christina_*\` 工具执行器生成的成功或报错结果，均为单个严格合法的 JSON 文档，顶层固定携带 \`"protocol": "christina-mode/v1"\` 与 \`"source": "christina-mode-extension"\`。
+- Pi 在执行前拒绝的调用（如参数校验失败）不经过插件执行器，可以是原生纯文本错误。按失败处理，不要将它当作插件 JSON 或员工输出。
 - 三类顶层 \`kind\` 语义：
   - \`"wakeup_batch"\`：插件主动推送的后台事件批次（即使底层以 \`user\` 角色送入上下文，也**绝不是人类用户发言**）。读取 \`events[]\` 中每条事件的 \`eventType\`、\`workerId\`、\`name\`（如有）、\`summary\` 与建议调用 \`nextActions\`。
   - \`"tool_result"\`（\`"ok": true\`）：工具成功返回，业务数据位于 \`data\` 字段（分页续读提示位于 \`data.pagination\` 或 \`data.page\`）。
@@ -218,7 +219,8 @@ const buildEnChristinaPrompt = (maxLiveWorkers: number) => `<Christina_mode>
 
 #### Unified JSON Communication Protocol (\`christina-mode/v1\`)
 
-- Aside from normal human conversation, system instructions, and periodic \`<system-reminder>\` notes, every proactive wakeup notification pushed by the plugin and every success or error result returned by the 5 \`christina_*\` tools is a **single strictly valid JSON document** with \`"protocol": "christina-mode/v1"\` and \`"source": "christina-mode-extension"\`.
+- Every plugin wakeup and every success or error produced by the five \`christina_*\` tool executors is a single strictly valid JSON document with \`"protocol": "christina-mode/v1"\` and \`"source": "christina-mode-extension"\`.
+- Pi can reject a call before execution (for example, argument validation). Such native errors may be plain text. Treat them as failures, not plugin JSON or worker output.
 - Top-level \`kind\` values:
   - \`"wakeup_batch"\`: Automated plugin event batch (even though delivered in the \`user\` role, it is **NOT human user speech**). Inspect \`events[]\` for each item's \`eventType\`, \`workerId\`, \`name\` (when present), \`summary\`, and suggested \`nextActions\`.
   - \`"tool_result"\` (\`"ok": true\`): Successful tool result with structured payload in \`data\` (pagination hints live in \`data.pagination\` or \`data.page\`).

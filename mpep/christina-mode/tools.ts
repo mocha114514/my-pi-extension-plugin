@@ -8,8 +8,8 @@
  *   - christina_control: abort, abort_retry, compact, restart, reset, or navigate the worker tree
  *   - christina_approval: list and decide pending worker deletion approvals
  *
- * Every success and error result returned to the model is a single strictly valid
- * `christina-mode/v1` JSON document.
+ * These executors produce one `christina-mode/v1` JSON document per result.
+ * Native pre-execution rejections, including schema errors, bypass them.
  */
 
 import { formatApprovalDetail, formatApprovalList } from "./approval-tool-page.ts";
@@ -668,7 +668,7 @@ export function registerChristinaTools(
 					return await definition.execute(...args);
 				} catch (error) {
 					// Throw a single strictly valid JSON error document as Error.message so Pi sets
-					// `isError: true` and delivers the exact JSON body to the LLM across all Pi versions.
+					// `isError: true` for failures inside this executor.
 					const message = error instanceof Error ? error.message : String(error);
 					const code = classifyToolErrorCode(error);
 					const target = error instanceof ChristinaWorkerStartError ? error.workerId : workerId;

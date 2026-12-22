@@ -1214,6 +1214,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptHookActiveForRun = false;
 	});
 
+	// Pi 1.11 bypasses tool_result for pre-execution rejections. Normalize
+	// only execution failures actually delivered here; never infer validation
+	// from an error string or alter the host's own argument checks.
 	pi.on("tool_result", (event, ctx) => {
 		if (!CHRISTINA_TOOL_NAMES.has(event.toolName) || !event.isError) return;
 		if (
@@ -1237,7 +1240,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 					tool: event.toolName as ChristinaToolName,
 					workerId,
 					name: workerId && fleet && ownsContext(ctx) ? fleet.roster.nameOf(workerId) : undefined,
-					code: "validation_error",
+					code: "tool_execution_error",
 					message: rawText || `Tool ${event.toolName} failed.`,
 				}),
 			}],
