@@ -434,6 +434,9 @@ export class WorkerActivity {
 				// Advance `runGeneration` only on real run activity (not passive custom
 				// messages emitted via `message_end` while idle).
 				if (event.type === "turn_start") {
+					// A provider may reuse call IDs in the next turn of this same run.
+					// Only direct-call deduplication resets; relay IDs remain independent.
+					this.port.clearSeenApprovals();
 					this.runGeneration += 1;
 				} else if (event.type === "message_end") {
 					const role = (event.message as { role?: unknown } | undefined)?.role;

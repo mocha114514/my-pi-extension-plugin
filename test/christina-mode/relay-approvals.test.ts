@@ -164,6 +164,29 @@ test("idle relay reaches the original christina_approval; paging covers provenan
 	assert.equal(f.writes.length, 1);
 });
 
+test("a reused direct ID needs fresh approval next turn without touching the relay", () => {
+	const f = fixture();
+	const one = child();
+	f.select(encodeDeleteRelay(one), "relay");
+	f.inject({ type: "turn_start" });
+	f.select(encodeDeleteRequest(one.request), "first");
+	const first = f.worker.listApprovals().find(row => !row.source)!;
+	assert.ok(first);
+	f.notify(DELETE_CANCEL_PREFIX + "same");
+	f.writes[0]!.complete();
+	f.select(encodeDeleteRequest(one.request), "duplicate");
+	assert.equal(f.writes[1]!.message.cancelled, true);
+	f.writes[1]!.complete();
+	assert.equal(f.worker.listApprovals().length, 1);
+	f.inject({ type: "turn_start" });
+	f.select(encodeDeleteRequest(one.request), "second");
+	const pending = f.worker.listApprovals();
+	assert.equal(pending.length, 2);
+	assert.equal(pending.find(row => row.source)?.source?.instanceId, one.instanceId);
+	assert.notEqual(pending.find(row => !row.source)!.requestId, first.requestId);
+	assert.equal(f.writes.length, 2, "no decision was replayed");
+});
+
 test("worker tool retirement, agent_end and a new task cannot settle, revoke or adopt another process's calls", async () => {
 	const f = fixture();
 	const one = child();
