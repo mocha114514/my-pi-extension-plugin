@@ -53,6 +53,30 @@ test("hosted tools: only explicit members override, including false and override
     ]) assert.deepEqual(rules.forModel(other), off);
 });
 
+test("Responses flags: only chat models vote, even with colliding image and classifier IDs", () => {
+    const parse = (models: object[], modelOverrides = {}) => {
+        const text = JSON.stringify({ providers: { [model.provider]: { models, modelOverrides } } });
+        return { ws: parseWsRules(text).enabled(model.provider, model.id), hosted: parseHostedToolsRules(text).forModel(model) };
+    };
+    const shared = { id: model.id, ws: true, [key]: all };
+    const nonChat = [
+        { id: model.id, type: "image" },
+        { id: model.id, type: "classifier", ws: "invalid", [key]: "ignored" },
+    ];
+    for (const chat of [shared, { ...shared, type: "chat" }]) {
+        assert.deepEqual(parse([chat, ...nonChat]), { ws: true, hosted: all });
+        assert.deepEqual(parse([...nonChat, chat], {
+            [model.id]: { ws: false, [key]: { image_generation: false } },
+        }), { ws: false, hosted: { ...all, image_generation: false } });
+    }
+    assert.deepEqual(parse([{ ...shared, type: "image" }, { ...shared, type: "classifier" }]), { ws: false, hosted: off });
+    assert.throws(() => parse([shared, { id: model.id, type: "chat" }]), /ambiguous duplicate/);
+    assert.throws(() => parse([shared, { id: model.id, ws: true }]), /ambiguous duplicate/);
+    assert.deepEqual(parse([shared, { id: model.id }], {
+        [model.id]: { ws: false, [key]: off },
+    }), { ws: false, hosted: off });
+});
+
 test("hosted tools: legacy search flags alone do not enable tools or provider routing", () => {
     const rules = parseHostedToolsRules(JSON.stringify({ providers: {
         [model.provider]: {
@@ -116,9 +140,8 @@ test("hosted tools: declare each selected tool once and preserve caller tools an
 
 // Capture both parts of the provider request without opening a socket or consulting a profile.
 function captureProvider(physical: Model<string>, active: string[] = []) {
-    type ContextHook = (event: { type: "context_with_system"; messages: Message[] }) => { messages: Message[] } | void;
+    type ContextHook = (event: { type: "context_with_system"; messages: Message[] }, ctx: object) => { messages: Message[] } | void;
     const contextHooks: ContextHook[] = [];
-    let native: Provider | undefined;
     let captured: StreamOptions | undefined;
     let sent: TranscriptContext;
     const capture = (_model: unknown, context: TranscriptContext, options?: StreamOptions) => {
@@ -127,14 +150,20 @@ function captureProvider(physical: Model<string>, active: string[] = []) {
     };
     const base = {
         id: physical.provider,
-        getModels: () => [physical],
+        getModels: () => [physical, { ...physical, id: "other" }],
         stream: capture,
         streamSimple: capture,
     };
+    const runtime = {
+        async prepareRequest(model: Model<string>) {
+            return { model, provider: base as unknown as Provider };
+        },
+    };
     const registry = {
-        getRegisteredNativeProvider: () => native,
+        runtime,
+        getRegisteredNativeProvider: () => undefined,
         getRegisteredProviderConfig: () => undefined,
-        getProvider: () => native ?? base,
+        getProvider: () => base,
     } as unknown as ModelRegistry;
     const pi = {
         on(event: string, hook: ContextHook) {
@@ -142,24 +171,22 @@ function captureProvider(physical: Model<string>, active: string[] = []) {
         },
         getActiveTools: () => [...active],
         setActiveTools: () => assert.fail("A request must not change the global tool selection"),
-        registerProvider(provider: Provider) { native = provider; },
-        unregisterProvider() { native = undefined; },
     } as unknown as ExtensionAPI;
     const prepare = (messages: Message[]) => {
         for (const hook of contextHooks) {
-            messages = hook({ type: "context_with_system", messages })?.messages ?? messages;
+            messages = hook({ type: "context_with_system", messages }, { model: physical })?.messages ?? messages;
         }
         return normalizeContext({ messages });
     };
-    const dispatch = (
+    const dispatch = async (
         path: "stream" | "streamSimple",
         target: Model<string>,
         options?: Pick<StreamOptions, "onPayload" | "onResponse" | "onProviderStreamEvent" | "disableContinuation">,
         context = normalizeContext({ messages: [] }),
     ) => {
-        assert.ok(native);
+        const { provider } = await runtime.prepareRequest(target);
         captured = undefined;
-        native[path](target, context, options);
+        provider[path](target, context, options);
         return captured as StreamOptions | undefined;
     };
     const sentTools = () => getCurrentTools(sent.messages).map(tool => tool.name);
@@ -173,7 +200,7 @@ test("hosted tools: physical routes project only permitted video tools and share
     let rules = parseHostedToolsRules(documentFor({ image_generation: true }, {
         other: { [key]: all },
     }));
-    const ws = installResponsesOverlay(pi, registry, model.provider, "ws", () => true,
+    const ws = installResponsesOverlay(registry, model.provider, "ws", () => true,
         (_model, options) => options && { ...options, headers: { "x-test-ws": "active" } });
     assert.equal(ws.status, "installed");
     const wrapped: Model<string>[] = [];
@@ -193,7 +220,7 @@ test("hosted tools: physical routes project only permitted video tools and share
         },
     };
     const videoTools = installVideoTools(pi, () => rules);
-    const hosted = installHostedToolsRouting(pi, registry, model.provider, () => rules, videoTools, bridge,
+    const hosted = installHostedToolsRouting(registry, model.provider, () => rules, videoTools, bridge,
         () => assert.fail("Unexpected video setup failure"));
     assert.equal(hosted.status, "installed");
     // Pi prepares the transcript before it resolves a virtual choice to a physical model.
@@ -206,7 +233,7 @@ test("hosted tools: physical routes project only permitted video tools and share
     const replacement = { tools: [{ type: "function", name: "lookup" }], store: false };
     const onPayload = async () => replacement;
     for (const path of ["stream", "streamSimple"] as const) {
-        const options = dispatch(path, physical, { onPayload }, request);
+        const options = await dispatch(path, physical, { onPayload }, request);
         assert.deepEqual(sentTools(), ["lookup", "read_video"]);
         assert.ok(options?.onPayload);
         assert.equal(options.headers?.["x-test-ws"], "active");
@@ -215,22 +242,22 @@ test("hosted tools: physical routes project only permitted video tools and share
             tools: [...replacement.tools, { type: "image_generation" }],
         });
         assert.equal(await options.onPayload({}, { ...physical, id: "other" }), replacement);
-        assert.equal(dispatch(path, physical, {})?.onPayload, undefined);
-        assert.equal(dispatch(path, physical), undefined);
-        assert.equal(dispatch(path, { ...physical, api: "pi-virtual" }, { onPayload })?.onPayload, onPayload);
+        assert.equal((await dispatch(path, physical, {}))?.onPayload, undefined);
+        assert.equal(await dispatch(path, physical), undefined);
+        assert.equal((await dispatch(path, { ...physical, api: "pi-virtual" }, { onPayload }))?.onPayload, onPayload);
     }
 
     const video = { ...physical, id: "other" };
     const onResponse = () => {};
     const onProviderStreamEvent = () => {};
-    assert.equal(dispatch("stream", video, {})?.onPayload, undefined);
-    const warm = dispatch("streamSimple", video, { onPayload, disableContinuation: true }, request);
+    assert.equal((await dispatch("stream", video, {}))?.onPayload, undefined);
+    const warm = await dispatch("streamSimple", video, { onPayload, disableContinuation: true }, request);
     assert.deepEqual(sentTools(), ["lookup", "read_video"]);
     assert.equal(warm?.onPayload, onPayload);
     assert.deepEqual(wrapped, []);
 
     for (const path of ["stream", "streamSimple"] as const) {
-        const options = dispatch(path, video, { onPayload, onResponse, onProviderStreamEvent }, request);
+        const options = await dispatch(path, video, { onPayload, onResponse, onProviderStreamEvent }, request);
         assert.deepEqual(sentTools(), ["lookup", "attach_video"]);
         assert.ok(options?.onPayload);
         assert.equal(options.onResponse, onResponse);
@@ -251,13 +278,13 @@ test("hosted tools: physical routes project only permitted video tools and share
     active.splice(1);
     const restricted = prepare(history);
     assert.equal(videoTools.canAttach(), false);
-    const allowed = dispatch("stream", video, { onPayload }, restricted);
+    const allowed = await dispatch("stream", video, { onPayload }, restricted);
     assert.deepEqual(sentTools(), ["lookup"]);
     assert.ok(allowed?.onPayload);
     assert.deepEqual(await allowed.onPayload({}, video), injectHostedTools(replacement, all));
-    dispatch("streamSimple", physical, { onPayload }, restricted);
+    await dispatch("streamSimple", physical, { onPayload }, restricted);
     assert.deepEqual(sentTools(), ["lookup"]);
-    const hook = dispatch("stream", video, { onPayload: () => undefined })?.onPayload;
+    const hook = (await dispatch("stream", video, { onPayload: () => undefined }))?.onPayload;
     assert.ok(hook);
     rules = emptyHostedToolsRules();
     assert.equal(await hook(replacement, video), replacement);
@@ -276,10 +303,10 @@ test("hosted tools: a skipped or failed video bridge leaves search, images and t
         let warnings = 0;
         let calls = 0;
         const videoTools = installVideoTools(pi, () => rules);
-        const hosted = installHostedToolsRouting(pi, registry, model.provider, () => rules, videoTools, bridge,
+        const hosted = installHostedToolsRouting(registry, model.provider, () => rules, videoTools, bridge,
             () => { warnings++; });
         assert.equal(hosted.status, "installed");
-        const options = dispatch("streamSimple", physical, { onPayload: () => { calls++; } });
+        const options = await dispatch("streamSimple", physical, { onPayload: () => { calls++; } });
         assert.ok(options?.onPayload);
         const payload = { store: false };
         assert.deepEqual(await options.onPayload(payload, physical), {

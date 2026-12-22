@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import {
     getAgentDir,
     type ExtensionAPI,
@@ -36,6 +37,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     type Installed = Extract<ReturnType<typeof installHostedToolsRouting>, { status: "installed" }>;
     const routing = new Map<string, Installed>();
     const warned = new Set<string>();
+    let unregisterCleanup: (() => void) | undefined;
 
     const clearPendingResults = () => {
         for (const collector of collectors.values()) collector.clear();
@@ -49,6 +51,8 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     };
 
     const reset = () => {
+        unregisterCleanup?.();
+        unregisterCleanup = undefined;
         generation++;
         rules = inactiveRules;
         sessionId = undefined;
@@ -72,6 +76,14 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     pi.on("session_start", async (_event, ctx) => {
         reset();
         const startupGeneration = generation;
+        const owner = ctx.sessionManager.getSessionId();
+        // SDK disposal need not emit session_shutdown. Detach without calling
+        // the now-stale extension API, including during an asynchronous load.
+        unregisterCleanup = registerSessionResourceCleanup(id => {
+            if (id !== undefined && id !== owner) return;
+            reset();
+            video?.dispose();
+        });
         try {
             const loaded = await loadHostedToolsRules(join(getAgentDir(), "models.json"));
             // A newer startup or shutdown can supersede the asynchronous read.
@@ -101,7 +113,6 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
             routing.delete(providerId);
             try {
                 const result = installHostedToolsRouting(
-                    pi,
                     ctx.modelRegistry,
                     providerId,
                     () => generation === installedGeneration ? rules : inactiveRules,

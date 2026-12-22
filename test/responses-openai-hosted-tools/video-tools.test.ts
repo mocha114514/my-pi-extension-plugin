@@ -183,18 +183,20 @@ test("video tools: both provider entry points compose with WS in either order an
             calls.push({ context, options });
         };
         const base = { id: physical.provider, getModels: () => [physical], stream: record, streamSimple: record };
-        let provider: Provider | undefined;
-        const pi = {
-            registerProvider: (value: Provider) => { provider = value; },
-            unregisterProvider: () => { provider = undefined; },
-        } as unknown as ExtensionAPI;
+        const runtime = {
+            async prepareRequest(model: Model<string>) {
+                return { model, provider: base as unknown as Provider };
+            },
+        };
+        const original = runtime.prepareRequest;
         const registry = {
-            getProvider: () => provider ?? base,
-            getRegisteredNativeProvider: () => provider,
+            runtime,
+            getProvider: () => base,
+            getRegisteredNativeProvider: () => undefined,
             getRegisteredProviderConfig: () => undefined,
         } as unknown as ModelRegistry;
         const install = (feature: "ws" | "search") => installResponsesOverlay(
-            pi, registry, physical.provider, feature, () => true,
+            registry, physical.provider, feature, () => true,
             (_model, options) => options && { ...options, headers: { ...options.headers, [feature]: "on" } },
             feature === "search" ? hooks.projectContext : undefined,
         );
@@ -202,7 +204,7 @@ test("video tools: both provider entry points compose with WS in either order an
         const second = install(wsFirst ? "search" : "ws");
         assert.equal(first.status, "installed");
         assert.equal(second.status, "installed");
-        assert.ok(provider);
+        const { provider } = await runtime.prepareRequest(physical);
         provider.stream(physical, context, request);
         provider.streamSimple(physical, context, request);
         for (const call of calls) {
@@ -218,6 +220,6 @@ test("video tools: both provider entry points compose with WS in either order an
         assert.equal(calls[4].context, context);
         assert.deepEqual(calls[4].options?.headers, { ws: "on" });
         (wsFirst ? first : second).dispose();
-        assert.equal(provider, undefined);
+        assert.equal(runtime.prepareRequest, original);
     }
 });

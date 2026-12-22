@@ -3,13 +3,13 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import test, { after } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { resolve as resolveModule } from "import-meta-resolve";
-import type { AssistantMessage, Message, Provider } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, Model, Provider, StreamOptions } from "@earendil-works/pi-ai";
 import type { ContextEvent, Extension, ExtensionFactory, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { CitationCollector, type MpepWebSearchTextContent } from "../../mpep/responses-openai-hosted-tools/citations.ts";
 
-// Redirect Pi before any runtime import. Only the image integration test creates
+// Redirect Pi before any runtime import. Only session lifecycle tests create
 // this isolated profile; other tests project history without a session_start.
 const previousDir = process.env.PI_CODING_AGENT_DIR;
 const agentDir = join(process.cwd(), "vb-test", "responses-search-context", randomUUID());
@@ -45,7 +45,9 @@ test("hosted tools: attach_video is registered through Pi as a tool, not a slash
 	assert.equal(extension.commands.has("attach_video"), false);
 });
 
-async function runnerFor(factories: ExtensionFactory[], active: string[] = [], registry?: ModelRegistry) {
+async function runnerFor(
+	factories: ExtensionFactory[], active: string[] = [], registry?: ModelRegistry, selected?: Model<string>,
+) {
 	const runtime = createExtensionRuntime();
 	runtime.getActiveTools = () => [...active];
 	runtime.setActiveTools = () => assert.fail("Request projection must not change the active tools");
@@ -62,7 +64,7 @@ async function runnerFor(factories: ExtensionFactory[], active: string[] = [], r
 		// Pi creates a fresh context for each event, backed by the same manager
 		// and the active agent run's signal. No provider requests leave this runner.
 		const { signal } = new AbortController();
-		runner.bindCore(runtime, { getSignal: () => signal } as Parameters<typeof runner.bindCore>[1]);
+		runner.bindCore(runtime, { getSignal: () => signal, getModel: () => selected } as Parameters<typeof runner.bindCore>[1]);
 	}
 	runner.onError(({ event, error }) => assert.fail(`${event}: ${error}`));
 	return runner;
@@ -124,34 +126,133 @@ function transcript(answer: AssistantMessage): Message[] {
 	];
 }
 
-test("hosted images: publish image-only and mixed replies, then replay only the provider content", async (t) => {
+async function setupProfile(t: TestContext, provider: string, models: object[]) {
 	assert.equal(getAgentDir(), agentDir);
 	assert.equal(getCacheDir(), cache);
 	await mkdir(dirname(agentDir), { recursive: true });
 	await mkdir(agentDir);
 	t.after(() => rm(agentDir, { recursive: true, force: true }));
+	const config = { providers: { [provider]: { models } } };
+	await writeFile(join(agentDir, "models.json"), JSON.stringify(config), { flag: "wx" });
+}
+
+test("Responses lifecycle: late models, changed APIs, external ownership and SDK disposal", async (t) => {
+	const { cleanupSessionResources } = await import("@earendil-works/pi-ai");
+	const { default: ws } = await import("../../mpep/responses-ws/index.ts");
+	const model = { id: "late", api: "openai-responses", provider: "fixture" } as Model<string>;
+	await setupProfile(t, model.provider, [{
+		id: model.id, ws: true, "openai-hosted-tools": { web_search: true, video_read: true },
+	}]);
+
+	// Emulate a dynamic provider with non-enumerable capabilities and methods
+	// that cannot be called with a plain-object clone as their receiver.
+	let catalog: Model<string>[] = [];
+	let foreign: Provider | undefined;
+	let sent: StreamOptions | undefined;
+	class DynamicProvider {
+		readonly id = model.provider;
+		#current = () => catalog;
+		get chatApis() { return ["openai-responses"]; }
+		get imageApis() { return ["fixture-image"]; }
+		get classifierApis() { return ["fixture-classifier"]; }
+		getDefaultModelId() { return this.#current()[0]?.id; }
+		getModels() { return this.#current(); }
+		streamSimple(_model: Model<string>, _context: unknown, options?: StreamOptions) {
+			assert.equal(this, base);
+			sent = options;
+		}
+	}
+	const base = new DynamicProvider() as unknown as Provider;
+	const runtime = { async prepareRequest() { return { provider: base, model }; } };
+	const original = runtime.prepareRequest;
+	const registry = {
+		runtime,
+		getRegisteredNativeProvider: () => foreign,
+		getRegisteredProviderConfig: () => undefined,
+		getProvider: () => base,
+	} as unknown as ModelRegistry;
+	const selected = { ...model, api: "pi-virtual", id: "virtual" };
+	const runner = await runnerFor([ws, search], ["read_video"], registry, selected);
+	const sessionId = runner.createContext().sessionManager.getSessionId();
+	const start = () => runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
+	const fetch = async () => assert.fail("Unexpected HTTP request");
+	const onPayload = () => undefined;
+	const check = async (enabled: boolean) => {
+		const { provider } = await runtime.prepareRequest();
+		assert.deepEqual(provider.chatApis, base.chatApis);
+		assert.deepEqual(provider.imageApis, base.imageApis);
+		assert.deepEqual(provider.classifierApis, base.classifierApis);
+		assert.equal(provider.getDefaultModelId?.(), catalog[0]?.id);
+		assert.equal(provider.getModels(), catalog);
+		sent = undefined;
+		provider.streamSimple(model, normalizeContext({ messages: [] }), { fetch, onPayload });
+		const options = sent as StreamOptions | undefined;
+		assert.ok(options);
+		assert.equal(options.fetch !== fetch, enabled);
+		assert.equal(options.onPayload !== onPayload, enabled);
+	};
+
+	await runner.emit({ type: "session_start", reason: "startup" });
+	await start();
+	assert.equal(runtime.prepareRequest, original);
+	catalog = [model];
+	await start();
+	await check(true);
+	catalog = [{ ...model, api: "other-api" }];
+	await check(false);
+	catalog = [];
+	await start();
+	await check(false);
+	catalog = [model];
+	await start();
+	await check(true);
+
+	foreign = base;
+	await check(false);
+	await start();
+	assert.equal(runtime.prepareRequest, original);
+	assert.equal(foreign, base);
+	foreign = undefined;
+	await start();
+	await check(true);
+	await runner.emit({ type: "session_shutdown", reason: "reload" });
+	assert.equal(runtime.prepareRequest, original);
+
+	await runner.emit({ type: "session_start", reason: "reload" });
+	await start();
+	cleanupSessionResources("unrelated-session");
+	await check(true);
+	// Direct SDK disposal invalidates extension APIs without sending shutdown.
+	runner.invalidate();
+	cleanupSessionResources(sessionId);
+	assert.equal(runtime.prepareRequest, original);
+	await check(false);
+});
+
+test("hosted images: publish image-only and mixed replies, then replay only the provider content", async (t) => {
 	const { source, displayed, item } = citedAnswer();
 	const { api, provider } = source;
 	const models = [
 		{ id: "images-only", "openai-hosted-tools": { image_generation: true } },
 		{ id: source.model, "openai-hosted-tools": { web_search: true, image_generation: true } },
 	];
-	const config = { providers: { [provider]: { models } } };
-	await writeFile(join(agentDir, "models.json"), JSON.stringify(config), { flag: "wx" });
-	let native: Provider | undefined;
+	await setupProfile(t, provider, models);
+	let foreign: Provider | undefined;
+	const base = { id: provider, getModels: () => models.map(({ id }) => ({ api, provider, id })) };
+	const runtime = { async prepareRequest() { return { provider: base }; } };
+	const original = runtime.prepareRequest;
 	const registry = {
-		getRegisteredNativeProvider: () => native,
+		runtime,
+		getRegisteredNativeProvider: () => foreign,
 		getRegisteredProviderConfig: () => undefined,
-		getProvider: () => ({ id: provider, getModels: () => models.map(({ id }) => ({ api, provider, id })) }),
-		registerProvider(value: Provider) { native = value; },
-		unregisterProvider() { native = undefined; },
+		getProvider: () => base,
 	} as unknown as ModelRegistry;
 	const runner = await runnerFor([search], [], registry);
 	const notices: unknown[] = [];
 	runner.setUIContext({ ...runner.getUIContext(), notify: (text, level) => { notices.push({ text, level }); } });
 	await runner.emit({ type: "session_start", reason: "startup" });
 	await runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
-	assert.ok(native);
+	assert.notEqual(runtime.prepareRequest, original);
 	await runner.emit({ type: "agent_start" });
 
 	const image = {
@@ -184,13 +285,14 @@ test("hosted images: publish image-only and mixed replies, then replay only the 
 	// the pending response without deleting either previously published image.
 	const pending = { ...empty, responseId: "resp_pending" };
 	await observe(pending, [image]);
-	native = undefined;
+	foreign = base as unknown as Provider;
 	const detached = { ...empty, responseId: "resp_detached" };
 	await observe(detached, [image]);
 	assert.equal(await finish(detached), undefined);
 	await runner.emit({ type: "agent_end", messages: [only, mixed] });
 	assert.equal(await finish(pending), undefined);
 	await runner.emit({ type: "session_shutdown", reason: "quit" });
+	assert.equal(runtime.prepareRequest, original);
 	assert.equal((await readdir(cache, { recursive: true })).filter(file => file.endsWith(".svg")).length, 2);
 
 	// A new extension instance without loaded rules still strips display-only links.

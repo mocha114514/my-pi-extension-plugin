@@ -160,6 +160,10 @@ export function createModelRulesReader<T>(
 		for (const item of node.children ?? []) {
 			if (item.type !== "object") fail(malformedStructure);
 			const fields = properties(item);
+			// Pi 1.11 keys models by (type, id); only chat entries participate in
+			// modelOverrides. Match JSON.parse for a repeated type discriminator.
+			const type = fields.findLast(field => field.name === "type")?.value;
+			if (type && (type.type !== "string" || type.value !== "chat")) continue;
 			voteModel(votes, requireModelId(modelId(fields)), readFlag(fields) ?? false);
 		}
 	}

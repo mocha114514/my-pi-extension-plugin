@@ -1,5 +1,6 @@
-import type { Model, Provider, StreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { AnyModel, Model, Provider, StreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 
 export type ResponsesOptionsOverlay = <Options extends StreamOptions>(
     model: Model<string>, options: Options | undefined,
@@ -11,42 +12,89 @@ export type ResponsesContextOverlay = (
 ) => TranscriptContext;
 
 type Feature = "ws" | "search";
-interface Overlay {
-    provider: Provider;
-    features: Map<Feature, ResponsesOptionsOverlay>;
-    projections: Map<Feature, ResponsesContextOverlay>;
+interface Layer {
+    matches(model: Model<string>): boolean;
+    transform: ResponsesOptionsOverlay;
+    project?: ResponsesContextOverlay;
 }
 
-type Installation =
+type Layers = Map<Feature, Layer>;
+export type Installation =
     | { status: "installed"; isCurrent(): boolean; dispose(): void }
     | { status: "conflict" | "no-model" };
 
-// Pi can import this module separately for each extension. Only wrappers created by
-// MPEP may share these slots, and each registry has independent registrations.
-const key = Symbol.for("mpep.responses.provider-overlays.v1");
-const shared = globalThis as typeof globalThis & { [key]?: WeakMap<ModelRegistry, Map<string, Overlay>> };
-const overlays = shared[key] ??= new WeakMap();
-
-// Pi 1.10's getProvider() can include a fixed set of virtual models. A native
-// provider must not retain those entries: Pi adds the currently registered
-// routes back on top of it. Project each live read using Pi's virtual API tag.
-function physicalCatalog<T extends { api: string }>(read: () => readonly T[]): () => readonly T[] {
-    const isPhysical = (model: T) => model.api !== "pi-virtual";
-    return () => {
-        const models = read();
-        return models.every(isPhysical) ? models : models.filter(isPhysical);
-    };
+interface PreparedRequest {
+    provider: Provider;
+    model: AnyModel;
+    options: StreamOptions;
 }
 
-function wrapProvider(base: Provider, features: Overlay["features"], projections: Overlay["projections"]): Provider {
-    const contextFor: ResponsesContextOverlay = (model, context, options) => {
-        for (const project of projections.values()) context = project(model, context, options);
-        return context;
-    };
-    const optionsFor = <Options extends StreamOptions>(model: Model<string>, options: Options | undefined) => {
-        for (const transform of features.values()) options = transform(model, options);
-        return options;
-    };
+interface Dispatch {
+    providers: Map<string, Layers>;
+    dispose(): void;
+}
+
+// Pi imports the two extensions independently. Share the dispatcher, not a
+// provider snapshot. More than one registry facade can refer to the same runtime.
+const key = Symbol.for("mpep.responses.request-dispatch.v1");
+const shared = globalThis as typeof globalThis & { [key]?: WeakMap<object, Dispatch> };
+const dispatchers = shared[key] ??= new WeakMap();
+
+function externallyOwned(registry: ModelRegistry, id: string): boolean {
+    return !!(registry.getRegisteredNativeProvider(id) || registry.getRegisteredProviderConfig(id));
+}
+
+/**
+ * Pi 1.11's registry exposes the *composed* provider, never its raw base.
+ * Registering that object back into Pi captures the previous models.json, auth
+ * and virtual routes. Instead decorate only the result of request preparation,
+ * after physical routing and auth. The catalog, registration and refresh paths
+ * keep their original objects, including default-model and API capabilities.
+ *
+ * This is the only version-specific seam: ModelRegistry.runtime and the instance
+ * method ModelRuntime.prepareRequest (not the prototype). Fail the installation
+ * rather than guessing another hook or falling back to native registration.
+ */
+function runtimeOf(registry: ModelRegistry): object {
+    const runtime: unknown = Reflect.get(registry, "runtime");
+    if (!runtime || typeof runtime !== "object" || typeof Reflect.get(runtime, "prepareRequest") !== "function") {
+        throw new Error("Pi 1.11 request preparation is unavailable.");
+    }
+    return runtime;
+}
+
+function installDispatcher(runtime: object, registry: ModelRegistry): Dispatch {
+    const providers = new Map<string, Layers>();
+    const dispose = wrapMethod<object, [AnyModel, unknown?], Promise<PreparedRequest>>(
+        runtime, "prepareRequest", async (next, ...args) => {
+            const prepared = await next(...args);
+            const { model, provider } = prepared;
+            if (model.type && model.type !== "chat") return prepared;
+            const layers = providers.get(model.provider);
+            if (!layers || model.api !== "openai-responses" || externallyOwned(registry, model.provider)) {
+                return prepared;
+            }
+            // A selected model can outlive a catalog refresh. Never apply stale
+            // transport or media permissions to an ID no longer on this API.
+            if (provider !== registry.getProvider(model.provider) ||
+                !provider.getModels().some(item => item.id === model.id && item.api === model.api)) return prepared;
+            return { ...prepared, provider: forRequest(provider, layers) };
+        },
+    );
+    return { providers, dispose };
+}
+
+function forRequest(base: Provider, layers: Layers): Provider {
+    function project<T extends StreamOptions>(model: Model<string>, context: TranscriptContext, options?: T) {
+        for (const layer of layers.values()) {
+            if (!layer.matches(model)) continue;
+            options = layer.transform(model, options);
+            // A skipped video bridge must not project an executable attachment.
+            if (layer.project) context = layer.project(model, context, options);
+        }
+        return { context, options };
+    }
+
     return {
         ...base,
         id: base.id,
@@ -54,9 +102,13 @@ function wrapProvider(base: Provider, features: Overlay["features"], projections
         baseUrl: base.baseUrl,
         headers: base.headers,
         auth: base.auth,
+        chatApis: base.chatApis,
+        imageApis: base.imageApis,
+        classifierApis: base.classifierApis,
+        getDefaultModelId: base.getDefaultModelId?.bind(base),
+        getModels: base.getModels.bind(base),
+        getAllModels: base.getAllModels?.bind(base),
         refreshModelsAuth: base.refreshModelsAuth,
-        getModels: physicalCatalog(base.getModels.bind(base)),
-        getAllModels: base.getAllModels && physicalCatalog(base.getAllModels.bind(base)),
         refreshModels: base.refreshModels?.bind(base),
         filterModels: base.filterModels?.bind(base),
         filterAllModels: base.filterAllModels?.bind(base),
@@ -64,67 +116,51 @@ function wrapProvider(base: Provider, features: Overlay["features"], projections
         cancelDeferred: base.cancelDeferred?.bind(base),
         generateImages: base.generateImages?.bind(base),
         classify: base.classify?.bind(base),
-        stream: (model, context, options) =>
-            base.stream(model, contextFor(model, context, options), optionsFor(model, options)),
-        streamSimple: (model, context, options) =>
-            base.streamSimple(model, contextFor(model, context, options), optionsFor(model, options)),
+        stream(model, context, options) {
+            const request = project(model, context, options);
+            return base.stream(model, request.context, request.options);
+        },
+        streamSimple(model, context, options) {
+            const request = project(model, context, options);
+            return base.streamSimple(model, request.context, request.options);
+        },
     };
 }
 
-/** Share a native provider wrapper without replacing or modifying external registrations. */
 export function installResponsesOverlay(
-    pi: ExtensionAPI,
     registry: ModelRegistry,
     providerId: string,
     feature: Feature,
-    matches: (model: Model<string>) => boolean,
+    matches: Layer["matches"],
     transform: ResponsesOptionsOverlay,
     projectContext?: ResponsesContextOverlay,
 ): Installation {
-    let entries = overlays.get(registry);
-    if (!entries) overlays.set(registry, entries = new Map());
-    let entry = entries.get(providerId);
-    const native = registry.getRegisteredNativeProvider(providerId);
-    if (entry && entry.provider !== native) {
-        entries.delete(providerId);
-        entry = undefined;
-    }
-    if (registry.getRegisteredProviderConfig(providerId) || (native && !entry) || entry?.features.has(feature)) {
-        return { status: "conflict" };
-    }
-    const current = registry.getProvider(providerId);
-    if (!current?.getModels().some(matches)) return { status: "no-model" };
+    if (externallyOwned(registry, providerId)) return { status: "conflict" };
+    if (!registry.getProvider(providerId)?.getModels().some(matches)) return { status: "no-model" };
 
-    if (!entry) {
-        const features: Overlay["features"] = new Map();
-        const projections: Overlay["projections"] = new Map();
-        const provider = wrapProvider(current, features, projections);
-        try {
-            pi.registerProvider(provider);
-            if (registry.getRegisteredNativeProvider(providerId) !== provider) {
-                throw new Error("Responses provider wrapper was not registered");
-            }
-        } catch (error) {
-            if (registry.getRegisteredNativeProvider(providerId) === provider) pi.unregisterProvider(providerId);
-            throw error;
-        }
-        entry = { provider, features, projections };
-        entries.set(providerId, entry);
+    const runtime = runtimeOf(registry);
+    let dispatch = dispatchers.get(runtime);
+    if (!dispatch) {
+        dispatch = installDispatcher(runtime, registry);
+        dispatchers.set(runtime, dispatch);
     }
-    const { provider, features, projections } = entry;
-    features.set(feature, transform);
-    if (projectContext) projections.set(feature, projectContext);
-    const isCurrent = () => registry.getRegisteredNativeProvider(providerId) === provider;
+    const { providers } = dispatch;
+    let layers = providers.get(providerId);
+    if (!layers) providers.set(providerId, layers = new Map());
+    if (layers.has(feature)) return { status: "conflict" };
+    const layer = { matches, transform, project: projectContext };
+    layers.set(feature, layer);
     return {
         status: "installed",
-        isCurrent,
+        isCurrent: () => layers.get(feature) === layer && !externallyOwned(registry, providerId),
         dispose() {
-            if (features.get(feature) !== transform) return;
-            features.delete(feature);
-            projections.delete(feature);
-            if (features.size > 0) return;
-            if (entries.get(providerId)?.provider === provider) entries.delete(providerId);
-            if (isCurrent()) pi.unregisterProvider(providerId);
+            if (layers.get(feature) !== layer) return;
+            layers.delete(feature);
+            if (layers.size) return;
+            providers.delete(providerId);
+            if (providers.size) return;
+            dispatchers.delete(runtime);
+            dispatch.dispose();
         },
     };
 }

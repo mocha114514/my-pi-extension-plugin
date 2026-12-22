@@ -1,5 +1,5 @@
 import type { Model, StreamOptions } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { installResponsesOverlay } from "../responses-ws/provider-overlay.ts";
 import type { HostedToolsRules } from "./config.ts";
 import { hasHostedTools, injectHostedTools } from "./payload.ts";
@@ -13,7 +13,6 @@ export interface HostedVideoBridge {
 
 /** Decorate both stream paths using the physical model that Pi routed this request to. */
 export function installHostedToolsRouting(
-    pi: ExtensionAPI,
     registry: ModelRegistry,
     providerId: string,
     getRules: () => HostedToolsRules,
@@ -22,8 +21,7 @@ export function installHostedToolsRouting(
     onVideoUnavailable: () => void,
 ) {
     const matches = (model: Model<string>) => hasHostedTools(getRules().forModel(model));
-    // Keep the original overlay slot: WS and hosted tools share one native provider.
-    return installResponsesOverlay(pi, registry, providerId, "search", matches,
+    return installResponsesOverlay(registry, providerId, "search", matches,
         <Options extends StreamOptions>(model: Model<string>, options: Options | undefined) => {
             // Auxiliary calls lack the agent hook. Cache warming replays it, but marks
             // the request with disableContinuation; neither may consume queued media.

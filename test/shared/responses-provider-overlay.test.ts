@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { installResponsesOverlay } from "../../mpep/responses-ws/provider-overlay.ts";
 
 const provider = "openai";
@@ -46,13 +46,8 @@ async function offlinePi(t: TestContext) {
 }
 
 function install(registry: ModelRegistry, feature: "ws" | "search") {
-    // The extension runner forwards native provider mutations to this same runtime.
-    const pi = {
-        registerProvider: registry.registerProvider.bind(registry),
-        unregisterProvider: registry.unregisterProvider.bind(registry),
-    } as ExtensionAPI;
     // Distinguish the two transforms at the transport boundary without loading user rules.
-    return installResponsesOverlay(pi, registry, provider, feature, isResponses, (_model, options) =>
+    return installResponsesOverlay(registry, provider, feature, isResponses, (_model, options) =>
         options && { ...options, headers: { ...options.headers, [`x-overlay-${feature}`]: "active" } });
 }
 
@@ -110,10 +105,12 @@ test("Responses overlay: live catalogs retain their receivers and Pi's credentia
     const virtual = registerRoute(registry, physical);
     const base = registry.getProvider(provider);
     assert.ok(base);
-    const methods = ["getModels", "getAllModels", "refreshModels", "filterAllModels"] as const;
-    const spies = methods.map((name) => t.mock.method(base, name, {}));
+    const original = base.getAllModels;
     const search = install(registry, "search");
     assert.equal(search.status, "installed");
+    assert.equal(registry.getProvider(provider), base);
+    assert.equal(base.getAllModels, original);
+    assert.equal(registry.getRegisteredNativeProvider(provider), undefined);
     assert.deepEqual(await runtime.getAllAvailable(provider), []);
 
     // Restore a newer catalog from memory. OpenAI allows chat but not classifiers
@@ -130,12 +127,58 @@ test("Responses overlay: live catalogs retain their receivers and Pi's credentia
     assert.ok(all.some((model) => model.id === added.id));
     assert.equal(all.filter((model) => model === virtual).length, 1);
     assert.deepEqual(await runtime.getAllAvailable(provider), all.filter((model) => model.type !== "classifier"));
-    for (const spy of spies) {
-        assert.ok(spy.mock.callCount() > 0);
-        assert.ok(spy.mock.calls.every((call) => call.this === base));
-    }
+    assert.ok(search.isCurrent());
     search.dispose();
     assert.equal(registry.find(provider, virtualId), virtual);
+});
+
+test("Responses overlay: refreshing models.json drops obsolete models, endpoints and request headers", async (t) => {
+    const { runtime, registry, physical } = await offlinePi(t);
+    const extraId = "mpep-config-only";
+    const configured = {
+        baseUrl: "https://previous.invalid/v1",
+        apiKey: "sk-offline",
+        models: [{ id: extraId, api: "openai-responses" }],
+        headers: { "x-previous-provider": "previous" },
+        modelOverrides: { [physical.id]: { headers: { "x-previous-model": "previous" } } },
+    };
+    // Replace just the config reader. Keep the runtime's real composer, catalog,
+    // authentication, request preparation and Responses adapter in the loop.
+    const Config = Reflect.get(runtime, "config").constructor;
+    const providers = new Map<string, object>([[provider, configured]]);
+    t.mock.method(Config, "load", async () => new Config(new Map(providers)));
+    const refresh = async () => {
+        await registry.refresh({ allowNetwork: false, providers: [provider] });
+        assert.equal(registry.getError(), undefined);
+    };
+    await refresh();
+    assert.ok(registry.find(provider, extraId));
+    const ws = install(registry, "ws");
+    assert.equal(ws.status, "installed");
+    const capture = async () => {
+        const current = registry.find(provider, physical.id);
+        assert.ok(current);
+        let headers = new Headers();
+        const response = await registry.streamSimple(current, { messages: [] }, {
+            maxRetries: 0,
+            fetch: async (_input, init) => {
+                headers = new Headers(init?.headers);
+                return new Response('data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n', {
+                    headers: { "content-type": "text/event-stream" },
+                });
+            },
+        }).result();
+        assert.equal(response.stopReason, "stop", response.errorMessage ?? "Expected a completed request");
+        assert.equal(headers.get("x-overlay-ws"), "active");
+        return [current.baseUrl, headers.get("x-previous-provider"), headers.get("x-previous-model")];
+    };
+    assert.deepEqual(await capture(), [configured.baseUrl, "previous", "previous"]);
+    providers.clear();
+    await runtime.setRuntimeApiKey(provider, "sk-offline");
+    await refresh();
+    assert.equal(registry.find(provider, extraId), undefined);
+    assert.deepEqual(await capture(), [physical.baseUrl, null, null]);
+    ws.dispose();
 });
 
 test("Responses overlay: WS and search share dispatch and detach independently of a live route", async (t) => {

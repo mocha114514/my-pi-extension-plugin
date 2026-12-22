@@ -5,7 +5,7 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { loadWsRules, type WsRules } from "./config.ts";
 import { createWsFetch } from "./fetch-adapter.ts";
-import { installResponsesOverlay } from "./provider-overlay.ts";
+import { installResponsesOverlay, type Installation } from "./provider-overlay.ts";
 import { ResponsesWsPool } from "./ws-client.ts";
 
 const RESPONSES_API = "openai-responses";
@@ -19,26 +19,29 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
     if (!isPluginEnabled("responses-ws")) return;
 
     let disposeSession: (() => void) | undefined;
+    let reconcile: (() => void) | undefined;
     pi.on("session_start", async (_event, ctx) => {
         disposeSession?.();
         const sessionId = ctx.sessionManager.getSessionId();
         const pool = new ResponsesWsPool();
-        const overlays: (() => void)[] = [];
+        const overlays = new Map<string, Extract<Installation, { status: "installed" }>>();
+        const warnings = new Map<string, string>();
         let active = true;
-        const closePool = () => {
+        // SDK disposal may invalidate pi and ctx before invoking resource cleanup.
+        // Detaching the instance dispatcher uses neither of those stale APIs.
+        const dispose = () => {
             if (!active) return;
             active = false;
             unregisterCleanup();
+            reconcile = undefined;
+            for (const installation of overlays.values()) installation.dispose();
+            overlays.clear();
             pool.dispose();
         };
         const unregisterCleanup = registerSessionResourceCleanup((ownerId) => {
-            // SDK dispose invalidates the extension API before closing session resources.
-            if (ownerId === undefined || ownerId === sessionId) closePool();
+            if (ownerId === undefined || ownerId === sessionId) dispose();
         });
-        disposeSession = () => {
-            closePool();
-            for (const dispose of overlays) dispose();
-        };
+        disposeSession = dispose;
 
         let rules: WsRules;
         try {
@@ -84,19 +87,39 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
             } as Options;
         };
 
-        for (const providerId of rules.providers) {
-            try {
-                const result = installResponsesOverlay(pi, ctx.modelRegistry, providerId, "ws", matches, withTransport);
-                if (result.status === "installed") overlays.push(result.dispose);
-                else if (result.status === "conflict") ctx.ui.notify(t("responsesWs.conflict", { provider: providerId }), "warning");
-                else ctx.ui.notify(t("responsesWs.noModel", { provider: providerId }), "warning");
-            } catch {
-                ctx.ui.notify(t("responsesWs.installFailed", { provider: providerId }), "error");
+        const registry = ctx.modelRegistry;
+        const notify = ctx.ui.notify.bind(ctx.ui);
+        reconcile = () => {
+            for (const providerId of rules.providers) {
+                const previous = overlays.get(providerId);
+                if (previous?.isCurrent()) continue;
+                previous?.dispose();
+                overlays.delete(providerId);
+                const report = (status: string, text: string, level: "warning" | "error") => {
+                    if (warnings.get(providerId) === status) return;
+                    warnings.set(providerId, status);
+                    notify(text, level);
+                };
+                try {
+                    const result = installResponsesOverlay(registry, providerId, "ws", matches, withTransport);
+                    if (result.status === "installed") {
+                        warnings.delete(providerId);
+                        overlays.set(providerId, result);
+                    } else if (result.status === "conflict") {
+                        report(result.status, t("responsesWs.conflict", { provider: providerId }), "warning");
+                    } else {
+                        report(result.status, t("responsesWs.noModel", { provider: providerId }), "warning");
+                    }
+                } catch {
+                    report("failed", t("responsesWs.installFailed", { provider: providerId }), "error");
+                }
             }
-        }
+        };
+        reconcile();
     });
 
-    // Reload emits shutdown while unregisterProvider is still safe to use.
+    // A login or a catalog refresh can make a previously missing route usable.
+    pi.on("before_agent_start", () => reconcile?.());
     pi.on("session_shutdown", () => {
         disposeSession?.();
         disposeSession = undefined;
