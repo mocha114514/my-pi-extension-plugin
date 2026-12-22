@@ -24,7 +24,7 @@ import {
 	type VisualRow,
 } from "../shared/editor-visual-map.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
-import { collapseLineVisual, encodePathHref, findCollapsibleTokens } from "./paths.ts";
+import { collapseLineVisual, encodePathHref, findCollapsibleTokens, identifyLink } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
 
@@ -163,7 +163,13 @@ function decorateRow(
 		const from = renderedOffset(start);
 		const to = renderedOffset(end);
 		const text = rendered.slice(from, to);
-		output += rendered.slice(offset, from) + hyperlink(theme.fg("mdLink", `\x1b[4m${text}\x1b[24m`), chip.href);
+		const link = hyperlink(theme.fg("mdLink", `\x1b[4m${text}\x1b[24m`), chip.href);
+		// Each fragment is rendered separately; only fragments of the same
+		// logical chip may collapse into a single path during native drag copy.
+		const wrapped = chip.start < row.startCol || chip.end > rowEnd;
+		output += rendered.slice(offset, from) + (wrapped
+			? identifyLink(link, `chip-${row.logicalLine}-${chip.start}`)
+			: link);
 		offset = to;
 	}
 	return output + rendered.slice(offset);

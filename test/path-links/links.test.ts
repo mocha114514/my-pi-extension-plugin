@@ -4,6 +4,7 @@ import test, { afterEach, beforeEach } from "node:test";
 import { pathToFileURL } from "node:url";
 import { initTheme, InteractiveMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	Editor,
 	getOsc8LinkAtColumn,
 	Markdown,
 	type MarkdownTheme,
@@ -15,6 +16,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { setupMarkdownEnhancements } from "../../mpep/markdown-enhancer/markdown_rendering_enhancer.ts";
 import { patchSelectionCopy } from "../../mpep/path-links/copy.ts";
+import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
 import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
 import { installMarkdownLinkColor } from "../../mpep/path-links/link-color.ts";
 import {
@@ -23,7 +25,7 @@ import {
 	resolvePrivatePathTarget,
 	transformPathMarkdown,
 } from "../../mpep/path-links/paths.ts";
-import { MemoryTerminal, pathTheme } from "./terminal.ts";
+import { editorTheme, MemoryTerminal, pathTheme } from "./terminal.ts";
 
 const cwd = resolve("mpep");
 const source = "path-links/paths.ts";
@@ -84,6 +86,96 @@ test("path-links: showLinkUrls preserves one target on full selection, expands a
 	const bare = render("`./path-links/paths.ts:12`", true).render(128)[0]!;
 	assert.equal(copy(bare), "paths.ts:12 (./path-links/paths.ts:12)");
 	assert.equal(copy(sliceByColumn(bare, 0, 11, true)), "./path-links/paths.ts:12");
+});
+
+for (const kind of ["Markdown", "editor chips"]) {
+	test("path-links: equal targets on separate hard rows stay independent in " + kind, async (t) => {
+		const terminal = new MemoryTerminal(32, 10);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			copySelection: async (text) => { copied.push(text); return true; },
+		});
+		t.after(patchSelectionCopy());
+		const chips = kind === "editor chips";
+		const target = chips ? resolve(cwd, "pictures", "sample.png") : "https://example.org/docs";
+		const label = chips ? "sample.png" : "docs";
+		const row = chips ? 1 : 0;
+		if (chips) {
+			t.after(installEditorPathChips(pathTheme));
+			const editor = new Editor(tui, editorTheme, { paddingX: 0 });
+			editor.setText(target + "\n" + target);
+			tui.addChild(editor);
+		} else {
+			t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+			const link = "[" + label + "](" + target + ")";
+			tui.addChild(render(link + "  \n" + link));
+		}
+		tui.start();
+		try {
+			tui.renderNow();
+			for (const line of tui.getScreenLines().slice(row, row + 2)) {
+				assert.equal(stripTerminalSequences(line).trim(), label);
+			}
+			terminal.drag(0, row, label.length - 1, row + 1);
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(copied, [target + "\n" + target]);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
+
+test("path-links: a single editor chip spanning visual rows expands only once", async (t) => {
+	const terminal = new MemoryTerminal(14, 12);
+	const copied: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: false,
+		copySelection: async (text) => { copied.push(text); return true; },
+	});
+	t.after(patchSelectionCopy());
+	t.after(installEditorPathChips(pathTheme));
+	const editor = new Editor(tui, editorTheme, { paddingX: 0 });
+	const target = resolve(cwd, "pictures", "this-is-a-very-long-image-name.png");
+	editor.setText(target);
+	tui.addChild(editor);
+	tui.start();
+	try {
+		tui.renderNow();
+		const rows = tui.getScreenLines().filter((line) => getOsc8LinkAtColumn(line, 0));
+		assert.ok(rows.length > 1);
+		terminal.drag(0, 1, 2, rows.length);
+		await tui.copyActiveSelectionToClipboard();
+		assert.deepEqual(copied, [target]);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("path-links: nested file links sharing a URL retain their own copy spelling and click target", (t) => {
+	const terminal = new MemoryTerminal(80, 8);
+	const opened: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		openUrl: (url) => opened.push(url),
+		copyOnSelect: false,
+	});
+	t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+	const relative = "./" + source + ":12";
+	tui.addChild(render("**[A](" + fileUrl + ")** [B](" + relative + ")"));
+	tui.start();
+	try {
+		tui.renderNow();
+		const line = tui.getScreenLines()[0]!;
+		assert.equal(stripTerminalSequences(line).trim(), "A B");
+		terminal.click(0, 0);
+		terminal.click(2, 0);
+		assert.deepEqual(opened, [fileUrl, fileUrl]);
+		const labels = [0, 2].map((col) => copy(sliceByColumn(line, col, 1, true)));
+		assert.deepEqual(labels, [absolute, relative]);
+		assert.equal(copy(line), absolute + " " + relative);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
 });
 
 test("path-links: full wrapped selections do not expand a printed address twice without the enhancer", async (t) => {

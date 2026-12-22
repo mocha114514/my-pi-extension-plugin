@@ -542,21 +542,34 @@ export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode =
 	}).join("\n");
 }
 
-/** Pi turns a file spelling into a file: URL, losing the original relative
- * form and line suffix. Keep that spelling in OSC 8's optional id parameter,
- * which Pi carries through slicing/wrapping. It never selects the click target.
+export interface LinkRun {
+	id: number;
+	href: string;
+}
+
+// Pi carries the OSC 8 id across visual wraps without changing the click URL.
+export function identifyLink(sequence: string, id: string): string {
+	return sequence.replace("\x1b]8;;", "\x1b]8;id=mpep-" + id + ";");
+}
+
+/** Tag only this inline scope's links. A nested render already owns its tags,
+ * even for a canonical file URL with no spelling to restore. Otherwise an outer
+ * link resolving to that URL could accidentally supply the inner one's name.
  */
-export function tagFileSpellings(value: string, spellings: Map<string, string[]>): string {
-	return value.replace(OSC8, (sequence, params: string, href: string) => {
-		if (params || !href) return sequence;
-		const raw = spellings.get(href)?.shift();
-		if (!raw || raw === href || raw.length > MAX_HREF_LENGTH) return sequence;
-		const id = Buffer.from(raw).toString("base64url");
-		return sequence.replace("\x1b]8;;", "\x1b]8;id=mpep-file-" + id + ";");
+export function tagLinkRuns(value: string, runs: Map<string, LinkRun[]>): string {
+	return value.replace(OSC8, (sequence, params: string, url: string) => {
+		if (params || !url) return sequence;
+		const run = runs.get(url)?.shift();
+		if (!run) return sequence;
+		const spelling = /^file:/i.test(url) && run.href !== url && run.href.length <= MAX_HREF_LENGTH
+			? "." + Buffer.from(run.href).toString("base64url")
+			: "";
+		return identifyLink(sequence, "link-" + run.id + spelling);
 	});
 }
 
 interface CopyTarget {
+	run?: string;
 	copy: string;
 	display: string;
 }
@@ -565,7 +578,7 @@ function copyTarget(params: string, href: string): CopyTarget | undefined {
 	const path = decodePathHref(href);
 	if (path && href.startsWith(PATH_HREF_PREFIX)) return { copy: path, display: path };
 	if (path) {
-		const id = /^id=mpep-file-([A-Za-z0-9_-]+)$/.exec(params);
+		const id = /^id=mpep-link-\d+\.([A-Za-z0-9_-]+)$/.exec(params);
 		if (id) {
 			const raw = Buffer.from(id[1]!, "base64url").toString("utf8");
 			if (raw && !/[\x00-\x1f\x7f-\x9f]/.test(raw)) return { copy: raw, display: raw };
@@ -611,11 +624,11 @@ export function expandPathLinks(ansi: string, strip: (value: string) => string):
 			last.text += text;
 			return;
 		}
-		// Pi closes and reopens OSC 8 on wrapped lines. Treat the intervening
-		// padding and one row boundary as a continuation, not another link.
+		// An equal URL is not evidence of a soft wrap: two independent hard
+		// rows (including untagged native links) must both reach the clipboard.
 		const prior = chunks.at(-2);
-		if (target && last && !last.target && /^[ \t]*\n[ \t]*$/.test(last.text) &&
-			prior?.target?.copy === target.copy && prior.target.display === target.display) {
+		if (target?.run && last && !last.target && /^[ \t]*\n[ \t]*$/.test(last.text) &&
+			prior?.target?.run === target.run && prior.target.copy === target.copy) {
 			prior.text += text;
 			chunks.pop();
 			return;
@@ -628,6 +641,7 @@ export function expandPathLinks(ansi: string, strip: (value: string) => string):
 		const text = strip(ansi.slice(last, match.index));
 		append(text, active);
 		active = match[2] ? copyTarget(match[1]!, match[2]) : undefined;
+		if (active && match[1]!.startsWith("id=mpep-")) active.run = match[1];
 		last = match.index + match[0].length;
 	}
 	append(strip(ansi.slice(last)), active);

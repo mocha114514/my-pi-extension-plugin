@@ -2,7 +2,7 @@
 // link labels so the native theme.link wrapper supplies the visible color.
 
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { decodePathHref, PATH_HREF_PREFIX, tagFileSpellings } from "./paths.ts";
+import { decodePathHref, PATH_HREF_PREFIX, tagLinkRuns, type LinkRun } from "./paths.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 
 const patchSlot = Symbol.for("mpep.path-links.link-color");
@@ -42,6 +42,9 @@ interface LinkScope {
 export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 	patches[patchSlot]?.();
 	const linkLabels = new WeakSet<InlineToken[]>();
+	// A token keeps its identity through Pi's cached re-renders and soft wraps.
+	const runIds = new WeakMap<InlineToken, number>();
+	let nextRunId = 0;
 	const unwrap = wrapMethod<MarkdownInternals, Parameters<MarkdownInternals["renderInlineTokens"]>, string>(
 		Markdown.prototype,
 		"renderInlineTokens",
@@ -59,7 +62,7 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 			const fullscreen = scope?.fullscreen() ?? false;
 			const resolved = new Map<string, string | undefined>();
 			const added: InlineToken[][] = [];
-			const spellings = new Map<string, string[]>();
+			const runs = new Map<string, LinkRun[]>();
 			for (const token of tokens) {
 				if (token.type !== "link" || token.href === undefined) continue;
 				const href = token.href;
@@ -77,10 +80,12 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 				}
 				const url = resolved.get(href);
 				if (!url) continue;
-				if (fullscreen && /^file:/i.test(url)) {
-					const names = spellings.get(url) ?? [];
-					names.push(href);
-					spellings.set(url, names);
+				if (fullscreen) {
+					const id = runIds.get(token) ?? ++nextRunId;
+					runIds.set(token, id);
+					const entries = runs.get(url) ?? [];
+					entries.push({ id, href });
+					runs.set(url, entries);
 				}
 				if (!token.tokens || linkLabels.has(token.tokens)) continue;
 				linkLabels.add(token.tokens);
@@ -99,7 +104,7 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 			};
 			try {
 				const rendered = next(tokens, context);
-				return spellings.size ? tagFileSpellings(rendered, spellings) : rendered;
+				return runs.size ? tagLinkRuns(rendered, runs) : rendered;
 			} finally {
 				this.theme = theme;
 				for (const label of added) linkLabels.delete(label);
