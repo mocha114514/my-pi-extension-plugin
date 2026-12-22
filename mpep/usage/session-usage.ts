@@ -1,5 +1,5 @@
 import { getAgentDir, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { open } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { bucketKey, dateFormatter, isObject, rowBucket } from "./data.ts";
 import { errorCode } from "./storage.ts";
@@ -106,23 +106,53 @@ function recordingState(manager: SessionReader): RecordingState {
 	return initial;
 }
 
+/**
+ * Pi allocates the path before its first write. A later prompt flushes all entries,
+ * so a reload or a normal sample must not move those charges to the ledger.
+ * A missing file after a conversation is not evidence of a never-flushed session.
+ */
+async function hasUnflushedUsage(file: string, entries: ReturnType<SessionReader["getEntries"]>): Promise<boolean> {
+	if (!entries.some(entry => entry.type === "usage")) return false;
+	if (entries.some(entry => entry.type === "message" &&
+		(entry.message.role === "user" || entry.message.role === "assistant"))) return false;
+	try {
+		await stat(file);
+		return false;
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") return true;
+		throw error;
+	}
+}
+
 /** Account from finalized session entries, never from an event's provisional payload. */
 export class SessionUsageRecorder {
-	observe(manager: SessionReader): void {
-		recordingState(manager);
+	observe(manager: SessionReader, fork = false): void {
+		const state = recordingState(manager);
+		if (fork && manager.getSessionFile()) {
+			// A fork can inherit standalone charges from the parent before it has
+			// any conversation of its own. Never rescue those a second time.
+			for (const entry of manager.getEntries()) {
+				const sample = sessionUsageSample(entry);
+				if (sample?.standalone) state.seen.add(sample.key);
+			}
+		}
 	}
 
-	record(manager: SessionReader, append: (row: UsageRow) => Promise<void>): Promise<void> {
+	record(
+		manager: SessionReader,
+		append: (row: UsageRow) => Promise<void>,
+		retiring = false,
+	): Promise<void> {
 		const state = recordingState(manager);
 		const { seen } = state;
-		const fileBacked = Boolean(manager.getSessionFile());
+		const file = manager.getSessionFile();
 		// Snapshot synchronously; the extension context may be invalidated during asynchronous writes.
 		const entries = manager.getEntries();
 		const operation = state.queue.then(async () => {
+			const unflushed = retiring && file && await hasUnflushedUsage(file, entries);
 			for (const entry of entries) {
 				const sample = sessionUsageSample(entry);
-				// SessionUsageHistory is the sole source for file-backed standalone charges.
-				if (!sample || seen.has(sample.key) || (fileBacked && sample.standalone)) continue;
+				if (!sample || seen.has(sample.key) || (file && sample.standalone && !unflushed)) continue;
 				await append(sample.row);
 				seen.add(sample.key);
 			}
@@ -176,6 +206,8 @@ export class SessionUsageHistory {
 		// --no-session has no Pi file and is recorded by the normal event ledger instead.
 		if (active) {
 			for (const entry of manager.getEntries()) {
+				// All other kinds are already owned by the event ledger.
+				if (entry.type !== "usage") continue;
 				const sample = sessionUsageSample(entry);
 				if (sample) add(sample);
 			}
@@ -198,7 +230,8 @@ export class SessionUsageHistory {
 					let value: unknown;
 					try { value = JSON.parse(line); } catch { continue; }
 					const sample = sessionUsageSample(value);
-					if (sample) samples.push(sample);
+					// The prefilter can also match nested tool details. Only top-level usage belongs here.
+					if (sample?.standalone) samples.push(sample);
 				}
 				this.cache.set(file, { stamp, samples });
 				return samples;

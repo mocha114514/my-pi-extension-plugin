@@ -65,21 +65,21 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		return starting;
 	};
 
-	const sampleEntries = (ctx: ExtensionContext): Promise<void> => {
+	const sampleEntries = (ctx: ExtensionContext, retiring = false): Promise<void> => {
 		if (stopped) return sampledWrites;
 		sampledWrites = samples.record(ctx.sessionManager, async (row) => {
 			await start(ctx);
 			if (!recorder) throw new Error("Usage recorder did not start");
 			await recorder.append(row);
-		}).catch((error) => {
+		}, retiring).catch((error) => {
 			ctx.ui.notify(t("usage.recordFailed", { error: String(error) }), "error");
 		});
 		return sampledWrites;
 	};
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		// Snapshot before asynchronous startup so entries already in a resumed file are not billed again.
-		samples.observe(ctx.sessionManager);
+		samples.observe(ctx.sessionManager, event.reason === "fork");
 		try {
 			await start(ctx);
 			clearInterval(sampling);
@@ -101,9 +101,9 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	pi.on("session_compact", (_event, ctx) => sampleEntries(ctx));
 	pi.on("session_tree", (_event, ctx) => sampleEntries(ctx));
 
-	pi.on("session_shutdown", async (_event, ctx) => {
+	pi.on("session_shutdown", async (event, ctx) => {
 		clearInterval(sampling);
-		const finalWrite = sampleEntries(ctx);
+		const finalWrite = sampleEntries(ctx, event.reason !== "reload");
 		stopped = true;
 		ui.dispose();
 		await starting?.catch(() => {});
