@@ -96,8 +96,18 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	pi.on("session_compact", (_event, ctx) => sampleEntries(ctx));
 	pi.on("session_tree", (_event, ctx) => sampleEntries(ctx));
 
+	// Only session_before_fork knows the selected entry. Shutdown confirms the
+	// fork and identifies its unique destination, even before the first flush.
+	let forkEntryId: string | undefined;
+	pi.on("session_before_fork", ({ entryId }) => {
+		forkEntryId = entryId;
+	});
+
 	pi.on("session_shutdown", async (event, ctx) => {
 		clearInterval(sampling);
+		if (event.reason === "fork" && event.targetSessionFile && forkEntryId) {
+			samples.handoffFork(ctx.sessionManager, forkEntryId, event.targetSessionFile);
+		}
 		const finalWrite = sampleEntries(ctx, event.reason !== "reload");
 		stopped = true;
 		ui.dispose();

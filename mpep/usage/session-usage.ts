@@ -53,6 +53,11 @@ interface SessionSample {
 	standalone: boolean;
 }
 
+// Branching may re-chain parentId around labels, but preserves both fields.
+function entryKey(id: string, timestamp: string): string {
+	return JSON.stringify([id, timestamp]);
+}
+
 export function sessionUsageSample(entry: unknown): SessionSample | undefined {
 	if (!isObject(entry) || typeof entry.id !== "string" || typeof entry.timestamp !== "string") return undefined;
 
@@ -90,8 +95,7 @@ export function sessionUsageSample(entry: unknown): SessionSample | undefined {
 			break;
 	}
 
-	// Forks retain entry IDs and timestamps. The timestamp disambiguates short IDs from unrelated histories.
-	return row ? { key: JSON.stringify([entry.id, entry.timestamp]), row, standalone: entry.type === "usage" } : undefined;
+	return row ? { key: entryKey(entry.id, entry.timestamp), row, standalone: entry.type === "usage" } : undefined;
 }
 
 interface RecordingState {
@@ -100,20 +104,39 @@ interface RecordingState {
 }
 
 const SAMPLE_STATE = Symbol.for("mpep.usage.recorded-entries");
-const state = globalThis as typeof globalThis & { [SAMPLE_STATE]?: WeakMap<SessionReader, RecordingState> };
+const FORK_USAGE = Symbol.for("mpep.usage.fork-entries");
+const state = globalThis as typeof globalThis & {
+	[SAMPLE_STATE]?: WeakMap<SessionReader, RecordingState>;
+	[FORK_USAGE]?: Map<string, Set<string>>;
+};
 // Reload replaces the recorder, not the session manager or its successfully recorded IDs.
 const recordedByManager = state[SAMPLE_STATE] ??= new WeakMap();
+// A persisted fork replaces both the manager and the extension instance. Pass
+// only entry identities through the destination path supplied by Pi, never a
+// parent file handle, message or usage payload.
+const forkUsage = state[FORK_USAGE] ??= new Map<string, Set<string>>();
 
-function recordingState(manager: SessionReader): RecordingState {
+function recordingState(manager: SessionReader, fork = false): RecordingState {
 	const existing = recordedByManager.get(manager);
 	if (existing) return existing;
 	const seen = new Set<string>();
 	// The existing ledger has no per-entry IDs. Do not backfill old file-backed
 	// messages or summaries on resume/fork: some were already charged by older versions.
-	if (manager.getSessionFile()) {
+	const file = manager.getSessionFile();
+	if (file) {
+		const inherited = fork ? forkUsage.get(file) : undefined;
+		if (fork) forkUsage.delete(file);
 		for (const entry of manager.getEntries()) {
 			const sample = sessionUsageSample(entry);
-			if (sample && !sample.standalone) seen.add(sample.key);
+			if (!sample) continue;
+			if (sample.standalone) {
+				// Earlier session_start handlers can append usage even in the same
+				// millisecond as a copied entry. An empty handoff means none were
+				// inherited. Without an outgoing recorder, retain the old duplicate
+				// guard rather than guessing by time or reading a parent file.
+				if (!fork || (inherited && !inherited.has(sample.key))) continue;
+			}
+			seen.add(sample.key);
 		}
 	}
 	const initial = { seen, queue: Promise.resolve() };
@@ -141,16 +164,19 @@ async function hasUnflushedUsage(file: string, entries: ReturnType<SessionReader
 
 /** Account from finalized session entries, never from an event's provisional payload. */
 export class SessionUsageRecorder {
-	observe(manager: SessionReader, fork = false): void {
-		const state = recordingState(manager);
-		if (fork && manager.getSessionFile()) {
-			// A fork can inherit standalone charges from the parent before it has
-			// any conversation of its own. Never rescue those a second time.
-			for (const entry of manager.getEntries()) {
-				const sample = sessionUsageSample(entry);
-				if (sample?.standalone) state.seen.add(sample.key);
-			}
+	/** Publish only on actual fork shutdown: a before-fork handler can cancel. */
+	handoffFork(manager: SessionReader, entryId: string, destination: string): void {
+		// Pi copies getBranch(entryId) for "at". "before" excludes just the
+		// selected user message, so the standalone usage set is identical.
+		const keys = new Set<string>();
+		for (const entry of manager.getBranch(entryId)) {
+			if (entry.type === "usage") keys.add(entryKey(entry.id, entry.timestamp));
 		}
+		forkUsage.set(destination, keys);
+	}
+
+	observe(manager: SessionReader, fork = false): void {
+		recordingState(manager, fork);
 	}
 
 	record(

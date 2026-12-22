@@ -84,6 +84,69 @@ test("persisted or inherited standalone usage is never rescued into the ledger",
 	assert.equal(saved.length, 1);
 });
 
+test("fork before the first user rescues only usage appended by an earlier session_start handler", async t => {
+	const { root, recorder, history, saved, append } = await setup(t);
+	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+	const { SessionUsageRecorder } = await import("../../mpep/usage/session-usage.ts");
+	// Keep inherited and newly appended entries in the same millisecond so
+	// the test cannot accidentally pass by comparing their wall-clock times.
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-04-01T10:00:01.000Z") });
+	const source = resolve("test/usage/fixtures/fork.jsonl");
+	const openParent = () => SessionManager.open(source, join(root, "sessions"), root);
+	const parent = openParent();
+	recorder.observe(parent);
+
+	// Match AgentSessionRuntime.fork(position: "before"): branch a separate
+	// manager at the selected user's parent, then retire the outgoing runtime.
+	const fork = openParent();
+	const leaf = parent.getEntry("first")?.parentId;
+	assert.ok(leaf);
+	const destination = fork.createBranchedSession(leaf);
+	assert.ok(destination);
+	assert.equal(fork.getHeader()?.parentSession, parent.getSessionFile());
+	recorder.handoffFork(parent, "first", destination);
+	await recorder.record(parent, append, true);
+	const inherited = fork.getEntry(leaf);
+	assert.ok(inherited?.type === "usage");
+	// pi.appendUsage delegates to this method. A preceding extension runs
+	// before our startup snapshot, even though the child has not flushed.
+	const early = fork.appendUsage("early", "p", "chat", inherited.usage);
+	assert.equal(early.timestamp, inherited.timestamp);
+	assert.notEqual(early.id, inherited.id);
+	const child = new SessionUsageRecorder();
+	child.observe(fork, true);
+	await child.record(fork, append);
+	assert.equal(saved.length, 0);
+	assert.equal((await history.collect(fork, "UTC")).reduce((sum, row) => sum + row.calls, 0), 2);
+
+	// A reload keeps the manager. A final shutdown must rescue the child
+	// charge exactly once, without re-billing the copied parent entry.
+	const reloaded = new SessionUsageRecorder();
+	reloaded.observe(fork);
+	await reloaded.record(fork, append, true);
+	await reloaded.record(fork, append, true);
+	assert.deepEqual(saved.map(row => row.kind), ["session:early"]);
+});
+
+test("a fork before a root user inherits nothing and rescues startup usage on immediate quit", async t => {
+	const { root, recorder, saved, append, warm } = await setup(t);
+	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+	const { SessionUsageRecorder } = await import("../../mpep/usage/session-usage.ts");
+	// Model the parent tree in memory. With no parentId Pi creates a fresh
+	// file-backed manager instead of copying a branch into the destination.
+	const tree = SessionManager.inMemory(root);
+	const first = tree.appendMessage({ role: "user", content: "fixture", timestamp: Date.now() });
+	const fork = SessionManager.create(root, join(root, "sessions"), { parentSession: join(root, "parent.jsonl") });
+	const destination = fork.getSessionFile();
+	assert.ok(destination);
+	recorder.handoffFork(tree, first, destination);
+	fork.appendUsage("early", "p", "chat", warm.usage);
+	const child = new SessionUsageRecorder();
+	child.observe(fork, true);
+	await child.record(fork, append, true);
+	assert.deepEqual(saved.map(row => row.kind), ["session:early"]);
+});
+
 test("in-memory charges survive a recorder reload without duplicate rows; failed writes retry", async t => {
 	const { recorder, history, entries, reader, saved, append, warm, tool } = await setup(t);
 	const { SessionUsageRecorder } = await import("../../mpep/usage/session-usage.ts");
