@@ -83,7 +83,7 @@ function paths(message: Assistant | undefined): string[] {
     });
 }
 
-test("Pi 1.10 stream: previews are ignored, image-only replies publish each final call once", async t => {
+test("Pi Responses stream: previews are ignored, image-only replies publish each final call once", async t => {
     const { cache, ctx, images, pi, restoreImageGeneration } = await fixture(t);
     const { processResponsesStream } = await import("@earendil-works/pi-ai/api/openai-responses-shared");
     const { transformPathMarkdown, toMarkdownLink } = await import("../../mpep/path-links/paths.ts");
@@ -298,7 +298,7 @@ interface Reply {
     queue?: string;
 }
 
-/** Exercise the real 1.10 session, extension chain, turn boundaries and request
+/** Exercise the real Pi session, extension chain, turn boundaries and request
  * projection. Only the provider stream and local fixture tool are synthetic. */
 async function offlineSession(t: TestContext, replies: Reply[]) {
     const { root, agent, pi } = await fixture(t);

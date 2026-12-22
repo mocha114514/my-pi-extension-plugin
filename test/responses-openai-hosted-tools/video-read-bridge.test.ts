@@ -114,8 +114,9 @@ async function fixture() {
         const projected = (await emit("context_with_system", { messages }))?.messages ?? messages;
         assert.ok(projected.every((m: Wire) => m.role !== "custom"), "no scheduling markers reach Pi serialization");
         const context = normalizeContext({ messages: projected as Message[] });
-        const input = convertResponsesMessages(route, context, new Set([route.provider]));
         options = bridge.wrapOptions(route, original);
+        const routed = videoTools.projectContext(route, context, options, options !== original);
+        const input = convertResponsesMessages(route, routed, new Set([route.provider]));
         assert.equal(options.fetch, original.fetch);
         return await options.onPayload!({ model: route.id, stream: true, store: false, input, tools, include: ["web_search_call.action.sources"] }, route) as Wire;
     }
@@ -162,7 +163,7 @@ async function fixture() {
             message, messageEntryId: id, toolResults: [], toolResultEntryIds: [], outcome: "error", entries: [],
         }), undefined);
         await emit("agent_end", { messages: [message] });
-        // Pi 1.10 retains the failed entry in the raw branch. Only its omission
+        // Pi retains the failed entry in the raw branch. Only its omission
         // is appended after agent_end; the next model projection excludes it.
         if (omit) branch.push({ type: "context_edit", id: `omit_${id}`, parentId: id, targetId: id, replacement: null });
     }

@@ -127,16 +127,14 @@ function extractItemIdFromSignature(signature: string | undefined): string | und
 	if (!signature || typeof signature !== "string" || signature.length === 0) {
 		return undefined;
 	}
-	const trimmed = signature.trim();
-	if (trimmed.startsWith("{")) {
+	if (signature.startsWith("{")) {
 		try {
-			const parsed = JSON.parse(trimmed) as { v?: unknown; id?: unknown };
+			const parsed = JSON.parse(signature) as { v?: unknown; id?: unknown };
 			if (
 				parsed &&
 				typeof parsed === "object" &&
 				parsed.v === 1 &&
-				typeof parsed.id === "string" &&
-				parsed.id.length > 0
+				typeof parsed.id === "string"
 			) {
 				return parsed.id;
 			}

@@ -168,7 +168,7 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
 
     pi.on("context_with_system", ({ messages }) => {
         if (run && (retry || run.pending)) run.waitingForRoute = true;
-        // Pi 1.10 needs non-assistant context at its continuation boundary.
+        // Pi needs non-assistant context at its continuation boundary.
         // Remove just our empty marker from the request copy for every API,
         // including later requests after a reload or a physical route change.
         const visible = messages.filter(message => message.role !== "custom" || message.customType !== marker);

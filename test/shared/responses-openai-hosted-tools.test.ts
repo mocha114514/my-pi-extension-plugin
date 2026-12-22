@@ -299,14 +299,21 @@ test("hosted tools: a skipped or failed video bridge leaves search, images and t
     const skipped = { wrapOptions<T extends StreamOptions>(_model: Model<string>, options: T) { return options; } };
     const failed = { wrapOptions(): never { throw new Error("video setup failed"); } };
     for (const bridge of [skipped, undefined, failed]) {
-        const { pi, registry, dispatch } = captureProvider(physical);
+        const active = ["attach_video", "read_video"];
+        const { pi, registry, prepare, dispatch, sentTools } = captureProvider(physical, active);
         let warnings = 0;
         let calls = 0;
         const videoTools = installVideoTools(pi, () => rules);
         const hosted = installHostedToolsRouting(registry, model.provider, () => rules, videoTools, bridge,
             () => { warnings++; });
         assert.equal(hosted.status, "installed");
-        const options = await dispatch("streamSimple", physical, { onPayload: () => { calls++; } });
+        const context = prepare([{
+            role: "system", timestamp: 0, content: "",
+            toolsAdded: active.map(name => ({ name, description: name, parameters: { type: "object" } })),
+        }]);
+        const options = await dispatch("streamSimple", physical, { onPayload: () => { calls++; } }, context);
+        assert.deepEqual(sentTools(), []);
+        assert.equal(videoTools.canAttach(), false);
         assert.ok(options?.onPayload);
         const payload = { store: false };
         assert.deepEqual(await options.onPayload(payload, physical), {

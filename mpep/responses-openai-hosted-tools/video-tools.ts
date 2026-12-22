@@ -1,12 +1,13 @@
-import { getCurrentTools, type SystemMessage, type Tool } from "@earendil-works/pi-ai";
-import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { ResponsesContextOverlay } from "../responses-ws/provider-overlay.ts";
+import {
+    getCurrentTools, type Model, type StreamOptions, type SystemMessage, type Tool, type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import type { ContextWithSystemEvent, ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { HostedToolsModel, HostedToolsRules } from "./config.ts";
 
 const generic = "read_video";
 const attach = "attach_video";
 
-// In codemode 'only', Pi 1.10 lists direct tools as generated samples and then
+// In codemode 'only', Pi lists direct tools as generated samples and then
 // omits the corresponding function declarations. Touch only those exact blocks
 // in the codemode section, never mentions in prompts, user text or tool results.
 function sampleFor(name: string): RegExp {
@@ -42,6 +43,7 @@ function hide(message: SystemMessage, name: typeof generic | typeof attach): Sys
 interface RequestTools {
     readActive: boolean;
     attachment?: Tool;
+    projected?: HostedToolsModel;
     sample?: string;
 }
 
@@ -61,7 +63,11 @@ function currentSample(messages: ContextWithSystemEvent["messages"]): string | u
  * the physical route. Only the current declaration crosses that boundary, not
  * the transcript, a global tool list, or provider/model guesses.
  */
-export function installVideoTools(pi: ExtensionAPI, getRules: () => Pick<HostedToolsRules, "forModel">) {
+export function installVideoTools(
+    pi: ExtensionAPI,
+    getRules: () => Pick<HostedToolsRules, "forModel">,
+    hasUnavailableRoute: (registry: ModelRegistry) => boolean = () => false,
+) {
     let request: RequestTools | undefined;
     let reply: { model: HostedToolsModel; calls: Set<string> } | undefined;
     const reset = () => {
@@ -69,16 +75,23 @@ export function installVideoTools(pi: ExtensionAPI, getRules: () => Pick<HostedT
         reply = undefined;
     };
     const native = (model: HostedToolsModel) => getRules().forModel(model).video_read === true;
-    const canAttach = () => request?.attachment !== undefined && pi.getActiveTools().includes(attach);
+    const attachmentActive = () => request?.attachment !== undefined && pi.getActiveTools().includes(attach);
+    const canAttach = () => !!request?.projected && attachmentActive();
 
-    pi.on("context_with_system", ({ messages }) => {
+    pi.on("context_with_system", ({ messages }, ctx) => {
         reset();
         // Replay Pi's deltas before intersecting them with the live loadout. A
         // historical tool may have been removed by a user or a child allowlist.
         const declared = getCurrentTools(messages);
         const active = declared.some(t => t.name === attach || t.name === generic) ? pi.getActiveTools() : [];
         const attachment = active.includes(attach) ? declared.find(t => t.name === attach) : undefined;
-        const readActive = active.includes(generic) && declared.some(t => t.name === generic);
+        // A foreign provider will never pass through our dispatcher. Hide the
+        // generic declaration here as well as at dispatch for native models.
+        // A virtual selection cannot identify a conflicting physical route.
+        const selected = ctx.model;
+        const suppressGeneric = selected && (native(selected) ||
+            (selected.api === "pi-virtual" && hasUnavailableRoute(ctx.modelRegistry)));
+        const readActive = !suppressGeneric && active.includes(generic) && declared.some(t => t.name === generic);
         request = { readActive, attachment, sample: attachment && currentSample(messages) };
         let changed = false;
         const projected = messages.map(message => {
@@ -91,10 +104,13 @@ export function installVideoTools(pi: ExtensionAPI, getRules: () => Pick<HostedT
         return changed ? { messages: projected } : undefined;
     });
 
-    const projectContext: ResponsesContextOverlay = (model, context, options) => {
+    function projectContext(
+        model: Model<string>, context: TranscriptContext, options: StreamOptions | undefined, bridgeReady: boolean,
+    ): TranscriptContext {
         // Summaries and cache warmers must never acquire a live attachment tool.
         if (!options?.onPayload || options.disableContinuation || !native(model)) return context;
-        const available = canAttach() ? request : undefined;
+        if (request) request.projected = undefined;
+        const available = bridgeReady && attachmentActive() ? request : undefined;
         const messages = context.messages.map(message => message.role === "system"
             ? hide(hide(message, generic), attach)
             : message);
@@ -107,19 +123,25 @@ export function installVideoTools(pi: ExtensionAPI, getRules: () => Pick<HostedT
                 const sections = target.sections;
                 const codemode = [sections?.codemode, available.sample].filter(Boolean).join("\n");
                 messages[index] = { ...target, sections: { ...sections, codemode } };
+                available.projected = model;
             }
         } else if (available?.attachment && messages[0]?.role === "system") {
             const head = messages[0];
             messages[0] = { ...head, toolsAdded: [...(head.toolsAdded ?? []), available.attachment] };
+            available.projected = model;
         }
         return { ...context, messages };
-    };
+    }
 
     // ctx.model can still be a virtual selection. Only the completed assistant
     // message identifies the physical model that actually issued these calls.
     pi.on("message_end", ({ message }) => {
         if (!request || message.role !== "assistant") return;
         const { api, provider, model: id } = message;
+        const issued = request.projected;
+        if (issued && (issued.api !== api || issued.provider !== provider || issued.id !== id)) {
+            request.projected = undefined;
+        }
         const calls = new Set(message.content.flatMap(block => block.type === "toolCall" ? [block.id] : []));
         reply = { model: { api, provider, id }, calls };
     });
@@ -147,7 +169,7 @@ export function installVideoTools(pi: ExtensionAPI, getRules: () => Pick<HostedT
     pi.on("model_select", reset);
     pi.on("agent_end", reset);
     pi.on("session_shutdown", reset);
-    return { projectContext, canAttach, modelForCall };
+    return { projectContext, canAttach, modelForCall, reset };
 }
 
 export type VideoTools = ReturnType<typeof installVideoTools>;

@@ -21,6 +21,9 @@ export function installHostedToolsRouting(
     onVideoUnavailable: () => void,
 ) {
     const matches = (model: Model<string>) => hasHostedTools(getRules().forModel(model));
+    // Projection runs immediately after this layer transforms the options. Do not
+    // infer bridge readiness from configuration or from a previous request.
+    const bridged = new WeakSet<StreamOptions>();
     return installResponsesOverlay(registry, providerId, "search", matches,
         <Options extends StreamOptions>(model: Model<string>, options: Options | undefined) => {
             // Auxiliary calls lack the agent hook. Cache warming replays it, but marks
@@ -56,7 +59,10 @@ export function installHostedToolsRouting(
                     const wrapped = video.wrapOptions(model, hostedOptions);
                     // The bridge returns its input unchanged for calls outside the
                     // active run/session. This is an intentional skip, not a failure.
-                    if (wrapped !== hostedOptions) return wrapped;
+                    if (wrapped !== hostedOptions) {
+                        bridged.add(wrapped);
+                        return wrapped;
+                    }
                 } catch {
                     // Never retry a failed callback or replay a request already sent.
                     onVideoUnavailable();
@@ -65,6 +71,8 @@ export function installHostedToolsRouting(
             // Never advertise a new client-executed tool without its handler.
             return flags.web_search || flags.image_generation ? withTools(false) : options;
         },
-        videoTools.projectContext,
+        (model, context, options) => videoTools.projectContext(
+            model, context, options, !!options && bridged.has(options),
+        ),
     );
 }

@@ -173,6 +173,13 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 	} as unknown as ModelRegistry;
 	const selected = { ...model, api: "pi-virtual", id: "virtual" };
 	const runner = await runnerFor([ws, search], ["read_video"], registry, selected);
+	const genericVisible = async () => {
+		const [head] = await runner.emitContext([{
+			role: "system", timestamp: 0, content: "",
+			toolsAdded: [{ name: "read_video", description: "Read video", parameters: { type: "object" } }],
+		}]);
+		return head.role === "system" && head.toolsAdded?.[0]?.name === "read_video";
+	};
 	const sessionId = runner.createContext().sessionManager.getSessionId();
 	const start = () => runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
 	const fetch = async () => assert.fail("Unexpected HTTP request");
@@ -195,6 +202,7 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 	await runner.emit({ type: "session_start", reason: "startup" });
 	await start();
 	assert.equal(runtime.prepareRequest, original);
+	assert.equal(await genericVisible(), true);
 	catalog = [model];
 	await start();
 	await check(true);
@@ -212,6 +220,7 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 	await start();
 	assert.equal(runtime.prepareRequest, original);
 	assert.equal(foreign, base);
+	assert.equal(await genericVisible(), false);
 	foreign = undefined;
 	await start();
 	await check(true);
@@ -335,6 +344,56 @@ test("hosted tools: Pi chains video permissions and citation restoration on the 
 	assert.notEqual((await runner.emitToolCall(event))?.block, true);
 	active.pop();
 	assert.equal((await runner.emitToolCall(event))?.block, true);
+});
+
+test("search context: signature matching uses Pi's exact JSON prefix and preserves raw legacy IDs", () => {
+	const { source, item } = citedAnswer();
+	const signature = ' {"v":1,"id":"msg_docs"}';
+	const message: AssistantMessage = { ...source, content: [{ type: "text", text: "See docs", textSignature: signature }] };
+	const collector = new CitationCollector();
+	collector.observe({ type: "response.output_item.done", response_id: message.responseId, item });
+	assert.equal(collector.apply(message), undefined);
+	collector.observe({ type: "response.output_item.done", response_id: message.responseId, item: { ...item, id: signature } });
+	assert.ok(collector.apply(message));
+
+	// A valid v1 envelope with no usable ID is not itself a legacy ID.
+	const empty = '{"v":1,"id":""}';
+	collector.observe({ type: "response.output_item.done", response_id: message.responseId, item: { ...item, id: empty } });
+	assert.equal(collector.apply({ ...message, content: [{ type: "text", text: "See docs", textSignature: empty }] }), undefined);
+});
+
+test("search context: clean compaction, split turns and edited branches without changing history or image receipts", async () => {
+	const runner = await runnerFor([search]);
+	const { displayed, source } = citedAnswer();
+	const link = { type: "text" as const, text: "local image", mpepImageGeneration: { version: 1 } };
+	const enhanced = { ...displayed, content: [...displayed.content, link] };
+	const receipt = {
+		role: "custom", customType: "mpep-image-generation-result", content: "Saved locally: example.png",
+		timestamp: 3, display: false,
+	};
+	const original = [enhanced, receipt];
+	const snapshot = structuredClone(original);
+	const preparation = { messagesToSummarize: original, turnPrefixMessages: [enhanced] };
+	const signal = new AbortController().signal;
+	await runner.emit({
+		type: "session_before_compact", signal, preparation, reason: "manual", branchEntries: [], willRetry: false,
+	} as unknown as import("@earendil-works/pi-coding-agent").SessionBeforeCompactEvent);
+	assert.deepEqual(preparation.messagesToSummarize, [source, receipt]);
+	assert.deepEqual(preparation.turnPrefixMessages, [source]);
+	assert.deepEqual(original, snapshot);
+
+	const message = { type: "message", id: "a", message: enhanced };
+	const edit = { type: "context_edit", targetId: "a", replacement: { content: enhanced.content } };
+	const omitted = { ...edit, replacement: null };
+	const entries = [message, edit, omitted];
+	const branch = entries.slice();
+	const before = structuredClone(entries);
+	await runner.emit({
+		type: "session_before_tree", signal,
+		preparation: { entriesToSummarize: branch, userWantsSummary: true },
+	} as unknown as import("@earendil-works/pi-coding-agent").SessionBeforeTreeEvent);
+	assert.deepEqual(branch, [{ ...message, message: source }, { ...edit, replacement: { content: source.content } }, omitted]);
+	assert.deepEqual(entries, before);
 });
 
 test("search context: normal citation replay does not add a system message or alter a lone prompt", async () => {

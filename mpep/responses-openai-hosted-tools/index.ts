@@ -8,7 +8,7 @@ import {
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
-import { CitationCollector, type MpepWebSearchTextContent } from "./citations.ts";
+import { CitationCollector } from "./citations.ts";
 import {
     emptyHostedToolsRules,
     loadHostedToolsRules,
@@ -16,7 +16,8 @@ import {
     type HostedToolsRules,
 } from "./config.ts";
 import { ImageFeedback } from "./image-generation/feedback.ts";
-import { ImageGenerationCollector, restoreImageGeneration } from "./image-generation/index.ts";
+import { ImageGenerationCollector } from "./image-generation/index.ts";
+import { installDisplayProjection } from "./display-projection.ts";
 import { installHostedToolsRouting, type HostedVideoBridge } from "./request-routing.ts";
 import { installVideoTools } from "./video-tools.ts";
 
@@ -25,8 +26,6 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
 
     const inactiveRules = emptyHostedToolsRules();
     let rules: HostedToolsRules = inactiveRules;
-    // Projection and local tool authorization must share the same request and reply.
-    const videoTools = installVideoTools(pi, () => rules);
     let video: HostedVideoBridge | undefined;
     let videoWarningShown = false;
     let sessionId: string | undefined;
@@ -38,6 +37,17 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const routing = new Map<string, Installed>();
     const warned = new Set<string>();
     let unregisterCleanup: (() => void) | undefined;
+    // A virtual route may reach a foreign provider outside our dispatcher.
+    // Pi resolves it against the live chat catalog: a missing configured model
+    // cannot be the target and must not disable read_video on unrelated routes.
+    const videoTools = installVideoTools(pi, () => rules, registry => {
+        for (const provider of rules.videoProviders) {
+            if (routing.get(provider)?.isCurrent()) continue;
+            const models = registry.getProvider(provider)?.getModels();
+            if (models?.some(model => rules.forModel(model).video_read)) return true;
+        }
+        return false;
+    });
 
     const clearPendingResults = () => {
         for (const collector of collectors.values()) collector.clear();
@@ -53,6 +63,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const reset = () => {
         unregisterCleanup?.();
         unregisterCleanup = undefined;
+        videoTools.reset();
         generation++;
         rules = inactiveRules;
         sessionId = undefined;
@@ -131,30 +142,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         }
     });
 
-    // Replacing even one assistant message in `context` makes Pi fold all system
-    // and tool updates into the head. Remove local image links and restore citations
-    // on the full transcript, even after a model change or a configuration reload.
-    pi.on("context_with_system", (event) => {
-        let changed = false;
-        const messages = event.messages.map((message) => {
-            if (message.role !== "assistant") return message;
-            const original = restoreImageGeneration(message);
-            let restored = original !== message;
-            const content = original.content.map((block) => {
-                if (block.type !== "text") return block;
-                const { mpepWebSearch, ...text } = block as MpepWebSearchTextContent;
-                if (typeof mpepWebSearch?.sourceText !== "string") return block;
-                restored = true;
-                return { ...text, text: mpepWebSearch.sourceText };
-            });
-            if (!restored) return message;
-            changed = true;
-            // Keep textSignature paired with the original provider text. Only the request
-            // transcript changes; displayed and persisted citations stay intact.
-            return { ...original, content };
-        });
-        return changed ? { messages } : undefined;
-    });
+    installDisplayProjection(pi);
 
     pi.on("provider_stream_event", (event, ctx) => {
         syncSession(ctx);
