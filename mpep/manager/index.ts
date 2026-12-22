@@ -22,6 +22,7 @@ const builtinIds = [
 	"drop-useless-reasoning-item-before-compact",
 	"stderr-guard",
 	"user-bubble",
+	"subagent",
 	"responses-ws",
 	"responses-openai-hosted-tools",
 	"video-reader",

@@ -115,7 +115,9 @@ export class ManagerPanel implements Component {
 			this.selectedIndex = index;
 			this.revealSelection = false;
 			this.activate();
-			return { handled: true, focus: true, render: true };
+			// done() hides the overlay and restores focus synchronously. Asking for focus
+			// after that would route future keystrokes back to this detached panel.
+			return { handled: true, focus: !this.closed, render: true };
 		}
 		return undefined;
 	}
@@ -251,6 +253,15 @@ export class ManagerPanel implements Component {
 	private scrollBy(delta: number): void {
 		this.scrollOffset = Math.max(0, Math.min(this.maxScroll(), this.scrollOffset + delta));
 		this.revealSelection = false;
+
+		// Rows can wrap, so clamp to item indices, not row numbers. Fixed actions
+		// remain visible outside the viewport; on short screens they scroll with it.
+		if (this.heightBudget >= 5 && this.selectedIndex >= this.options.items.length) return;
+		const first = this.bodyRows[this.scrollOffset];
+		const last = this.bodyRows[this.scrollOffset + this.bodyHeight - 1];
+		if (first && last) {
+			this.selectedIndex = Math.max(first.index, Math.min(last.index, this.selectedIndex));
+		}
 	}
 
 	private page(direction: number): void {
