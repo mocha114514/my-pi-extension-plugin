@@ -19,8 +19,8 @@ import type {
 export const turnStates = new Map<number, TurnState>();
 export const toolCallTurnMap = new Map<string, number>();
 export const toolViews = new Map<string, ToolView>();
-/** Claimed custom messages by customMessageKey; their components render empty in place. */
-export const customClaims = new Map<string, CustomMessageRecord>();
+/** A timestamp is not unique, even for two messages from the very same extension. */
+export const customClaims = new Map<CustomMessageRecord["key"], CustomMessageRecord>();
 /** Claimed custom entries by session entry id; their components render empty in place. */
 export const customEntryClaims = new Map<string, CustomEntryRecord>();
 export const liveState = { globalExpanded: false };
@@ -36,6 +36,9 @@ const timestamps = new Map<number, MessageState[]>();
 let activeMessage: MessageState | undefined;
 let activeGroup: TurnState | undefined;
 let pendingActivities: PendingActivity[] = [];
+// Notes flushed after tool results are provisional until the next assistant starts.
+// If a user or settlement comes first, history will paint them as standalone rows.
+const trailingCustom = new Map<CustomMessageRecord, TurnState>();
 let isRunActive = false;
 let nextMessageId = 0;
 let nextGroupId = 0;
@@ -44,14 +47,31 @@ export function markRunStart(): void {
 	isRunActive = true;
 }
 
+/** Keep a visible custom message on its own side of a steering / settlement boundary. */
+export function releaseTrailingCustomMessages(): void {
+	const changed = new Set<TurnState>();
+	for (const [record, group] of trailingCustom) {
+		customClaims.delete(record.key);
+		const index = group.activities.indexOf(record);
+		if (index >= 0) group.activities.splice(index, 1);
+		changed.add(group);
+	}
+	trailingCustom.clear();
+	pendingActivities = pendingActivities.filter(({ activity }) => {
+		if (activity.type !== "custom") return true;
+		customClaims.delete(activity.key);
+		return false;
+	});
+	for (const group of changed) group.refresh?.();
+}
+
 export function markRunEnd(): void {
 	isRunActive = false;
+	releaseTrailingCustomMessages();
 	// Pending custom items have no visible fold host. Removing only their claims
 	// lets the original chat components paint them again on Pi's settlement frame.
 	for (const { activity } of pendingActivities) {
-		if (activity.type === "custom" && customClaims.get(activity.key) === activity) {
-			customClaims.delete(activity.key);
-		} else if (activity.type === "customEntry" && customEntryClaims.get(activity.id) === activity) {
+		if (activity.type === "customEntry" && customEntryClaims.get(activity.id) === activity) {
 			customEntryClaims.delete(activity.id);
 		}
 	}
@@ -74,6 +94,7 @@ export function resetTurnState(expanded = false): void {
 	messages = new WeakMap();
 	timestamps.clear();
 	customClaims.clear();
+	trailingCustom.clear();
 	customEntryClaims.clear();
 	pendingActivities = [];
 	isRunActive = false;
@@ -103,10 +124,6 @@ export function getTurnId(toolCallId: string): number | undefined {
 	return toolCallTurnMap.get(toolCallId);
 }
 
-export function customMessageKey(customType: string | undefined, timestamp: number | undefined): string {
-	return `${customType ?? "custom"}@${timestamp ?? 0}`;
-}
-
 /**
  * Fold an extension custom message into the active group. Only mid-run displayable
  * messages qualify: a live group means the agent is between agent_start/agent_settled,
@@ -119,33 +136,27 @@ export function observeCustomMessage(message: {
 	timestamp?: number;
 }): boolean {
 	if (message.display === false) return false;
-	if (activeGroup) {
-		const group = activeGroup;
-		const record: CustomMessageRecord = {
-			type: "custom",
-			key: customMessageKey(message.customType, message.timestamp),
-			label: message.customType ?? "custom",
-			refresh: () => group.refresh?.(),
-		};
-		group.activities.push(record);
-		customClaims.set(record.key, record);
-		group.refresh?.();
-		return true;
-	}
-	if (!isRunActive) return false;
-	const record: CustomMessageRecord = {
-		type: "custom",
-		key: customMessageKey(message.customType, message.timestamp),
-		label: message.customType ?? "custom",
-	};
-	customClaims.set(record.key, record);
-	pendingActivities.push({
-		activity: record,
-		onBind: (group) => {
-			record.refresh = () => group.refresh?.();
-		},
-	});
+	// The extension event and the actual UI write normally share the same message.
+	if (customClaims.has(message)) return true;
+	if (!activeGroup && !isRunActive) return false;
+	claimCustomMessage(message, message.customType);
 	return true;
+}
+
+function claimCustomMessage(key: CustomMessageRecord["key"], customType?: string): void {
+	const record: CustomMessageRecord = { type: "custom", key, label: customType ?? "custom" };
+	customClaims.set(key, record);
+	const bind = (group: TurnState) => {
+		record.refresh = () => group.refresh?.();
+	};
+	if (!activeGroup) {
+		pendingActivities.push({ activity: record, onBind: bind });
+		return;
+	}
+	bind(activeGroup);
+	activeGroup.activities.push(record);
+	if (!activeMessage) trailingCustom.set(record, activeGroup);
+	activeGroup.refresh?.();
 }
 
 /**
@@ -196,7 +207,7 @@ export function observePiError(output: string): boolean {
 
 /**
  * Fold an info-level extension notification (ctx.ui.notify) into the active group.
- * The delegate view is built by notify_capture from the suppressed status components.
+ * The view is built by notify_capture from a per-batch snapshot of the status.
  * When the agent is mid-run but activeGroup is not yet instantiated (e.g. during
  * the "context" phase before the LLM streams any response), the activity is queued
  * as pending and bound as soon as the assistant message begins.
@@ -253,16 +264,88 @@ function observeText(state: MessageState, index: number, text: string): void {
 	state.parts.push({ type: "text", index });
 }
 
+// Equal text indices alone are insufficient: two tools may have traded places
+// across an unchanged text block, or reasoning may have moved into a blank slot.
+function sameActivitySlots(state: MessageState, message: AssistantMessage): boolean {
+	for (const [index, original] of state.blocks) {
+		if (original === "text") continue;
+		const block = message.content[index];
+		if (original.type === "tool") {
+			if (block?.type !== "toolCall" || block.id !== original.toolCallId) return false;
+		} else if (block?.type !== "thinking" || block.thinking !== original.output) return false;
+	}
+	return true;
+}
+
 /**
  * Pi applies later message_end replacements in place before notifying the TUI.
  * Register new text at that boundary, just as history replay does. Replaying the
  * entire assistant here would also reprocess activities and tool calls.
  */
-export function observeFinalAssistantText(message: AssistantMessage): void {
-	const state = messages.get(message);
+export function observeFinalAssistantText(message: AssistantMessage, streamingMessage?: AssistantMessage): void {
+	// An earlier handler may have handed finishAssistant a replacement object. Only
+	// the mounted stream is a safe fallback: timestamps can also match old history.
+	const state = messages.get(message) ?? (streamingMessage && messages.get(streamingMessage));
 	if (!state?.finished) return;
+	messages.set(message, state);
+	state.message = message;
+	const textIndices = message.content.flatMap((block, index) =>
+		block.type === "text" && block.text.trim() ? [index] : [],
+	);
+	const previous = state.parts.filter((part) => part.type === "text");
+	const added = textIndices.slice(previous.length);
+	// An empty slot before a tool is an insertion, not an append. Keep the stream's
+	// block map intact for activity ownership; final text lives in the ordered parts.
+	const lastActivity = message.content.findLastIndex((block) => block.type !== "text");
+	if (
+		previous.every((part, index) => part.index === textIndices[index]) &&
+		added.every((index) => index > lastActivity && !state.blocks.has(index)) &&
+		sameActivitySlots(state, message)
+	) {
+		if (added.length) sealActiveGroup();
+		for (const index of added) state.parts.push({ type: "text", index });
+		return;
+	}
+
+	// A replacement can remove reasoning or insert text before a tool. Old indices
+	// are no longer ownership keys. Keep the actual groups (including any tool
+	// results and extensions) and place them at their first surviving block.
+	// A group with no surviving block is still earlier work, not a final answer.
+	const groups = state.parts.filter((part) => part.type === "group");
+	const positions = new Map<number, number>();
+	const sourceBlocks = new Set(state.blocks.values());
+	const thoughts = new Map<string, number[]>();
+	for (const { groupId } of groups) {
+		for (const activity of turnStates.get(groupId)?.activities ?? []) {
+			// Only use this message's own thoughts. Adjacent messages may share a
+			// group, and identical reasoning can occur on either side of a text block.
+			if (activity.type !== "thinking" || !sourceBlocks.has(activity)) continue;
+			const owners = thoughts.get(activity.output) ?? [];
+			owners.push(groupId);
+			thoughts.set(activity.output, owners);
+		}
+	}
 	for (const [index, block] of message.content.entries()) {
-		if (block.type === "text") observeText(state, index, block.text);
+		if (block.type === "text") continue;
+		const owner = block.type === "toolCall" ? toolCallTurnMap.get(block.id) : thoughts.get(block.thinking)?.shift();
+		if (owner !== undefined && !positions.has(owner)) positions.set(owner, index);
+	}
+	const positionOf = (part: MessageState["parts"][number]) =>
+		part.type === "text" ? part.index : positions.get(part.groupId) ?? -1;
+	state.parts = [...groups, ...textIndices.map((index) => ({ type: "text" as const, index }))];
+	state.parts.sort((a, b) => positionOf(a) - positionOf(b));
+	const tail = state.parts.at(-1);
+	if (tail?.type === "text") {
+		sealActiveGroup();
+	} else if (tail && positions.has(tail.groupId) && message.stopReason === "toolUse" && isRunActive) {
+		// Tool results stay tied to their call IDs. Subsequent work, however, must
+		// continue the group that now follows the last text boundary.
+		const next = turnStates.get(tail.groupId);
+		if (next && next !== activeGroup) {
+			sealActiveGroup();
+			next.sealed = false;
+			activeGroup = next;
+		}
 	}
 }
 
@@ -279,6 +362,7 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 	messages.set(message, state);
 	state.message = message;
 	activeMessage = state;
+	trailingCustom.clear();
 	const changed = new Set<TurnState>();
 
 	// Flush any activities (e.g. notifications, custom entries) that arrived before the first token.
@@ -301,8 +385,13 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 		}
 		if (block.type === "thinking" && !block.thinking.trim()) continue;
 		const existing = state.blocks.get(index);
-		if (existing) {
-			if (block.type === "thinking" && typeof existing !== "string" && existing.output !== block.thinking) {
+		if (existing || (block.type === "toolCall" && toolCallTurnMap.has(block.id))) {
+			if (
+				block.type === "thinking" &&
+				existing !== "text" &&
+				existing?.type === "thinking" &&
+				existing.output !== block.thinking
+			) {
 				existing.output = block.thinking;
 				if (activeGroup) changed.add(activeGroup);
 			} else if (block.type === "toolCall") {
@@ -324,20 +413,19 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 			group.activities.push(activity);
 			state.blocks.set(index, activity);
 		} else if (block.type === "toolCall") {
-			if (!toolCallTurnMap.has(block.id)) {
-				toolCallTurnMap.set(block.id, group.id);
-				group.tools.set(block.id, {
-					id: block.id,
-					name: block.name,
-					args: block.arguments,
-					output: "",
-					isPartial: true,
-					isError: false,
-					isExpanded: false,
-				});
-				group.activities.push({ type: "tool", toolCallId: block.id });
-			}
-			state.blocks.set(index, "tool");
+			toolCallTurnMap.set(block.id, group.id);
+			group.tools.set(block.id, {
+				id: block.id,
+				name: block.name,
+				args: block.arguments,
+				output: "",
+				isPartial: true,
+				isError: false,
+				isExpanded: false,
+			});
+			const activity = { type: "tool" as const, toolCallId: block.id };
+			group.activities.push(activity);
+			state.blocks.set(index, activity);
 		}
 		changed.add(group);
 	}
@@ -392,6 +480,8 @@ export function endLiveCollection(): void {
 }
 
 export function finishAssistant(message: AssistantMessage): void {
+	// Pi normalizes an extension's replacement only after every message_end handler.
+	if (message.content == null) message = { ...message, content: [] };
 	observeAssistant(message);
 	const state = getMessageState(message);
 	if (state) {
@@ -463,8 +553,12 @@ export function syncFromSessionHistory(
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object" || !("role" in entry.message))
 			continue;
 		if (entry.message.role === "assistant") {
-			observeAssistant(entry.message as AssistantMessage, true);
-			finishAssistant(entry.message as AssistantMessage);
+			// Pi normalizes old null/missing content later in sessionEntryToContextMessages.
+			// Mirror that boundary before indexing, without mutating the persisted entry.
+			const raw = entry.message as AssistantMessage;
+			const assistant = raw.content == null ? { ...raw, content: [] } : raw;
+			observeAssistant(assistant, true);
+			finishAssistant(assistant);
 		} else if (entry.message.role === "toolResult") {
 			const result = entry.message as ToolResultMessage;
 			observeToolResult(result.toolCallId, result, false, result.isError);
@@ -511,26 +605,9 @@ function claimHistoryCustomMessage(
 	index: number,
 	isRunning: boolean,
 ): boolean {
-	const custom = entry as { display?: boolean; customType?: string; timestamp?: string };
-	if (custom.display === false || !hasFollowingAssistant(entries, index, isRunning)) return false;
-	const record: CustomMessageRecord = {
-		type: "custom",
-		key: customMessageKey(custom.customType, Date.parse(custom.timestamp ?? "") || 0),
-		label: custom.customType ?? "custom",
-	};
-	customClaims.set(record.key, record);
-	if (activeGroup) {
-		const group = activeGroup;
-		record.refresh = () => group.refresh?.();
-		group.activities.push(record);
-	} else {
-		pendingActivities.push({
-			activity: record,
-			onBind: (group) => {
-				record.refresh = () => group.refresh?.();
-			},
-		});
-	}
+	const custom = entry as { id?: string; display?: boolean; customType?: string };
+	if (!custom.id || custom.display === false || !hasFollowingAssistant(entries, index, isRunning)) return false;
+	claimCustomMessage(custom.id, custom.customType);
 	return true;
 }
 

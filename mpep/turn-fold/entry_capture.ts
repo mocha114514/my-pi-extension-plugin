@@ -1,3 +1,4 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { InteractiveMode, type AgentSessionEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { wrapMethod } from "../shared/method-wrappers.ts";
@@ -11,11 +12,13 @@ import {
 } from "./turn_state_manager.ts";
 
 type CustomEntry = Extract<SessionEntry, { type: "custom" }>;
+type ChatMessage = Extract<AgentSessionEvent, { type: "message_start" }>["message"];
 interface EntryComponent extends Component {
 	setExpanded(expanded: boolean): void;
 }
 
 interface ChatHost {
+	streamingMessage?: AssistantMessage;
 	chatContainer: { children: Component[] };
 	entriesRenderedByBoundaryCompaction: Set<string>;
 }
@@ -49,22 +52,29 @@ export function installEntryCapture(): () => void {
 		"handleEvent",
 		function (next, event) {
 			if (event.type === "message_end" && event.message.role === "assistant") {
-				observeFinalAssistantText(event.message);
+				observeFinalAssistantText(event.message, this.streamingMessage);
 			}
 			// A SessionManager append also runs on Pi's boundary-preview clone. Claim
 			// only actual UI events, and leave already replayed entries to the rebuild.
 			if (event.type === "entry_appended" && !this.entriesRenderedByBoundaryCompaction.has(event.entry.id)) {
 				const entry = event.entry;
 				if (entry.type === "custom") observeCustomEntry(entry);
-				else if (entry.type === "custom_message" && entry.display) {
-					// Pi derives the live CustomMessage timestamp from the persisted ISO date.
-					if (!observeCustomMessage({ ...entry, timestamp: Date.parse(entry.timestamp) })) {
-						sealActiveGroup();
-						completeProcessFolds();
-					}
-				}
 			}
 			return next(event);
+		},
+	);
+	// Pi flushes triggerTurn:false messages directly to UI subscribers, bypassing
+	// extension message_start. Boundary drafts also arrive here as new objects.
+	// Replays have IDs and have already been classified against the full history.
+	const disposeMessage = wrapMethod<ChatHost, [ChatMessage, { messageId?: string }?], void>(
+		prototype,
+		"addMessageToChat",
+		function (next, message, options) {
+			if (message.role === "custom" && message.display && !options?.messageId && !observeCustomMessage(message)) {
+				sealActiveGroup();
+				completeProcessFolds();
+			}
+			next(message, options);
 		},
 	);
 	const disposeAdd = wrapMethod<ChatHost, [CustomEntry], void>(prototype, "addCustomEntryToChat", function (next, entry) {
@@ -88,6 +98,7 @@ export function installEntryCapture(): () => void {
 	});
 	const dispose = () => {
 		disposeAdd();
+		disposeMessage();
 		disposeEvent();
 		for (const { component, render } of suppressed.values()) component.render = render;
 		resetEntryCapture();

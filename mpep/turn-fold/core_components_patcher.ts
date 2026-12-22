@@ -13,6 +13,7 @@ import {
 	Text,
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { transformMarkdown } from "./markdown_transform.ts";
 import { installActivityComponents } from "./activity_components.ts";
 import { installCompactionPlacement } from "./compaction_placement.ts";
 import { isCompactionDoubleClick, isPaddedLineBlank } from "./mouse_interaction_handler.ts";
@@ -41,16 +42,7 @@ function transformSummary(component: CompactionInternals, markdown: string, avai
 		messageId: component.messageId,
 		timestamp: component.timestamp,
 	};
-	// Use Pi's ordered list, which already includes Mermaid before extension transformers.
-	for (const transformer of component.markdownTransformers) {
-		try {
-			const transformed = transformer(markdown, context);
-			if (typeof transformed === "string") markdown = transformed;
-		} catch {
-			// Match Pi: a failing transformer does not stop the rest of the pipeline.
-		}
-	}
-	return markdown;
+	return transformMarkdown(component.markdownTransformers, markdown, context);
 }
 
 const patchSlot = Symbol.for("mpep.turn-fold.patches");

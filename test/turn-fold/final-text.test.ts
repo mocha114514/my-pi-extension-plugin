@@ -39,14 +39,16 @@ async function setup(t: TestContext) {
 	state.markRunStart();
 
 	// Use Pi's real message_end dispatch and Markdown renderer without starting a terminal.
-	async function finish(message: ReturnType<typeof fauxAssistantMessage>, appended?: string) {
+	type Message = ReturnType<typeof fauxAssistantMessage>;
+	async function finish(message: Message, replacement?: string | ((message: Message) => void)) {
 		state.observeAssistant(message, true);
 		const component = new AssistantMessageComponent();
 		component.updateContent(message, true);
 		state.finishAssistant(message);
 		// A later extension returns a new message. Pi applies it to the same object
 		// before notifying the TUI, so comparing the message references is insufficient.
-		if (appended) message.content = [...message.content, { type: "text", text: appended }];
+		if (typeof replacement === "string") message.content = [...message.content, { type: "text", text: replacement }];
+		else replacement?.(message);
 		await Reflect.get(InteractiveMode.prototype, "handleEvent").call({
 			isInitialized: true,
 			streamingComponent: component,
@@ -119,6 +121,95 @@ test("hidden feedback and a follow-up keep the original link inside the process 
 	check([original, followUp]);
 	state.syncFromSessionHistory([{ type: "message", message: image }, feedback, { type: "message", message: answer }]);
 	check([new AssistantMessageComponent(image), new AssistantMessageComponent(answer)]);
+});
+
+test("replacing [thinking, text] with [text] keeps the answer visible through settlement", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const message = fauxAssistantMessage([
+		{ type: "thinking", thinking: "draft reasoning" },
+		{ type: "text", text: "draft answer" },
+	]);
+	const view = await finish(message, (final) => {
+		final.content = [{ type: "text", text: link }];
+	});
+	state.endLiveCollection();
+	for (const expanded of [false, true]) {
+		state.setAllGlobalExpanded(expanded);
+		view.invalidate();
+		const output = view.render(80).join("\n");
+		assert.deepEqual(targets(output), [first]);
+		assert.doesNotMatch(output, /draft answer/);
+	}
+});
+
+test("late text in an empty slot before a tool is not a trailing answer", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const tool = { type: "toolCall" as const, id: "read-one", name: "read", arguments: {} };
+	const message = fauxAssistantMessage([{ type: "text", text: " " }, tool]);
+	const view = await finish(message, (final) => {
+		final.content = [{ type: "text", text: "before tool" }, tool, { type: "text", text: "after tool" }];
+	});
+	const groupId = state.getTurnId(tool.id);
+	assert.ok(groupId);
+	assert.deepEqual(state.getMessageState(message)?.parts, [
+		{ type: "text", index: 0 },
+		{ type: "group", groupId },
+		{ type: "text", index: 2 },
+	]);
+	state.endLiveCollection();
+	const output = view.render(80).join("\n");
+	assert.doesNotMatch(output, /before tool/);
+	assert.match(output, /after tool/);
+});
+
+test("moving a tool across text preserves its results and later replacements do not duplicate text", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const tool = { type: "toolCall" as const, id: "move", name: "read", arguments: {} };
+	const message = fauxAssistantMessage([tool, { type: "text", text: "old" }]);
+	const view = await finish(message, (final) => {
+		final.content = [{ type: "text", text: "intro" }, tool];
+	});
+	message.content.push({ type: "text", text: link });
+	state.observeFinalAssistantText(message);
+	state.observeFinalAssistantText(message);
+	state.observeToolResult(tool.id, { content: [{ type: "text", text: "result" }] }, false, false);
+	const [group] = state.turnStates.values();
+	assert.equal(state.turnStates.size, 1);
+	assert.equal(group.tools.get(tool.id)?.output, "result");
+	assert.deepEqual(state.getMessageState(message)?.parts, [
+		{ type: "text", index: 0 },
+		{ type: "group", groupId: group.id },
+		{ type: "text", index: 2 },
+	]);
+	view.invalidate();
+	assert.deepEqual(targets(view.render(80).join("\n")), [first]);
+});
+
+test("swapping tools around an unchanged text slot moves the live continuation, not their results", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const tool = (id: string) => ({ type: "toolCall" as const, id, name: "read", arguments: {} });
+	const text = { type: "text" as const, text: "middle" };
+	const message = fauxAssistantMessage([tool("a"), text, tool("b")], { stopReason: "toolUse" });
+	await finish(message, (final) => {
+		final.content = [tool("b"), text, tool("a")];
+	});
+	assert.deepEqual(state.getMessageState(message)?.parts, [
+		{ type: "group", groupId: state.getTurnId("b") },
+		{ type: "text", index: 1 },
+		{ type: "group", groupId: state.getTurnId("a") },
+	]);
+	await finish(fauxAssistantMessage(tool("c"), { stopReason: "toolUse" }));
+	assert.equal(state.getTurnId("c"), state.getTurnId("a"));
+	assert.notEqual(state.getTurnId("c"), state.getTurnId("b"));
+});
+
+test("the final UI event cannot overwrite an unrelated message sharing its timestamp", async (t) => {
+	const { state, finish, fauxAssistantMessage } = await setup(t);
+	const original = fauxAssistantMessage("original", { timestamp: 1 });
+	await finish(original);
+	state.observeFinalAssistantText(fauxAssistantMessage([], { timestamp: 1 }));
+	assert.equal(state.getMessageState(original)?.message, original);
+	assert.deepEqual(state.getMessageState(original)?.parts, [{ type: "text", index: 0 }]);
 });
 
 test("late plain text separates tool groups without reassigning the tool result", async (t) => {

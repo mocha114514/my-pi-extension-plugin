@@ -1,5 +1,6 @@
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import { type Component, Text } from "@earendil-works/pi-tui";
+import { getLatestTheme } from "./summary_preview_renderer.ts";
 import { hasActiveGroup, hasPendingActivities, observeNotification } from "./turn_state_manager.ts";
 import type { Activity, TurnState } from "./extension_types.ts";
 
@@ -10,7 +11,7 @@ import type { Activity, TurnState } from "./extension_types.ts";
  * session entry, no event, no renderer hook — so unlike custom entries there is no
  * session choke point to claim at. This module patches the single write path and,
  * when the agent is mid-run, suppresses the freshly added components in place and
- * hands a delegate view to the active activity group instead, so notifications
+ * hands a snapshot to the active activity group instead, so notifications
  * fold away in sequence just like tool outputs.
  *
  * Key properties:
@@ -18,8 +19,8 @@ import type { Activity, TurnState } from "./extension_types.ts";
  *   claimed separately by error_capture; warnings keep their native presentation.
  * - showStatus() de-duplicates back-to-back notifications by rewriting the last
  *   Text in place. While a group is collecting, the rewrite lands on a suppressed
- *   component and the fold's delegate view simply follows the new text. Once no
- *   group is collecting (idle / sealed), a rewrite landing on a component we
+ *   component and updates just that batch's snapshot. Once no group is
+ *   collecting (idle / sealed), a rewrite landing on a component we
  *   suppressed would hide a notification we would not have claimed — so the
  *   capture restores that batch in place and evicts the stale record from its
  *   group, mirroring what Pi would have painted without us.
@@ -38,6 +39,7 @@ interface CapturedBatch {
 	originals: Component["render"][];
 	group?: TurnState;
 	record: Activity;
+	update(message: string): void;
 }
 
 /** Suppressed batches keyed by their trailing (text) component — the rewrite target. */
@@ -91,23 +93,28 @@ export function installNotifyCapture(): () => void {
 		const added = children.filter((child) => !before.has(child)) as Component[];
 
 		if (!added.length) {
-			// Back-to-back de-dup: Pi rewrote the last status Text in place. Mid-run the
-			// delegate view follows the rewrite on its own; without an active group we
-			// must hand the line back to the chat or the rewrite would stay invisible.
-			if (hasActiveGroup() || hasPendingActivities() || pendingBatches.size > 0) return;
-			const last = children[children.length - 1] as Component | undefined;
-			const batch = last ? suppressed.get(last) : undefined;
-			if (batch) release(batch);
+			// Pi rewrote the trailing pair in place. Update only its folded snapshot,
+			// or return the pair to the chat if it is no longer being collected.
+			const last = children.at(-1) as Component | undefined;
+			const batch = last && suppressed.get(last);
+			if (!batch) return;
+			if (hasActiveGroup() || hasPendingActivities() || pendingBatches.size > 0) batch.update(message);
+			else release(batch);
 			return;
 		}
 
-		// Build the delegate over the original renders before suppressing them.
+		// Pi's ThemedText reads the host's mutable lastStatusMessage lazily. A hidden
+		// batch may first render much later, when another status owns that field.
+		// Preserve the text per batch but keep its theme live, just like the native row.
 		const originals = added.map((component) => component.render);
+		let snapshot = message;
+		const text = new Text("", 1, 0);
 		const view: Component = {
-			render: (width) => added.flatMap((component, index) => originals[index].call(component, width)),
-			invalidate: () => {
-				for (const component of added) component.invalidate();
+			render(width) {
+				text.setText(getLatestTheme().fg("dim", snapshot));
+				return ["", ...text.render(width)];
 			},
+			invalidate: () => text.invalidate(),
 		};
 
 		let batch!: CapturedBatch;
@@ -118,7 +125,15 @@ export function installNotifyCapture(): () => void {
 		// Idle (no active group and no active run): leave the status line rendered in place.
 		if (!record) return;
 
-		batch = { components: added, originals, group: record.group, record: record.activity };
+		batch = {
+			components: added,
+			originals,
+			group: record.group,
+			record: record.activity,
+			update(value) {
+				snapshot = value;
+			},
+		};
 		if (!record.group) {
 			pendingBatches.add(batch);
 		}

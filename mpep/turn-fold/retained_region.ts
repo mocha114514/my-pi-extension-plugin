@@ -5,14 +5,13 @@ import { getLatestTheme } from "./summary_preview_renderer.ts";
 
 /**
  * Retained region: after a compaction, Pi re-renders only the kept tail, the
- * compaction banner, and whatever follows. Everything before the banner in the
- * chat container is therefore exactly the content Pi kept verbatim. This module
- * collapses that whole range behind a single "Retained content" header.
+ * compaction banner, and whatever follows. The first session render captures
+ * where the kept entries start, after any pre-existing warnings or notice.
  *
  * Membership is positional, not identity-based: user messages carry no stable
  * id (two consecutive "继续" are indistinguishable by text), so instead of
  * tagging entries we gate the render() of every container child that sits in
- * front of the banner. pi-tui derives mouse hit-testing heights from the same
+ * the kept interval. pi-tui derives mouse hit-testing heights from the same
  * child.render() calls, so a gated child reporting zero lines stays consistent
  * for both painting and clicks.
  */
@@ -92,12 +91,16 @@ interface RenderHost {
 }
 
 /**
- * Scan the freshly rendered chat container and fold everything before the
- * compaction banner into the retained region. Called after every
- * renderSessionEntries pass; safe to re-run because rebuilt sessions create
+ * Fold only the freshly rendered entries before the current compaction banner.
+ * Safe to re-run after renderSessionEntries because rebuilt sessions create
  * new component instances and any stale header is spliced out first.
  */
-export function installRetainedRegion(host: RenderHost, currentCutId: string | undefined, expanded: boolean): void {
+export function installRetainedRegion(
+	host: RenderHost,
+	currentCutId: string | undefined,
+	expanded: boolean,
+	retainedStart: number,
+): void {
 	const container = host.chatContainer;
 	if (!container) return;
 	const children = container.children;
@@ -117,22 +120,23 @@ export function installRetainedRegion(host: RenderHost, currentCutId: string | u
 	// copies of pi-tui, which makes instanceof fail across the two.
 	let regionEnd = Math.max(0, bannerIndex);
 	if (children[regionEnd - 1]?.constructor?.name === "Spacer") regionEnd--;
-	for (const child of children.slice(regionEnd)) {
+	for (const [index, child] of children.entries()) {
+		if (index >= retainedStart && index < regionEnd) continue;
 		const previous = gated.get(child);
 		if (!previous) continue;
 		child.render = previous.render;
 		gated.delete(child);
 	}
 	// Nothing but the banner's own spacer in front: no region to fold.
-	if (regionEnd === 0) return;
+	if (regionEnd <= retainedStart) return;
 	const banner = children[bannerIndex];
 	const state = regions.get(banner) ?? { expanded };
 	regions.set(banner, state);
-	for (const child of children.slice(0, regionEnd)) gateChild(child, state);
+	for (const child of children.slice(retainedStart, regionEnd)) gateChild(child, state);
 
 	const refresh = () => {
 		container.invalidate();
 		host.ui?.requestRender?.();
 	};
-	children.splice(0, 0, createRegionHeader(state, refresh));
+	children.splice(retainedStart, 0, createRegionHeader(state, refresh));
 }

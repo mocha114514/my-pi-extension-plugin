@@ -85,6 +85,9 @@ export function installCompactionPlacement(): () => void {
 			// context before Pi builds any components, even on boundary-draft compaction
 			// (entry_appended), which paints the kept and post-cut lists in separate calls.
 			transcripts.set(this, children);
+			// The first pass starts after startup diagnostics or Pi's live compacted-history notice.
+			// A second boundary pass paints post-cut entries and must not move this start.
+			const retainedStart = children.length;
 			const ui = this.createExtensionUIContext();
 			const expanded = ui.getToolsExpanded();
 			const ordered = orderedSessionEntries(this.sessionManager);
@@ -98,7 +101,7 @@ export function installCompactionPlacement(): () => void {
 			// Live compaction appends the banner synchronously after the kept tail.
 			queueMicrotask(() => {
 				if (patches[patchSlot] === dispose && this.chatContainer.children === children) {
-					installRetainedRegion(this, cut?.id, expanded);
+					installRetainedRegion(this, cut?.id, expanded, retainedStart);
 				}
 			});
 		}

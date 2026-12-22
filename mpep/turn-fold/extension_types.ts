@@ -21,8 +21,8 @@ export interface ThinkingRecord {
 /** An extension custom message folded into the current activity group. */
 export interface CustomMessageRecord {
 	type: "custom";
-	/** customType@timestampMs — stable across session reload (Pi re-derives both). */
-	key: string;
+	/** Live UI messages retain their object identity; replay supplies the persisted entry ID. */
+	key: object | string;
 	/** customType, used for the fallback header when no live view was captured. */
 	label: string;
 	/** Delegate into the standalone CustomMessageComponent, captured post-construction. */
@@ -52,7 +52,7 @@ export interface CustomEntryRecord {
  */
 export interface NotificationRecord {
 	type: "notification";
-	/** Delegate into the suppressed status components (spacer + text). */
+	/** The status text for this batch, rendered with the current theme. */
 	view: Component;
 	refresh?: () => void;
 }
@@ -63,10 +63,15 @@ export interface ErrorRecord {
 	output: string;
 }
 
+export interface ToolActivity {
+	type: "tool";
+	toolCallId: string;
+}
+
 export type Activity =
 	| ErrorRecord
 	| ThinkingRecord
-	| { type: "tool"; toolCallId: string }
+	| ToolActivity
 	| CustomMessageRecord
 	| CustomEntryRecord
 	| NotificationRecord;
@@ -93,7 +98,8 @@ export interface MessageState {
 	id: number;
 	message: AssistantMessage;
 	parts: MessagePart[];
-	blocks: Map<number, ThinkingRecord | "text" | "tool">;
+	/** Original stream slots, kept even if the final UI message moves or removes a block. */
+	blocks: Map<number, ThinkingRecord | ToolActivity | "text">;
 	finished: boolean;
 	/** One failure per assistant response, even if message_end or rendering repeats. */
 	error?: ErrorRecord;

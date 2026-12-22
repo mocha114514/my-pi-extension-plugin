@@ -17,7 +17,8 @@ import {
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { createProcessFoldBody, createProcessFoldHeader, createProcessFoldSeparator } from "./process_fold_components.ts";
-import type { MessageState, ToolView } from "./extension_types.ts";
+import type { MessageState, ThinkingRecord, ToolView } from "./extension_types.ts";
+import { transformMarkdown } from "./markdown_transform.ts";
 import {
 	createRenderedMouseRegion,
 	createSummaryMouseRegion,
@@ -33,7 +34,6 @@ import {
 } from "./summary_preview_renderer.ts";
 import {
 	customClaims,
-	customMessageKey,
 	getMessageState,
 	setAllGlobalExpanded,
 	toolCallTurnMap,
@@ -52,14 +52,37 @@ class FixedLines implements Component {
 	invalidate(): void {}
 }
 
+// A group can span multiple assistant messages. Transform each thinking block with
+// the metadata and current streaming flag of its source, not the group's first host.
+const thinkingOwners = new WeakMap<ThinkingRecord, AssistantInternals>();
+
+function thinkingMarkdown(activity: ThinkingRecord, owner: AssistantInternals): Markdown {
+	return new Markdown(
+		activity.output.trim(),
+		0,
+		0,
+		owner.markdownTheme,
+		{ color: (text) => getLatestTheme().fg("thinkingText", text), italic: true },
+		{
+			transform: (markdown, availableWidth) => transformMarkdown(owner.markdownTransformers, markdown, {
+				messageType: "assistant-thinking",
+				isStreaming: owner.isStreaming,
+				availableWidth,
+				messageId: owner.messageId,
+				timestamp: owner.timestamp,
+			}),
+		},
+	);
+}
+
 class ActivityGroupComponent extends Container {
 	private groupId: number;
-	private markdownTheme: MarkdownTheme;
+	private host: AssistantInternals;
 	private lastLines: readonly string[] = [];
-	constructor(groupId: number, markdownTheme: MarkdownTheme) {
+	constructor(groupId: number, host: AssistantInternals) {
 		super();
 		this.groupId = groupId;
-		this.markdownTheme = markdownTheme;
+		this.host = host;
 	}
 
 	// Native tool rows are invalidated by Pi, not by the summary's refresh path.
@@ -72,7 +95,7 @@ class ActivityGroupComponent extends Container {
 		const theme = getLatestTheme();
 		this.addChild(createSummaryMouseRegion(new FixedLines(renderSummaryLines(group, theme, width)), group.id));
 		if (!group.expanded) {
-			const preview = getActivePreview(group);
+			const preview = getActivePreview(group, this.host.hideThinkingBlock);
 			if (preview) this.addChild(new FixedLines(formatPreview(preview, theme, width)));
 		} else {
 			for (const activity of group.activities) {
@@ -96,15 +119,12 @@ class ActivityGroupComponent extends Container {
 					// Archival entries without a renderer never bind a view; stay invisible.
 					if (activity.view) this.addChild(activity.view);
 				} else if (activity.type === "notification") {
-					// The delegate view carries the status line's own leading spacer.
+					// The snapshot includes the status line's leading spacer.
 					this.addChild(activity.view);
 				} else {
 					this.addChild(new Spacer(1));
 					const content = activity.isExpanded
-						? new Markdown(activity.output, 0, 0, this.markdownTheme, {
-								color: (text) => theme.fg("thinkingText", text),
-								italic: true,
-							})
+						? thinkingMarkdown(activity, thinkingOwners.get(activity) ?? this.host)
 						: new Text(theme.italic(theme.fg("thinkingText", t("activity.thinkingPending"))), 0, 0);
 					this.addChild(
 						createRenderedMouseRegion(content, (event, line) => {
@@ -144,6 +164,7 @@ class ActivityGroupComponent extends Container {
 // Pi does not expose an assistant renderer hook. Keep private-field access in this adapter only.
 interface AssistantInternals {
 	contentContainer: Container;
+	hideThinkingBlock: boolean;
 	markdownTheme: MarkdownTheme;
 	hiddenThinkingLabel: string;
 	outputPad: number;
@@ -173,9 +194,11 @@ interface ToolInternals {
 	updateDisplay(): void;
 }
 
-// CustomMessageComponent keeps its message private; the claim key re-derives from it.
+// Pi passes the same message object through the live event and UI write. On replay it
+// creates a new object but supplies the session entry ID separately.
 interface CustomInternals {
-	message?: { customType?: string; timestamp?: number };
+	message?: object;
+	messageId?: string;
 	rebuild(): void;
 }
 
@@ -217,6 +240,9 @@ export function installActivityComponents(): () => void {
 		const diagnostics = [...internals.contentContainer.children];
 		internals.contentContainer.clear();
 		internals.lastMessage = message;
+		for (const block of state.blocks.values()) {
+			if (block !== "text" && block.type === "thinking") thinkingOwners.set(block, internals);
+		}
 		let cache = sliceCaches.get(this);
 		// Pi constructs Markdown with its output padding. A new message or a
 		// changed padding must not inherit the old slice's native Markdown slots.
@@ -266,7 +292,7 @@ export function installActivityComponents(): () => void {
 				if (!group) continue;
 				group.refresh = refresh;
 				container.addChild(new Spacer(1));
-				container.addChild(new ActivityGroupComponent(group.id, internals.markdownTheme));
+				container.addChild(new ActivityGroupComponent(group.id, internals));
 			} else {
 				const block = message.content[part.index];
 				if (block?.type !== "text") continue;
@@ -353,9 +379,8 @@ export function installActivityComponents(): () => void {
 	const originalCustomSetExpanded = CustomMessageComponent.prototype.setExpanded;
 
 	const captureCustomView = (component: CustomMessageComponent) => {
-		const message = (component as unknown as CustomInternals).message;
-		if (!message) return;
-		const record = customClaims.get(customMessageKey(message.customType, message.timestamp));
+		const { message, messageId } = component as unknown as CustomInternals;
+		const record = message && customClaims.get(messageId ?? message);
 		if (!record || record.view) return;
 		record.view = {
 			render: (width) => inheritedCustomRender.call(component, width),
@@ -372,8 +397,8 @@ export function installActivityComponents(): () => void {
 	customPrototype.rebuild = customRebuild;
 
 	const customRender = function (this: CustomMessageComponent, width: number): readonly string[] {
-		const message = (this as unknown as CustomInternals).message;
-		const record = message && customClaims.get(customMessageKey(message.customType, message.timestamp));
+		const { message, messageId } = this as unknown as CustomInternals;
+		const record = message && customClaims.get(messageId ?? message);
 		if (!record) return inheritedCustomRender.call(this, width);
 		if (!record.view) {
 			// The component can precede the claim on session reload; capture lazily and
