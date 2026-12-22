@@ -1,45 +1,74 @@
-// Contract between plugins that reshape the editor buffer for display and code that has to translate
-// screen cells back into buffer positions.
-//
-// Why this exists
-// ---------------
-// path-links collapses absolute image paths inside the input editor: while `layoutText` runs it swaps
-// `state.lines` for a shorter visual text (see mpep/path-links/editor.ts), so the rows on screen describe
-// that visual text while the buffer keeps the full paths.
-//
-// Any mouse-to-buffer mapping therefore has to lay out the same visual text and translate the resulting
-// column through the matching `toLogical` table. Laying out the logical lines instead shifts the row
-// (word wrapping happens at different offsets) and the column (collapsed characters disappear), which made
-// every copied or cut selection resolve to a neighbouring buffer range.
-//
-// A registry keeps the two plugins independent: with no reshaping plugin installed the accessor returns
-// undefined, which means "buffer and screen are identical" and the identity mapping applies.
-
+// Pi 1.11 uses the same cached layout for render, navigation and mouse hit testing.
+// Rows always address the displayed UTF-16 text. Only path-links projects it;
+// without that layer the exact same readers operate on Pi's logical lines.
 export interface EditorVisualLineMap {
-	/** The text that was actually rendered for this buffer line. */
 	visual: string;
-	/** Visual index -> buffer index. Length is `visual.length + 1`; the trailing entry is the line end. */
 	toLogical: number[];
-	/** Buffer index -> visual index. Length is the logical line length + 1, so it always contains offsets. */
 	toVisual: number[];
 }
 
-/** Returns the maps of the frame currently on screen, or undefined when the buffer is rendered verbatim. */
-export type EditorVisualMapProvider = (editor: unknown) => readonly EditorVisualLineMap[] | undefined;
-
-const providerSlot = Symbol.for("mpep.shared.editor-visual-map");
-const slots = globalThis as unknown as Record<symbol, EditorVisualMapProvider | undefined>;
-
-/** Publish the maps. A later install simply takes over; the returned function only removes its own provider. */
-export function setEditorVisualMapProvider(provider: EditorVisualMapProvider): () => void {
-	slots[providerSlot] = provider;
-	const dispose = () => {
-		if (slots[providerSlot] === provider) delete slots[providerSlot];
-	};
-	return dispose;
+export interface VisualRow {
+	logicalLine: number;
+	startCol: number;
+	length: number;
+	text: string;
 }
 
-/** The reshape maps for this editor instance, or undefined when nothing reshapes it. */
-export function getEditorVisualLineMaps(editor: unknown): readonly EditorVisualLineMap[] | undefined {
-	return slots[providerSlot]?.(editor);
+// A projected layout is owned by the plugin, not Pi's visualLayout cache. The
+// symbol lets independently loaded extensions read it without module identity.
+export const visualMaps = Symbol.for("mpep.editor.visual-layout.maps");
+
+export interface VisualLayout {
+	width: number;
+	lines: readonly string[];
+	rows: readonly VisualRow[];
+	firstRows: readonly number[];
+	[visualMaps]?: readonly (EditorVisualLineMap | undefined)[];
+}
+
+export interface VisualEditor {
+	state: { lines: string[]; cursorLine: number; cursorCol: number };
+	lastWidth: number;
+	scrollOffset: number;
+	renderedVisibleLineCount: number;
+	getVisualLayout(width: number): VisualLayout;
+	findCurrentVisualLine(layout: VisualLayout): number;
+	findVisualLineAt(layout: VisualLayout, line: number, col: number): number;
+	segment(text: string, mode: "grapheme"): Iterable<Intl.SegmentData>;
+	setCursorCol(col: number): void;
+	moveCursor(deltaLine: number, deltaCol: number): void;
+}
+
+// Extensions may be loaded by a still-running host with a different Pi build.
+// Check the live prototype, not the package on disk. There is only one layout
+// implementation: without this contract the host keeps its own editor.
+export function supportsEditorLayout(prototype: object, required: readonly string[]): boolean {
+	return [
+		"getVisualLayout",
+		"findCurrentVisualLine",
+		"segment",
+		"setCursorCol",
+		"exitHistoryBrowsing",
+		...required,
+	].every((name) => typeof Reflect.get(prototype, name) === "function");
+}
+
+export function readEditorLayout(editor: object): VisualLayout {
+	const host = editor as VisualEditor;
+	return host.getVisualLayout(host.lastWidth);
+}
+
+export function visualCursorColumn(editor: VisualEditor, layout: VisualLayout): number {
+	const { cursorLine, cursorCol } = editor.state;
+	const map = layout[visualMaps]?.[cursorLine];
+	return map ? map.toVisual[Math.min(cursorCol, map.toVisual.length - 1)]! : cursorCol;
+}
+
+export function logicalColumn(layout: VisualLayout, row: VisualRow, offset: number): number {
+	const visualCol = row.startCol + offset;
+	return layout[visualMaps]?.[row.logicalLine]?.toLogical[visualCol] ?? visualCol;
+}
+
+export function editorPadding(padding: number, width: number): number {
+	return Math.min(padding, Math.max(0, Math.floor((width - 1) / 2)));
 }

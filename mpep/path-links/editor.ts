@@ -12,16 +12,21 @@ import {
 	type TuiMouseEventResult,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { type EditorVisualLineMap, setEditorVisualMapProvider } from "../shared/editor-visual-map.ts";
+import {
+	editorPadding,
+	logicalColumn,
+	readEditorLayout,
+	supportsEditorLayout,
+	visualCursorColumn,
+	visualMaps,
+	type VisualEditor,
+	type VisualLayout,
+	type VisualRow,
+} from "../shared/editor-visual-map.ts";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 import { collapseLineVisual, encodePathHref, findCollapsibleTokens } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
-
-interface EditorState {
-	lines: string[];
-	cursorLine: number;
-	cursorCol: number;
-}
 
 interface LayoutLine {
 	text: string;
@@ -29,28 +34,13 @@ interface LayoutLine {
 	cursorPos?: number;
 }
 
-interface RowRange {
-	logicalLine: number;
-	startCol: number;
-	length: number;
-}
-
-interface VisualRow extends RowRange, LayoutLine {}
-
-interface EditorInternals {
-	state: EditorState;
-	tui: { mode?: TuiMode; terminal: { rows: number } };
+interface EditorInternals extends VisualEditor {
+	tui: { mode?: TuiMode };
 	focused: boolean;
 	paddingX: number;
-	lastWidth: number;
-	scrollOffset: number;
-	renderedVisibleLineCount: number;
 	lastAction: string | null;
 	preferredVisualCol: number | null;
 	autocompleteState: unknown;
-	buildVisualLineMap(width: number): RowRange[];
-	segment(text: string, mode: "grapheme"): Iterable<Intl.SegmentData>;
-	setCursorCol(col: number): void;
 	exitHistoryBrowsing(): void;
 	updateAutocomplete(): void;
 }
@@ -61,80 +51,78 @@ interface Chip {
 	href: string;
 }
 
-interface VisualFrame {
-	logicalLines: string[];
-	maps: EditorVisualLineMap[];
+interface ProjectedLayout extends VisualLayout {
 	chips: Chip[][];
-	rows: VisualRow[];
-	cursorRow: number;
+}
+
+interface ProjectionCache {
+	source: VisualLayout;
+	mode: TuiMode | undefined;
+	candidates: ReturnType<typeof findCollapsibleTokens>[];
+	expanded?: ReturnType<typeof findCollapsibleTokens>[number];
+	layout: VisualLayout;
 }
 
 const EDITOR_MODE = "absolute-images" as const;
+// A pre-existing wrapper can be the very same shared dispatcher that this
+// plugin joins. Re-entering it on the projection receiver must not project twice.
+const projectionReceiver = Symbol("projectionReceiver");
 const patchSlot = Symbol.for("mpep.path-links.editor");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
 
-function internals(editor: Editor): EditorInternals {
-	return editor as unknown as EditorInternals;
-}
-
-function projectLine(line: string, cursor: number | undefined, mode: TuiMode | undefined) {
-	// Only project tokens with an openable target. Keeping the same candidates for
-	// the mapping and decoration leaves unsupported paths untouched in both modes.
-	const candidates = findCollapsibleTokens(line, EDITOR_MODE).flatMap((token) => {
-		if (cursor !== undefined && cursor >= token.start && cursor < token.end) return [];
-		const href = encodePathHref(token.text, mode === "fullscreen" ? mode : "regular");
-		return href ? [{ ...token, href }] : [];
+function projectLayout(
+	editor: EditorInternals,
+	source: VisualLayout,
+	previous: ProjectionCache | undefined,
+	getLayout: VisualEditor["getVisualLayout"],
+): ProjectionCache {
+	const mode = editor.tui.mode;
+	const { cursorLine, cursorCol } = editor.state;
+	// Pi changes the source identity on edits, resize, invalidate and changes to
+	// paste ids. Cursor-only moves normally need no new scans or coordinate maps.
+	const candidates = previous?.source === source ? previous.candidates : source.lines.map((line, index) => {
+		if (previous?.source.lines[index] === line) return previous.candidates[index]!;
+		return /[\\/]/.test(line) ? findCollapsibleTokens(line, EDITOR_MODE) : [];
 	});
-	const map = collapseLineVisual(line, cursor, EDITOR_MODE, candidates);
-	const chips = candidates.map(({ start, end, href }): Chip => ({
-		start: map.toVisual[start]!,
-		end: map.toVisual[end]!,
-		href,
-	}));
-	return { map, chips };
-}
+	const expanded = candidates[cursorLine]?.find(({ start, end }) => cursorCol >= start && cursorCol < end);
+	if (previous?.source === source && previous.mode === mode && previous.expanded === expanded) return previous;
 
-function makeFrame(editor: EditorInternals, width: number): VisualFrame | undefined {
-	const { lines, cursorLine, cursorCol } = editor.state;
-	const logicalLines = lines.length ? lines.slice() : [""];
-	const projected = logicalLines.map((line, i) =>
-		projectLine(line, i === cursorLine ? cursorCol : undefined, editor.tui.mode),
-	);
-	if (!projected.some(({ chips }) => chips.length > 0)) return undefined;
-	const maps = projected.map(({ map }) => map);
-	const cursorMap = maps[cursorLine];
-	const visualCursor = cursorMap?.toVisual[Math.max(0, Math.min(cursorCol, cursorMap.toVisual.length - 1))] ?? 0;
-
-	// Pi's wrapping routine only reads state and uses the editor's paste-aware segmenter.
-	// Give it a separate receiver so even a re-entrant callback cannot observe shortened text.
-	const layoutEditor: EditorInternals = Object.create(editor, {
-		state: { value: { lines: maps.map(({ visual }) => visual), cursorLine, cursorCol: visualCursor } },
+	const cache: ProjectionCache = { source, mode, candidates, expanded, layout: source };
+	if (!candidates.some((tokens) => tokens.length)) return cache;
+	const chips: Chip[][] = [];
+	const maps = source.lines.map((line, index) => {
+		const tokens = candidates[index]!.flatMap((token) => {
+			if (token === expanded) return [];
+			const href = encodePathHref(token.text, mode === "fullscreen" ? mode : "regular");
+			return href ? [{ ...token, href }] : [];
+		});
+		if (!tokens.length) return undefined;
+		const map = collapseLineVisual(line, undefined, EDITOR_MODE, tokens);
+		chips[index] = tokens.map(({ start, end, href }) => ({
+			start: map.toVisual[start]!,
+			end: map.toVisual[end]!,
+			href,
+		}));
+		return map;
 	});
-	const ranges = layoutEditor.buildVisualLineMap(width);
-	const rows = ranges.map((range, i): VisualRow => {
-		const { logicalLine, startCol, length } = range;
-		const end = startCol + length;
-		const text = maps[logicalLine]!.visual.slice(startCol, end);
-		const last = ranges[i + 1]?.logicalLine !== logicalLine;
-		const hasCursor = logicalLine === cursorLine && visualCursor >= startCol && (last || visualCursor < end);
-		return { ...range, text, hasCursor, cursorPos: hasCursor ? Math.min(text.length, visualCursor - startCol) : undefined };
-	});
-	return {
-		logicalLines,
-		maps,
-		rows,
-		chips: projected.map(({ chips }) => chips),
-		cursorRow: Math.max(0, rows.findIndex(({ hasCursor }) => hasCursor)),
-	};
-}
+	if (!chips.length) return cache;
 
-function paddingFor(editor: EditorInternals, width: number): number {
-	return Math.min(editor.paddingX, Math.max(0, Math.floor((width - 1) / 2)));
+	// Run Pi's own paste-aware wrapping on a separate receiver. Neither the
+	// logical input nor Pi's real visualLayout is ever swapped, even transiently.
+	const lines = source.lines.map((line, index) => maps[index]?.visual ?? line);
+	const view = Object.create(editor, {
+		[projectionReceiver]: { value: true },
+		state: { value: { ...editor.state, lines } },
+		visualLayout: { value: previous?.layout ?? source, writable: true },
+	});
+	const layout: ProjectedLayout = { ...getLayout.call(view, source.width), [visualMaps]: maps, chips };
+	cache.layout = layout;
+	return cache;
 }
 
 function decorateRow(
 	rendered: string,
-	row: VisualRow,
+	row: VisualRow & LayoutLine,
 	chips: Chip[],
 	padding: number,
 	editor: EditorInternals,
@@ -192,10 +180,6 @@ function offsetAtColumn(editor: EditorInternals, row: VisualRow, column: number,
 	return lastOnLine ? row.text.length : lastOffset;
 }
 
-function logicalColumn(frame: VisualFrame, row: VisualRow, offset: number): number {
-	return frame.maps[row.logicalLine]!.toLogical[row.startCol + offset] ?? 0;
-}
-
 function segmentAt(editor: EditorInternals, line: string, col: number): Intl.SegmentData | undefined {
 	for (const segment of editor.segment(line, "grapheme")) {
 		if (segment.index > col) break;
@@ -204,19 +188,19 @@ function segmentAt(editor: EditorInternals, line: string, col: number): Intl.Seg
 	return undefined;
 }
 
-function moveVertically(editor: EditorInternals, frame: VisualFrame, target: number): void {
-	const source = frame.rows[frame.cursorRow];
-	if (!source || !frame.rows[target] || target === frame.cursorRow) return;
-	const sourceColumn = visibleWidth(source.text.slice(0, source.cursorPos));
+function moveVertically(editor: EditorInternals, frame: ProjectedLayout, current: number, target: number): void {
+	const source = frame.rows[current];
+	if (!source || !frame.rows[target] || target === current) return;
+	const sourceColumn = visibleWidth(source.text.slice(0, visualCursorColumn(editor, frame) - source.startCol));
 	const preferred = editor.preferredVisualCol ?? sourceColumn;
-	const down = target > frame.cursorRow;
+	const down = target > current;
 
 	while (true) {
 		const row = frame.rows[target]!;
 		const last = frame.rows[target + 1]?.logicalLine !== row.logicalLine;
 		const offset = offsetAtColumn(editor, row, preferred, last);
 		const col = logicalColumn(frame, row, offset);
-		const segment = segmentAt(editor, frame.logicalLines[row.logicalLine]!, col);
+		const segment = segmentAt(editor, editor.state.lines[row.logicalLine]!, col);
 		let targetCol = segment?.index ?? col;
 		if (down && segment && segment.index < logicalColumn(frame, row, 0)) {
 			// Pi treats a paste marker as atomic even if its label spans several rows.
@@ -241,144 +225,125 @@ function moveVertically(editor: EditorInternals, frame: VisualFrame, target: num
 }
 
 export function installEditorPathChips(theme: () => PathTheme): () => void {
+	const proto = Editor.prototype;
+	// Preflight every hook and helper before installing even the first layer.
+	// A non-writable prototype can still fail partway through installation;
+	// unwind only our own layers and leave the other path features usable.
+	if (!supportsEditorLayout(proto, [
+		"findVisualLineAt", "layoutRows", "moveToVisualLine", "moveCursor", "render", "handleMouse", "updateAutocomplete",
+	])) return () => {};
 	patches[patchSlot]?.();
-	const pendingFrames = new WeakMap<Editor, VisualFrame>();
-	const renderedFrames = new WeakMap<Editor, { frame: VisualFrame; scrollOffset: number }>();
-	const disposeVisualMap = setEditorVisualMapProvider((editor) =>
-		editor instanceof Editor && getCapabilities().hyperlinks ? renderedFrames.get(editor)?.frame.maps : undefined,
-	);
-	const proto = Editor.prototype as unknown as {
-		layoutText(width: number): LayoutLine[];
-		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined;
-		render(width: number): string[];
-		isOnFirstVisualLine(): boolean;
-		isOnLastVisualLine(): boolean;
-		moveCursor(deltaLine: number, deltaCol: number): void;
-		pageScroll(direction: -1 | 1): void;
-	};
-	const originals = {
-		layoutText: proto.layoutText,
-		handleMouse: proto.handleMouse,
-		render: proto.render,
-		isOnFirstVisualLine: proto.isOnFirstVisualLine,
-		isOnLastVisualLine: proto.isOnLastVisualLine,
-		moveCursor: proto.moveCursor,
-		pageScroll: proto.pageScroll,
-	};
-
-	proto.layoutText = function (this: Editor, width: number): LayoutLine[] {
-		if (!getCapabilities().hyperlinks) return originals.layoutText.call(this, width);
-		const frame = makeFrame(internals(this), width);
-		if (!frame) return originals.layoutText.call(this, width);
-		pendingFrames.set(this, frame);
-		return frame.rows;
-	};
-
-	proto.handleMouse = function (this: Editor, event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const editor = internals(this);
-		// Only intercept text-row clicks. Pi's autocomplete branch may replace the buffer,
-		// take undo snapshots, and notify listeners; it must run on the real, logical state.
-		if (!getCapabilities().hyperlinks || event.type !== "click" || event.button !== "left"
-			|| event.y <= 0 || event.y > editor.renderedVisibleLineCount) {
-			return originals.handleMouse.call(this, event);
-		}
-		const rendered = renderedFrames.get(this);
-		let frame = rendered?.frame;
-		let scrollOffset = rendered?.scrollOffset ?? editor.scrollOffset;
-		if (!frame || frame.logicalLines.length !== editor.state.lines.length
-			|| frame.logicalLines.some((line, i) => line !== editor.state.lines[i])) {
-			frame = makeFrame(editor, editor.lastWidth);
-			scrollOffset = editor.scrollOffset;
-		}
-		if (!frame) return originals.handleMouse.call(this, event);
-		const index = scrollOffset + event.y - 1;
-		const row = frame.rows[index];
-		if (!row) return { handled: true, focus: true };
-		const last = frame.rows[index + 1]?.logicalLine !== row.logicalLine;
-		const offset = offsetAtColumn(editor, row, Math.max(0, event.x - paddingFor(editor, event.width)), last);
-		const col = logicalColumn(frame, row, offset);
-		editor.state.cursorLine = row.logicalLine;
-		editor.setCursorCol(segmentAt(editor, frame.logicalLines[row.logicalLine]!, col)?.index ?? col);
-		editor.lastAction = null;
-		editor.exitHistoryBrowsing();
-		if (editor.autocompleteState) editor.updateAutocomplete();
-		return { handled: true, focus: true };
-	};
-
-	proto.render = function (this: Editor, width: number): string[] {
-		pendingFrames.delete(this);
-		const lines = originals.render.call(this, width);
-		const frame = pendingFrames.get(this);
-		pendingFrames.delete(this);
-		if (!frame) {
-			renderedFrames.delete(this);
-			return lines;
-		}
-		const editor = internals(this);
-		renderedFrames.set(this, { frame, scrollOffset: editor.scrollOffset });
-		const padding = paddingFor(editor, width);
-		const colors = theme();
-		for (let i = 0; i < editor.renderedVisibleLineCount; i++) {
-			const row = frame.rows[editor.scrollOffset + i];
-			if (row && lines[i + 1] !== undefined) {
-				lines[i + 1] = decorateRow(lines[i + 1]!, row, frame.chips[row.logicalLine]!, padding, editor, colors);
-			}
-		}
-		return lines;
-	};
-
-	proto.isOnFirstVisualLine = function (this: Editor): boolean {
-		if (!getCapabilities().hyperlinks) return originals.isOnFirstVisualLine.call(this);
-		const editor = internals(this);
-		const frame = makeFrame(editor, editor.lastWidth);
-		return frame ? frame.cursorRow === 0 : originals.isOnFirstVisualLine.call(this);
-	};
-
-	proto.isOnLastVisualLine = function (this: Editor): boolean {
-		if (!getCapabilities().hyperlinks) return originals.isOnLastVisualLine.call(this);
-		const editor = internals(this);
-		const frame = makeFrame(editor, editor.lastWidth);
-		return frame ? frame.cursorRow === frame.rows.length - 1 : originals.isOnLastVisualLine.call(this);
-	};
-
-	proto.moveCursor = function (this: Editor, deltaLine: number, deltaCol: number): void {
-		if (!getCapabilities().hyperlinks) return originals.moveCursor.call(this, deltaLine, deltaCol);
-		const editor = internals(this);
-		if (!deltaLine) {
-			const { cursorLine, cursorCol, lines } = editor.state;
-			const atBufferEnd = deltaCol > 0 && cursorLine === lines.length - 1 && cursorCol === lines[cursorLine]?.length;
-			originals.moveCursor.call(this, deltaLine, deltaCol);
-			if (atBufferEnd) {
-				const frame = makeFrame(editor, editor.lastWidth);
-				const row = frame?.rows[frame.cursorRow];
-				if (row) editor.preferredVisualCol = visibleWidth(row.text.slice(0, row.cursorPos));
-			}
-			return;
-		}
-		const frame = makeFrame(editor, editor.lastWidth);
-		if (!frame) return originals.moveCursor.call(this, deltaLine, deltaCol);
-		editor.lastAction = null;
-		moveVertically(editor, frame, frame.cursorRow + deltaLine);
-		if (deltaCol) originals.moveCursor.call(this, 0, deltaCol);
-		else if (editor.autocompleteState) editor.updateAutocomplete();
-	};
-
-	proto.pageScroll = function (this: Editor, direction: -1 | 1): void {
-		if (!getCapabilities().hyperlinks) return originals.pageScroll.call(this, direction);
-		const editor = internals(this);
-		const frame = makeFrame(editor, editor.lastWidth);
-		if (!frame) return originals.pageScroll.call(this, direction);
-		editor.lastAction = null;
-		const pageSize = Math.max(5, Math.floor(editor.tui.terminal.rows * 0.3));
-		const target = Math.max(0, Math.min(frame.rows.length - 1, frame.cursorRow + direction * pageSize));
-		moveVertically(editor, frame, target);
-	};
-
+	const layers: (() => void)[] = [];
 	const dispose = () => {
-		Object.assign(proto, originals);
-		disposeVisualMap();
+		while (layers.length) layers.pop()!();
 		if (patches[patchSlot] === dispose) delete patches[patchSlot];
 	};
+	try {
+		installLayers(proto, theme, layers);
+	} catch {
+		dispose();
+		return () => {};
+	}
 	patches[patchSlot] = dispose;
 	return dispose;
+}
+
+function installLayers(proto: object, theme: () => PathTheme, layers: (() => void)[]): void {
+	const wrap: typeof wrapMethod = (target, key, around) => {
+		const release = wrapMethod(target, key, around);
+		layers.push(release);
+		return release;
+	};
+	const getLayout = (proto as unknown as VisualEditor).getVisualLayout;
+	const projections = new WeakMap<EditorInternals, ProjectionCache>();
+	const painted = new WeakMap<EditorInternals, { layout: ProjectedLayout; offset: number }>();
+
+	// First/last row checks, paging, render and selections all call this method.
+	// Leave the logical cache to Pi; only its consumers see the projected rows.
+	wrap<EditorInternals, [number], VisualLayout>(proto, "getVisualLayout", function (next, width) {
+		const source = next(width);
+		if (projectionReceiver in this || !getCapabilities().hyperlinks) return source;
+		const cache = projectLayout(this, source, projections.get(this), getLayout);
+		projections.set(this, cache);
+		return cache.layout;
+	});
+	wrap<EditorInternals, [VisualLayout], number>(proto, "findCurrentVisualLine", function (next, view) {
+		if (!view[visualMaps]) return next(view);
+		return this.findVisualLineAt(view, this.state.cursorLine, visualCursorColumn(this, view));
+	});
+	wrap<EditorInternals, [VisualLayout, number, number, number], LayoutLine[]>(
+		proto, "layoutRows", function (next, view, start, end, cursorRow) {
+			const rows = next(view, start, end, cursorRow);
+			const current = rows[cursorRow - start];
+			if (current && view[visualMaps]) {
+				const offset = visualCursorColumn(this, view) - view.rows[cursorRow]!.startCol;
+				current.cursorPos = Math.max(0, Math.min(current.text.length, offset));
+			}
+			return rows;
+		},
+	);
+	wrap<EditorInternals, [number], string[]>(proto, "render", function (next, width) {
+		const lines = next(width);
+		const view = projections.get(this)?.layout as ProjectedLayout | undefined;
+		if (!view?.[visualMaps] || !getCapabilities().hyperlinks) {
+			painted.delete(this);
+			return lines;
+		}
+		painted.set(this, { layout: view, offset: this.scrollOffset });
+		const padding = editorPadding(this.paddingX, width);
+		const colors = theme();
+		const cursorRow = this.findCurrentVisualLine(view);
+		for (let i = 0; i < this.renderedVisibleLineCount; i++) {
+			const index = this.scrollOffset + i;
+			const row = view.rows[index]!;
+			const chips = view.chips[row.logicalLine];
+			if (!chips) continue;
+			const hasCursor = index === cursorRow;
+			const cursorPos = hasCursor ? visualCursorColumn(this, view) - row.startCol : undefined;
+			lines[i + 1] = decorateRow(lines[i + 1]!, { ...row, hasCursor, cursorPos }, chips, padding, this, colors);
+		}
+		return lines;
+	});
+	wrap<EditorInternals, [TuiMouseEvent], TuiMouseEventResult | undefined>(
+		proto, "handleMouse", function (next, event) {
+			// Autocomplete, borders, drag and wheel remain Pi's responsibility.
+			if (event.type !== "click" || event.button !== "left" || event.y <= 0 || event.y > this.renderedVisibleLineCount) {
+				return next(event);
+			}
+			const previous = painted.get(this);
+			const layout = readEditorLayout(this);
+			if (!layout[visualMaps]) return next(event);
+			const scroll = previous?.layout === layout ? previous.offset : this.scrollOffset;
+			const index = scroll + event.y - 1;
+			const row = layout.rows[index];
+			if (!row) return { handled: true, focus: true };
+			const last = layout.rows[index + 1]?.logicalLine !== row.logicalLine;
+			const x = Math.max(0, event.x - editorPadding(this.paddingX, event.width));
+			const col = logicalColumn(layout, row, offsetAtColumn(this, row, x, last));
+			this.state.cursorLine = row.logicalLine;
+			this.setCursorCol(segmentAt(this, this.state.lines[row.logicalLine]!, col)?.index ?? col);
+			this.lastAction = null;
+			this.exitHistoryBrowsing();
+			if (this.autocompleteState) this.updateAutocomplete();
+			return { handled: true, focus: true };
+		},
+	);
+	// Pi stores a sticky column on Right at the end of the buffer. Its native
+	// value counts hidden path characters; the next vertical move uses cells.
+	wrap<EditorInternals, [number, number], void>(proto, "moveCursor", function (next, dy, dx) {
+		const { lines, cursorLine, cursorCol } = this.state;
+		const atEnd = dx > 0 && !dy && cursorLine === lines.length - 1 && cursorCol === lines[cursorLine]?.length;
+		next(dy, dx);
+		if (!atEnd || !getCapabilities().hyperlinks) return;
+		const view = projections.get(this)?.layout;
+		if (!view?.[visualMaps]) return;
+		const row = view.rows[this.findCurrentVisualLine(view)];
+		if (row) this.preferredVisualCol = visibleWidth(row.text);
+	});
+	wrap<EditorInternals, [VisualLayout, number, number], void>(
+		proto, "moveToVisualLine", function (next, view, current, target) {
+			if (!view[visualMaps]) return next(view, current, target);
+			moveVertically(this, view as ProjectedLayout, current, target);
+		},
+	);
 }

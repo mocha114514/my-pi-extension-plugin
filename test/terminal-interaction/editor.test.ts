@@ -1,0 +1,303 @@
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
+import type { ExtensionAPI, KeybindingsManager as AppBindings } from "@earendil-works/pi-coding-agent";
+import {
+	Editor,
+	getKeybindings,
+	getOsc8LinkAtColumn,
+	KeybindingsManager,
+	type KeybindingsConfig,
+	TUI_KEYBINDINGS,
+	resetCapabilitiesCache,
+	setCapabilities,
+	setKeybindings,
+	stripTerminalSequences,
+	TuiAltScreen,
+	type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
+import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
+import { decodePathHref } from "../../mpep/path-links/paths.ts";
+import { readEditorLayout, visualMaps } from "../../mpep/shared/editor-visual-map.ts";
+import { wrapMethod } from "../../mpep/shared/method-wrappers.ts";
+import { setupEditorEnhancements, StylizedDesignEditor } from "../../mpep/terminal-interaction/terminal_editor_enhancer.ts";
+import { editorTheme, MemoryTerminal, pathTheme } from "../path-links/terminal.ts";
+
+const image = process.platform === "win32" ? "C:\\images\\project\\sample.png" : "/images/project/sample.png";
+const keys = getKeybindings();
+const previousDir = process.env.PI_CODING_AGENT_DIR;
+const ctrlA = "\x01";
+const ctrlC = "\x03";
+const ctrlX = "\x18";
+const ctrlV = "\x16";
+const up = "\x1b[A";
+const down = "\x1b[B";
+const pageUp = "\x1b[5~";
+const pageDown = "\x1b[6~";
+const tick = () => new Promise<void>((done) => setImmediate(done));
+
+beforeEach(() => {
+	process.env.PI_CODING_AGENT_DIR = resolve("test/terminal-interaction/no-agent-data");
+	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+});
+afterEach(() => {
+	setKeybindings(keys);
+	resetCapabilitiesCache();
+	if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousDir;
+});
+
+function fixture(t: TestContext, overrides: KeybindingsConfig = {}, width = 48, height = 14) {
+	// The coding agent exports its manager only as a type. Use the actual TUI
+	// key matcher with the relevant app defaults, without loading user settings.
+	const bindings = new KeybindingsManager({
+		...TUI_KEYBINDINGS,
+		"app.clear": { defaultKeys: "ctrl+c", description: "Clear" },
+		"app.interrupt": { defaultKeys: "escape", description: "Interrupt" },
+		"app.message.copy": { defaultKeys: "ctrl+x", description: "Copy" },
+		"app.clipboard.pasteImage": { defaultKeys: "ctrl+v", description: "Paste" },
+	}, overrides) as AppBindings;
+	setKeybindings(bindings);
+	const terminal = new MemoryTerminal(width, height);
+	const tui = new TuiAltScreen(terminal, true, undefined, { copyOnSelect: false });
+	const copied: string[] = [];
+	const editor = new StylizedDesignEditor(tui, editorTheme, bindings, { paddingX: 1 }, {
+		copyText: async (text) => { copied.push(text); },
+	});
+	tui.setLayoutRoot(editor);
+	tui.setFocus(editor);
+	tui.start();
+	t.after(() => {
+		editor.dispose();
+		tui.stop({ preserveScreen: true });
+	});
+	const draw = () => {
+		tui.renderNow();
+		return tui.getScreenLines();
+	};
+	return { terminal, tui, editor, copied, draw };
+}
+
+function mouse(type: "click" | "wheel", x: number, y: number, width: number, wheelDelta?: number): TuiMouseEvent {
+	return {
+		type, button: type === "click" ? "left" : "none", x, y, screenX: x, screenY: y,
+		width, height: 10, shift: false, alt: false, ctrl: false, wheelDelta,
+	};
+}
+
+test("terminal-interaction: an incomplete host skips editor installation atomically", () => {
+	const proto = Editor.prototype;
+	const hooks = ["getVisualLayout", "findCurrentVisualLine", "layoutRows", "render", "handleMouse", "moveToVisualLine"];
+	const snapshot = () => hooks.map((name) => Reflect.get(proto, name));
+	for (const name of ["getVisualLayout", "moveToVisualLine"]) {
+		const descriptor = Object.getOwnPropertyDescriptor(proto, name)!;
+		try {
+			Object.defineProperty(proto, name, { ...descriptor, value: undefined });
+			const before = snapshot();
+			const release = installEditorPathChips(pathTheme);
+			assert.deepEqual(snapshot(), before, name + " missing must leave all hooks untouched");
+			release();
+			if (name === "getVisualLayout") {
+				const pi = { on() { assert.fail("must not register a replacement editor"); } } as unknown as ExtensionAPI;
+				setupEditorEnhancements(pi)();
+			}
+		} finally {
+			Object.defineProperty(proto, name, descriptor);
+		}
+	}
+	const before = snapshot();
+	const release = installEditorPathChips(pathTheme);
+	try {
+		assert.notEqual(Reflect.get(proto, "getVisualLayout"), before[0], "installed Pi 1.11 must take the active path");
+	} finally {
+		release();
+	}
+	assert.deepEqual(snapshot(), before);
+});
+
+test("terminal-interaction: Pi editor alone, projected cache, wide-cell click, movement, paging and independent unload", (t) => {
+	const terminal = new MemoryTerminal(30, 12);
+	const tui = new TuiAltScreen(terminal);
+	const editor = new Editor(tui, editorTheme, { paddingX: 1 });
+	const original = Editor.prototype.render;
+	const release = installEditorPathChips(pathTheme);
+	t.after(release);
+	const text = `中文 ${image} end`;
+	editor.setText(text);
+	const line = editor.render(30)[1]!;
+	assert.equal(stripTerminalSequences(line).trim(), "中文 sample.png end");
+	assert.equal(decodePathHref(getOsc8LinkAtColumn(line, 6)), image);
+	assert.equal(editor.getText(), text);
+	const view = readEditorLayout(editor);
+	assert.ok(view[visualMaps]);
+	assert.equal(readEditorLayout(editor), view);
+	editor.handleMouse(mouse("click", 17, 1, 30));
+	assert.equal(editor.getCursor().col, text.indexOf("end"));
+	assert.equal(readEditorLayout(editor), view);
+	editor.handleMouse(mouse("click", 7, 1, 30));
+	assert.equal(readEditorLayout(editor)[visualMaps], undefined, "the active path expands for editing");
+	editor.handleInput("\x05");
+	assert.equal(editor.getText(), text);
+	editor.render(12);
+	assert.ok(readEditorLayout(editor).rows.length > 1);
+	editor.setText(["top", image, "two", "three", "four", "five", "six", "seven"].join("\n"));
+	editor.render(32);
+	editor.handleInput(pageUp);
+	assert.equal(editor.getCursor().line, 2);
+	editor.handleInput(up);
+	assert.equal(editor.getCursor().line, 1);
+	editor.handleInput(down);
+	assert.equal(editor.getCursor().line, 2);
+	editor.handleInput(pageDown);
+	assert.equal(editor.getCursor().line, 7);
+	const other = wrapMethod<Editor, [number], string[]>(Editor.prototype, "render", (next, width) => next(width));
+	t.after(other);
+	release();
+	assert.notEqual(Editor.prototype.render, original, "a later layer still owns render");
+	assert.equal(readEditorLayout(editor)[visualMaps], undefined);
+	other();
+	assert.equal(Editor.prototype.render, original);
+});
+
+for (const chips of [false, true]) {
+	test(`terminal-interaction: real fullscreen drags and Ctrl+A with path chips ${chips ? "on" : "off"}`, async (t) => {
+		const { editor, terminal, draw, copied } = fixture(t, undefined, 72);
+		if (chips) t.after(installEditorPathChips(pathTheme));
+		const prefix = `中 ${image} `;
+		const text = prefix + "a🙂bc";
+		const start = 1 + 3 + (chips ? "sample.png" : image).length + 1;
+		const select = () => {
+			editor.setText(text);
+			draw();
+			terminal.drag(start, 1, start + 2);
+		};
+		select();
+		editor.handleInput(ctrlX);
+		await tick();
+		assert.deepEqual(copied, ["a🙂"]);
+		assert.equal(editor.getText(), prefix + "bc");
+		select();
+		editor.handleInput("\x7f");
+		assert.equal(editor.getText(), prefix + "bc");
+		select();
+		editor.handleInput("Z");
+		assert.equal(editor.getText(), prefix + "Zbc");
+		select();
+		editor.handleInput("\x1b[200~X\nY\x1b[201~");
+		assert.equal(editor.getText(), prefix + "X\nYbc");
+		select();
+		editor.handleInput(ctrlA);
+		assert.ok(draw()[1]!.includes("\x1b[7m"), "selection must be visible with the hardware cursor");
+		editor.handleInput(ctrlC);
+		await tick();
+		assert.equal(copied.at(-1), text);
+		assert.equal(editor.getText(), text);
+		editor.handleInput(ctrlA);
+		editor.handleInput("\x1b[3~");
+		assert.equal(editor.getText(), "");
+	});
+}
+
+test("terminal-interaction: wheel on ordinary and projected rows, with and without hyperlinks", (t) => {
+	const { editor, draw } = fixture(t);
+	const release = installEditorPathChips(pathTheme);
+	t.after(release);
+	for (const hyperlinks of [false, true]) {
+		setCapabilities({ images: null, trueColor: true, hyperlinks });
+		for (const first of ["short", image]) {
+			const text = [first, "one", "two", "three", "four", "five", "six"].join("\n");
+			editor.setText(text);
+			draw();
+			assert.ok(editor.handleMouse(mouse("wheel", 2, 2, 48, -3))?.handled);
+			assert.equal(editor.getCursor().line, 5);
+			assert.equal(editor.getText(), text);
+		}
+	}
+	release();
+	editor.setText("a\nb\nc\nd\ne\nf");
+	draw();
+	assert.ok(editor.handleMouse(mouse("wheel", 2, 2, 48, -1))?.handled);
+	assert.equal(editor.getCursor().line, 4);
+});
+
+test("terminal-interaction: setText clears stale internal and drag selections; late clipboard callbacks cannot edit a new buffer", async (t) => {
+	const { editor, draw, terminal } = fixture(t);
+	editor.setText("before");
+	editor.handleInput(ctrlA);
+	editor.setText("replacement");
+	editor.handleInput("!");
+	assert.equal(editor.getText(), "replacement!");
+	draw();
+	terminal.drag(1, 1, 3);
+	editor.setText("another");
+	editor.handleInput("!");
+	assert.equal(editor.getText(), "another!");
+	editor.onPasteImage = () => { setImmediate(() => editor.insertTextAtCursor("pasted")); };
+	editor.handleInput(ctrlA);
+	editor.handleInput(ctrlV);
+	editor.setText("another!");
+	await tick();
+	assert.equal(editor.getText(), "another!");
+	editor.handleInput(ctrlA);
+	editor.handleInput(ctrlV);
+	await tick();
+	assert.equal(editor.getText(), "pasted");
+	editor.handleInput(ctrlV);
+	editor.dispose();
+	await tick();
+	assert.equal(editor.getText(), "pasted");
+});
+
+test("terminal-interaction: selection paste is atomic, including paths and large-paste markers", async (t) => {
+	const { editor, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+	editor.setText("before");
+	editor.handleInput(ctrlA);
+	editor.handleInput("\x1b[200~/images/");
+	editor.handleInput("sample.png\x1b[201~");
+	assert.equal(editor.getText(), "/images/sample.png");
+	editor.handleInput("\x1a");
+	assert.equal(editor.getText(), "before");
+	const payload = "very long paste\n".repeat(15);
+	editor.handleInput(ctrlA);
+	editor.handleInput("\x1b[200~" + payload + "\x1b[201~");
+	const marker = editor.getText();
+	assert.match(marker, /^\[paste #1 /);
+	editor.handleInput(ctrlA);
+	editor.handleInput(ctrlX);
+	await tick();
+	assert.deepEqual(copied, [payload]);
+	assert.equal(editor.getText(), "");
+	editor.insertTextAtCursor(marker);
+	assert.equal(editor.getExpandedText(), marker, "literal text must not revive a deleted paste");
+	editor.handleInput("\x1a");
+	editor.handleInput("\x1a");
+	assert.equal(editor.getExpandedText(), payload, "undo restores the marker and its payload");
+});
+
+test("terminal-interaction: extension shortcuts win, remapped clear confirms twice and Escape cancels", (t) => {
+	const { editor, tui } = fixture(t, { "app.clear": "alt+x", "app.message.copy": "ctrl+r" });
+	const flash = t.mock.method(tui, "flash");
+	const clearKey = "\x1bx";
+	let exits = 0;
+	let shortcuts = 0;
+	editor.onCtrlD = () => { exits++; };
+	editor.onExtensionShortcut = (data) => {
+		shortcuts++;
+		return data === "\x7f";
+	};
+	editor.setText("keep");
+	editor.handleInput(ctrlA);
+	editor.handleInput("\x7f");
+	assert.equal(shortcuts, 2);
+	assert.equal(editor.getText(), "keep");
+	editor.handleInput("\x1b");
+	editor.handleInput(clearKey);
+	assert.match(flash.mock.calls.at(-1)!.arguments[0], /Alt\+X/);
+	assert.match(stripTerminalSequences(editor.render(100)[0]!), /Alt\+X/);
+	editor.handleInput("\x1b");
+	editor.handleInput(clearKey);
+	assert.equal(exits, 0);
+	editor.handleInput(clearKey);
+	assert.equal(exits, 1);
+	assert.equal(editor.getText(), "keep");
+});
