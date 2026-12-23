@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
 import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
 import {
 	CHRISTINA_PROTOCOL_SOURCE,
@@ -321,6 +322,119 @@ test("uses roster status and delegates restart and reset to capacity-checked rec
 		"row:w1", "row:w1", "recover:w1:restart", "row:w1",
 		"row:w2", "recover:w2:restart", "row:w2", "recover:w2:reset", "row:w2",
 	]);
+});
+
+test("Christina tool rows toggle the full message and receipt on a real Pi click without resending", async (t) => {
+	// Exercise Pi's call/result redraw and shared row state, not a live worker or a user profile.
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(process.cwd(), "vb-test", "christina-render", "agent-" + process.pid);
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+	});
+	const { initTheme, ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
+	const { stripTerminalSequences } = await import("@earendil-works/pi-tui");
+	initTheme("dark");
+
+	const message = "检查下面的内容：\r\n    " + "a".repeat(96) + "\n\n  保留  缩进和空格\n结束 🧪";
+	const received: string[] = [];
+	const { tool, execute } = fixture({
+		rows: [{ workerId: "w7", name: "Mei", state: "live" }],
+		workers: {
+			w7: {
+				getSnapshot: () => snapshot("running"),
+				sendInstruction: async (text) => {
+					received.push(text);
+					return "r".repeat(650) + "receipt-end";
+				},
+			},
+		},
+	});
+	const args = { workerId: "w7", mode: "prompt", message };
+	const row = new ToolExecutionComponent(
+		"christina_send",
+		"send-1",
+		args,
+		{ outputPad: 0 },
+		tool("christina_send"),
+		{ requestRender() {} } as TUI,
+		process.cwd(),
+	);
+	const result = await execute("christina_send", args);
+	row.updateResult({ ...result, isError: false });
+
+	const width = 180;
+	const render = () => row.render(width)
+		.map(line => stripTerminalSequences(line).trimEnd());
+	const click = (lines: string[]) => {
+		const y = lines.findIndex(line => line.includes("christina_send ["));
+		assert.ok(y >= 0);
+		assert.ok(row.handleMouse({
+			type: "click", button: "left", x: 2, y, screenX: 2, screenY: y,
+			width, height: lines.length, shift: false, alt: false, ctrl: false,
+		})?.handled);
+	};
+
+	const compact = render();
+	assert.ok(compact.join("\n").includes(message.replace(/\s+/g, " ").slice(0, 87) + "..."));
+	assert.doesNotMatch(compact.join(""), /结束|receipt-end/);
+	click(compact);
+	const expanded = render();
+	const text = expanded.join("\n");
+	assert.match(text, /christina_send \[Mei \(w7\) · prompt\]/);
+	assert.ok(text.includes(message.replace("\r\n", "\n")), "keep the original lines, indentation and tail");
+	assert.equal(text.match(/检查下面的内容/g)?.length, 1, "do not repeat the compact preview");
+
+	// Pi can soft-wrap in the middle of any JSON token. Compare the entire receipt
+	// across screen rows, but keep real line breaks in the prompt assertion above.
+	assert.ok(expanded.join("").includes(textOf(result)), "show the complete receipt");
+	click(expanded);
+	assert.deepEqual(render(), compact);
+	assert.deepEqual(received, [message]);
+});
+
+test("Christina tool rows expose every supplied argument only on expansion and strip terminal controls", () => {
+	const { tool, registrations } = fixture();
+	type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
+	const theme = {
+		fg: (_color: string, value: string) => value,
+		bold: (value: string) => value,
+	} as Parameters<CallRenderer>[1];
+	const cases: [string, Record<string, unknown>][] = [
+		["christina_worker", { action: "list", limit: 20, cursor: "extra-cursor" }],
+		["christina_status", {
+			workerId: "w2", view: "tree", includeTools: false, offset: 0, treeRevision: "extra-revision",
+		}],
+		["christina_status", { workerId: "w2", view: "unread", consumeIds: ["extra-first", "extra-second"] }],
+		["christina_control", {
+			workerId: "w3", action: "navigate", targetId: "target", expectedSessionId: "session",
+			expectedInstanceId: "instance", summarize: true, customInstructions: "extra-summary\n    keep this",
+		}],
+		["christina_approval", {
+			workerId: "w4", action: "deny", requestId: "request", reason: "extra-\x1b[31mreason\x1b[0m",
+		}],
+	];
+	// Give every registered tool, including future ones, a field the renderer has never seen.
+	for (const { name } of registrations) {
+		cases.push([name, { futureField: "extra-line\n    " + "x".repeat(100) + "-tail" }]);
+	}
+	for (const [name, args] of cases) {
+		const render = (expanded: boolean) => {
+			const context = { args, expanded, state: {} } as Parameters<CallRenderer>[2];
+			return tool(name).renderCall!(args, theme, context)
+				.render(160)
+				.map(line => line.trimEnd())
+				.join("\n");
+		};
+		assert.doesNotMatch(render(false), /extra-/);
+		const full = render(true);
+		assert.doesNotMatch(full, /\x1b/);
+		for (const [key, value] of Object.entries(args)) {
+			assert.ok(full.includes(key + ":"), name + " must display " + key);
+			const expected = typeof value === "string" ? value.replace(/\x1b\[\d+m/g, "") : JSON.stringify(value);
+			assert.ok(full.includes(expected), name + " must preserve " + key);
+		}
+	}
 });
 
 test("leases the worker for send, inspection, and normal control while preserving result attribution", async () => {

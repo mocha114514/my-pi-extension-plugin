@@ -478,26 +478,68 @@ type ChristinaRenderState = {
 	updateCall?: (worker?: ResultWorker) => void;
 };
 
+function compactCallPreview(toolName: ChristinaToolName, args: Record<string, unknown>): string {
+	if (toolName === "christina_send") {
+		const msg = typeof args.message === "string" ? args.message.replace(/\s+/g, " ").trim() : "";
+		return msg.length > 90 ? `${msg.slice(0, 87)}...` : msg;
+	}
+	if (toolName !== "christina_worker" || args.action !== "create") return "";
+
+	const { model, thinking } = args;
+	const parts: string[] = [];
+	if (typeof model === "string" && model.trim()) parts.push(`model=${model.trim()}`);
+	if (typeof thinking === "string" && thinking.trim()) parts.push(`thinking=${thinking.trim()}`);
+	return parts.join(" ");
+}
+
+function renderCallArguments(
+	toolName: ChristinaToolName,
+	args: Record<string, unknown>,
+	theme: Parameters<CallRenderer>[1],
+	expanded: boolean,
+): string {
+	if (!expanded) {
+		const preview = compactCallPreview(toolName, args);
+		return preview ? theme.fg("dim", ` ${displayText(preview)}`) : "";
+	}
+
+	// A result can be just a dispatch receipt. Always read the original arguments here,
+	// never the flattened preview or a reconstruction from the worker's current state.
+	const fields = Object.entries(args).map(([key, value]) => {
+		const raw = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
+		const text = displayText(raw.replace(/\r\n?/g, "\n"));
+		const label = theme.fg("muted", `  ${displayText(key)}:`);
+		const separator = key === "message" || text.includes("\n") ? "\n" : " ";
+		return label + separator + theme.fg("toolOutput", text);
+	});
+	// Leave a blank row before Pi appends the independently rendered result.
+	return fields.length ? `\n${fields.join("\n")}\n` : "";
+}
+
 function renderChristinaCall(
 	toolName: ChristinaToolName,
-	operation: unknown,
-	workerId: unknown,
+	args: Record<string, unknown>,
 	theme: Parameters<CallRenderer>[1],
 	context: Parameters<CallRenderer>[2],
-	preview = "",
-	requestedName?: unknown,
 ): Text {
-	const id = readWorkerId(workerId);
+	// Only the title depends on which argument names the operation.
+	let operation = args.action ?? "action";
+	if (toolName === "christina_send") operation = args.mode ?? "prompt";
+	if (toolName === "christina_status") operation = args.view ?? "summary";
+
+	const id = readWorkerId(args.workerId);
 	const op = typeof operation === "string" ? operation : "…";
 	const isCreate = toolName === "christina_worker" && op === "create";
 	let pendingName: string | undefined;
-	if (isCreate && requestedName !== undefined) {
+	if (isCreate && args.name !== undefined) {
 		try {
-			pendingName = normalizeWorkerName(requestedName);
+			pendingName = normalizeWorkerName(args.name);
 		} catch {
 			// Streamed arguments may be incomplete or invalid.
 		}
 	}
+	// Result metadata can refresh the label, but must not replace the expanded body.
+	const body = renderCallArguments(toolName, args, theme, context?.expanded ?? false);
 	const title = new Text("", 0, 0);
 	const updateCall = (worker?: ResultWorker) => {
 		const label = worker && (worker.workerId === id || (isCreate && !id))
@@ -506,7 +548,7 @@ function renderChristinaCall(
 		title.setText(
 			theme.fg("toolTitle", theme.bold(`${toolName} `)) +
 				theme.fg("accent", `[${displayText(label ? `${label} · ${op}` : op)}]`) +
-				(preview ? theme.fg("dim", ` ${displayText(preview)}`) : ""),
+				body,
 		);
 	};
 	// Pi renders the call first, then the result. Share only this row's state
@@ -637,13 +679,6 @@ function validateLaunchOverrides(
 	};
 }
 
-function formatCreatePreview(model: unknown, thinking: unknown): string {
-	const parts: string[] = [];
-	if (typeof model === "string" && model.trim()) parts.push(`model=${model.trim()}`);
-	if (typeof thinking === "string" && thinking.trim()) parts.push(`thinking=${thinking.trim()}`);
-	return parts.join(" ");
-}
-
 export function registerChristinaTools(
 	pi: ExtensionAPI,
 	host: ChristinaToolsHost,
@@ -652,9 +687,14 @@ export function registerChristinaTools(
 	let currentExposure: "hidden" | "direct" = "hidden";
 
 	const registerChristinaTool: ExtensionAPI["registerTool"] = (definition) => {
+		const toolName = definition.name as ChristinaToolName;
 		const registered: typeof definition = {
 			...definition,
-			renderResult: christinaResultRenderer(definition.name as ChristinaToolName),
+			// Install both renderers here so every tool expands its original arguments and result text.
+			renderCall(args, theme, context) {
+				return renderChristinaCall(toolName, args as Record<string, unknown>, theme, context);
+			},
+			renderResult: christinaResultRenderer(toolName),
 			async execute(...args) {
 				const workerId = readWorkerId((args[1] as { workerId?: unknown }).workerId);
 				let active = false;
@@ -675,7 +715,7 @@ export function registerChristinaTools(
 					const target = error instanceof ChristinaWorkerStartError ? error.workerId : workerId;
 					throw new Error(
 						formatToolErrorJson({
-							tool: definition.name as ChristinaToolName,
+							tool: toolName,
 							workerId: target,
 							name: active ? knownWorkerName(host, args[4], target) : undefined,
 							code,
@@ -801,18 +841,6 @@ export function registerChristinaTools(
 				details,
 			);
 		},
-
-		renderCall(args, theme, context) {
-			return renderChristinaCall(
-				"christina_worker",
-				args.action ?? "action",
-				args.workerId,
-				theme,
-				context,
-				args.action === "create" ? formatCreatePreview(args.model, args.thinking) : "",
-				args.name,
-			);
-		},
 	});
 
 	registerChristinaTool({
@@ -887,12 +915,6 @@ export function registerChristinaTools(
 					{ mode, status },
 				);
 			}, "deletion approval relay and queue-safe dispatch");
-		},
-
-		renderCall(args, theme, context) {
-			const msg = typeof args.message === "string" ? args.message.replace(/\s+/g, " ").trim() : "";
-			const preview = msg.length > 90 ? `${msg.slice(0, 87)}...` : msg;
-			return renderChristinaCall("christina_send", args.mode ?? "prompt", args.workerId, theme, context, preview);
 		},
 	});
 
@@ -1193,10 +1215,6 @@ export function registerChristinaTools(
 				throw new ChristinaToolError("invalid_arguments", `Unknown christina_status view: ${String(view)}`);
 			}, view === "node" || view === "tree" ? "tree provenance" : undefined);
 		},
-
-		renderCall(args, theme, context) {
-			return renderChristinaCall("christina_status", args.view ?? "summary", args.workerId, theme, context);
-		},
 	});
 
 	registerChristinaTool({
@@ -1326,10 +1344,6 @@ export function registerChristinaTools(
 				);
 			}, action === "compact" ? "compaction settlement" : undefined);
 		},
-
-		renderCall(args, theme, context) {
-			return renderChristinaCall("christina_control", args.action ?? "action", args.workerId, theme, context);
-		},
 	});
 
 	registerChristinaTool({
@@ -1428,10 +1442,6 @@ export function registerChristinaTools(
 				}
 			}
 			return result;
-		},
-
-		renderCall(args, theme, context) {
-			return renderChristinaCall("christina_approval", args.action ?? "action", args.workerId, theme, context);
 		},
 	});
 
