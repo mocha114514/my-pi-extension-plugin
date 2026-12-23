@@ -15,6 +15,7 @@ import { launchChristinaProcess, type ChristinaProcessContainment } from "./proc
 import { launchWindowsChristinaProcess } from "./process-windows.ts";
 import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
 import { RadiusReceiver } from "../subagent/radius.ts";
+import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
 import { AbortQueueChannel } from "./worker/abort-queue.ts";
@@ -130,8 +131,12 @@ export class ChristinaRpcClient {
 	private pending = new Map<string, PendingRequest>();
 	private remoteCommands = new Map<string, RemoteCommand>();
 	readonly abortQueue = new AbortQueueChannel();
+	readonly askChannel?: string;
+	/** Last direct-parent availability applied to this live worker. */
+	askAvailable: boolean;
 	private listeners = new Set<(event: RpcEvent) => void>();
 	onRadiusPayg?: () => void;
+	onWorkerRebind?: () => void;
 	private radius?: RadiusReceiver;
 	private guardChannel?: WorkerGuardChannel;
 	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
@@ -157,6 +162,8 @@ export class ChristinaRpcClient {
 		this.cwd = cwd;
 		this.args = args;
 		this.env = env;
+		this.askChannel = env && readAskChannel(env);
+		this.askAvailable = !!this.askChannel;
 	}
 
 	onEvent(listener: (event: RpcEvent) => void): () => void {
@@ -278,7 +285,8 @@ export class ChristinaRpcClient {
 
 	async start(onSpawn?: (pid: number) => void, signal?: AbortSignal): Promise<void> {
 		const invocation = getPiInvocation(this.args);
-		const spawnEnv: NodeJS.ProcessEnv = this.env ? { ...process.env, ...this.env } : { ...process.env };
+		// Only a channel explicitly issued to this RPC instance can cross the hop.
+		const spawnEnv: NodeJS.ProcessEnv = { ...process.env, ...this.env, ...askChildEnv(this.askChannel) };
 		if (spawnEnv.PI_CODING_AGENT_DIR) {
 			spawnEnv.PI_CODING_AGENT_DIR = anchorAgentDir(spawnEnv.PI_CODING_AGENT_DIR);
 		}
@@ -564,7 +572,13 @@ export class ChristinaRpcClient {
 					this.guardChannel?.receive(message.message);
 					return;
 				}
-				if (this.abortQueue.receive(message.message)) return;
+				// An existing session_start witness also invalidates outstanding
+				// parent replies, even if the archive ID stayed the same.
+				const previous = this.abortQueue.binding;
+				if (this.abortQueue.receive(message.message)) {
+					if (previous !== this.abortQueue.binding) this.onWorkerRebind?.();
+					return;
+				}
 				if (message.message.startsWith(TREE_CHANNEL_PREFIX)) {
 					// The local channel capability is private and never forwarded as worker activity.
 					const channel = parseTreeChannel(message.message);

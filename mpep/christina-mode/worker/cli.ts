@@ -62,6 +62,7 @@ export function buildInheritedCliArgs(
 	launchCwd: string,
 	projectTrusted: boolean | undefined,
 	modelTarget: LaunchModelTarget | undefined,
+	withAsk = false,
 ): {
 	args: string[];
 	trailingFlags: string[];
@@ -245,6 +246,15 @@ export function buildInheritedCliArgs(
 			if (!extensions.some((ext) => path.isAbsolute(ext) && (isSamePath(ext, tnEntry) || isSamePath(ext, tnDir)))) {
 				args.push("-e", tnEntry);
 			}
+		}
+	}
+	// Discovery may be disabled or the parent may be an SDK host. Keep the
+	// caller's tool restrictions and the managed guard's final position intact.
+	if (withAsk) {
+		const askDir = path.join(mpepRoot, "ask");
+		const askEntry = path.join(askDir, "index.ts");
+		if (!extensions.some(ext => path.isAbsolute(ext) && (isSamePath(ext, askEntry) || isSamePath(ext, askDir)))) {
+			args.push("-e", askEntry);
 		}
 	}
 	if (!extensions.some((ext) => path.isAbsolute(ext) && (isSamePath(ext, rmEntry) || isSamePath(ext, rmDir)))) {

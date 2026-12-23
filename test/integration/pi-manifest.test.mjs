@@ -26,7 +26,7 @@ async function checkFactories() {
 	const bundle = join(repo, "mpep");
 	assert.deepEqual(paths, [bundle]);
 	const expected = manifest(bundle).pi.extensions.map(entry => realpathSync(resolve(bundle, entry)));
-	assert.equal(expected.length, 26);
+	assert.equal(expected.length, 27);
 	assert.equal(new Set(expected).size, expected.length, "Duplicate manifest entry");
 
 	const { extensions, errors } = await pi.discoverAndLoadExtensions(paths, cwd, agentDir);

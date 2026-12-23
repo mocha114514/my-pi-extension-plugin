@@ -34,6 +34,7 @@ import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } fro
 export { getPiInvocation, isStandalonePi } from "./pi-invocation.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { askChildEnv, askReplyPrompt, readAskChannel, requireAskReceipt, type AskCard, type AskReceipt } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE, type ChildCapabilities } from "./extension-guard.ts";
 import { MCP_DIAGNOSTICS, MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, readMcpNames, type McpDiagnostic } from "./mcp.ts";
@@ -231,6 +232,8 @@ export class RpcSubprocess {
 	private lastForwardEventAt = 0;
 	private runStartVersion = 0;
 	private activePromptId: string | undefined;
+	readonly askChannel: string | undefined;
+	private askRepliesInFlight = 0;
 	onRadiusPayg?: () => void;
 	private radius?: RadiusReceiver;
 	private capabilityToken: string | undefined;
@@ -253,6 +256,7 @@ export class RpcSubprocess {
 		this.cwd = cwd;
 		this.args = args;
 		this.env = env;
+		this.askChannel = env && readAskChannel(env);
 		this.requiresMcp = readMcpNames(env?.[MCP_SERVERS_ENV]).length > 0;
 		this.assertSpawnInputs = assertSpawnInputs;
 		this.assertInitialPrompt = expectedSession?.file ? assertSpawnInputs : undefined;
@@ -336,6 +340,8 @@ export class RpcSubprocess {
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
 			...this.env,
+			// A parent can itself be a child. Never inherit its upward Ask channel.
+			...askChildEnv(this.askChannel),
 			PI_CODING_AGENT_DIR: resolveChildAgentDir(this.env?.PI_CODING_AGENT_DIR),
 		};
 		if (invocation.controlledBun) {
@@ -826,6 +832,31 @@ export class RpcSubprocess {
 			offRunStart();
 			stopProbing();
 		});
+	}
+
+	get hasPendingAskReply(): boolean {
+		return this.askRepliesInFlight !== 0;
+	}
+
+	/** A reply is input to the current prompt, not an RPC root. In particular it
+	 * must not replace activePromptId, open a new submission scope, or change the
+	 * followUp behavior of ordinary dispatches. Pi chooses queue vs wake atomically. */
+	async replyToAsk(promptId: string, card: AskCard, answer: string): Promise<AskReceipt> {
+		if (!this.askChannel || this.activePromptId !== promptId) {
+			throw new Error("The original subagent prompt is no longer active.");
+		}
+		this.askRepliesInFlight++;
+		try {
+			const reply = askReplyPrompt("subagent supervisor", card, answer);
+			// Re-enter the child's existing async scope, even after its initial
+			// session.prompt returned. Only the wire request id is new.
+			const message = this.capabilityToken ? framePrompt(this.capabilityToken, promptId, reply.message) : reply.message;
+			// Bound only the RPC preflight, never how long a parent may take to answer.
+			const data = await this.sendWithTimeout({ ...reply, message }, PROMPT_IDLE_TIMEOUT_MS);
+			return requireAskReceipt(data);
+		} finally {
+			this.askRepliesInFlight--;
+		}
 	}
 
 	/** Seal only the authenticated prompt scope, not arbitrary extension activity.

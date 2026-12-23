@@ -90,6 +90,33 @@ test("a same-foreground key change waits for lease release without blocking an u
 	} finally { release(); }
 });
 
+test("retained workers see only the committed foreground Ask route, never the reload gap", async t => {
+	const bridge = { signal: new AbortController().signal, register: () => undefined };
+	const observed: boolean[] = [];
+	const binding = {
+		...idleBinding,
+		askBridge: () => bridge,
+		make(id: string, hooks: ChristinaWorkerHooks) {
+			const manager = fakeManager(id, hooks);
+			manager.refreshAskAvailability = () => { observed.push(hooks.askBridge?.() === bridge); };
+			return manager;
+		},
+	};
+	const fleet = isolatedFleet(t).open("ask-reload", binding);
+	fleet.commitBinding();
+	await fleet.roster.manage("create", undefined, undefined, undefined, "Ask courier");
+	const employee = fleet.roster.getWorker("w1");
+	fleet.detach();
+	fleet.bind(idleBinding);
+	assert.equal(observed.length, 0);
+	fleet.commitBinding();
+	fleet.detach();
+	fleet.bind(binding);
+	fleet.commitBinding();
+	assert.deepEqual(observed, [false, true]);
+	assert.equal(fleet.roster.getWorker("w1"), employee);
+});
+
 test("fleet wake, retry, and cold recovery use one stable ID per notification", async (t) => {
 	const fixture = isolatedFleet(t);
 	let hooks!: ChristinaWorkerHooks;

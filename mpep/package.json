@@ -34,6 +34,7 @@
       "./path-links/index.ts",
       "./cooking-timer.ts",
       "./list/index.ts",
+      "./ask/index.ts",
       "./statusline.ts",
       "./tps.ts",
       "./turn-notify/index.ts",

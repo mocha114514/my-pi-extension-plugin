@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isPluginEnabled } from "../manager/preferences.ts";
+import { askChildEnv, createAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { normalizeCliToolList, type AgentConfig } from "./agents.ts";
 import { discardUnhandedExtensions, resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
@@ -29,8 +31,17 @@ const responsesHostedToolsPath = fileURLToPath(new URL("../responses-openai-host
 const reasoningCleanupPath = fileURLToPath(new URL("../drop-useless-reasoning-item-before-compact/index.ts", import.meta.url));
 const listExtensionPath = fileURLToPath(new URL("../list/index.ts", import.meta.url));
 const tipsExtensionPath = fileURLToPath(new URL("../tips/index.ts", import.meta.url));
+const askExtensionPath = fileURLToPath(new URL("../ask/index.ts", import.meta.url));
 /** Passive guard hooks also cover scout; its own manager enable guard applies. */
 const deleteGuardPath = fileURLToPath(new URL("../delete-guard/index.ts", import.meta.url));
+
+/** Preset identity is the filename, not the editable role name (see agents.ts).
+ * Ask is optional: never widen an explicit tool allowlist or override an exclusion. */
+export function planChildAsk(filePath: string, parentCanReply: boolean, enabled = () => isPluginEnabled("ask")) {
+	const file = filePath && path.basename(filePath);
+	if (!parentCanReply || (file !== "reviewer.md" && file !== "worker.md") || !enabled()) return;
+	return { extension: askExtensionPath, channel: createAskChannel() };
+}
 
 interface WorkingDirectory {
 	cwd: string;
@@ -734,6 +745,7 @@ export async function buildSpawn(
 	history?: string,
 	verify?: () => void,
 	signal?: AbortSignal,
+	parentCanReply = false,
 ): Promise<SpawnPlan> {
 	signal?.throwIfAborted();
 	const mcpNames = normalizeMcpNames(agent.mcp);
@@ -828,8 +840,11 @@ export async function buildSpawn(
 	// Scout stays a lean researcher: List has no practical value under its tool
 	// allowlist, and Tips would still inject passive reminders if loaded.
 	if (agent.name !== "scout") extensionSources.push(listExtensionPath, tipsExtensionPath);
+	const ask = planChildAsk(agent.filePath, parentCanReply);
+	if (ask) extensionSources.push(ask.extension);
 	for (const extension of agent.extensions) {
-		extensionSources.push(resolveAgentExtension(extension, working.cwd));
+		const source = resolveAgentExtension(extension, working.cwd);
+		if (source !== ask?.extension) extensionSources.push(source);
 	}
 	if (mcpNames.length > 0) {
 		// Pi may load these built-ins after filesystem extensions, but neither
@@ -880,6 +895,7 @@ export async function buildSpawn(
 		// Always reset the selection, including an empty one, rather than inheriting
 		// an ancestor process's selection. Only names, never config secrets, travel.
 		const env: Record<string, string> = {
+			...askChildEnv(ask?.channel),
 			[MCP_SERVERS_ENV]: JSON.stringify(mcpNames),
 			[DELETE_GUARD_CHILD_ENV]: extensions.finalGuard,
 		};
@@ -891,6 +907,7 @@ export async function buildSpawn(
 
 		const promptBody = agent.output
 			? `${agent.systemPrompt}\n\n<structured-output>\nWhen the task is complete you MUST call the submit_result tool exactly once. ` +
+				(ask ? "Never submit_result together with ask or while answers are pending. Stop naturally if blocked; replies resume this task. " : "") +
 				`Its parameters are your deliverable; do not also repeat them in prose. Required format:\n${describeSchema(agent.output)}\n</structured-output>`
 			: agent.systemPrompt;
 		if (promptBody.trim()) {

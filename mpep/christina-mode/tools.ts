@@ -40,6 +40,7 @@ import { buildNodePageData, formatTreeToolPage } from "./tree.ts";
 import type { ChristinaUnreadPage, ChristinaUnreadPageOptions } from "./unread-events.ts";
 import { DEFAULT_UNREAD_LIMIT, formatUnreadPage, UNREAD_CURSOR, UNREAD_LIMIT } from "./unread-tool-page.ts";
 import type { ChristinaWorkerManager, WorkerLaunchOverrides, WorkerSnapshot } from "./worker/index.ts";
+import { ASK_AVAILABILITY_COMMAND } from "./worker/ask-availability.ts";
 import { ABORT_QUEUE_COMMAND } from "./worker/abort-queue.ts";
 import type { WorkerAbortResult } from "./worker/manager-abort.ts";
 import { COMPACT_COMMAND } from "./worker/manager-compact.ts";
@@ -850,6 +851,9 @@ export function registerChristinaTools(
 					"reserved_command",
 					`Reserved worker command; use christina_worker({ action: "release", workerId: ${id} }) instead.`,
 				);
+			}
+			if (command === `/${ASK_AVAILABILITY_COMMAND}`) {
+				throw new ChristinaToolError("reserved_command", "Reserved worker command for the direct parent Ask route.");
 			}
 			if (command === `/${ABORT_QUEUE_COMMAND}`) {
 				throw new ChristinaToolError("reserved_command", `Reserved worker command; use christina_control({ action: "abort", workerId: ${id} }) instead.`);

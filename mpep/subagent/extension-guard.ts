@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { type AgentSession, DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { installManagedRuntime } from "../delete-guard/managed-runtime.ts";
 import { runnerEntries } from "../delete-guard/managed-proof.ts";
+import { readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 
 import { verifyMcpBridge } from "./child-mcp-registry.ts";
@@ -111,7 +112,7 @@ export function installChildCapabilities(pi: ExtensionAPI, finalGuard: string, i
 		prefix: token && CHILD_CAPABILITY_NOTICE + token + ":",
 		attach(session, notify) {
 			bindRadius(session, notify);
-			if (token) observeCommandWork(session, token, notify);
+			if (token) observeCommandWork(session, token, notify, readAskChannel(process.env));
 		},
 		begin(session, generation, notify) {
 			observations.set(session.sessionManager, []);

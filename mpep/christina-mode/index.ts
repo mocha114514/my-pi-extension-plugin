@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto";
 import type { TUI } from "@earendil-works/pi-tui";
 import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { getAskBridge } from "../shared/ask.ts";
 import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
@@ -66,6 +67,7 @@ import {
 	type WorkerLaunchOverrides,
 } from "./worker/index.ts";
 import { recordEphemeralRosterCleanupOnExit, recoverEphemeralRosterCleanup } from "./worker/disposal.ts";
+import { registerWorkerAskAvailability } from "./worker/ask-availability.ts";
 import { registerWorkerNavigation } from "./worker/navigation.ts";
 import { registerWorkerReleaseGuard } from "./worker/release-guard.ts";
 import { registerWorkerTaskBoundaries } from "./worker/task-boundaries.ts";
@@ -201,6 +203,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	if (process.env[CHRISTINA_WORKER_ENV] === "1") {
 		if (registeredWorkerApis.has(pi as unknown as object)) return;
 		registeredWorkerApis.add(pi as unknown as object);
+		registerWorkerAskAvailability(pi);
 		registerWorkerNavigation(pi);
 		registerWorkerReleaseGuard(pi);
 		registerWorkerTaskBoundaries(pi);
@@ -709,6 +712,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				refresh: (manager: ChristinaWorkerManager) => refreshFleetWorker(
 					manager, config, sampleForegroundLaunch(liveContext(), pi).catalog, liveContext().isProjectTrusted(), verifyApiKeyForProvider,
 				),
+				askBridge: () => activeInSession && ownsContext(liveContext()) && pi.events ? getAskBridge(pi) : undefined,
 				radiusPayg: () => notifyRadiusPayg(liveContext()),
 				wake: sendWakeup,
 				reportUnreadError: (message: string) => liveContext().ui.notify(message, "error"),

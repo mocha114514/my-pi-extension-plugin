@@ -173,7 +173,7 @@ export interface SubagentRenderDetails {
 	displayItems: DisplayItem[];
 	finalOutput: string;
 	usage: UsageStats;
-	status?: "running" | "starting" | "recovered";
+	status?: "running" | "starting" | "waiting_answer" | "recovered";
 	foreignOwnerPid?: number;
 	outputTruncated?: true;
 	isError?: boolean;
@@ -194,7 +194,8 @@ export function renderSubagentResult(
 	if (!details) return new Text(rawText() || "(no output)", 0, 0);
 
 	const foreign = typeof details.foreignOwnerPid === "number";
-	const progress = details.status === "starting" || details.status === "running" ? details.status : undefined;
+	const progress = details.status === "starting" || details.status === "running" || details.status === "waiting_answer"
+		? details.status : undefined;
 	const status = details.isError ? theme.fg("error", "✗")
 		: foreign ? theme.fg("warning", "●")
 		: progress ? theme.fg("accent", "⏳")

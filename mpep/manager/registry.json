@@ -49,6 +49,13 @@
     "enabled": true
   },
   {
+    "id": "ask",
+    "name": "异步问答 (Ask)",
+    "path": "./ask/index.ts",
+    "desc": "逐题选择或自填答案，全部确认后统一回传",
+    "enabled": true
+  },
+  {
     "id": "delete-guard",
     "name": "删除操作审批",
     "path": "./delete-guard/index.ts",

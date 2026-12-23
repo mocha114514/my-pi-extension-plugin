@@ -1,5 +1,7 @@
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { isPluginEnabled } from "../../manager/preferences.ts";
+import { askChildEnv, createAskChannel, type AskBridge } from "../../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
 import type { ChristinaConfig } from "../config.ts";
 import { buildInheritedCliArgs } from "./cli.ts";
@@ -20,6 +22,7 @@ interface WorkerLaunchInput {
 	// Retained for the manager/rebind API; a foreground check never grants worker auth.
 	verifyApiKeyForProvider?: (provider: string, apiKey: string) => Promise<boolean>;
 	workerStartupEnv: Record<string, string>;
+	askBridge?: AskBridge;
 	checkCurrent(): void;
 }
 
@@ -30,7 +33,9 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 	const { target, thinking, thinkingArg } = selectWorkerLaunchSettings(
 		input.config, input.meta.launchDefaults ?? input.creationDefaults, input.availableModels,
 	);
-	const inherited = buildInheritedCliArgs(input.launchCwd, effectiveProjectTrusted, target);
+	const channel = input.askBridge && !input.askBridge.signal.aborted && isPluginEnabled("ask")
+		? createAskChannel() : undefined;
+	const inherited = buildInheritedCliArgs(input.launchCwd, effectiveProjectTrusted, target, !!channel);
 	const absSessionDir = path.resolve(input.launchCwd, input.dir);
 	const absExistingFile = path.resolve(input.launchCwd, input.existingFile);
 	const args = [
@@ -46,6 +51,7 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 
 	const env: Record<string, string> = {
 		...input.workerStartupEnv,
+		...askChildEnv(channel),
 		[CHRISTINA_WORKER_ENV]: "1",
 		[DELETE_GUARD_CHILD_ENV]: "1",
 		// Anchor user agent directory to foreground launchCwd so switching

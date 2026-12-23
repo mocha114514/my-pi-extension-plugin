@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import {
+	askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel,
+	type AskBridge, type AskCard, type ChildAsk,
+} from "../../mpep/shared/ask.ts";
+import { RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { framePrompt, framePromptSeal } from "../../mpep/subagent/command-work.ts";
+import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approvals.ts";
+import { terminalResultMeta } from "../../mpep/subagent/mailbox-result.ts";
+import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
+import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
+import { planChildAsk } from "../../mpep/subagent/spawn-policy.ts";
+
+test("Ask defaults follow the preset file, not an editable role name, and require a live parent", () => {
+	const enabled = () => true;
+	for (const file of ["worker.md", "reviewer.md"]) {
+		const path = join("roles", file);
+		const first = planChildAsk(path, true, enabled)!;
+		assert.ok(first.extension.endsWith(join("ask", "index.ts")));
+		assert.notEqual(first.channel, planChildAsk(path, true, enabled)?.channel);
+		assert.equal(planChildAsk(path, false, enabled), undefined);
+		assert.equal(planChildAsk(path, true, () => false), undefined);
+	}
+	for (const file of ["scout.md", "custom.md", "worker-copy.md"]) {
+		assert.equal(planChildAsk(file, true, enabled), undefined);
+	}
+});
+
+interface Command {
+	id: string;
+	type: string;
+	message: string;
+	streamingBehavior?: string;
+}
+
+/** Real JSONL matching and dispatcher. Replace only the child's stdio, lease and
+ * publication boundary; no test sessions or real plugin preferences are needed. */
+function fixture(t: TestContext, structured = false) {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const sessionId = randomUUID();
+	const dispatchId = randomUUID();
+	const channel = createAskChannel();
+	const token = `guard:${randomUUID()}`;
+	const client = new RpcSubprocess(".", [], askChildEnv(channel), undefined, { id: sessionId });
+	const wire = client as unknown as { handleData(line: string): void; proc: object };
+	Object.assign(client, { alive: true, capabilityToken: token, childCapabilities: { guard: "registered", bash: null } });
+	const send = (event: object) => wire.handleData(`${JSON.stringify(event)}\n`);
+	const respond = (command: Command, data: object) => send({
+		type: "response", id: command.id, command: command.type, success: true, data,
+	});
+	let busy = true;
+	let probes = 0;
+	let seals = 0;
+	const prompts: Command[] = [];
+	wire.proc = {
+		stdin: {
+			write(line: string, written: () => void) {
+				const command: Command = JSON.parse(line);
+				written();
+				if (command.type === "get_state") {
+					probes++;
+					respond(command, { sessionId, isStreaming: busy, isCompacting: false, pendingMessageCount: 0 });
+				} else if (command.message.startsWith(framePromptSeal(token, ""))) {
+					assert.equal(command.message, framePromptSeal(token, promptId));
+					seals++;
+					respond(command, { disposition: "handled" });
+				} else prompts.push(command);
+			},
+		},
+	};
+	const instance: Instance = {
+		meta: {
+			id: "worker-review", agent: "worker", sessionId, dispatchId, task: "original",
+			status: "running", createdAt: 1, updatedAt: 1,
+		},
+		dir: ".", client, displayItems: [], usage: emptyUsage(), finalOutput: "",
+	};
+	const pool = new InstancePool("ask-routing");
+	t.mock.method(pool, "ownershipState", () => "owned");
+	t.mock.method(pool, "list", () => [instance]);
+	t.mock.method(pool, "finishDelivery", (_item: Instance, result: Parameters<InstancePool["finishDelivery"]>[1]) => {
+		instance.meta = terminalResultMeta(instance.meta, result);
+		instance.finalOutput = result.output ?? "";
+	});
+	const kills = t.mock.method(client, "killSync", () => undefined);
+	const pending = new Map<string, ChildAsk>();
+	const cancelled: string[] = [];
+	const lifetime = new AbortController();
+	const bridge: AskBridge = {
+		signal: lifetime.signal,
+		register(request) {
+			const id = request.card.questionId;
+			if (pending.has(id) || request.card.question === "reject") return;
+			pending.set(id, request);
+			return () => { pending.delete(id); cancelled.push(id); };
+		},
+	};
+	const notices: string[] = [];
+	const generations = new WeakMap<Instance, number>();
+	const approvals = { hasPending: () => false, close() {} };
+	const dispatch = createRunDispatcher({
+		activePool: () => pool, generations, askBridge: () => bridge,
+		deleteApprovals: { openRun: () => approvals } as unknown as DeleteApprovalBroker,
+		needsReap: new WeakSet(), pendingPrompts: new WeakSet(), queueNotice: message => notices.push(message),
+	});
+	dispatch(instance, structured, instance.meta.task, pool);
+	const promptId = prompts[0]!.message.split("\n", 1)[0]!.slice(-36);
+	assert.equal(prompts[0]!.message, framePrompt(token, promptId, "original"));
+	assert.equal(prompts[0]!.streamingBehavior, "followUp");
+	respond(prompts[0]!, { disposition: "started" });
+	send({ type: "agent_start" });
+	return {
+		instance, pending, prompts, notices, cancelled, lifetime, pool, generations, approvals, send, respond,
+		counts: () => ({ probes, seals, kills: kills.mock.callCount() }),
+		ask(card: AskCard, extra: object = {}, route = channel) {
+			send({ type: "tool_execution_end", toolName: "ask", isError: false,
+				result: { details: askResultDetails(route, card) }, ...extra });
+		},
+		start() { busy = true; send({ type: "turn_start" }); },
+		end(text: string) {
+			busy = false;
+			send({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }] });
+			send({ type: "agent_settled", aborted: false });
+			send({ type: "extension_ui_request", method: "notify", id: randomUUID(),
+				message: `mpep:subagent-command-work:${token}:${JSON.stringify({ promptId, open: false, pending: 0 })}` });
+		},
+		async answer(card: AskCard, disposition: string) {
+			const result = pending.get(card.questionId)!.deliver("yes");
+			await flush();
+			const reply = prompts.at(-1)!;
+			assert.equal(reply.streamingBehavior, "steer");
+			assert.equal(reply.message, framePrompt(token, promptId, askReplyPrompt("subagent supervisor", card, "yes").message));
+			respond(reply, { disposition });
+			return result;
+		},
+		async tick(count = 2) {
+			await flush();
+			for (let i = 0; i < count; i++) {
+				t.mock.timers.tick(500);
+				await flush();
+			}
+		},
+	};
+}
+
+test("only registered questions from the actual child hold its original dispatch", async t => {
+	const run = fixture(t);
+	const card = createAskCard("one");
+	run.ask(card, { isError: true });
+	run.ask(card, { toolName: "ask_reply" });
+	run.ask(card, {}, createAskChannel());
+	run.ask(createAskCard("reject"));
+	assert.equal(run.pending.size, 0);
+	run.ask(card, { source: "fake", taskId: "fake" });
+	run.ask(card);
+	const registered = run.pending.get(card.questionId)!;
+	assert.equal(registered.source, run.instance.meta.id);
+	assert.equal(registered.taskId, run.instance.meta.dispatchId);
+	await run.tick();
+	assert.ok(!run.instance.delivery?.waitingAnswer, "asking does not pause ongoing work");
+	assert.equal(await run.answer(card, "queued"), "queued");
+	run.start();
+	run.end("final");
+	await run.tick();
+	assert.equal(run.instance.finalOutput, "final");
+	assert.equal(run.counts().seals, 1);
+	assert.deepEqual(run.cancelled, []);
+	await assert.rejects(registered.deliver("replay"));
+});
+
+test("natural idle parks without probes or sealing; each answer wakes only its own question", async t => {
+	const run = fixture(t);
+	const first = createAskCard("one");
+	const second = createAskCard("two");
+	run.ask(first);
+	run.ask(second);
+	run.end("not final");
+	await run.tick();
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	assert.equal(run.instance.delivery?.staged, undefined);
+	assert.equal(run.instance.meta.status, "running");
+	assert.deepEqual(await run.pool.sweepUndecided(), []);
+	await run.tick(30);
+	assert.deepEqual(run.counts(), { probes: 2, seals: 0, kills: 0 });
+	assert.deepEqual(run.notices, []);
+	await assert.rejects(run.answer(first, "handled"), /did not confirm/);
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	assert.equal(await run.answer(second, "started"), "started");
+	assert.equal(run.instance.delivery?.waitingAnswer, false);
+	run.start();
+	run.end("one remaining");
+	await run.tick();
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	const receipt = run.pending.get(first.questionId)!.deliver("answer");
+	await flush();
+	run.start();
+	run.end("real final");
+	await run.tick();
+	assert.equal(run.counts().seals, 0, "an outstanding reply receipt holds the seal");
+	run.respond(run.prompts.at(-1)!, { disposition: "started" });
+	await receipt;
+	await run.tick();
+	assert.equal(run.instance.meta.status, "awaiting_decision");
+	assert.equal(run.instance.finalOutput, "real final");
+	assert.equal(run.notices.length, 1);
+	assert.equal(run.counts().seals, 1);
+});
+
+test("a structured task cannot be nudged or auto-released while waiting; abort revokes its reply", async t => {
+	const run = fixture(t, true);
+	const card = createAskCard("decision");
+	run.ask(card);
+	run.end("pending");
+	await run.tick(25);
+	assert.equal(run.prompts.length, 1);
+	assert.equal(run.counts().seals, 0);
+	const request = run.pending.get(card.questionId)!;
+	const delivery = request.deliver("late");
+	run.instance.delivery!.cancel.abort();
+	await assert.rejects(delivery);
+	await run.tick();
+	assert.deepEqual(run.cancelled, [card.questionId]);
+	assert.equal(run.instance.delivery?.waitingAnswer, false);
+	assert.equal(run.prompts.length, 1);
+	assert.equal(run.counts().kills, 0);
+	assert.deepEqual(run.notices, []);
+});
+
+test("a new generation supersedes delivery during async verification; approvals remain independent", async t => {
+	const run = fixture(t);
+	const card = createAskCard("decision");
+	run.ask(card);
+	run.approvals.hasPending = () => true;
+	run.end("approval pending");
+	await run.tick();
+	assert.ok(!run.instance.delivery?.waitingAnswer);
+	run.approvals.hasPending = () => false;
+	await run.tick();
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	const reply = run.pending.get(card.questionId)!.deliver("late");
+	run.generations.set(run.instance, 2);
+	await assert.rejects(reply, /no longer active/);
+	assert.equal(run.prompts.length, 1);
+	run.instance.delivery!.cancel.abort();
+	await run.tick();
+	assert.equal(run.pending.size, 0);
+	assert.deepEqual(run.notices, []);
+});
+
+test("a retired provider cancels live registrations instead of reporting a successful result", async t => {
+	const run = fixture(t);
+	const card = createAskCard("decision");
+	run.ask(card);
+	run.end("not a result");
+	await run.tick();
+	const request = run.pending.get(card.questionId)!;
+	run.lifetime.abort();
+	await run.tick();
+	assert.deepEqual(run.cancelled, [card.questionId]);
+	assert.match(run.instance.meta.lastError!, /Ask provider closed/);
+	assert.equal(run.instance.finalOutput, "");
+	assert.equal(run.instance.meta.status, "recovered");
+	await assert.rejects(request.deliver("late"));
+	assert.equal(run.prompts.length, 1);
+});

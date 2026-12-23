@@ -8,6 +8,7 @@ import * as path from "node:path";
 import type { RpcUIResponder } from "../rpc-client.ts";
 import type { ChristinaWorkerEventPayload } from "../protocol.ts";
 import type { WorkerCompletionOutput } from "../output-store.ts";
+import type { AskBridge } from "../../shared/ask.ts";
 import type { DeleteApprovalRequest } from "../../shared/delete-approval.ts";
 import type { NavigationResult } from "./navigation.ts";
 
@@ -21,6 +22,7 @@ export type WorkerStatus =
 	| "retrying"
 	| "compacting"
 	| "waiting_approval"
+	| "waiting_answer"
 	| "stalled"
 	| "error"
 	| "crashed";
@@ -147,6 +149,7 @@ export interface OwnerLock {
 }
 
 export interface ChristinaWorkerHooks {
+	askBridge?(): AskBridge | undefined;
 	onRadiusPayg?(): void;
 	onWakeup(event: ChristinaWorkerEventPayload): void;
 	onStateChange(): void;

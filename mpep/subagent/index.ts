@@ -23,6 +23,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { getAskBridge } from "../shared/ask.ts";
 import { notifyRadiusPayg } from "./radius.ts";
 import { attachRunner } from "./runner-lifecycle.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
@@ -145,7 +146,14 @@ export default function (pi: ExtensionAPI): void {
 		() => closed ? undefined : ctx,
 	);
 
+	// Always use this runtime's own Ask provider, including inside a Christina worker.
+	// Deletion approval has a distinct foreground relay and is never an Ask route.
+	const askBridge = () => {
+		const bridge = pi.events && getAskBridge(pi);
+		return bridge && !bridge.signal.aborted ? bridge : undefined;
+	};
 	const runInBackground = createRunDispatcher({
+		askBridge,
 		activePool: () => closed || unknownRetirementBlock() ? undefined : pool,
 		deleteApprovals, generations, needsReap, pendingPrompts,
 		queueNotice: (content, guard) => queueNotice(content, guard),
@@ -339,7 +347,7 @@ export default function (pi: ExtensionAPI): void {
 					const needsHistory = params.instance !== undefined && !currentPool.isUnstarted(instance);
 					const history = needsHistory ? currentPool.resumeHistory(instance, cwd) : undefined;
 					if (needsHistory && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
-					const plan = await buildSpawn(agent, instance, cwd, context, history, verify, startupSignal);
+					const plan = await buildSpawn(agent, instance, cwd, context, history, verify, startupSignal, !!askBridge());
 					verify();
 					assertColdInputs = () => {
 						verify();
@@ -571,7 +579,7 @@ export default function (pi: ExtensionAPI): void {
 			try {
 				// RPC abort targets an active run, not a still-pending input preflight. In
 				// that window only a confirmed stop can rule out a later start of the old task.
-				retired = !!client?.alive && !pendingPrompts.has(client) && await Promise.race([
+				retired = !!client?.alive && !pendingPrompts.has(client) && !client.hasPendingAskReply && await Promise.race([
 					(async () => {
 						await client.abort();
 						// Abort alone leaves queued user and custom messages behind. Drain
@@ -707,10 +715,12 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (instance.starting || instance.meta.status === "running") {
+				const status = instance.starting ? "starting" : instance.delivery?.waitingAnswer ? "waiting_answer" : "running";
 				return {
 					content: [{
 						type: "text" as const,
-						text: instance.starting ? `${timing}\nSubagent "${instance.meta.id}" is preparing its process; no result is available yet.`
+						text: status === "starting" ? `${timing}\nSubagent "${instance.meta.id}" is preparing its process; no result is available yet.`
+							: status === "waiting_answer" ? `${timing}\nSubagent "${instance.meta.id}" [waiting_answer] is waiting for a reply via ask_reply; the task is still open.`
 							: `${timing}\nSubagent "${instance.meta.id}" is still running. You will be notified when it completes; there is no result to read yet. ` +
 							(deleteApprovals.isRelaying
 								? "Deletion requests are forwarded to the foreground Christina automatically."
@@ -721,7 +731,7 @@ export default function (pi: ExtensionAPI): void {
 						agent: instance.meta.agent,
 						...snapshotProgress(instance),
 						finalOutput: "",
-						status: instance.starting ? "starting" : "running",
+						status,
 					},
 				};
 			}
@@ -798,7 +808,8 @@ export default function (pi: ExtensionAPI): void {
 						const transition = currentPool.listTransition(i);
 						if (transition) return `  ${i.meta.id} [${transition}, ${live}] agent=${i.meta.agent}`;
 						const unread = !i.foreignOwner && i.meta.unread ? " UNREAD (call subagent_check)" : "";
-						return `  ${i.meta.id} [${i.meta.status}, ${live}${unread}] agent=${i.meta.agent} ` +
+						const status = i.meta.status === "running" && i.delivery?.waitingAnswer ? "waiting_answer" : i.meta.status;
+						return `  ${i.meta.id} [${status}, ${live}${unread}] agent=${i.meta.agent} ` +
 							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
 					})];
 			const legacy = currentPool.legacyListStatus();

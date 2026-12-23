@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { RpcDeliveryUnknownError, type ChristinaRpcClient, type RpcEvent } from "../rpc-client.ts";
 
 // A responsive get_state is not proof that Pi will acknowledge a particular prompt.
-const PROMPT_ACK_TIMEOUT_MS = 30_000;
+export const PROMPT_ACK_TIMEOUT_MS = 30_000;
 
 type PromptDisposition = "started" | "queued" | "handled";
 
@@ -20,6 +20,7 @@ interface PromptDispatchInput {
 	statusCall(): string;
 	isCurrent(): boolean;
 	lateRejection(error: unknown): void;
+	onStarted?(): void;
 	refreshSession(): Promise<void>;
 }
 
@@ -125,7 +126,9 @@ export class WorkerPrompt {
 					// A detached slash command can still change the active session. Reconcile
 					// the observed identity, never resend the prompt or start another turn.
 					if (readDisposition(data) === "handled") void refreshSession();
+					if (readDisposition(data) === "started" && input.isCurrent()) input.onStarted?.();
 				},
+				data => { if (readDisposition(data) === "started" && input.isCurrent()) input.onStarted?.(); },
 			);
 			const acknowledged = readDisposition(data);
 			if (acknowledged === undefined) {

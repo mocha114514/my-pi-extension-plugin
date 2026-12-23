@@ -30,12 +30,13 @@ import type { Instance, InstancePool, InstanceStatus } from "./pool.ts";
 /** Content rows visible before wheel scrolling kicks in. */
 const MAX_VIEWPORT_ROWS = 8;
 
-type WidgetStatus = InstanceStatus | "starting" | "deleting";
+type WidgetStatus = InstanceStatus | "starting" | "deleting" | "waiting_answer";
 
 const STATUS_COLOR: Record<WidgetStatus, ThemeColor> = {
 	deleting: "warning",
 	starting: "accent",
 	running: "success",
+	waiting_answer: "warning",
 	awaiting_decision: "warning",
 	kept: "accent",
 	recovered: "dim",
@@ -45,17 +46,21 @@ const STATUS_LABEL: Record<WidgetStatus, string> = {
 	deleting: "deleting",
 	starting: "starting",
 	running: "running",
+	waiting_answer: "waiting_answer",
 	awaiting_decision: "awaiting",
 	kept: "kept",
 	recovered: "leftover",
 };
 
 /** Prefer a transition over ordinary statuses so the indicator does not hide it. */
-const STATUS_PRIORITY: readonly WidgetStatus[] = ["deleting", "starting", "running", "awaiting_decision", "kept", "recovered"];
+const STATUS_PRIORITY: readonly WidgetStatus[] = [
+	"deleting", "starting", "waiting_answer", "running", "awaiting_decision", "kept", "recovered",
+];
 
 function widgetStatus(pool: InstancePool, instance: Instance): WidgetStatus {
 	const transition = pool.listTransition(instance);
-	return transition === "starting" || transition === "deleting" ? transition : instance.meta.status;
+	if (transition === "starting" || transition === "deleting") return transition;
+	return instance.meta.status === "running" && instance.delivery?.waitingAnswer ? "waiting_answer" : instance.meta.status;
 }
 
 /** Strip the provider prefix for compact display: "local-x/flash" -> "flash". */
@@ -189,7 +194,8 @@ class SubagentIndicator implements Component {
 		const top = STATUS_PRIORITY.find(status => statuses.has(status)) ?? "kept";
 		const dot = theme.fg(STATUS_COLOR[top], "●");
 		const label = theme.fg("dim", t("subagent.indicator", { count: items.length }));
-		const transition = top === "starting" || top === "deleting" ? theme.fg(STATUS_COLOR[top], ` · ${top}`) : "";
+		const transition = top === "starting" || top === "deleting" || top === "waiting_answer"
+			? theme.fg(STATUS_COLOR[top], ` · ${top}`) : "";
 		return [truncateToWidth(` ${dot} ${label}${transition}`, Math.max(1, width))];
 	}
 }

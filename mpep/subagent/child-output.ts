@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Compile } from "typebox/compile";
+import { hasUnansweredAsk } from "./ask-submission.ts";
 import { isOutputSchema, toTypeBox } from "./schema.ts";
 
 const LINK_UNAVAILABLE = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"]);
@@ -76,7 +77,10 @@ export default function (pi: ExtensionAPI): void {
 			"Submit your final deliverable. Call this exactly once when the task is complete; " +
 			"the fields of this tool are the required output format.",
 		parameters: schema,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _update, ctx) {
+			if (ctx && hasUnansweredAsk(ctx.sessionManager)) {
+				throw new Error("Do not submit_result while an Ask answer is pending. Continue other work or stop naturally until resumed.");
+			}
 			// The provider already generated arguments under the schema, but
 			// enforcement is best-effort across providers — revalidate here and
 			// bounce invalid payloads back so the model can fix and resubmit.

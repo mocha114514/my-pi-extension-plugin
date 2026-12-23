@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { watchAskSubmission } from "./ask-submission.ts";
 
 const NOTICE = "mpep:subagent-command-work:";
 const PROMPT = "mpep:subagent-prompt:";
@@ -49,9 +50,12 @@ const installed = new WeakSet<AgentSession>();
 /** Track submitted extension work even before its first model event. Async context
  * follows all RPC roots, including plain input hooks and agent hooks, not just commands.
  * This wrapper belongs only to the supervised child session. */
-export function observeCommandWork(session: AgentSession, token: string, notify: (message: string) => void): void {
+export function observeCommandWork(
+	session: AgentSession, token: string, notify: (message: string) => void, askChannel?: string,
+): void {
 	if (installed.has(session)) return;
 	installed.add(session);
+	const submission = askChannel ? watchAskSubmission(session, askChannel) : undefined;
 	const current = new AsyncLocalStorage<CommandWorkState>();
 	// The original handler may return before its derived work begins. Keep the
 	// scope writable until the parent has observed stable idle and sealed it.
@@ -64,12 +68,12 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	const rememberFailure = (state: CommandWorkState, error: unknown) => {
 		state.error ??= error instanceof Error ? error.message : String(error);
 	};
-	const track = async (state: CommandWorkState, action: () => Promise<void>) => {
+	const track = async (state: CommandWorkState, action: () => Promise<void>, recordFailure = true) => {
 		state.pending++;
 		publish(state);
 		try { await action(); }
 		catch (error) {
-			rememberFailure(state, error);
+			if (recordFailure) rememberFailure(state, error);
 			throw error;
 		} finally {
 			state.pending--;
@@ -86,14 +90,48 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 			// won the race is allowed to drain; later callbacks cannot enter Pi.
 			// The private receipt uses 'queued' for busy and never enqueues text.
 			const busy = latestRoot.open || latestRoot.pending !== 0 || !session.isIdle ||
-				session.pendingMessageCount !== 0 || session.agent.hasQueuedMessages();
+				session.pendingMessageCount !== 0 || session.agent.hasQueuedMessages() || submission?.deferSeal();
 			if (!busy) sealed = true;
 			options.preflightResult?.(busy ? "queued" : "handled");
 			return;
 		}
 		const root = options?.source === "rpc" ? unframePrompt(token, text) : undefined;
+		if (root && options?.streamingBehavior === "steer") {
+			// A parent answer continues the original prompt. Replacing latestRoot
+			// here would orphan work started before the question and reopen a
+			// sealed submission gate. Count each continuation independently.
+			const state = latestRoot;
+			if (!state || sealed || root.promptId !== state.promptId) {
+				throw new Error("Cannot deliver an answer to a different or sealed subagent prompt.");
+			}
+			// A rejected preflight is reported by this RPC's own receipt. It must
+			// not poison a later successful retry of the same question.
+			const rejectReply = submission?.track(root.text);
+			let accepted = false;
+			try {
+				await current.run(state, () => track(state, () => prompt(root.text, {
+					...options,
+					preflightResult(disposition) {
+						accepted = disposition === "started" || disposition === "queued";
+						if (!accepted) rejectReply?.();
+						options.preflightResult?.(disposition);
+					},
+				}), false));
+			} catch (error) {
+				if (!accepted) rejectReply?.();
+				else {
+					rememberFailure(state, error);
+					publish(state);
+				}
+				throw error;
+			}
+			// Pi can defer preflight during agent_settled. A resolved promise
+			// without a receipt is not a rejection of the queued callback.
+			return;
+		}
 		if (root) {
 			const state: CommandWorkState = { promptId: root.promptId, open: true, pending: 0 };
+			submission?.begin();
 			latestRoot = state;
 			sealed = false;
 			publish(state);

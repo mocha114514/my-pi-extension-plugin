@@ -41,6 +41,7 @@ export interface ChristinaNoticeImportResult {
 }
 
 interface FleetBinding {
+	askBridge?: ChristinaWorkerHooks["askBridge"];
 	radiusPayg?(): void;
 	make(id: string, hooks: ChristinaWorkerHooks, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager;
 	refresh?(manager: ChristinaWorkerManager): void;
@@ -125,7 +126,11 @@ export class FleetSession {
 			if (this.recordUnread(id, manager, notice)) this.deliverWorkerWake(id, manager, notice);
 		};
 		Object.defineProperty(wake, MANAGER_UNREAD_HOOK, { value: true });
-		const manager = this.binding.make(id, {
+		const manager: ChristinaWorkerManager = this.binding.make(id, {
+			// The fleet survives reload. Resolve the current owner for each lookup,
+			// never the ExtensionAPI that happened to launch this process.
+			askBridge: () => this.bindingCommitted && this.roster.owns(id, manager)
+				? this.binding?.askBridge?.() : undefined,
 			onRadiusPayg: () => {
 				if (!this.retired && this.roster.owns(id, manager)) this.binding?.radiusPayg?.();
 			},
@@ -408,6 +413,7 @@ export class FleetSession {
 	detach(): void {
 		this.binding = undefined;
 		this.bindingCommitted = false;
+		for (const manager of this.roster.managers()) manager.revokeQuestions?.();
 	}
 
 	takeNotices(): ChristinaNoticeEvent[] {
@@ -444,6 +450,8 @@ export class FleetSession {
 
 	commitBinding(): void {
 		this.bindingCommitted = true;
+		// Before commit, even a healthy replacement provider is intentionally invisible.
+		for (const manager of this.roster.managers()) manager.refreshAskAvailability?.();
 		for (const notice of this.takeNotices()) this.binding?.wake(notice);
 	}
 

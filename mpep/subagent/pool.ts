@@ -93,6 +93,9 @@ export interface Instance {
 	delivery?: {
 		dispatchId: string | undefined;
 		cancel: AbortController;
+		/** Idle with unresolved questions is still the original running dispatch.
+		 * Never persist this display state or make it eligible for the result sweep. */
+		waitingAnswer?: boolean;
 		promptEndedAt?: number;
 		staged?: StagedResult;
 	};
@@ -215,6 +218,13 @@ export class InstancePool {
 
 	list(): Instance[] {
 		return [...this.instances.values()].sort((a, b) => a.meta.createdAt - b.meta.createdAt);
+	}
+
+	setWaitingAnswer(instance: Instance, delivery: NonNullable<Instance["delivery"]>, waiting: boolean): void {
+		if (instance.delivery !== delivery || instance.meta.dispatchId !== delivery.dispatchId ||
+			instance.meta.status !== "running" || !!delivery.waitingAnswer === waiting) return;
+		delivery.waitingAnswer = waiting;
+		this.emit();
 	}
 
 	/** List-only states do not rewrite meta.json. */

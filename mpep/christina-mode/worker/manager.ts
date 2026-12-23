@@ -23,6 +23,7 @@ import {
 	type DeleteApprovalDecision,
 } from "../../shared/delete-approval.ts";
 import { WorkerActivity } from "./manager-activity.ts";
+import { ASK_AVAILABILITY_COMMAND, syncWorkerAskAvailability } from "./ask-availability.ts";
 import { ABORT_QUEUE_COMMAND } from "./abort-queue.ts";
 import { WorkerAbort, type WorkerAbortResult } from "./manager-abort.ts";
 import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-boundaries.ts";
@@ -90,6 +91,8 @@ export class ChristinaWorkerManager {
 	readonly dir: string;
 	private readonly interruption = new WorkerAbort();
 	private readonly activity = new WorkerActivity({
+		askBridge: () => this.hooks.askBridge?.(),
+		dispatchAnswer: (text, signal, send) => this.enqueueInstruction(text, "steer", signal, send),
 		abortBlocked: () => Boolean(this.interruption.phase),
 		currentClient: () => this.client,
 		generation: () => this.generation,
@@ -464,6 +467,7 @@ export class ChristinaWorkerManager {
 			launch = await planWorkerLaunch({
 				cwd: this.cwd, dir: this.dir, launchCwd: this.launchCwd, config: this.config,
 				creationDefaults: this.creationDefaults(), meta: this.meta, existingFile: aligned.file, sessionMatchesCwd: aligned.cwdMatches,
+				askBridge: this.hooks.askBridge?.(),
 				projectTrusted: this.projectTrusted, availableModels: this.availableModels,
 				verifyApiKeyForProvider: this.verifyApiKeyForProvider, workerStartupEnv: this.dirLock.workerStartupEnv(),
 				checkCurrent: () => this.assertActive(expectedGen, signal),
@@ -490,6 +494,9 @@ export class ChristinaWorkerManager {
 		this.writeMeta(this.meta);
 		const client = createManagedRpcClient(this.meta.cwd, args, env);
 		this.client = client;
+		if (client.askChannel) client.onWorkerRebind = () => {
+			if (this.client === client) this.revokeQuestions();
+		};
 		client.onRadiusPayg = () => {
 			if (this.client === client && !this.disposed) this.hooks.onRadiusPayg?.();
 		};
@@ -574,6 +581,7 @@ export class ChristinaWorkerManager {
 			const meta = withReleaseIdentity(this.dir, this.meta, identity);
 			if (meta.sessionId === this.meta.sessionId && meta.sessionFile === this.meta.sessionFile) return false;
 			if (!this.writeMeta(meta, true)) return false;
+			if (meta.sessionId !== this.meta.sessionId) this.revokeQuestions();
 			this.meta = meta;
 			this.externalSessionWarnedFor = undefined;
 			return true;
@@ -859,13 +867,14 @@ export class ChristinaWorkerManager {
 			!this.startupPromise && !this.activeShutdownPromise && !this.retiringClient &&
 			!this.mutations.size && !this.activeRequests && !this.prompt.inflight && !this.compaction.pending &&
 			!this.activity.settlementPending && !this.activity.activeTools.size && this.activity.runStartedAt === undefined && !this.hasPendingApprovals &&
-			!this.client?.hasOutstandingRemoteCommands();
+			!this.activity.hasPendingAnswers && !this.client?.hasOutstandingRemoteCommands();
 	}
 
 	private idleReleaseBlocked(reason: string): Error {
 		if (this.hasPendingApprovals) {
 			return new Error(`${reason}; a deletion approval is pending. Inspect ${this.approvalListCall()} and resolve it before retrying.`);
 		}
+		if (this.activity.hasPendingAnswers) return new Error(`${reason}; a worker question is waiting for an answer.`);
 		return new Error(`${reason}; refusing idle release. Wait for active or queued work to finish. ` +
 			`If the user wants to interrupt active work, use ${this.controlCall("abort")} and wait for it to settle.`);
 	}
@@ -1037,7 +1046,40 @@ export class ChristinaWorkerManager {
 		return this.client;
 	}
 
+	private askRouteEnabled(): boolean {
+		const bridge = this.hooks.askBridge?.();
+		return !!bridge && !bridge.signal.aborted;
+	}
+
+	/** Reconcile a retained process only after the new foreground has committed.
+	 * Never queue work on a detached client, or launch a process to update it. */
+	refreshAskAvailability(): void {
+		const client = this.client;
+		if (!client?.askChannel || !this.backgroundRpcAllowed(client) || client.askAvailable === this.askRouteEnabled()) return;
+		const signal = this.generationAbort.signal;
+		void this.mutations.run(async () => {
+			await this.syncAskRoute(client, signal);
+		}, signal).catch(() => { /* Retry at dispatch, not on a timer. */ });
+	}
+
+	private syncAskRoute(client: ChristinaRpcClient, signal: AbortSignal): Promise<void> | undefined {
+		if (!client.askChannel || client.askAvailable === this.askRouteEnabled()) return;
+		const writable = () => !signal.aborted && this.backgroundRpcAllowed(client) &&
+			!this.navigation && !this.interruption.phase && !this.compaction.pending &&
+			!this.activity.checkingCompactionQueue && !this.hasPendingApprovals &&
+			this.status !== "waiting_approval" && this.status !== "starting" &&
+			this.status !== "crashed" && this.status !== "stalled" && !client.hasOutstandingRemoteCommands();
+		if (!writable()) return;
+		return syncWorkerAskAvailability(client, () => writable() ? this.askRouteEnabled() : undefined, signal);
+	}
+
+	/** A retained RPC process must not keep the previous foreground's cards. */
+	revokeQuestions(): void {
+		this.activity.revokeQuestions?.(true);
+	}
+
 	private advanceGeneration(): number {
+		this.revokeQuestions();
 		this.relays.disconnect();
 		this.navigationReceipts.clear();
 		this.generationAbort.abort(new Error("Worker was restarted, reset, or disposed while the operation was waiting."));
@@ -1068,20 +1110,54 @@ export class ChristinaWorkerManager {
 		if (isReservedReleaseCommand(command)) {
 			throw new Error(`Reserved worker command; use christina_worker({ action: "release", workerId: "${this.workerId}" }) instead.`);
 		}
+		if (command === `/${ASK_AVAILABILITY_COMMAND}`) throw new Error("Reserved worker command for the direct parent Ask route.");
 		if (command === `/${ABORT_QUEUE_COMMAND}`) throw new Error(`Reserved worker command; use ${this.controlCall("abort")} instead.`);
 		if (command === `/${COMPACT_COMMAND}`) throw new Error(`Reserved worker command; use ${this.controlCall("compact")} instead.`);
 		if (command === `/${NAVIGATION_COMMAND}`) {
 			throw new Error(`Reserved worker command; use christina_control({ workerId: "${this.workerId}", action: "navigate", targetId }) instead.`);
 		}
 		const queuedGen = this.generation;
+		return this.enqueueInstruction(message, mode, signal, (client, opSignal) => this.prompt.dispatch({
+			client, trimmed: message.trim(), mode, signal: opSignal, statusCall: () => this.statusCall(),
+			isCurrent: () => !this.disposed && this.client === client && this.generation === queuedGen,
+			lateRejection: error => {
+				const detail = sanitizeControlText(error instanceof Error ? error.message : String(error), 220);
+				this.hooks.onWakeup({
+					eventType: "worker_late_prompt_rejection",
+					summary: "Worker rejected an unconfirmed prompt. Inspect status before deciding what to do next.",
+					workerError: workerText(detail),
+					nextActions: [{ tool: "christina_status", args: { workerId: this.workerId } }],
+				});
+			},
+			// A new ordinary prompt supersedes a parked task at its wire ACK,
+			// before another queued mutation can write to the newly started run.
+			onStarted: () => this.activity.revokeQuestions?.(),
+			refreshSession: () => this.activity.refreshSlashIdentity(client),
+		}));
+	}
+
+	private enqueueInstruction<T>(
+		message: string,
+		mode: "prompt" | "steer" | "followUp",
+		signal: AbortSignal | undefined,
+		send: (client: ChristinaRpcClient, signal: AbortSignal) => Promise<T>,
+	): Promise<T> {
+		this.assertAcceptingWork();
+		this.assertNoNavigation();
+		const queuedGen = this.generation;
 		const operation = this.operationSignal(signal);
 		const instruction = { mode, text: message };
 		return this.interruption.enqueue(this.mutations, instruction, operation, async (opSignal, markDispatched) => {
 			this.assertActive(queuedGen, opSignal);
-			const trimmed = message.trim();
-			if (!trimmed) throw new Error("Message cannot be empty.");
+			if (!message.trim()) throw new Error("Message cannot be empty.");
 			const client = await this.ensureReadyClient(opSignal);
 			this.assertActive(queuedGen, opSignal);
+			const sync = this.syncAskRoute(client, opSignal);
+			if (sync) {
+				await sync;
+				this.assertActive(queuedGen, opSignal);
+				if (this.client !== client) throw new Error("Worker changed before dispatch.");
+			}
 			if (this.hasPendingApprovals || this.status === "waiting_approval") {
 				throw new Error(
 					`Worker is paused waiting for deletion approval. Use ${this.approvalListCall()} to inspect pending requests before resolving them.`,
@@ -1104,20 +1180,7 @@ export class ChristinaWorkerManager {
 			this.activity.touchHeartbeat();
 
 			markDispatched();
-			return this.prompt.dispatch({
-				client, trimmed, mode, signal: opSignal, statusCall: () => this.statusCall(),
-				isCurrent: () => !this.disposed && this.client === client && this.generation === queuedGen,
-				lateRejection: error => {
-					const detail = sanitizeControlText(error instanceof Error ? error.message : String(error), 220);
-					this.hooks.onWakeup({
-						eventType: "worker_late_prompt_rejection",
-						summary: "Worker rejected an unconfirmed prompt. Inspect status before deciding what to do next.",
-						workerError: workerText(detail),
-						nextActions: [{ tool: "christina_status", args: { workerId: this.workerId } }],
-					});
-				},
-				refreshSession: () => this.activity.refreshSlashIdentity(client),
-			});
+			return send(client, opSignal);
 		});
 	}
 
@@ -1314,6 +1377,8 @@ export class ChristinaWorkerManager {
 			});
 			if (current()) {
 				if (result.queueCleared) {
+					// An already parked worker will not emit a second settlement on abort.
+					this.revokeQuestions();
 					this.prompt.takeQueueWarning(client);
 					if (this.activity.compactionQueueWarning || this.activity.checkingCompactionQueue) {
 						this.activity.confirmQueueWithdrawal();

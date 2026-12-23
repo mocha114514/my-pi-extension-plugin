@@ -12,6 +12,7 @@ const builtinIds = [
 	"turn-navigator",
 	"cooking-timer",
 	"list",
+	"ask",
 	"delete-guard",
 	"statusline",
 	"tps",

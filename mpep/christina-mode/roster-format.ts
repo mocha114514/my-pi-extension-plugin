@@ -54,6 +54,7 @@ function workerStatus(row: ChristinaRosterRow, now: number): [Parameters<Theme["
 		}
 		case "retrying": return ["warning", t("christina.status.retrying", { attempt: snapshot.retryAttempt ?? 1 })];
 		case "waiting_approval": return ["warning", t("christina.status.waitingApproval")];
+		case "waiting_answer": return ["warning", snapshot.status];
 		case "stalled": return ["error", t("christina.roster.stalled")];
 		case "error": return ["error", t("christina.roster.error")];
 		case "crashed": return ["error", t("christina.roster.crashed")];

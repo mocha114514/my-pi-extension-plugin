@@ -5,6 +5,8 @@ import {
 	type ChristinaWorkerEventPayload,
 } from "../protocol.ts";
 import type { WorkerCompletionOutput } from "../output-store.ts";
+import { readChildAsk, type AskBridge } from "../../shared/ask.ts";
+import { WorkerQuestions, type DispatchAnswer } from "./manager-ask.ts";
 import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./manager-tasks.ts";
 import type { WorkerTaskBoundary } from "./task-boundaries.ts";
 import {
@@ -70,6 +72,8 @@ interface RunSettlement {
 }
 
 export interface WorkerActivityPort {
+	askBridge?(): AskBridge | undefined;
+	dispatchAnswer?: DispatchAnswer;
 	abortBlocked?(): boolean;
 	currentClient(): ChristinaRpcClient | undefined;
 	generation(): number;
@@ -131,6 +135,9 @@ export class WorkerActivity {
 	private retainedQueue?: string;
 	private readonly completionWakeups: Array<() => void> = [];
 	private readonly tasks = new WorkerTasks();
+	private questions?: WorkerQuestions;
+	private checkReplacement = false;
+	private questionLoss?: "revoked" | "undeliverable";
 	runGeneration = 0;
 	pendingStatsHydration = false;
 	private statsHydrationRetries = 0;
@@ -162,6 +169,65 @@ export class WorkerActivity {
 		return this.tasks.currentStartedAt;
 	}
 
+	get hasPendingAnswers(): boolean {
+		return !!this.questions?.waiting;
+	}
+
+	/** A valid result may already be in the pipe when the parent detaches.
+	 * It is neither an answerable card nor a completed task. Warn through the
+	 * existing durable notice path without copying the question into it. */
+	private undeliverableQuestion(): void {
+		if (this.questionLoss === "undeliverable") return;
+		this.questionLoss = "undeliverable";
+		this.port.hooks.onWakeup({
+			eventType: "worker_extension_error",
+			summary: "A worker question could not reach the direct parent. The task is not complete.",
+			workerError: workerText("Ask was unavailable when the worker reported a question."),
+		});
+	}
+
+	private observeQuestion(client: ChristinaRpcClient, event: RpcEvent): void {
+		const card = readChildAsk(event, client.askChannel);
+		const dispatch = this.port.dispatchAnswer;
+		if (!card || this.runStartedAt === undefined || this.receivedSettlement || this.sawAgentEnd) return;
+		const generation = this.port.generation();
+		const lookup = () => this.port.currentClient() === client && this.port.generation() === generation
+			? this.port.askBridge?.() : undefined;
+		const bridge = lookup();
+		if (!dispatch || !bridge || bridge.signal.aborted) return this.undeliverableQuestion();
+		const questions: WorkerQuestions = this.questions ?? new WorkerQuestions({
+			client, bridge, lookup, dispatch, workerId: this.port.workerId(),
+			sessionId: this.tasks.settledResult().sessionId ?? this.port.meta().sessionId,
+			retire: () => { if (this.questions === questions) this.revokeQuestions(true); },
+			resuming: () => {
+				// The ACK can precede agent_start and race a previous idle sample.
+				if (this.questions !== questions || !this.receivedSettlement) return;
+				this.invalidateSettlement();
+				this.setStatus("running");
+			},
+		});
+		if (questions.register(card)) this.questions = questions;
+		else if (bridge.signal.aborted || lookup() !== bridge) this.undeliverableQuestion();
+	}
+
+	/** Losing the provider invalidates its cards, not the worker process. A
+	 * parked task has no future settlement event to clear its passive status. */
+	revokeQuestions(interrupted = false): void {
+		const questions = this.questions;
+		// Detachment is not a task boundary. Keep the loss until a genuine
+		// task split, but still report a later undeliverable card once.
+		if (!interrupted || this.receivedSettlement) this.questionLoss = undefined;
+		else if (questions?.waiting) this.questionLoss ??= "revoked";
+		if (!questions) return;
+		this.questions = undefined;
+		this.checkReplacement = false;
+		questions.close();
+		if (this.status === "waiting_answer") {
+			this.tasks.clear();
+			this.setStatus("idle");
+		}
+	}
+
 	prepareForLaunch(): void {
 		this.lastCompactionRequest = 0;
 		this.retainedQueue = undefined;
@@ -173,6 +239,7 @@ export class WorkerActivity {
 		this.receivedSettlement = false;
 		this.runSettlement = undefined;
 		this.completionWakeups.length = 0;
+		this.revokeQuestions();
 		this.tasks.clear();
 		this.activeTools.clear();
 		this.notifiedExtensionErrors.clear();
@@ -332,7 +399,7 @@ export class WorkerActivity {
 	}
 
 	private isQuiescent(): boolean {
-		return this.status === "idle" || this.status === "error";
+		return this.status === "idle" || this.status === "waiting_answer" || this.status === "error";
 	}
 
 	private requestStatsHydration(): void {
@@ -374,6 +441,10 @@ export class WorkerActivity {
 	}
 
 	setStatus(next: WorkerStatus, scheduleHydration = true): void {
+		// Idle Pi can still own a suspended task. Leave active runs, approval
+		// pauses and transport failures authoritative over the passive wait.
+		if (next === "idle" && this.questions?.resuming) next = "running";
+		if (next === "idle" && this.hasPendingAnswers) next = "waiting_answer";
 		if (next !== "crashed" && this.retainedQueue) next = "stalled";
 		if (next !== "crashed" && this.port.approvalSize() > 0) next = "waiting_approval";
 		if (this.status === next) return;
@@ -408,9 +479,12 @@ export class WorkerActivity {
 				this.invalidateSettlement();
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				// Another agent_start can continue the same task. If settlement
-				// arrived, start fresh even if its idle probe is still pending.
-				if (this.receivedSettlement) this.tasks.clear();
+				// A reply or a child notice can wake a parked worker. Only a new
+				// ordinary user task supersedes unanswered questions; an idle probe
+				// that belongs to the preceding Pi run cannot decide this.
+				this.checkReplacement = this.receivedSettlement && !!this.questions?.waiting && !this.questions.resuming;
+				if (this.receivedSettlement && !this.hasPendingAnswers && !this.questions?.resuming) this.tasks.clear();
+				this.questions?.consumeStart();
 				this.tasks.agentStarted(Date.now());
 				this.sawAgentEnd = false;
 				this.abortRequested = false;
@@ -502,6 +576,10 @@ export class WorkerActivity {
 			}
 			case "tool_execution_end": {
 				this.touchHeartbeat();
+				if (event.toolName === "ask" && client.askChannel) {
+					try { this.observeQuestion(client, event); }
+					catch { this.undeliverableQuestion(); }
+				}
 				if (typeof event.toolCallId === "string") {
 					this.activeTools.delete(event.toolCallId);
 					this.port.cancelPendingApprovals(event.toolCallId);
@@ -715,10 +793,24 @@ export class WorkerActivity {
 		if (this.receivedSettlement) return;
 		if (input.kind === "compaction") return this.handleCompactionBoundary(input);
 		const completedAt = Date.now();
+		if (this.questions && (this.questions.sessionId !== input.sessionId ||
+			(this.checkReplacement && input.kind === "start"))) {
+			this.revokeQuestions();
+			this.tasks.clear();
+			this.tasks.agentStarted(completedAt);
+			this.tasks.boundary({ kind: "start", sessionId: input.sessionId }, completedAt);
+			return;
+		}
+		this.checkReplacement = false;
 		const previous = this.tasks.boundary(input, completedAt);
 		if (!previous) return;
 		this.currentTextItem = "";
 		this.touchHeartbeat();
+		// A delivered follow-up owns the worker now. Never route a late reply
+		// into it or publish the previous task's waiting text as a report.
+		const unanswered = this.hasPendingAnswers || this.questionLoss;
+		this.revokeQuestions();
+		if (unanswered && !previous.error && !previous.aborted) return;
 		// The next user task already started. Its eventual quiescence must not
 		// gate visibility of the preceding task's conclusive result.
 		try { this.recordTask(previous, completedAt, previous.aborted)?.(); }
@@ -748,9 +840,23 @@ export class WorkerActivity {
 			aborted, error: task.error,
 			checkCompactionQueue: !!stop && !this.abortRequested && !this.port.abortBlocked?.(),
 		};
-		this.finalOutput = task.text;
 		// Record now; a stalled probe or the next run can defer quiescence indefinitely.
 		try {
+			// Settlement can beat a reply that starts the next run. Never journal
+			// waiting text as a final report; keep the normal probe so prior tasks'
+			// real completion wakes still drain.
+			if ((this.hasPendingAnswers || this.questions?.resuming) && !task.error && !aborted) {
+				this.finalOutput = "";
+				this.setStatus(this.questions?.resuming ? "running" : "waiting_answer");
+				return;
+			}
+			const interrupted = this.questionLoss;
+			this.revokeQuestions();
+			if (interrupted && !task.error && !aborted) {
+				this.finalOutput = "";
+				return;
+			}
+			this.finalOutput = task.text;
 			const wake = this.recordTask(task, Date.now(), aborted);
 			if (wake) this.completionWakeups.push(wake);
 		} finally {
@@ -903,7 +1009,7 @@ export class WorkerActivity {
 		this.activeTools.clear();
 		this.retryAttempt = undefined;
 		this.retryReason = undefined;
-		this.tasks.clear();
+		if (!this.hasPendingAnswers && !this.questions?.resuming) this.tasks.clear();
 		this.sawAgentEnd = false;
 		this.abortRequested = false;
 		if (settlement.error) {
@@ -966,6 +1072,7 @@ export class WorkerActivity {
 		this.invalidateSettlement();
 		this.runSettlement = undefined;
 		this.completionWakeups.length = 0;
+		this.revokeQuestions();
 		this.tasks.clear();
 		this.clearCompactionTimer();
 		if (this.heartbeatTimer) {
