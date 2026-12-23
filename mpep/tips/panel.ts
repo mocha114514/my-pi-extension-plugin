@@ -15,6 +15,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import type { Tip, TipsState } from "./model.ts";
 
 export interface TipsPanelOptions {
@@ -371,16 +372,18 @@ class TipsPanel implements Component, Focusable {
 		const framed = width >= 8 && budget >= 5;
 		const inner = Math.max(1, width - (framed ? 4 : 0));
 		const left = framed ? 2 : 0;
+		const side = framed ? theme.fg(box.color, box.side) : "";
 		const frame = (text: string) => {
 			const clipped = truncateToWidth(text, inner, "…");
 			const padding = " ".repeat(Math.max(0, inner - visibleWidth(clipped)));
-			return framed ? `${theme.fg("border", "│")} ${clipped}${padding} ${theme.fg("border", "│")}` : clipped;
+			return framed ? `${side} ${clipped}${padding} ${side}` : clipped;
 		};
 		const title = t(this.mode === "editor" ? (this.tipId === undefined ? "tips.addTitle" : "tips.editTitle") : "tips.title");
 		const lines: string[] = [];
 		if (framed) {
 			const label = truncateToWidth(` ${title} `, width - 2, "");
-			lines.push(theme.fg("border", `┌${label}${"─".repeat(width - 2 - visibleWidth(label))}┐`));
+			const fill = box.line(width - 2 - visibleWidth(label));
+			lines.push(theme.fg(box.color, box.top(label + fill)));
 		}
 
 		const buttons = this.buttons();
@@ -457,7 +460,7 @@ class TipsPanel implements Component, Focusable {
 			}
 			this.hits.push(...footerHits.map(hit => ({ ...hit, x: hit.x + left, y: hit.y + footerStart })));
 		}
-		if (framed) lines.push(theme.fg("border", `└${"─".repeat(width - 2)}┘`));
+		if (framed) lines.push(theme.fg(box.color, box.bottom(box.line(width - 2))));
 		this.previousWidth = width;
 		this.previousBudget = budget;
 		return lines.slice(0, budget);

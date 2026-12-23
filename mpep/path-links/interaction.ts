@@ -14,6 +14,7 @@ import {
 import { readFullscreenLines } from "../shared/fullscreen-lines.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 import { openLocalPath } from "../shared/open-local-path.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import { decodePathHref, isWebHref, PATH_HREF_PREFIX, resolvePrivatePathTarget } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
@@ -45,18 +46,18 @@ class PathPreview implements Component {
 		const body = wrapTextWithAnsi(this.path, Math.max(1, inner));
 		const visible = body.slice(0, 8);
 		if (body.length > 8) visible[7] = truncateToWidth(`${visible[7]}...`, inner, "...");
-		const top = `\u250c${"\u2500".repeat(Math.max(0, width - 2))}\u2510`;
+		const rule = box.line(width - 2);
 		return [
-			theme.fg("border", top),
+			theme.fg(box.color, box.top(rule)),
 			...visible.map((line) => {
 				const text = truncateToWidth(line, inner, "");
 				return (
-					theme.fg("border", "\u2502 ") +
+					theme.fg(box.color, box.side + " ") +
 					theme.fg("text", text + " ".repeat(Math.max(0, inner - visibleWidth(text)))) +
-					theme.fg("border", " \u2502")
+					theme.fg(box.color, " " + box.side)
 				);
 			}),
-			theme.fg("border", `\u2514${"\u2500".repeat(width - 2)}\u2518`),
+			theme.fg(box.color, box.bottom(rule)),
 		];
 	}
 }

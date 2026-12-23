@@ -1,5 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import type {
 	Component,
 	TuiMouseEvent,
@@ -199,21 +200,15 @@ export class UsagePanel implements Component {
 			width - 2,
 			"",
 		);
-		const top = theme.fg(
-			"border",
-			`\u250c${label}${"\u2500".repeat(width - 2 - visibleWidth(label))}\u2510`,
-		);
-		const divider = theme.fg(
-			"border",
-			`\u251c${"\u2500".repeat(width - 2)}\u2524`,
-		);
-		const bottom = theme.fg(
-			"border",
-			`\u2514${"\u2500".repeat(width - 2)}\u2518`,
-		);
-		const frame = (line: string, right = theme.fg("border", "\u2502")) => {
+		const border = (text: string) => theme.fg(box.color, text);
+		const side = border(box.side);
+		const top = border(box.top(label + box.line(width - 2 - visibleWidth(label))));
+		const rule = box.line(width - 2);
+		const divider = border(box.divider(rule));
+		const bottom = border(box.bottom(rule));
+		const frame = (line: string, right = side) => {
 			const text = truncateToWidth(line, inner, "\u2026");
-			return `${theme.fg("border", "\u2502")} ${text}${" ".repeat(inner - visibleWidth(text))} ${right}`;
+			return `${side} ${text}${" ".repeat(inner - visibleWidth(text))} ${right}`;
 		};
 		const visible = this.scroll
 			.render(inner)

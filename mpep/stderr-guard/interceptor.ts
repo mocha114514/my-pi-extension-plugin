@@ -1,5 +1,6 @@
 // Captures terminal-bound stderr while Pi is rendering the interactive UI.
 
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { StderrLogBuffer } from "./buffer.ts";
 import { isStderrModalActive, showStderrModal } from "./modal.ts";
@@ -22,6 +23,7 @@ function isTuiRendering(tui: TUI): boolean {
 export function installStderrInterceptor(
 	getTui: () => TUI | undefined,
 	stderrBuffer: StderrLogBuffer,
+	getTheme: () => Theme,
 	stderr = process.stderr,
 ): () => void {
 	// Restore the previous guard before capturing the write method to avoid stacking.
@@ -50,7 +52,7 @@ export function installStderrInterceptor(
 		if (text === "\x07") return Reflect.apply(originalWrite, this, arguments);
 		const addedCount = stderrBuffer.append(text);
 		if (addedCount > 0 && !isStderrModalActive()) {
-			showStderrToast(tui, () => showStderrModal(tui, stderrBuffer), addedCount);
+			showStderrToast(tui, () => showStderrModal(tui, stderrBuffer, getTheme), addedCount);
 		}
 
 		const callback = typeof encodingOrCb === "function" ? encodingOrCb : cb;

@@ -20,6 +20,7 @@ import {
 	readGitFileDiff,
 } from "../shared/git-file-diff.ts";
 import { t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import {
 	buildDiffOverview,
 	DIFF_OVERVIEW_WIDTH,
@@ -294,7 +295,7 @@ export class GitCodePreviewPanel implements Component {
 			// Foreground token colors remain untouched by this separate layer.
 			line = theme.bg(color, line.replace(/\u001b\[(?:0|49)?m/g, reset => reset + theme.getBgAnsi(color)));
 		}
-		return theme.fg("border", "│") + line + overview + theme.fg("border", "│");
+		return theme.fg(box.color, box.side) + line + overview + theme.fg(box.color, box.side);
 	}
 
 	private top(): string {
@@ -306,9 +307,9 @@ export class GitCodePreviewPanel implements Component {
 			? t("gitPreview.workspace")
 			: this.options.source.commit.hash.slice(0, 8);
 		const title = truncateToWidth(` ${source} · ${displayPath(this.options.path)} `, Math.max(0, inner - close.length), "");
-		return theme.fg("border", "╭") + theme.fg("accent", title) +
-			theme.fg("border", "─".repeat(Math.max(0, inner - visibleWidth(title) - close.length))) +
-			theme.fg("muted", close) + theme.fg("border", "╮");
+		return theme.fg(box.color, box.topLeft) + theme.fg("accent", title) +
+			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(title) - close.length))) +
+			theme.fg("muted", close) + theme.fg(box.color, box.topRight);
 	}
 
 	private bottom(count: number): string {
@@ -316,8 +317,8 @@ export class GitCodePreviewPanel implements Component {
 		const position = count > 0 ? ` · ${this.vertical + 1}–${Math.min(count, this.vertical + this.viewport)}/${count}` : "";
 		const column = this.horizontal > 0 ? ` · ↔ ${this.horizontal}` : "";
 		const hint = truncateToWidth(` ${t("gitPreview.codeHint")}${position}${column} `, this.width - 2, "");
-		return theme.fg("border", "╰") + theme.fg("muted", hint) +
-			theme.fg("border", "─".repeat(Math.max(0, this.width - 2 - visibleWidth(hint))) + "╯");
+		return theme.fg(box.color, box.bottomLeft) + theme.fg("muted", hint) +
+			theme.fg(box.color, box.line(Math.max(0, this.width - 2 - visibleWidth(hint))) + box.bottomRight);
 	}
 }
 

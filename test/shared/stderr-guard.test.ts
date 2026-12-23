@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { OverlayOptions, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 
 process.env.PI_CODING_AGENT_DIR = join(import.meta.dirname, randomUUID());
@@ -50,6 +50,11 @@ test("cached extension factories and repeated session starts do not share logs",
 	assert.equal(await first.read(), empty);
 });
 
+const accent = "\x1b[96m";
+const getTheme = () => ({
+	fg: (color: string, text: string) => color === "accent" ? `${accent}${text}\x1b[39m` : text,
+} as Theme);
+
 function fakeTui(rows = 24) {
 	const overlays: OverlayOptions[] = [];
 	const terminal = { rows, columns: 200 };
@@ -75,7 +80,7 @@ test("standalone BEL passes through unchanged, including callbacks and backpress
 		return false;
 	};
 	const stream = { isTTY: true, write } as unknown as typeof process.stderr;
-	const uninstall = installStderrInterceptor(() => tui, buffer, stream);
+	const uninstall = installStderrInterceptor(() => tui, buffer, getTheme, stream);
 	t.after(uninstall);
 	let completed = 0;
 	const callback = () => { completed++; };
@@ -101,12 +106,12 @@ test("Pi allocates the modal width; first render and resize keep the actual last
 	const { tui, terminal, overlays } = fakeTui();
 	const buffer = new StderrLogBuffer();
 	buffer.append(Array.from({ length: 90 }, (_, i) => `L${i} 中文`).join("\n"));
-	showStderrModal(tui, buffer);
+	showStderrModal(tui, buffer, getTheme);
 	t.after(dismissStderrModal);
 	assert.deepEqual(overlays[0], { anchor: "center", width: "85%", minWidth: 40, maxHeight: "100%" });
 	dismissStderrModal();
 	let closed = 0;
-	const modal = new StderrModalComponent({ tui, buffer, onClose: () => closed++ });
+	const modal = new StderrModalComponent({ tui, buffer, getTheme, onClose: () => closed++ });
 	t.after(() => modal.dispose());
 	for (const [width, rows] of [[170, 15], [40, 50], [26, 4], [16, 2], [10, 1], [72, 12]]) {
 		terminal.rows = rows;
@@ -118,7 +123,11 @@ test("Pi allocates the modal width; first render and resize keep the actual last
 	modal.handleInput("k");
 	assert.doesNotMatch(modal.render(72).join("\n"), /L89/);
 	modal.handleInput("j");
-	const header = stripTerminalSequences(modal.render(72)[0]);
+	const frame = modal.render(72);
+	for (const glyph of "╭╮╰╯│─") {
+		assert.ok(frame.some(line => line.includes(`${accent}${glyph}`)), `Expected accent on ${glyph}`);
+	}
+	const header = stripTerminalSequences(frame[0]);
 	const close = visibleWidth(header.slice(0, header.indexOf("[Esc/q] Close")));
 	const click = (x: number) => modal.handleMouse({ type: "click", button: "left", x, y: 0 } as TuiMouseEvent);
 	click(close - 1);

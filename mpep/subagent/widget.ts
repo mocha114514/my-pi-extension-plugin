@@ -25,6 +25,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { t } from "../shared/i18n/index.ts";
 import { setEditorStatusSlot } from "../shared/editor-status-row.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import type { Instance, InstancePool, InstanceStatus } from "./pool.ts";
 
 /** Content rows visible before wheel scrolling kicks in. */
@@ -140,12 +141,16 @@ class SubagentOverlay implements Component {
 			return slice.map(row => truncateToWidth(row.status, boxWidth, ""));
 		}
 
-		const border = (s: string) => theme.fg("dim", s);
+		const border = (text: string) => theme.fg(box.color, text);
+		const side = border(box.side);
 		const lines: string[] = [];
 
+		// Reapply the frame color after the heading and footer reset the foreground.
 		const heading = truncateToWidth(title, boxWidth - 2, "");
 		const topInner = boxWidth - 2 - plain(heading);
-		lines.push(border("╭") + theme.fg("accent", heading) + border("─".repeat(topInner) + "╮"));
+		lines.push(
+			border(box.topLeft) + theme.fg("accent", heading) + border(box.line(topInner) + box.topRight),
+		);
 		for (const row of slice) {
 			const columns = ` ${row.dot} ${row.id.padEnd(idW)}  ${row.model.padEnd(modelW)}  ${row.thinking.padEnd(thinkW)}`;
 			// Give the status its own width budget so a long ID or model does not
@@ -155,14 +160,16 @@ class SubagentOverlay implements Component {
 			const clipped = truncateToWidth(columns, available - gap, "");
 			const content = clipped + " ".repeat(gap) + row.status;
 			const pad = Math.max(0, boxWidth - 2 - plain(content));
-			lines.push(border("│") + content + " ".repeat(pad) + border("│"));
+			lines.push(side + content + " ".repeat(pad) + side);
 		}
 
 		const scrolled = items.length > this.viewportCap;
 		const hint = scrolled ? ` ${this.scrollOffset + 1}-${Math.min(items.length, this.scrollOffset + this.viewportCap)}/${items.length} ` : "";
 		const footer = truncateToWidth(hint, boxWidth - 2, "");
 		const bottomInner = boxWidth - 2 - plain(footer);
-		lines.push(border(`╰${"─".repeat(bottomInner)}`) + theme.fg("dim", footer) + border("╯"));
+		lines.push(
+			border(box.bottomLeft + box.line(bottomInner)) + theme.fg("dim", footer) + border(box.bottomRight),
+		);
 		return lines;
 	}
 }

@@ -23,6 +23,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import { blockedBy, type ListItem, type ListState } from "./model.ts";
 import { itemsInDisplayOrder } from "./order.ts";
 
@@ -262,7 +263,7 @@ export class ListPanel implements Component {
 		const frame = this.frame(body.length);
 		this.clamp(body.length, frame.viewport);
 		if (frame.height <= 0) return [];
-		if (frame.height === 1) return [this.seal(this.top(state, width), width, "╮")];
+		if (frame.height === 1) return [this.seal(this.top(state, width), width, box.topRight)];
 
 		const visible = body.slice(this.scrollOffset, this.scrollOffset + frame.viewport);
 		while (visible.length < frame.viewport) visible.push("");
@@ -272,7 +273,7 @@ export class ListPanel implements Component {
 			this.bottom(body.length, frame.viewport, width),
 		];
 		return lines.map((line, index) => {
-			const right = index === 0 ? "╮" : index === lines.length - 1 ? "╯" : "│";
+			const right = index === 0 ? box.topRight : index === lines.length - 1 ? box.bottomRight : box.side;
 			return this.seal(line, width, right);
 		});
 	}
@@ -430,7 +431,7 @@ export class ListPanel implements Component {
 		const done = items.filter(item => item.done).length;
 		const progress = this.paint("text", t("list.progress", { done, total: items.length }));
 		const list = this.paint("accent", "list");
-		if (width < 8) return this.rule("╭", "╮", ` ${list} ${progress} `, width);
+		if (width < 8) return this.rule(box.topLeft, box.topRight, ` ${list} ${progress} `, width);
 
 		const number = this.historyNumber ?? this.listCount;
 		const current = this.historyNumber === undefined;
@@ -452,7 +453,7 @@ export class ListPanel implements Component {
 			]
 			: [` ${list} ${progress} `, ` ${list} `, list];
 		const label = labels.find(text => visibleWidth(text) <= room) ?? labels[labels.length - 1]!;
-		return this.rule("╭", "╮", label, width);
+		return this.rule(box.topLeft, box.topRight, label, width);
 	}
 
 	private bottom(total: number, viewport: number, width: number): string {
@@ -465,38 +466,39 @@ export class ListPanel implements Component {
 			}))} `
 			: "";
 		const buttonWidth = this.navigationButtonWidth(width);
-		if (buttonWidth === 0) return this.rule("╰", "╯", label, width);
+		if (buttonWidth === 0) return this.rule(box.bottomLeft, box.bottomRight, label, width);
 
 		// Reserve the right-hand controls before clipping the scroll indicator.
 		const room = width - 2 - 2 * buttonWidth - 1;
 		const text = truncateToWidth(label, room, "");
-		const fill = this.paint("border", "─".repeat(Math.max(0, room - visibleWidth(text))));
+		const fill = this.paint(box.color, box.line(Math.max(0, room - visibleWidth(text))));
 		const number = this.historyNumber ?? this.listCount;
 		const previous = buttonWidth === 3 ? "[‹]" : "‹";
 		const next = buttonWidth === 3 ? "[›]" : "›";
-		return this.paint("border", "╰") + text + fill +
+		return this.paint(box.color, box.bottomLeft) + text + fill +
 			this.paint(number > 1 ? "accent" : "dim", previous) +
-			this.paint("border", "─") +
+			this.paint(box.color, box.horizontal) +
 			this.paint(number < this.listCount ? "accent" : "dim", next) +
-			this.paint("border", "╯");
+			this.paint(box.color, box.bottomRight);
 	}
 
 	private rule(left: string, right: string, label: string, width: number): string {
 		if (width <= 0) return "";
-		if (width === 1) return this.paint("border", right);
+		if (width === 1) return this.paint(box.color, right);
 		const inner = width - 2;
 		const text = truncateToWidth(label, inner, "");
-		const fill = "─".repeat(Math.max(0, inner - visibleWidth(text)));
-		return this.paint("border", left) + text + this.paint("border", fill + right);
+		const fill = box.line(Math.max(0, inner - visibleWidth(text)));
+		return this.paint(box.color, left) + text + this.paint(box.color, fill + right);
 	}
 
 	private row(content: string, width: number): string {
 		if (width <= 0) return "";
-		if (width === 1) return this.paint("border", "│");
+		const side = this.paint(box.color, box.side);
+		if (width === 1) return side;
 		const inner = width - 2;
 		const text = truncateToWidth(content, inner, "");
 		const pad = " ".repeat(Math.max(0, inner - visibleWidth(text)));
-		return this.paint("border", "│") + text + pad + this.paint("border", "│");
+		return side + text + pad + side;
 	}
 
 	// The right border is the last column even when the content was wider
@@ -506,7 +508,7 @@ export class ListPanel implements Component {
 		const measured = visibleWidth(line);
 		if (measured === width) return line;
 		if (measured < width) return line + " ".repeat(width - measured);
-		const edge = this.paint("border", right);
+		const edge = this.paint(box.color, right);
 		const room = Math.max(0, width - visibleWidth(edge));
 		const kept = truncateToWidth(line, room, "");
 		const pad = " ".repeat(Math.max(0, room - visibleWidth(kept)));

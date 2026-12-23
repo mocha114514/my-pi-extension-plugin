@@ -20,6 +20,7 @@ import {
 import { getLocale, t, type MessageKey } from "../shared/i18n/index.ts";
 import type { GitFileSource } from "../shared/git-file-diff.ts";
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../shared/git-history.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import { showGitCodePreview } from "./git-code-preview.ts";
 import { displayPath, wrapPath } from "./git-preview-format.ts";
 
@@ -449,8 +450,8 @@ export class GitPreviewPanel implements Component {
 		const inner = Math.max(0, this.width - 2);
 		const padding = Math.min(1, Math.floor(inner / 2));
 		const fitted = truncateToWidth(text, Math.max(0, inner - padding * 2), "");
-		return theme.fg("border", "│") + " ".repeat(padding) + fitted +
-			" ".repeat(Math.max(0, inner - padding - visibleWidth(fitted))) + theme.fg("border", "│");
+		return theme.fg(box.color, box.side) + " ".repeat(padding) + fitted +
+			" ".repeat(Math.max(0, inner - padding - visibleWidth(fitted))) + theme.fg(box.color, box.side);
 	}
 
 	private top(): string {
@@ -459,9 +460,9 @@ export class GitPreviewPanel implements Component {
 		const close = this.width >= 10 ? " × " : "";
 		this.closeStart = close ? this.width - close.length - 1 : Number.POSITIVE_INFINITY;
 		const title = truncateToWidth(` ${t("gitPreview.title")} `, Math.max(0, inner - close.length), "");
-		return theme.fg("border", "╭") + theme.fg("accent", title) +
-			theme.fg("border", "─".repeat(Math.max(0, inner - visibleWidth(title) - close.length))) +
-			theme.fg("muted", close) + theme.fg("border", "╮");
+		return theme.fg(box.color, box.topLeft) + theme.fg("accent", title) +
+			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(title) - close.length))) +
+			theme.fg("muted", close) + theme.fg(box.color, box.topRight);
 	}
 
 	private bottom(total: number): string {
@@ -472,8 +473,8 @@ export class GitPreviewPanel implements Component {
 		const hint = ` ${this.notice ?? t("gitPreview.hint")}${position} `;
 		const inner = Math.max(0, this.width - 2);
 		const fitted = truncateToWidth(hint, inner, "");
-		return theme.fg("border", "╰") + theme.fg(this.notice ? "warning" : "muted", fitted) +
-			theme.fg("border", "─".repeat(Math.max(0, inner - visibleWidth(fitted))) + "╯");
+		return theme.fg(box.color, box.bottomLeft) + theme.fg(this.notice ? "warning" : "muted", fitted) +
+			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(fitted))) + box.bottomRight);
 	}
 }
 

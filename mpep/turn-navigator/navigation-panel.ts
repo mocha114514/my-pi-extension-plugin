@@ -9,6 +9,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import {
 	markerRows,
 	navigationBand,
@@ -175,18 +176,19 @@ export class PromptPreview implements Component {
 		const visible = body.slice(0, limit);
 		if (body.length > limit) visible[limit - 1] = truncateToWidth(`${visible[limit - 1]}...`, inner, "...");
 		const label = truncateToWidth(this.label, width - 2, "");
-		const top = `\u250c${label}${"\u2500".repeat(Math.max(0, width - 2 - visibleWidth(label)))}\u2510`;
+		const border = (text: string) => theme.fg(box.color, text);
+		const fill = box.line(Math.max(0, width - 2 - visibleWidth(label)));
 		return [
-			theme.fg("border", top),
+			border(box.top(label + fill)),
 			...visible.map((line) => {
 				const text = truncateToWidth(line, inner, "");
 				return (
-					theme.fg("border", "\u2502 ") +
+					border(box.side + " ") +
 					theme.fg("text", text + " ".repeat(Math.max(0, inner - visibleWidth(text)))) +
-					theme.fg("border", " \u2502")
+					border(" " + box.side)
 				);
 			}),
-			theme.fg("border", `\u2514${"\u2500".repeat(width - 2)}\u2518`),
+			border(box.bottom(box.line(width - 2))),
 		];
 	}
 }

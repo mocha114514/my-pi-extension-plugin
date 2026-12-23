@@ -9,6 +9,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 
 export interface DeleteApprovalPrompt {
 	title: string;
@@ -130,15 +131,15 @@ export class DeleteApprovalPanel implements Component {
 		this.scrollBy(0);
 
 		const { theme, prompt } = this.options;
-		const border = (text: string) => theme.fg("border", text);
+		const border = (text: string) => theme.fg(box.color, text);
 		const frame = (text: string) => {
 			const clipped = truncateToWidth(text, inner, "");
 			return framed
-				? `${border("│")} ${clipped}${" ".repeat(inner - visibleWidth(clipped))} ${border("│")}`
+				? `${border(box.side)} ${clipped}${" ".repeat(inner - visibleWidth(clipped))} ${border(box.side)}`
 				: clipped;
 		};
 		const lines: string[] = [];
-		if (framed) lines.push(border(`┌${"─".repeat(width - 2)}┐`));
+		if (framed) lines.push(border(box.top(box.line(width - 2))));
 		if (showTitle) {
 			const countdown = `${this.options.remainingSeconds()}s`;
 			const title = truncateToWidth(prompt.title, Math.max(0, inner - visibleWidth(countdown) - 1), "…");
@@ -160,7 +161,7 @@ export class DeleteApprovalPanel implements Component {
 			const selected = index === this.selectedIndex;
 			lines.push(frame(theme.fg(selected ? "accent" : "text", `${selected ? "→" : " "} ${label}`)));
 		}
-		if (framed) lines.push(border(`└${"─".repeat(width - 2)}┘`));
+		if (framed) lines.push(border(box.bottom(box.line(width - 2))));
 		return lines;
 	}
 

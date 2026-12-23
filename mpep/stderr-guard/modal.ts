@@ -1,6 +1,6 @@
 // Central terminal-style scrollable modal for browsing captured stderr logs.
 
-import { copyToClipboard } from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
 	type OverlayHandle,
@@ -12,6 +12,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { getLocale } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import type { StderrLogBuffer } from "./buffer.ts";
 
 const CLOSE_LABEL = "[Esc/q] Close";
@@ -19,12 +20,14 @@ const CLOSE_LABEL = "[Esc/q] Close";
 export interface StderrModalOptions {
 	buffer: StderrLogBuffer;
 	tui: TUI;
+	getTheme: () => Theme;
 	onClose: () => void;
 }
 
 export class StderrModalComponent implements Component {
 	private readonly buffer: StderrLogBuffer;
 	private readonly tui: TUI;
+	private readonly getTheme: () => Theme;
 	private readonly onClose: () => void;
 	private handle?: OverlayHandle;
 	private scrollOffset = 0;
@@ -38,6 +41,7 @@ export class StderrModalComponent implements Component {
 	constructor(options: StderrModalOptions) {
 		this.buffer = options.buffer;
 		this.tui = options.tui;
+		this.getTheme = options.getTheme;
 		this.onClose = options.onClose;
 
 		// Update if new logs arrive while modal is open
@@ -75,18 +79,23 @@ export class StderrModalComponent implements Component {
 		this.scrollOffset = atTail ? maxOffset : Math.min(maxOffset, this.scrollOffset);
 
 		const lines: string[] = [];
-		const border = "\x1b[38;5;244m";
+		const theme = this.getTheme();
+		const border = (text: string) => text ? theme.fg(box.color, text) : "";
+		const side = border(box.side);
 		const title = "\x1b[1;38;5;214m";
 		const meta = "\x1b[38;5;246m";
 		const time = "\x1b[38;5;242m";
 		const reset = "\x1b[0m";
+		const scrollThumb = `\x1b[38;5;244m█${reset}`;
 		const edge = (top: boolean, left: string, right: string) => {
 			const room = width - 2 - visibleWidth(right);
 			const label = truncateToWidth(left, room, "…");
-			const rule = "─".repeat(room - visibleWidth(label));
-			return `${border}${top ? "╭" : "╰"}${top ? title : meta}${label}${reset}` +
-				`${border}${rule}${top ? meta : title}${right}${reset}` +
-				`${border}${top ? "╮" : "╯"}${reset}`;
+			const rule = box.line(room - visibleWidth(label));
+			return border(top ? box.topLeft : box.bottomLeft) +
+				`${top ? title : meta}${label}${reset}` +
+				border(rule) +
+				`${top ? meta : title}${right}${reset}` +
+				border(top ? box.topRight : box.bottomRight);
 		};
 
 		this.closeColumn = undefined;
@@ -96,7 +105,7 @@ export class StderrModalComponent implements Component {
 			lines.push(edge(true, ` 📟 Captured stderr Logs (${entries.length} lines) `, keys + CLOSE_LABEL));
 		}
 		if (columns) {
-			lines.push(`${border}│${reset} ${meta}TIME      ${"LOG CONTENT".padEnd(width - 14)}${reset} ${border}│${reset}`);
+			lines.push(`${side} ${meta}TIME      ${"LOG CONTENT".padEnd(width - 14)}${reset} ${side}`);
 		}
 
 		const thumbHeight = Math.max(1, Math.floor(this.viewportHeight ** 2 / Math.max(1, entries.length)));
@@ -113,7 +122,7 @@ export class StderrModalComponent implements Component {
 			const content = truncateToWidth(prefix + text, width - 4, "…");
 			const padding = " ".repeat(width - 4 - visibleWidth(content));
 			const thumb = maxOffset > 0 && row >= thumbTop && row < thumbTop + thumbHeight;
-			lines.push(`${border}│${reset} ${content}${padding}${border}${thumb ? "█" : " "}│${reset}`);
+			lines.push(`${side} ${content}${padding}${thumb ? scrollThumb : " "}${side}`);
 		}
 		if (footer) {
 			const lastVisible = Math.min(entries.length, this.scrollOffset + this.viewportHeight);
@@ -272,12 +281,13 @@ export class StderrModalComponent implements Component {
  */
 let activeModal: StderrModalComponent | undefined;
 
-export function showStderrModal(tui: TUI, buffer: StderrLogBuffer): void {
+export function showStderrModal(tui: TUI, buffer: StderrLogBuffer, getTheme: () => Theme): void {
 	if (activeModal) return;
 
 	const modal = new StderrModalComponent({
 		buffer,
 		tui,
+		getTheme,
 		onClose: () => {
 			activeModal = undefined;
 		},

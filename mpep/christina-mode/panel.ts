@@ -27,6 +27,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import { formatChristinaRosterRow } from "./roster-format.ts";
 import type { ChristinaRosterRow } from "./roster-types.ts";
 
@@ -215,11 +216,12 @@ export class ChristinaModePanel implements Component {
 		this.contentLeft = framed ? 1 : 0;
 		this.contentRight = width - (framed ? 1 : 0);
 
-		const border = (text: string) => theme.fg("border", text);
+		const border = (text: string) => theme.fg(box.color, text);
+		const side = border(box.side);
 		const frame = (text: string) => {
 			const clipped = truncateToWidth(text, innerWidth, "…");
 			return framed
-				? `${border("│")} ${clipped}${" ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)))} ${border("│")}`
+				? `${side} ${clipped}${" ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)))} ${side}`
 				: clipped;
 		};
 		// Compact frame without the 1-cell horizontal padding, used only when a
@@ -229,7 +231,7 @@ export class ChristinaModePanel implements Component {
 		const frameCompact = (text: string) => {
 			const clipped = truncateToWidth(text, compactInteriorWidth, "…");
 			return framed
-				? `${border("│")}${clipped}${" ".repeat(Math.max(0, compactInteriorWidth - visibleWidth(clipped)))}${border("│")}`
+				? `${side}${clipped}${" ".repeat(Math.max(0, compactInteriorWidth - visibleWidth(clipped)))}${side}`
 				: clipped;
 		};
 
@@ -377,7 +379,8 @@ export class ChristinaModePanel implements Component {
 		const titleText = ` ${t("christina.panel.title")} `;
 		if (framed) {
 			const label = truncateToWidth(titleText, Math.max(1, width - 2), "…");
-			lines.push(border(`╭${label}${"─".repeat(Math.max(0, width - 2 - visibleWidth(label)))}╮`));
+			const fill = box.line(Math.max(0, width - 2 - visibleWidth(label)));
+			lines.push(border(box.top(label + fill)));
 		} else if (showTitle) {
 			lines.push(theme.fg("accent", truncateToWidth(titleText.trim(), width, "…")));
 		}
@@ -411,7 +414,7 @@ export class ChristinaModePanel implements Component {
 		}
 
 		if (framed) {
-			lines.push(border(`├${"─".repeat(Math.max(0, width - 2))}┤`));
+			lines.push(border(box.divider(box.line(Math.max(0, width - 2)))));
 		}
 
 		const doneSelected = this.selectedIndex === 2;
@@ -440,7 +443,7 @@ export class ChristinaModePanel implements Component {
 		}
 
 		if (framed) {
-			lines.push(border(`╰${"─".repeat(Math.max(0, width - 2))}╯`));
+			lines.push(border(box.bottom(box.line(Math.max(0, width - 2)))));
 		}
 		return lines;
 	}

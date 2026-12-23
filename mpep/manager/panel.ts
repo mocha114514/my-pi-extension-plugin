@@ -10,6 +10,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 
 export interface ManagerItem {
 	id: string;
@@ -146,7 +147,8 @@ export class ManagerPanel implements Component {
 		this.revealSelection = false;
 
 		const { theme, items } = this.options;
-		const border = (text: string) => theme.fg("border", text);
+		const border = (text: string) => theme.fg(box.color, text);
+		const side = border(box.side);
 		const enabled = items.filter(item => item.enabled).length;
 		const summary = t("manager.enabledCount", { enabled, total: items.length });
 		const dividerWidth = Math.max(0, width - 2);
@@ -154,11 +156,11 @@ export class ManagerPanel implements Component {
 		const counter = visibleWidth(summary) + 2 <= dividerWidth
 			? ` ${summary} `
 			: truncateToWidth(`${enabled}/${items.length}`, dividerWidth, "");
-		const divider = border(`├${"─".repeat(dividerWidth - visibleWidth(counter))}${counter}┤`);
-		const frame = (text: string, right = border("│")) => {
+		const divider = border(box.divider(box.line(dividerWidth - visibleWidth(counter)) + counter));
+		const frame = (text: string, right = side) => {
 			const clipped = truncateToWidth(text, innerWidth, "…");
 			return framed
-				? `${border("│")} ${clipped}${" ".repeat(innerWidth - visibleWidth(clipped))} ${right}`
+				? `${side} ${clipped}${" ".repeat(innerWidth - visibleWidth(clipped))} ${right}`
 				: clipped;
 		};
 		const lines: string[] = [];
@@ -170,7 +172,7 @@ export class ManagerPanel implements Component {
 			const title = ` ${t("manager.title")}  ${start}–${end}/${total} `;
 			const label = truncateToWidth(title, width - (framed ? 2 : 0), "…");
 			lines.push(framed
-				? border(`┌${label}${"─".repeat(width - 2 - visibleWidth(label))}┐`)
+				? border(box.top(label + box.line(width - 2 - visibleWidth(label))))
 				: theme.fg("accent", label));
 		}
 
@@ -201,7 +203,7 @@ export class ManagerPanel implements Component {
 			}
 		}
 		for (const hint of hints) lines.push(frame(theme.fg("dim", hint)));
-		if (framed) lines.push(border(`└${"─".repeat(width - 2)}┘`));
+		if (framed) lines.push(border(box.bottom(box.line(width - 2))));
 		return lines;
 	}
 

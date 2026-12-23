@@ -274,10 +274,18 @@ test("regular terminals open by keyboard, skip remapped keys and keep a draft on
 	assert.ok(f.editor.focused);
 });
 
-test("wrapped rows scroll by line, retain position on append and map to the full original option", () => {
+test("wrapped rows scroll by line, retain position on append and map to the full original option", t => {
 	const answers: string[] = [];
 	const panel = new AskPanel({
 		theme: () => theme, close() {}, confirm(_id, text) { answers.push(text); return true; },
+	});
+	const borderFocusStates = new Set<boolean>();
+	t.mock.method(theme, "fg", (color: string, text: string) => {
+		if (/^[╭╮╰╯│─]/u.test(text)) {
+			assert.equal(color, "accent");
+			borderFocusStates.add(panel.focused);
+		}
+		return text;
 	});
 	const card = { ...first, question: "标题\nline 2\nline 3", options: ["蓝色方向".repeat(6)] };
 	panel.maxHeight = 5;
@@ -301,6 +309,7 @@ test("wrapped rows scroll by line, retain position on append and map to the full
 	for (const size of [10, 15, 32, 72]) {
 		assert.ok(panel.render(size).every(line => visibleWidth(line) <= size));
 	}
+	assert.deepEqual(borderFocusStates, new Set([false, true]));
 });
 
 test("one breathing timer per live batch; cleanup releases focus, listener, overlay and pending callbacks", t => {

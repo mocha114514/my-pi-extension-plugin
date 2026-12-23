@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AskCard } from "../shared/ask.ts";
 import { t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 
 interface PanelHost {
 	theme(): Theme;
@@ -219,7 +220,8 @@ export class AskPanel implements Component, Focusable {
 		}
 		this.scroll(0);
 
-		const border = (s: string) => theme.fg(this.focused ? "accent" : "borderMuted", s);
+		const border = (s: string) => theme.fg(box.color, s);
+		const side = border(box.side);
 		const fit = (s: string, size: number, fill = " ") => {
 			const clipped = truncateToWidth(s, size, "");
 			return clipped + fill.repeat(Math.max(0, size - visibleWidth(clipped)));
@@ -227,7 +229,8 @@ export class AskPanel implements Component, Focusable {
 		const progress = this.rows.length > this.pageSize
 			? ` ${this.offset + 1}–${this.offset + this.pageSize}/${this.rows.length} ` : "";
 		const title = this.count ? ` ask ${this.count} ` : " ask ";
-		const lines = [border(`╭${fit(title + progress, inner - 3, "─")} × ╮`)];
+		const header = fit(title + progress, inner - 3, box.horizontal);
+		const lines = [border(box.top(`${header} × `))];
 		for (const row of this.rows.slice(this.offset, this.offset + this.pageSize)) {
 			let text = ` ${row.text}`;
 			if (row.choice !== undefined) {
@@ -241,7 +244,7 @@ export class AskPanel implements Component, Focusable {
 				}
 				text = theme.fg(selected ? "accent" : "muted", marker + content);
 			}
-			lines.push(border("│") + fit(text, inner) + border("│"));
+			lines.push(side + fit(text, inner) + side);
 		}
 
 		const hint = !this.focused && this.host.key
@@ -250,8 +253,13 @@ export class AskPanel implements Component, Focusable {
 		const button = this.card ? `[ ${t("ask.panel.confirm")} ]` : "";
 		const action = visibleWidth(button) <= inner ? button : "[↵]";
 		this.confirmStart = width - 1 - visibleWidth(action);
-		const footer = fit(` ${hint} `, this.confirmStart - 1, "─");
-		lines.push(border(`╰${footer}`) + theme.fg(this.answer ? "accent" : "dim", action) + border("╯"));
+		const footer = fit(` ${hint} `, this.confirmStart - 1, box.horizontal);
+		if (action) {
+			const confirm = theme.fg(this.answer ? "accent" : "dim", action);
+			lines.push(border(box.bottomLeft + footer) + confirm + border(box.bottomRight));
+		} else {
+			lines.push(border(box.bottom(footer)));
+		}
 		this.painted = true;
 		return lines;
 	}

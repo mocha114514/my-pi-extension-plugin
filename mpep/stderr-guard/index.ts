@@ -28,7 +28,7 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 		// Pi disposes widgets on UI reset. The empty widget adds no lines below the editor.
 		ctx.ui.setWidget(BRIDGE_WIDGET_KEY, (tui) => {
 			activeTui = tui;
-			const uninstall = installStderrInterceptor(() => activeTui, stderrBuffer);
+			const uninstall = installStderrInterceptor(() => activeTui, stderrBuffer, () => ctx.ui.theme);
 			const dispose = () => {
 				if (releaseUi !== dispose) return;
 				releaseUi = undefined;
@@ -57,7 +57,7 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 				return;
 			}
 
-			showStderrModal(activeTui, stderrBuffer);
+			showStderrModal(activeTui, stderrBuffer, () => ctx.ui.theme);
 		},
 	});
 }

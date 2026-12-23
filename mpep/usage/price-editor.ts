@@ -1,5 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { t } from "../shared/i18n/index.ts";
+import { panelFrame as box } from "../shared/panel-frame.ts";
 import {
 	type Component,
 	type Focusable,
@@ -187,14 +188,11 @@ export class PriceEditor implements Component, Focusable {
 		const { theme, target } = this.options;
 		const inner = width - 4;
 		const title = truncateToWidth(t("price.title"), width - 2, "");
-		const border = (left: string, right: string, label = "") =>
-			theme.fg(
-				"border",
-				left + label + "\u2500".repeat(width - 2 - visibleWidth(label)) + right,
-			);
+		const border = (text: string) => theme.fg(box.color, text);
+		const side = border(box.side);
 		const frame = (line: string) => {
 			const display = truncateToWidth(line, inner, "");
-			return `${theme.fg("border", "\u2502")} ${display}${" ".repeat(inner - visibleWidth(display))} ${theme.fg("border", "\u2502")}`;
+			return `${side} ${display}${" ".repeat(inner - visibleWidth(display))} ${side}`;
 		};
 		const name = stripTerminalSequences(
 			`${target.provider}/${target.model}`,
@@ -264,9 +262,9 @@ export class PriceEditor implements Component, Focusable {
 				});
 		}
 		return [
-			border("\u250c", "\u2510", title),
+			border(box.top(title + box.line(width - 2 - visibleWidth(title)))),
 			...content.slice(start, start + available).map(frame),
-			border("\u2514", "\u2518"),
+			border(box.bottom(box.line(width - 2))),
 		];
 	}
 }
