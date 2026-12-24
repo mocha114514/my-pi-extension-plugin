@@ -13,8 +13,7 @@ import { WINDOWS_SCAN_FILES, WINDOWS_SCAN_KEY_ENV, type WindowsProcessInstances 
 export type { WindowsProcessInstances } from "./scan.ts";
 
 const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-// Resident 3608556 and b31dc5f launchers keep using the unversioned helper
-// after an in-place update. Both commands in the current launcher use V2.
+// PowerShell startup and synchronous exit queries load the same V2 source.
 const source = fileURLToPath(new URL("../../process-windows-job-v2.cs", import.meta.url));
 const writerExitFile = "writer-exit";
 const stateFiles = ["pid.tmp", "pid", "go", "stop", writerExitFile, "members-request", "members-response.tmp", "members-response", ...WINDOWS_SCAN_FILES];

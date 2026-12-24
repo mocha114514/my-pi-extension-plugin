@@ -60,10 +60,9 @@ export function navigationBand(viewportHeight: number, markerCount = 0): { top: 
  * The focus line sits at the vertical middle of the viewport, so a turn becomes
  * active as soon as its header enters the upper half of the screen (matches the
  * intuitive "the turn I am looking at" feeling, and lights up the streaming turn
- * much earlier than a top-edge rule). With viewportHeight = 0 the focus line
- * degenerates to the viewport top edge (legacy behavior).
+ * much earlier than a top-edge rule).
  */
-export function activeTurn(anchors: readonly TurnAnchor[], scrollTop: number, viewportHeight = 0): number {
+export function activeTurn(anchors: readonly TurnAnchor[], scrollTop: number, viewportHeight: number): number {
 	if (anchors.length === 0) return -1;
 	const focus = scrollTop + Math.floor(Math.max(0, viewportHeight) / 2);
 	let low = 0;

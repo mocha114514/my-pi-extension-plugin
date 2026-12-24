@@ -8,12 +8,13 @@ import { DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from 
 import { RpcSessionMismatchError, RpcSubprocess, RpcTransportError } from "../../mpep/subagent/rpc/client.ts";
 import { UnconfirmedPreflightStop } from "../../mpep/subagent/preflight/run.ts";
 import extension from "../../mpep/subagent/index.ts";
-import { agentsDir } from "../../mpep/subagent/storage/paths.ts";
+import { agentsDir, mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import {
 	enqueueRetiredPool, hasProjectedRecoveryReminder, markRecoveryReminderProjected,
-	onRetiredLeaseRelease, reportRetiredLeaseRelease,
+	onRetiredLeaseRelease, reportRetiredLeaseRelease, type ReleasedRetiredLease,
 } from "../../mpep/subagent/lifecycle/retired-pools.ts";
+import { sandbox as reloadSandbox } from "./helpers/lifecycle-runner.ts";
 
 function sandbox(t: TestContext) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-subagent-lifecycle-"));
@@ -361,9 +362,12 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	await instance.runPromise;
 });
 
-test("a cached re-upgrade repairs the old queue prototype in place without losing pending work", async t => {
+test("reload keeps the same queue, in-flight reaper and projection until the release reaches the new runner", async t => {
+	const { root, runner } = reloadSandbox(t);
+	const original = runner();
+	await original.emit("session_start");
+	const session = mainSessionKey(undefined, root, original.id);
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const session = randomUUID();
 	const meta = { id: "instance", agent: "plain", task: "", sessionId: randomUUID(),
 		status: "recovered" as const, createdAt: 1, updatedAt: 1 };
 	const slot = Symbol.for("mpep.subagent.retirement-queue.v2");
@@ -378,6 +382,8 @@ test("a cached re-upgrade repairs the old queue prototype in place without losin
 			attempts++;
 			running.resolve();
 			await stopped.promise;
+			// A repeated report before delivery must not queue a second notification.
+			reportRetiredLeaseRelease(session, meta);
 			reportRetiredLeaseRelease(session, meta);
 			reaped.resolve();
 			return true;
@@ -386,26 +392,29 @@ test("a cached re-upgrade repairs the old queue prototype in place without losin
 	});
 	t.mock.timers.tick(0);
 	await running.promise;
-	const queue = host[slot]!;
-	const modern = Object.getPrototypeOf(queue);
-	const oldMethods = Object.getOwnPropertyDescriptors(modern);
-	delete oldMethods.hasProjected;
-	const old = Object.create(Object.getPrototypeOf(modern), oldMethods);
-	const delivered = Promise.withResolvers<string>();
-	const unobserve = onRetiredLeaseRelease(session, release => { delivered.resolve(release.childSessionId); return "done"; });
+	const queue = host[slot];
+	assert.ok(queue);
 	try {
-		Object.setPrototypeOf(queue, old);
-		assert.equal(hasProjectedRecoveryReminder(session, meta.sessionId, "legacy:1"), true);
+		await original.shutdown();
+		const reloaded = runner(original.id);
+		await reloaded.emit("session_start");
 		assert.equal(host[slot], queue);
-		Object.setPrototypeOf(queue, old);
+		assert.equal(hasProjectedRecoveryReminder(session, meta.sessionId, "legacy:1"), true);
+		assert.equal(markRecoveryReminderProjected(session, meta.sessionId, "legacy:1"), false);
+
+		const delivered: ReleasedRetiredLease[] = [];
+		t.after(onRetiredLeaseRelease(session, release => {
+			delivered.push(release);
+			return "done";
+		}));
 		stopped.resolve();
 		await reaped.promise;
-		assert.equal(await delivered.promise, meta.sessionId);
+		assert.deepEqual(delivered, [{
+			sessionKey: session, instanceId: meta.id, childSessionId: meta.sessionId, mailbox: "legacy:1",
+		}]);
 		assert.equal(host[slot], queue);
 		assert.equal(attempts, 1);
 	} finally {
-		unobserve();
-		Object.setPrototypeOf(queue, modern);
 		stopped.resolve();
 	}
 });

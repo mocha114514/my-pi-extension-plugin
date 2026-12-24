@@ -194,10 +194,7 @@ export class ChristinaUnreadEvents {
 	static open(storeOrKey: ChristinaRosterStore | string, launchCwd?: string): ChristinaUnreadEvents {
 		const roster = typeof storeOrKey === "string" ? ChristinaRosterStore.current(storeOrKey, launchCwd!) : storeOrKey;
 		if (roster) {
-			// Retained pre-upgrade stores must keep their original lease/prototype.
-			// Their physical workers path was already captured when they opened.
-			const physical = roster.archiveDirectory ?? path.dirname((roster as unknown as { dir: string }).dir);
-			return new ChristinaUnreadEvents(physical, roster);
+			return new ChristinaUnreadEvents(roster.archiveDirectory, roster);
 		}
 		return new ChristinaUnreadEvents(mainSessionDir(storeOrKey as string, launchCwd));
 	}

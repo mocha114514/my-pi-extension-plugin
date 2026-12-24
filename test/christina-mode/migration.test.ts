@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { createJiti } from "jiti";
 import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/christina-mode/paths.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
 import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/roster/worker-name.ts";
@@ -464,47 +463,6 @@ test("roster and compatibility releases keep retrying without touching a success
 	first.close();
 	assert.equal(fs.readFileSync(primary, "utf8"), owner);
 	assert.deepEqual(second.ids(), ["w1"]);
-});
-
-test("reload transfers v2 pending releases without dropping their safety predicate", async (t) => {
-	const f = fixture(t);
-	const key = "previous-pending-release";
-	const guard = new WorkerDirectoryLock(mainSessionDir(key, f.root), legacyWorkerDir(key, f.root));
-	assert.ok(guard.acquireOwnership().ok);
-	const mark = Symbol.for("mpep.christina-mode.pending-roster-lock-releases.v2");
-	const globals = globalThis as typeof globalThis & { [mark]?: Map<WorkerDirectoryLock, () => boolean> };
-	const previous = globals[mark];
-	let safe = false;
-	const oldQueue = new Map([[guard, () => safe]]);
-	globals[mark] = oldQueue;
-	t.after(() => {
-		safe = true;
-		guard.releaseOwnership();
-		if (previous) globals[mark] = previous;
-		else delete globals[mark];
-	});
-	const jiti = createJiti(import.meta.url);
-	const specifier = "../../mpep/christina-mode/roster/store.ts";
-	const filename = jiti.resolve(specifier);
-	const previousModule = jiti.cache[filename];
-	assert.ok(previousModule);
-	assert.equal(previousModule.exports.ChristinaRosterStore, ChristinaRosterStore);
-
-	// Pi reloads extensions with a fresh jiti evaluation. Evict just this
-	// module: jiti drops URL queries, and disabling the whole module cache
-	// would also re-evaluate dependencies that this fixture already uses.
-	delete jiti.cache[filename];
-	try {
-		const reloaded = await jiti.import<typeof import("../../mpep/christina-mode/roster/store.ts")>(specifier);
-		assert.notEqual(reloaded.ChristinaRosterStore, ChristinaRosterStore);
-	} finally {
-		jiti.cache[filename] = previousModule;
-	}
-	assert.equal(oldQueue.has(guard), false);
-	assert.ok(guard.verifyCurrentOwnership().ok);
-	safe = true;
-	assert.ok(f.open("reload-drain").close());
-	assert.equal(fs.existsSync(guard.lockPath), false);
 });
 
 test("conflicting split adoption does not attach a different transcript to staged metadata", (t) => {

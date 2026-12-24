@@ -5,8 +5,6 @@ import { readLinuxStartClock } from "./posix-lease-identity.ts";
 import { type PosixProcessSupervisor } from "./posix-supervisor.ts";
 import { readWindowsStartId, type WindowsProcessJob } from "./windows-job.ts";
 
-export { recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-job.ts";
-
 // Do not probe host files when Pi merely loads its manifest. Pin the
 // first backend decision (including a miss) for all subsequent snapshots;
 // /proc ticks and ps timestamps are not interchangeable PID identities.
@@ -159,18 +157,6 @@ export function processStartIdsProveReuse(previous: string, current: string): bo
 	}
 	if (process.platform !== "win32" && previous.split(":", 1)[0] !== current.split(":", 1)[0]) return false;
 	return previous !== current;
-}
-
-export function isProcessInstanceAlive(pid: number, startId?: string): boolean {
-	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	if (pid === process.pid) return true;
-	if (!pidMayBeAlive(pid)) return false;
-	if (!startId) return true;
-	// Legacy Linux ticks lack reader clock evidence; legacy ps strings used local time.
-	if (process.platform === "linux" ? !linuxScopedId.test(startId) :
-		process.platform !== "win32" && !startId.startsWith(POSIX_ID_PREFIX)) return true;
-	const current = readProcessStartId(pid);
-	return current ? !processStartIdsProveReuse(startId, current) : pidMayBeAlive(pid);
 }
 
 const syncWait = new Int32Array(new SharedArrayBuffer(4));

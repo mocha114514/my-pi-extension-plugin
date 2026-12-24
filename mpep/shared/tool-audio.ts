@@ -11,10 +11,6 @@ export type ToolAudioRef = {
 	sourceToolCallId: string;
 };
 
-export type ToolAudioDetails = {
-	mpepAudio?: ToolAudioRef[];
-};
-
 export interface ToolAudioSlot {
 	toolCallId: string;
 	toolName: string;

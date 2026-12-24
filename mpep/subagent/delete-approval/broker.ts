@@ -37,8 +37,8 @@ export interface DeleteApprovalCaller {
 	agent: string;
 	client: ApprovalClient;
 	/** Check run identity, client, status and abort state as well as the lease.
-	 * Return retry if the lease cannot be verified yet. Legacy true/false mean owned/lost. */
-	isCurrent: () => DeleteApprovalOwnership | boolean;
+	 * Return retry if the lease cannot be verified yet. */
+	isCurrent: () => DeleteApprovalOwnership;
 	onPending?: () => void;
 }
 
@@ -276,11 +276,11 @@ export class DeleteApprovalBroker {
 	private checkOwnership(run: RunState): DeleteApprovalOwnership {
 		if (!run.active) return "lost";
 		if (run.caller.client.alive) {
-			let state: DeleteApprovalOwnership | boolean = "retry";
+			let state: DeleteApprovalOwnership = "retry";
 			try { state = run.caller.isCurrent(); }
 			catch { /* An unreadable lease is not proof that this run was replaced. */ }
-			if (state === true || state === "owned") return "owned";
-			if (state !== false && state !== "lost") {
+			if (state === "owned") return "owned";
+			if (state !== "lost") {
 				// Remember retry even if first observed during a lifecycle event. Only
 				// reconciliation wakes the supervisor, after revocation has had a chance
 				// to remove the requests that are ending at that event.

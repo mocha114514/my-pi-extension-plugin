@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { dirname } from "node:path";
 import {
 	attachWorkerId,
 	isChristinaWorkerNoticeEvent,
@@ -197,11 +196,7 @@ export class FleetSession {
 	}
 
 	private outputStorage(): ChristinaOutputStore {
-		// A retained predecessor store keeps its original lease and prototype.
-		const archive = this.store.archiveDirectory;
-		if (archive) return new ChristinaOutputStore(archive);
-		this.store.assertOpen();
-		return new ChristinaOutputStore(dirname((this.store as unknown as { dir: string }).dir));
+		return new ChristinaOutputStore(this.store.archiveDirectory);
 	}
 
 	getOutput(workerId: string, outputId: string): WorkerOutput | undefined {
@@ -470,8 +465,7 @@ export class FleetSession {
 		return this.roster.managers();
 	}
 
-	/** Dispose attempts can finish before a child exits. Reopen only when the
-	 * exact store leases are also released, including predecessor void close(). */
+	/** Reopen only after the child processes have exited and the store has released all leases. */
 	waitForRelease(managers: readonly ChristinaWorkerManager[]): Promise<void> {
 		return this.stopped ??= new Promise<void>(resolve => {
 			let retry: ReturnType<typeof setTimeout> | undefined;
@@ -485,15 +479,7 @@ export class FleetSession {
 					// this store, so later lease retries must never attempt another write.
 					if (!closing && this.unreadFailure) this.tryFlushUnread();
 					closing = true;
-					const result = this.store.close();
-					if (typeof result === "boolean") closed = result;
-					else {
-						const legacy = this.store as unknown as {
-							lease: { ownsDirectory: boolean };
-							legacyGuard?: { ownsDirectory: boolean };
-						};
-						closed = legacy.lease.ownsDirectory === false && !legacy.legacyGuard;
-					}
+					closed = this.store.close() === true;
 				} catch { /* Unconfirmed lease release: retry without unblocking a successor. */ }
 				if (!closed) {
 					retry = setTimeout(() => { retry = undefined; check(); }, 100);
@@ -509,13 +495,7 @@ export class FleetSession {
 	}
 }
 
-/** The live predecessor manager keeps its RPC machinery but can refresh the
- * same mutable runtime inputs as a current manager; launch defaults stay fixed. */
+/** Refresh mutable runtime inputs on the retained manager without changing launch defaults. */
 export function refreshFleetWorker(manager: ChristinaWorkerManager, ...runtime: Parameters<ChristinaWorkerManager["rebindRuntime"]>): void {
-	if (typeof manager.rebindRuntime === "function") {
-		manager.rebindRuntime(...runtime);
-		return;
-	}
-	const [config, availableModels, projectTrusted, verifyApiKeyForProvider] = runtime;
-	Object.assign(manager, { config, availableModels, projectTrusted, verifyApiKeyForProvider });
+	manager.rebindRuntime(...runtime);
 }

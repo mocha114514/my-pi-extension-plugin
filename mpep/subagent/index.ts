@@ -34,21 +34,17 @@ import { DELETE_APPROVAL_RELAY_PROMPT } from "./delete-approval/relay.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
 import { UnconfirmedPreflightStop } from "./preflight/run.ts";
 import { DiscoveryRetry } from "./storage/discovery-retry.ts";
-import { unknownRetirementBlock } from "./lifecycle/legacy-retirement-latch.ts";
 import { installSubagentNotices } from "./delivery/notices.ts";
 import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "./delivery/dispatcher.ts";
 import {
-	adoptLegacyPendingReaps,
-	adoptV1Retirements,
 	hasProjectedRecoveryReminder,
 	markRecoveryReminderProjected,
 	onRetiredLeaseRelease,
 	recoveryMailbox,
-	retirementBlockReason,
 	retryRetiredLeaseReleases,
 	type ReleasedRetiredLease,
 } from "./lifecycle/retired-pools.ts";
-import { ensureSubagentDirs, legacyV2MainSessionKey, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./storage/paths.ts";
+import { ensureSubagentDirs, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./storage/paths.ts";
 import { buildSpawn, resolveWorkingDirectory } from "./startup/spawn-policy.ts";
 import { commitDispatch } from "./mailbox/dispatch.ts";
 import { formatRunTiming } from "./mailbox/timing.ts";
@@ -61,10 +57,6 @@ import {
 } from "./ui/render.ts";
 
 export default function (pi: ExtensionAPI): void {
-	// Adopt outstanding historical work, never dispose another SDK runner.
-	adoptLegacyPendingReaps();
-	adoptV1Retirements();
-	// Disabling removes the UI and tools, not responsibility for old writers.
 	if (!isPluginEnabled("subagent")) return;
 
 	registerSubagentResetCommand(pi);
@@ -106,8 +98,6 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	function ensurePool(context: ExtensionContext, instanceRef?: string): InstancePool {
-		const blocked = retirementBlockReason();
-		if (blocked) throw new Error(blocked);
 		// Validate before lookup, but keep the original spelling for legacy IDs.
 		if (instanceRef !== undefined && !instanceRef.trim()) throw new Error("Invalid subagent instance reference: provide a non-blank ID or suffix.");
 		if (closed) throw new Error("Main session has shut down.");
@@ -129,9 +119,7 @@ export default function (pi: ExtensionAPI): void {
 				stageRecoveryReminder(recovered.instance);
 				return "done";
 			};
-			const stopCurrent = onRetiredLeaseRelease(key, observe);
-			const stopLegacy = onRetiredLeaseRelease(legacyV2MainSessionKey(identity), observe);
-			stopObservingReleases = () => { stopCurrent(); stopLegacy(); };
+			stopObservingReleases = onRetiredLeaseRelease(key, observe);
 		}
 		ctx = context;
 		return pool;
@@ -154,7 +142,7 @@ export default function (pi: ExtensionAPI): void {
 	};
 	const runInBackground = createRunDispatcher({
 		askBridge,
-		activePool: () => closed || unknownRetirementBlock() ? undefined : pool,
+		activePool: () => closed ? undefined : pool,
 		deleteApprovals, generations, needsReap, pendingPrompts,
 		queueNotice: (content, guard) => queueNotice(content, guard),
 	});
@@ -842,14 +830,6 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, context) => {
-		const blocked = retirementBlockReason();
-		if (blocked) {
-			widget?.dispose();
-			widget = undefined;
-			retireSession();
-			if (context.hasUI) context.ui.notify(blocked, "error");
-			return;
-		}
 		closed = false;
 		// A UI-only SDK rebind also emits session_start. Only a real pool change
 		// (inside ensurePool) or runner retirement should close live approval channels.
@@ -877,9 +857,8 @@ export default function (pi: ExtensionAPI): void {
 	// Only the model sees this projection; before_agent_start.message would persist it.
 	pi.on("context", (event, context) => {
 		const current = pool;
-		if (closed || !current || sessionKey(context) !== current.sessionKey || retirementBlockReason()) return;
+		if (closed || !current || sessionKey(context) !== current.sessionKey) return;
 		retryRetiredLeaseReleases(current.sessionKey);
-		if (current.mainSession) retryRetiredLeaseReleases(legacyV2MainSessionKey(current.mainSession));
 		current.retryDiscoveryForContext();
 		projectedRequest.clear();
 		const actionable: Instance[] = [];
@@ -936,7 +915,7 @@ export default function (pi: ExtensionAPI): void {
 		// wait for the whole run (not turn_end): a delivery and its decide call
 		// land in DIFFERENT turns of the same run, so sweeping at turn_end would
 		// drop every instance before the model gets a chance to decide.
-		if (!retirementBlockReason()) await pool?.sweepUndecided();
+		await pool?.sweepUndecided();
 	});
 
 	// Best-effort child reaping when the main process goes away. A force-kill of

@@ -572,10 +572,10 @@ test("Windows resident V2 PowerShell calls remain loadable alongside the new EXE
 	assert.equal(control.writerExitCode!(code), 0);
 });
 
-async function assertMemberReply(dir: string, pid: number, pidOnly: boolean): Promise<void> {
+async function assertMemberReply(dir: string, pid: number): Promise<void> {
 	const nonce = randomUUID();
 	fs.writeFileSync(join(dir, "members-request"), `${nonce}:${pid}`, { flag: "wx" });
-	const member = pidOnly ? "[1-9]\\d{0,9}" : "[1-9]\\d{0,9}@[1-9]\\d{0,18}";
+	const member = "[1-9]\\d{0,9}@[1-9]\\d{0,18}";
 	const deadline = performance.now() + 2_000;
 	while (performance.now() < deadline) {
 		try {
@@ -592,80 +592,52 @@ async function assertMemberReply(dir: string, pid: number, pidOnly: boolean): Pr
 	assert.fail(`The native helper did not answer the membership request for ${pid}`);
 }
 
-test("resident 3608556 and b31dc5f Windows launchers use the upgraded on-disk helpers", options, async t => {
+test("Windows V2 launcher loads the installed Job helper and verifies clean exit and forced drain", options, async t => {
 	const f = fixture(t);
-	const fromGit = (baseline: string, name: string) => execFileSync("git", ["show", `${baseline}:${christinaDir}/${name}`], {
-		cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-	});
-	const launcherName = "process-windows.ts";
-	const legacyHelper = "process-windows-job.cs";
-	const exitDecoder = "process-windows-exit.ts";
-	const installed = join(f.dir, "installed");
-	fs.mkdirSync(installed);
-	const launcherFile = join(installed, launcherName);
-	const url = pathToFileURL(launcherFile).href;
-	const launchers: Array<{ version: string; launch: typeof launchChristinaProcess }> = [];
-	for (const version of ["3608556", "b31dc5f"]) {
-		let archivedLauncher: Buffer;
-		try { archivedLauncher = fromGit(version, launcherName); }
-		catch { t.skip(`The ${version} Git baseline is unavailable.`); return; }
-		fs.writeFileSync(launcherFile, archivedLauncher);
-		fs.writeFileSync(join(installed, legacyHelper), fromGit(version, legacyHelper));
-		if (version === "b31dc5f") fs.writeFileSync(join(installed, exitDecoder), fromGit(version, exitDecoder));
-		const { launchWindowsChristinaProcess: launch } = await import(`${url}?resident=${version}`);
-		launchers.push({ version, launch });
-	}
+	const installed = join(f.dir, "installed", christinaDir);
+	const launcher = "process/windows/launcher.ts";
 
-	// Both historical modules are already loaded from this same install path.
-	// Neither has started its native helper before the on-disk replacement.
-	const currentLauncher = "process/windows/launcher.ts";
-	fs.mkdirSync(dirname(join(installed, currentLauncher)), { recursive: true });
+	// Load a separate installation so the launcher must resolve its own V2 source.
+	fs.mkdirSync(dirname(join(installed, launcher)), { recursive: true });
 	for (const name of [
-		legacyHelper, "process-windows-job-v2.cs",
-		currentLauncher, "process/windows/exit.ts", "process/windows/scan.ts",
+		launcher,
+		"process/windows/exit.ts",
+		"process/windows/scan.ts",
+		"process-windows-job-v2.cs",
 	]) {
 		fs.copyFileSync(join(root, christinaDir, name), join(installed, name));
 	}
-	const currentUrl = pathToFileURL(join(installed, currentLauncher)).href;
-	const { launchWindowsChristinaProcess: current } = await import(`${currentUrl}?updated`);
-	launchers.push({ version: "current", launch: current });
+	const url = pathToFileURL(join(installed, launcher)).href;
+	const { launchWindowsChristinaProcess: launch } = await import(url);
+	assert.equal(typeof launch, "function", "the fixture must not fall back to its default launcher");
 
-	for (const { version, launch } of launchers) {
-		const pidOnly = version === "3608556";
-		const { control, closed, stdout, stderr } = f.launch(launch);
-		const pid = await control.waitForWriter();
-		assert.equal(f.writerRan(pid), false);
-		const jobDirs = fs.readdirSync(f.dir).filter(name => name.startsWith("mpep-christina-job-"));
-		assert.equal(jobDirs.length, 1);
-		const jobDir = join(f.dir, jobDirs[0]);
-		assert.equal(fs.existsSync(join(jobDir, "creating")), pidOnly);
-		const nativeMarker = join(jobDir, "scan-v1");
-		if (version === "current") assert.equal(fs.readFileSync(nativeMarker, "utf8"), `native-v1:${pid}\n`);
-		else assert.equal(fs.existsSync(nativeMarker), false, "historical launchers do not opt into the native scan");
-		control.authorizeWriter();
-		await assertMemberReply(jobDir, pid, pidOnly);
-		control.proc.stdin!.end('{"type":"get_state","id":"upgrade"}\n');
-		const [code, signal] = await closed;
-		assert.equal(signal, null);
-		assert.deepEqual(JSON.parse(stdout()).data, { pid }, stderr());
-		assert.equal(control.confirmed(), true);
-		if (pidOnly) {
-			assert.equal(code, 0, "the five-argument caller receives the writer's raw status");
-		} else {
-			assert.notEqual(code, 0, "a clean receipt is not the helper's raw zero");
-			assert.equal(control.writerExitCode!(code), 0);
-		}
+	const { control, closed, stdout, stderr } = f.launch(launch);
+	assert.equal(basename(control.proc.spawnfile), "powershell.exe");
+	const pid = await control.waitForWriter();
+	assert.equal(f.writerRan(pid), false);
+	const jobDirs = fs.readdirSync(f.dir).filter(name => name.startsWith("mpep-christina-job-"));
+	assert.equal(jobDirs.length, 1);
+	const jobDir = join(f.dir, jobDirs[0]);
+	assert.equal(fs.existsSync(join(jobDir, "creating")), false);
+	assert.equal(fs.readFileSync(join(jobDir, "scan-v1"), "utf8"), `native-v1:${pid}\n`);
 
-		// The two old synchronous paths poll a marker (3608556) or compile
-		// MpepChristinaJob.PrintExitCode (b31dc5f); the synchronous compatibility entry still uses V2.
-		if (process.versions.bun && !pidOnly) continue;
-		const cancelled = f.launch(launch);
-		const suspendedPid = await cancelled.control.waitForWriter();
-		cancelled.control.force();
-		assert.equal(cancelled.control.confirmed(), true, `${version} verified before Node delivers exit`);
-		const [cancelCode] = await cancelled.closed;
-		assertSuspendedWriterDrained(f, suspendedPid);
-		if (pidOnly) assert.equal(cancelCode, 1);
-		else assertNonCleanDrain(cancelled.control, cancelCode);
-	}
+	control.authorizeWriter();
+	await assertMemberReply(jobDir, pid);
+	control.proc.stdin!.end('{"type":"get_state","id":"installed"}\n');
+	const [code, signal] = await closed;
+	assert.equal(signal, null);
+	assert.deepEqual(JSON.parse(stdout()).data, { pid }, stderr());
+	assert.equal(control.confirmed(), true);
+	assert.notEqual(code, 0, "a clean receipt is not the helper's raw zero");
+	assert.equal(control.writerExitCode!(code), 0);
+
+	// Synchronous exit verification relies on Node retaining the native process handle.
+	if (process.versions.bun) return;
+	const cancelled = f.launch(launch);
+	const suspendedPid = await cancelled.control.waitForWriter();
+	cancelled.control.force();
+	assert.equal(cancelled.control.confirmed(), true, "V2 verified before Node delivers exit");
+	const [cancelCode] = await cancelled.closed;
+	assertSuspendedWriterDrained(f, suspendedPid);
+	assertNonCleanDrain(cancelled.control, cancelCode);
 });

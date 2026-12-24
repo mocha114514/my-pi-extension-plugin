@@ -5,8 +5,8 @@
 // those joins wrap-aware (IBufferLine.isWrapped) without touching the application's
 // own selection copy, the clipboard, or any global terminal object.
 //
-// Pi 1.10's main screen prepares and reuses rows in prepareFrame. Fullscreen and
-// older main screens still call applyLineResets. Both paths read the selection
+// The main screen prepares and reuses rows in prepareFrame. The fullscreen
+// renderer calls applyLineResets. Both paths read the selection
 // markers before stripping them and use the same deterministic transport marker
 // (ESC]777;mpep-native-wrap;<row>;<fp>BEL) for differential rendering.
 // doRender temporarily replaces the owner's terminal.write with a streaming decoder
@@ -535,8 +535,7 @@ function runRender(
 
 function installOnPrototype(proto: Proto, kind: RenderKind): (() => void) | undefined {
 	if (typeof proto.doRender !== "function") return undefined;
-	const usesFrame = kind === "main" && typeof proto.prepareFrame === "function";
-	const restoreApply = !usesFrame && typeof proto.applyLineResets === "function"
+	const restoreApply = kind === "alt" && typeof proto.applyLineResets === "function"
 		? wrapMethod<WrapHost, [string[]], string[]>(proto, "applyLineResets", function (next, lines) {
 			const session = sessions.get(this);
 			// Fullscreen also resets its exit document outside doRender. Strip it
@@ -556,8 +555,8 @@ function installOnPrototype(proto: Proto, kind: RenderKind): (() => void) | unde
 }
 
 function mount(): () => void {
-	// Install the base strip first. Legacy and fullscreen wrappers read geometry
-	// before calling it; the new main screen projects the prepared frame instead.
+	// Install the base strip first. The fullscreen wrapper reads geometry
+	// before calling it; the main screen projects the prepared frame instead.
 	const history = new WeakMap<string[], MainHistory>();
 	const releaseStrip = installSelectionMarkerStrip((host, frame) => annotateMainFrame(host as WrapHost, frame, history));
 	const restoreMain = installOnPrototype(TuiMainScreen.prototype as unknown as Proto, "main");

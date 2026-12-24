@@ -31,7 +31,6 @@ import { RadiusReceiver } from "../radius.ts";
 import { THINKING_LEVELS } from "../agents/catalog.ts";
 import { getPiInvocation } from "../startup/pi-invocation.ts";
 import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } from "./command-work.ts";
-export { getPiInvocation, isStandalonePi } from "../startup/pi-invocation.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { isPluginEnabled } from "../../manager/preferences.ts";
 import { askChildEnv, askReplyPrompt, readAskChannel, requireAskReceipt, type AskCard, type AskReceipt } from "../../shared/ask.ts";
@@ -42,7 +41,7 @@ import { PosixProcessSupervisor, type PosixProcessTree } from "../process/posix-
 import { getSelfStartId, OwnedProcessReaper } from "../process/reaper.ts";
 import { WindowsProcessJob, type WindowsProcessTree } from "../process/windows-job.ts";
 
-export { getSelfStartId, isProcessInstanceAlive, readProcessStartId } from "../process/reaper.ts";
+export { getPiInvocation };
 
 /** Bound a single incomplete JSONL stdout line to prevent OOM from malformed child output. */
 const MAX_RPC_LINE_CHARS = 64 * 1024 * 1024;

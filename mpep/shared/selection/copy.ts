@@ -12,7 +12,6 @@ import {
 	resolveHighlightColumns,
 	type HighlightState,
 	type SelectionBounds,
-	type SelectionPoint,
 } from "./plan.ts";
 
 interface LayoutNode {
@@ -196,5 +195,3 @@ export function installSelectionCopy(): () => void {
 		}
 	};
 }
-
-export type { SelectionPoint };

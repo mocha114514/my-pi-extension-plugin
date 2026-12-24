@@ -51,7 +51,6 @@ interface SharedLifecycleState {
 	retiringFleets: Map<string, Promise<void>>;
 	retiringForegrounds: Map<Promise<void>, Pick<ForegroundOwner, "sessionManager" | "sessionId" | "storageKey">>;
 	preservedEphemeralKeys: Set<string>;
-	ephemeralTokens: Map<string, string>;
 	sessionStateFallback: Map<string, SessionStateFallbackRecord | boolean>;
 	preservedPendingToolsBySession: Map<string, Set<string>>;
 	activeEphemeralKey: string | undefined;
@@ -72,7 +71,6 @@ export function getSharedLifecycle(): SharedLifecycleState {
 			retiringFleets: new Map(),
 			retiringForegrounds: new Map(),
 			preservedEphemeralKeys: new Set<string>(),
-			ephemeralTokens: new Map<string, string>(),
 			sessionStateFallback: new Map<string, SessionStateFallbackRecord | boolean>(),
 			preservedPendingToolsBySession: new Map<string, Set<string>>(),
 			activeEphemeralKey: undefined,
@@ -80,25 +78,6 @@ export function getSharedLifecycle(): SharedLifecycleState {
 			unregisterSigint: undefined,
 		};
 		globals[RETIRING_SLOT] = state;
-	} else {
-		// A live upgrade may inherit the singleton implementation's exit handler.
-		// It does not know about fleets; replace it before assigning any new children.
-		if (Object.prototype.hasOwnProperty.call(state, "active")) {
-			if (state.exitListener) process.off("exit", state.exitListener);
-			state.unregisterSigint?.();
-			state.exitListener = undefined;
-			state.unregisterSigint = undefined;
-			Reflect.deleteProperty(state, "active");
-			if (state.retiring.size || state.preservedEphemeralKeys?.size) attachGlobalSignalHandlers();
-		}
-		state.otherParkedFleets ??= new Set();
-		state.managerTokens ??= new WeakMap();
-		if (!state.retiringFleets) state.retiringFleets = new Map();
-		if (!state.retiringForegrounds) state.retiringForegrounds = new Map();
-		if (!state.preservedEphemeralKeys) state.preservedEphemeralKeys = new Set<string>();
-		if (!state.ephemeralTokens) state.ephemeralTokens = new Map<string, string>();
-		if (!state.sessionStateFallback) state.sessionStateFallback = new Map<string, SessionStateFallbackRecord | boolean>();
-		if (!state.preservedPendingToolsBySession) state.preservedPendingToolsBySession = new Map<string, Set<string>>();
 	}
 	return state;
 }
@@ -113,23 +92,9 @@ export function matchesForeground(owner: ForegroundOwner, manager: ForegroundOwn
 		(!owner.storageKey || owner.storageKey === foregroundStorageKey(manager));
 }
 
-function ephemeralToken(manager: ForegroundOwner["sessionManager"], sessionId: string, legacyReload = false): string | undefined {
-	const shared = getSharedLifecycle();
-	const retained = shared.managerTokens.get(manager);
-	if (retained?.sessionId === sessionId) return retained.token;
-	// Predecessors kept only an ID-indexed token. Borrow it only with proof
-	// that this manager used it, never solely because the IDs match.
-	const legacy = shared.ephemeralTokens.get(sessionId);
-	if (!legacy) return undefined;
-	const owner = shared.owner;
-	if (owner?.sessionManager === manager && owner.sessionId === sessionId && !owner.storageKey) return legacy;
-	const key = buildWorkerSessionKey(sessionId, undefined, legacy);
-	if (parkedFleets().some(record => record.key === key && record.sessionManager === manager &&
-		(!record.sessionId || record.sessionId === sessionId))) return legacy;
-	// 5477dec did not record a manager and cannot authorize activation intent.
-	// Exact-key archive replay remains compatible on an actual reload only.
-	if (legacyReload && !owner && (shared.fleet?.key === key ||
-		parkedFleets().some(record => !record.sessionManager && record.key === key))) return legacy;
+function ephemeralToken(manager: ForegroundOwner["sessionManager"], sessionId: string): string | undefined {
+	const retained = getSharedLifecycle().managerTokens.get(manager);
+	return retained?.sessionId === sessionId ? retained.token : undefined;
 }
 
 export function foregroundStorageKey(manager: ForegroundOwner["sessionManager"]): string {
@@ -196,13 +161,8 @@ export function claimForeground(ctx: ExtensionContext, runtime: symbol, reload: 
 	if (state.owner) reapObsoleteForeground(state.owner);
 	let owner = state.owner;
 	const file = sessionManager.getSessionFile?.();
-	const token = file ? undefined : ephemeralToken(sessionManager, sessionId, reload);
+	const token = file ? undefined : ephemeralToken(sessionManager, sessionId);
 	const currentKey = buildWorkerSessionKey(sessionId, file, token);
-	if (owner?.sessionManager === sessionManager && !owner.storageKey && owner.sessionId === sessionId) {
-		if (token) state.managerTokens.set(sessionManager, { sessionId, token });
-		owner.storageKey = state.fleet?.key ?? owner.activation?.key ?? currentKey;
-		migrateLegacySessionState(owner);
-	}
 	if (owner && !matchesForeground(owner, sessionManager)) {
 		if (owner.runtime || owner.sessionManager !== sessionManager) return undefined;
 		// The same manager changed archives during reload. Release the old
@@ -221,12 +181,8 @@ export function claimForeground(ctx: ExtensionContext, runtime: symbol, reload: 
 	const claimed: ForegroundOwner = { sessionManager, sessionId, runtime, storageKey: currentKey };
 	const parked = pendingFleetHandoff(currentKey, claimed);
 	if (parked?.sessionManager === sessionManager) {
-		// 3608556 recorded the manager, but not sessionId or activation.key.
 		// Both manager and exact key are required to revive an uncommitted toggle.
 		if (parked.activation && (!parked.activation.key || parked.activation.key === currentKey)) claimed.activation = parked.activation;
-		migrateLegacySessionState(claimed);
-	} else if (reload && (parked || state.fleet?.key === currentKey)) {
-		migrateLegacySessionState(claimed);
 	}
 	if (!file) {
 		const generation = token ?? randomUUID().slice(0, 8);
@@ -236,20 +192,6 @@ export function claimForeground(ctx: ExtensionContext, runtime: symbol, reload: 
 	state.owner = claimed;
 	observeForeground(claimed, ctx);
 	return claimed;
-}
-
-function moveLegacyValue<T>(map: Map<string, T>, sessionId: string, key: string): void {
-	const value = map.get(sessionId);
-	if (value !== undefined && !map.has(key)) map.set(key, value);
-	map.delete(sessionId);
-}
-
-function migrateLegacySessionState(owner: ForegroundOwner): void {
-	const { sessionId, storageKey } = owner;
-	if (!storageKey || storageKey === sessionId) return;
-	const shared = getSharedLifecycle();
-	moveLegacyValue(shared.sessionStateFallback, sessionId, storageKey);
-	moveLegacyValue(shared.preservedPendingToolsBySession, sessionId, storageKey);
 }
 
 export function releaseForeground(owner: ForegroundOwner): void {
@@ -362,21 +304,7 @@ export async function waitForForegroundStop(stopped: Promise<void>, timeout = 1_
 }
 
 export function adoptRetainedFleet(fleet: FleetSession): FleetSession {
-	if (typeof fleet.listUnread === "function") return FleetSession.adopt(fleet, LAUNCH_CWD);
-	const state = getSharedLifecycle();
-	if (state.exitListener) process.off("exit", state.exitListener);
-	state.unregisterSigint?.();
-	state.exitListener = undefined;
-	state.unregisterSigint = undefined;
-	FleetSession.adopt(fleet, LAUNCH_CWD);
-	attachGlobalSignalHandlers();
-	return fleet;
-}
-
-function forgetEphemeralKey(state: SharedLifecycleState, key: string): void {
-	for (const [sessionId, token] of state.ephemeralTokens) {
-		if (buildWorkerSessionKey(sessionId, undefined, token) === key) state.ephemeralTokens.delete(sessionId);
-	}
+	return FleetSession.adopt(fleet, LAUNCH_CWD);
 }
 
 export function purgePreservedEphemeralKeys(keepKey?: string): void {
@@ -385,7 +313,6 @@ export function purgePreservedEphemeralKeys(keepKey?: string): void {
 		if (key === keepKey || parkedFleets().some(parked => parked.key === key)) continue;
 		if (cleanupPreservedEphemeralWorkerDir(key, LAUNCH_CWD)) {
 			state.preservedEphemeralKeys.delete(key);
-			forgetEphemeralKey(state, key);
 		}
 	}
 }
@@ -436,7 +363,7 @@ export function retireFleet(fleet: FleetSession, sync: boolean, keepArchive = fa
 		owner ??= state.owner;
 		state.fleet = undefined;
 	}
-	const managers = (typeof fleet.listUnread === "function" ? fleet : adoptRetainedFleet(fleet)).retire();
+	const managers = fleet.retire();
 	if (fleet.ephemeral) {
 		// Record the exact archive generation before giving up ownership.
 		if (!keepArchive) recordEphemeralRosterCleanupOnExit(fleet.key, LAUNCH_CWD);
@@ -495,7 +422,6 @@ function disposeAllGlobalWorkersSync(): void {
 	for (const manager of [...state.retiring]) manager.dispose(true);
 	state.activeEphemeralKey = undefined;
 	clearParkedFleets();
-	state.ephemeralTokens.clear();
 	state.sessionStateFallback.clear();
 	purgePreservedEphemeralKeys();
 	maybeDetachGlobalSignalHandlers();

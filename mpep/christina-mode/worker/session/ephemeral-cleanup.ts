@@ -10,7 +10,6 @@ import { ChristinaLifecycleLock } from "../locking/directory-lock.ts";
 const CLEANUP_DIR = ".ephemeral-cleanup";
 const JOB_NAME = /^(?:\.retired-|\.lease-retired-|\.archive-|pending-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DIRECT_RETRIES = Symbol.for("mpep.christina-mode.ephemeral-cleanup-retries.v2");
-const LEGACY_DIRECT_RETRIES = Symbol.for("mpep.christina-mode.ephemeral-cleanup-retries.v1");
 
 type CleanupPhase = { detached?: true; deleting?: never } | { detached: true; deleting: true };
 type PendingCleanup = { identity: string } & CleanupPhase & ({ activity: string | null } | { epoch: number });
@@ -331,13 +330,9 @@ function clean(scope: CleanupScope, retries?: DirectRetries): boolean {
 /** Remove a closed ephemeral roster or retry its queued cleanup. Returns false if work remains. */
 export function cleanupPreservedEphemeralWorkerDir(storageKey: string, launchCwd: string): boolean {
 	if (!isEphemeralKey(storageKey)) return false;
-	const globals = globalThis as typeof globalThis & { [DIRECT_RETRIES]?: DirectRetries; [LEGACY_DIRECT_RETRIES]?: Set<string> };
+	const globals = globalThis as typeof globalThis & { [DIRECT_RETRIES]?: DirectRetries };
 	const retries = globals[DIRECT_RETRIES] ??= new Map();
-	const previous = globals[LEGACY_DIRECT_RETRIES];
 	const scope = scopeFor(storageKey, launchCwd);
-	// The v1 set means the caller already observed a durable job. Even if
-	// another process drained that queue, this retry must never retarget.
-	if (previous?.delete(scope.queue)) retries.set(scope.queue, true);
 	return clean(scope, retries);
 }
 

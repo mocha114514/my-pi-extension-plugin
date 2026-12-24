@@ -333,7 +333,7 @@ export class ChristinaWorkerManager {
 		if (this.startupPromise) {
 			await waitWithSignal(this.startupPromise, signal);
 		} else if (!this.client?.alive || this.client.hasExited() || this.status === "crashed") {
-			await this.runSpawnWithBarrier(this.generation, true, signal);
+			await this.runSpawnWithBarrier(this.generation, signal);
 			if (this.startupPromise) await waitWithSignal(this.startupPromise, signal);
 		}
 		this.assertAcceptingWork();
@@ -362,32 +362,22 @@ export class ChristinaWorkerManager {
 		return waitWithSignal(run, signal, () => !committed);
 	}
 
-	private runSpawnWithBarrier(expectedGen: number, throwOnFailure: boolean, signal?: AbortSignal): Promise<boolean> {
-		return this.runWithBarrier(() => this.spawnProcess(expectedGen, throwOnFailure, signal));
+	private runSpawnWithBarrier(expectedGen: number, signal?: AbortSignal): Promise<boolean> {
+		return this.runWithBarrier(() => this.spawnProcess(expectedGen, signal));
 	}
 
-	private async spawnProcess(expectedGen = this.generation, throwOnFailure = false, signal?: AbortSignal): Promise<boolean> {
+	private async spawnProcess(expectedGen = this.generation, signal?: AbortSignal): Promise<boolean> {
 		signal?.throwIfAborted();
 		if (this.disposed || expectedGen !== this.generation) return false;
 		if (releaseIdentityUnresolved(this.dir)) {
-			if (throwOnFailure) throw new Error(`${RELEASE_IDENTITY_UNRESOLVED} ${this.recoveryGuidance()}`);
-			this.hooks.onWakeup({
-				eventType: "worker_release_identity_unresolved",
-				summary: RELEASE_IDENTITY_UNRESOLVED,
-			});
-			return false;
+			throw new Error(`${RELEASE_IDENTITY_UNRESOLVED} ${this.recoveryGuidance()}`);
 		}
 		const stopped = await this.cleanupClient(false);
 		if (!stopped) {
 			const msg = "Previous worker process is still alive after stop timeout; refusing to spawn a second writer.";
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
-			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup({
-				eventType: "worker_shutdown_conflict",
-				summary: msg,
-			});
-			return false;
+			throw new Error(msg);
 		}
 		if (this.disposed || expectedGen !== this.generation) return false;
 
@@ -399,13 +389,7 @@ export class ChristinaWorkerManager {
 			const msg = `Another active Pi session${holderDesc} already owns this worker session directory; refusing concurrent start to protect session history.`;
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
-			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup({
-				eventType: "worker_ownership_conflict",
-				...(lock.holderPid !== undefined ? { holderPid: lock.holderPid } : {}),
-				summary: msg,
-			});
-			return false;
+			throw new Error(msg);
 		}
 		if (!lock.continuousOwnership) {
 			const loaded = this.loadOrInitMeta();
@@ -417,12 +401,7 @@ export class ChristinaWorkerManager {
 			this.dirLock.releaseOwnership();
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
-			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup({
-				eventType: "worker_identity_conflict",
-				summary: msg,
-			});
-			return false;
+			throw new Error(msg);
 		}
 
 		this.activity.setStatus("starting");
@@ -437,14 +416,7 @@ export class ChristinaWorkerManager {
 			const msg = sessionLookup.reason ?? "Preserved recoverable worker transcript artifacts on disk.";
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
-			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup({
-				eventType: "worker_recovery_blocked",
-				workerDir: this.dir,
-				summary: `${msg} Inspect the worker directory to salvage history or explicitly reset to start fresh.`,
-				nextActions: [{ tool: "christina_control", args: { action: "reset", workerId: this.workerId } }],
-			});
-			return false;
+			throw new Error(msg);
 		}
 		this.resumedSession = Boolean(sessionLookup.file);
 		let launch: Awaited<ReturnType<typeof planWorkerLaunch>>;
@@ -478,13 +450,7 @@ export class ChristinaWorkerManager {
 			const msg = sanitizeControlText(error instanceof Error ? error.message : String(error), 220);
 			this.meta.lastError = `Failed to prepare the worker launch: ${msg}`;
 			this.activity.setStatus("error");
-			if (throwOnFailure) throw new Error(this.meta.lastError, { cause: error });
-			this.hooks.onWakeup({
-				eventType: "worker_launch_preparation_failed",
-				summary: "Failed to prepare worker launch.",
-				workerError: workerText(msg),
-			});
-			return false;
+			throw new Error(this.meta.lastError, { cause: error });
 		}
 		const { args, env, model, thinking } = launch;
 		this.meta.cwd = this.cwd;
@@ -535,10 +501,7 @@ export class ChristinaWorkerManager {
 				return false;
 			}
 			if (!client.alive || this.status === "crashed") {
-				if (throwOnFailure) {
-					throw new Error(this.meta.lastError || "Worker exited during startup.");
-				}
-				return false;
+				throw new Error(this.meta.lastError || "Worker exited during startup.");
 			}
 			if (this.status === "starting") this.activity.setStatus("idle");
 			this.activity.startHeartbeatMonitor();
@@ -555,19 +518,7 @@ export class ChristinaWorkerManager {
 			this.meta.lastError = msg;
 			this.writeMeta(this.meta);
 			this.activity.setStatus("crashed");
-			if (throwOnFailure) {
-				throw new Error(msg);
-			}
-			this.hooks.onWakeup({
-				eventType: "worker_startup_failed",
-				summary: "Background worker failed to start. Inspect status or retry via restart.",
-				workerError: workerText(msg),
-				nextActions: [
-					{ tool: "christina_status", args: { workerId: this.workerId } },
-					{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
-				],
-			});
-			return false;
+			throw new Error(msg);
 		}
 	}
 
@@ -1408,7 +1359,7 @@ export class ChristinaWorkerManager {
 			const warning = this.prompt.takeQueueWarning(this.client);
 			const gen = this.advanceGeneration();
 			try {
-				if (!await this.spawnProcess(gen, true)) throw new Error("Worker changed before restart could be confirmed.");
+				if (!await this.spawnProcess(gen)) throw new Error("Worker changed before restart could be confirmed.");
 			} catch (error) {
 				if (!warning) throw error;
 				throw new Error((error instanceof Error ? error.message : String(error)) + warning, { cause: error });
@@ -1484,7 +1435,7 @@ export class ChristinaWorkerManager {
 				};
 				if (!this.writeMeta(this.meta, true)) throw new Error("Could not persist the fresh worker identity after reset.");
 				this.compaction.clearLastOutcome();
-				if (!await this.spawnProcess(gen, true)) throw new Error("Worker changed before the reset startup could be confirmed.");
+				if (!await this.spawnProcess(gen)) throw new Error("Worker changed before the reset startup could be confirmed.");
 				return `Worker history reset; started fresh session ${this.meta.sessionId} (status: ${this.status}).`;
 			}, signal);
 		}

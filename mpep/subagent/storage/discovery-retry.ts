@@ -12,11 +12,9 @@ type VerifiedIdentity = Generation & { readonly registered: boolean };
 function generationKey(identity?: Generation): string | undefined {
 	return identity && JSON.stringify([identity.id, identity.sessionId]);
 }
-const legacySlot = Symbol.for("mpep.subagent.active-identities.v1");
 const sessionSlot = Symbol.for("mpep.subagent.session-identities.v2");
 const legacyBindingsSlot = Symbol.for("mpep.subagent.legacy-bindings.v1");
 const host = globalThis as typeof globalThis & {
-	[legacySlot]?: { sessionKey: string; ids: ObservedIds };
 	[sessionSlot]?: Map<string, ObservedIds>;
 	[legacyBindingsSlot]?: Map<string, Map<string, VerifiedLegacyMailbox>>;
 };
@@ -27,31 +25,6 @@ function copyIds(source?: ObservedIds): ObservedIds {
 		for (const [key, names] of source) copy.set(key, new Set(names));
 	}
 	return copy;
-}
-
-function sessionIds(): Map<string, ObservedIds> {
-	const sessions = host[sessionSlot] ??= new Map<string, ObservedIds>();
-	const previous = host[legacySlot];
-	if (!previous) return sessions;
-
-	// A downgrade can recreate the old slot after v2 already exists. Its map
-	// contains positive observations, not proof that missing v2 names are gone.
-	// Union spellings in their own session without sharing the old pool's sets.
-	// A live v2 pool also exposes its evidence through the v1 read slot. Only
-	// a distinct map can contain observations contributed by another generation.
-	if (previous.ids.size && previous.ids !== sessions.get(previous.sessionKey)) {
-		const ids = sessions.get(previous.sessionKey) ?? new Map<string, Set<string>>();
-		for (const [key, names] of previous.ids) {
-			const known = ids.get(key);
-			if (known) {
-				for (const name of names) known.add(name);
-			} else {
-				ids.set(key, new Set(names));
-			}
-		}
-		sessions.set(previous.sessionKey, ids);
-	}
-	return sessions;
 }
 
 // Node may report a Win32 scandir error with the namespace prefix removed.
@@ -93,13 +66,9 @@ export class DiscoveryRetry {
 	/** A reload or A -> B -> A switch restores only this main session's exact names.
 	 * No instance, lease, queue, or retry budget is shared across pool lifetimes. */
 	static forSession(sessionKey: string): DiscoveryRetry {
-		const sessions = sessionIds();
+		const sessions = host[sessionSlot] ??= new Map<string, ObservedIds>();
 		const ids = copyIds(sessions.get(sessionKey));
 		sessions.set(sessionKey, ids);
-		// v1 snapshots the active slot before opening its pool. Publish this
-		// session's live evidence so both new observations and proven absences
-		// survive a downgrade. No instance, retry state or lease is exported.
-		host[legacySlot] = { sessionKey, ids };
 		const sessionsWithLegacy = host[legacyBindingsSlot] ??= new Map();
 		const bindings = new Map<string, VerifiedLegacyMailbox>(sessionsWithLegacy.get(sessionKey));
 		sessionsWithLegacy.set(sessionKey, bindings);
@@ -112,8 +81,6 @@ export class DiscoveryRetry {
 		if (!this.observedIds.size && sessions?.get(this.sessionKey) === this.observedIds) {
 			sessions.delete(this.sessionKey);
 		}
-		// Leave the last active slot intact for v1. Never republish a retiring
-		// pool: a newer session or an older plugin may already own that slot.
 		// Late work in this pool must no longer mutate either registry's map.
 		this.observedIds = new Map();
 		if (!this.legacyBindings.size && host[legacyBindingsSlot]?.get(this.sessionKey) === this.legacyBindings) {

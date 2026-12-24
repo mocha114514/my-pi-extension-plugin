@@ -55,63 +55,61 @@ export function applyPatches(): () => void {
 	const originalCompaction = compactionPrototype.updateDisplay;
 	const originalMouse = compactionPrototype.handleMouse;
 	// ── Hook into CompactionSummaryMessageComponent: colorless single-line collapse/expand for compaction events ──
-	if (CompactionSummaryMessageComponent?.prototype) {
-		compactionPrototype.updateDisplay = function () {
-			this.paddingX = 0;
-			this.paddingY = 0;
-			this.bgFn = undefined;
-			this.clear();
+	compactionPrototype.updateDisplay = function () {
+		this.paddingX = 0;
+		this.paddingY = 0;
+		this.bgFn = undefined;
+		this.clear();
 
-			const message = this.message;
-			const tokenStr = message?.tokensBefore != null ? message.tokensBefore.toLocaleString() : "...";
+		const message = this.message;
+		const tokenStr = message?.tokensBefore != null ? message.tokensBefore.toLocaleString() : "...";
 
-			const title = safeThemeFg("toolTitle", safeThemeBold(t("activity.compaction")));
-			const count = safeThemeFg("accent", t("activity.tokens", { count: tokenStr }));
-			const hint = safeThemeFg("muted", t("activity.expandHint"));
-			const summaryLine = `${title} • ${count}${hint}`;
+		const title = safeThemeFg("toolTitle", safeThemeBold(t("activity.compaction")));
+		const count = safeThemeFg("accent", t("activity.tokens", { count: tokenStr }));
+		const hint = safeThemeFg("muted", t("activity.expandHint"));
+		const summaryLine = `${title} • ${count}${hint}`;
 
-			const isExpanded = this.expanded;
+		const isExpanded = this.expanded;
 
-			const headerRegion = new MouseRegion(new Text(summaryLine, 0, 0), (event) => {
-				if (event?.button === "left") {
-					if (event.type === "press") return { handled: true };
-					if (event.type === "click") {
-						if (isCompactionDoubleClick(this, event)) this.setExpanded(!isExpanded);
-						return { handled: true };
-					}
+		const headerRegion = new MouseRegion(new Text(summaryLine, 0, 0), (event) => {
+			if (event?.button === "left") {
+				if (event.type === "press") return { handled: true };
+				if (event.type === "click") {
+					if (isCompactionDoubleClick(this, event)) this.setExpanded(!isExpanded);
+					return { handled: true };
+				}
+			}
+			return undefined;
+		});
+		this.addChild(headerRegion);
+		if (isExpanded) {
+			this.addChild(new Spacer(1));
+
+			const summary = message?.summary || "";
+			const header = t("activity.compacted", { count: tokenStr });
+			const mdComp = new Markdown(
+				summary,
+				0,
+				0,
+				this.markdownTheme,
+				{ color: (text: string) => safeThemeFg("customMessageText", text) },
+				// Transformers see the summary only; the localized heading is presentation.
+				{ transform: (markdown, width) => header + transformSummary(this, markdown, width) },
+			);
+			const mdRegion = new MouseRegion(mdComp, (event) => {
+				if (event?.button !== "left") return undefined;
+				const line = mdComp.render(event.width || 80)[event.y] ?? "";
+				if (!isPaddedLineBlank(line, event.x)) return undefined;
+				if (event.type === "press") return { handled: true };
+				if (event.type === "click") {
+					if (isCompactionDoubleClick(this, event)) this.setExpanded(false);
+					return { handled: true };
 				}
 				return undefined;
 			});
-			this.addChild(headerRegion);
-			if (isExpanded) {
-				this.addChild(new Spacer(1));
-
-				const summary = message?.summary || "";
-				const header = t("activity.compacted", { count: tokenStr });
-				const mdComp = new Markdown(
-					summary,
-					0,
-					0,
-					this.markdownTheme,
-					{ color: (text: string) => safeThemeFg("customMessageText", text) },
-					// Transformers see the summary only; the localized heading is presentation.
-					{ transform: (markdown, width) => header + transformSummary(this, markdown, width) },
-				);
-				const mdRegion = new MouseRegion(mdComp, (event) => {
-					if (event?.button !== "left") return undefined;
-					const line = mdComp.render(event.width || 80)[event.y] ?? "";
-					if (!isPaddedLineBlank(line, event.x)) return undefined;
-					if (event.type === "press") return { handled: true };
-					if (event.type === "click") {
-						if (isCompactionDoubleClick(this, event)) this.setExpanded(false);
-						return { handled: true };
-					}
-					return undefined;
-				});
-				this.addChild(mdRegion);
-			}
-		};
-	}
+			this.addChild(mdRegion);
+		}
+	};
 	compactionPrototype.handleMouse = function (this: CompactionInternals, event: TuiMouseEvent) {
 		const result = originalMouse?.call(this, event);
 		if (result) return result;

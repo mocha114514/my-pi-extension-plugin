@@ -56,7 +56,8 @@ test("parked activation requires the same session and storage key, not just a re
 	let sessionId = "memory-parent";
 	const manager = { getSessionId: () => sessionId, getSessionFile: () => undefined };
 	const ctx = { hasUI: true, mode: "tui", sessionManager: manager } as unknown as ExtensionContext;
-	const key = buildWorkerSessionKey(sessionId, undefined, "old-token");
+	const parkedToken = "parked-token";
+	const key = buildWorkerSessionKey(sessionId, undefined, parkedToken);
 	const activation = { persistEntry: true, key };
 	const notices = [attachWorkerId("w1", {
 		eventType: "worker_finished", elapsedSeconds: 0, hasTextOutput: false,
@@ -65,35 +66,38 @@ test("parked activation requires the same session and storage key, not just a re
 	const parked = shared.lateReload = {
 		key, sessionManager: ctx.sessionManager, sessionId, activation, notices, stopped: Promise.resolve(),
 	};
-	const claim = (context = ctx) => {
+	const claim = (context = ctx, token = parkedToken) => {
+		shared.managerTokens.set(context.sessionManager, { sessionId, token });
 		const owner = claimForeground(context, Symbol(), true)!;
 		releaseForeground(owner);
-		getSharedLifecycle().managerTokens.delete(context.sessionManager);
+		shared.managerTokens.delete(context.sessionManager);
+		assert.equal(owner.storageKey, buildWorkerSessionKey(sessionId, undefined, token));
 		return owner.activation;
 	};
 	try {
 		sessionId = "memory-fork";
-		parked.key = buildWorkerSessionKey(sessionId, undefined);
+		parked.key = buildWorkerSessionKey(sessionId, undefined, parkedToken);
+		parked.activation = { ...activation, key: parked.key };
 		assert.equal(claim(), undefined, "a fork cannot inherit intent even if the key matches");
 		sessionId = "memory-parent";
 		parked.key = key;
-		assert.equal(claim(), undefined, "a reused ID with a different generation cannot inherit intent");
-		shared.ephemeralTokens.set(sessionId, "old-token");
+		parked.activation = activation;
+		assert.equal(claim(ctx, "other-token"), undefined, "a reused ID with a different generation cannot inherit intent");
 		assert.equal(claim({ ...ctx, sessionManager: { ...manager } as typeof ctx.sessionManager }), undefined,
 			"a different manager cannot inherit intent even with the same ID and key");
 		parked.activation = { ...activation, key: "other-archive" };
 		assert.equal(claim(), undefined, "the activation's own archive key must agree with the parked record");
 		parked.activation = activation;
 		assert.equal(claim(), activation);
+		shared.managerTokens.set(ctx.sessionManager, { sessionId, token: parkedToken });
 		const owner = claimForeground(ctx, Symbol(), true)!;
 		try {
 			assert.deepEqual(pendingFleetHandoff(key, owner)?.notices, notices);
 		} finally {
 			releaseForeground(owner);
-			shared.managerTokens.delete(ctx.sessionManager);
 		}
 	} finally {
-		shared.ephemeralTokens.delete("memory-parent");
+		shared.managerTokens.delete(ctx.sessionManager);
 		shared.lateReload = undefined;
 	}
 });

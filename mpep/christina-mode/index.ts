@@ -276,13 +276,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const cleanupDisabledState = async (incomingKey?: string) => {
 			const shared = getSharedLifecycle();
 			const retiring = shared.fleet ? retireFleet(shared.fleet, false) : undefined;
-			// Disabled runtimes cannot restore a parked roster. Forget both the
-			// handoff and its ephemeral token before deleting any archives.
+			// Disabled runtimes cannot restore parked handoffs. Retire their archives through normal cleanup.
 			if (shared.activeEphemeralKey) recordEphemeralRosterCleanupOnExit(shared.activeEphemeralKey, LAUNCH_CWD);
 			shared.activeEphemeralKey = undefined;
 			clearParkedFleets();
 			shared.preservedPendingToolsBySession.clear();
-			shared.ephemeralTokens.clear();
 			if (owner) owner.activation = undefined;
 			for (const sid of [...shared.sessionStateFallback.keys()]) {
 				if (!incomingKey || sid !== incomingKey) {

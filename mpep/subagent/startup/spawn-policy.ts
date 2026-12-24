@@ -712,13 +712,6 @@ export function restoreKeptHistoryReader(
 	}
 }
 
-/** One-shot keep for callers that do not need to retain a pin for retries. */
-export function syncKeptHistory(dir: string, id: string, cwd?: string, fallbackCwd?: string): KeptHistory {
-	const pin = pinKeptHistory(dir, id, cwd, fallbackCwd);
-	try { return verifyKeptHistory(dir, id, { cwd, fallbackCwd, pin, flush: false }); }
-	finally { releaseKeptHistoryPin(pin); }
-}
-
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
 function excludesSubmission(pattern: string): boolean {
 	if (!pattern.includes("*")) return false;

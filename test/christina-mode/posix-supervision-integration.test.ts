@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { encodePosixChristinaBootstrap, encodePosixChristinaHandshake } from "../../mpep/christina-mode/process/posix/control-v3.ts";
 import { launchPosixChristinaProcess } from "../../mpep/christina-mode/process/posix/launcher.ts";
 
@@ -14,7 +13,6 @@ const supported = ["linux", "darwin"].includes(process.platform) && typeof proce
 const options = { skip: !supported, timeout: 15_000 };
 const launcher = new URL("../../mpep/christina-mode/process/posix/launcher.ts", import.meta.url).href;
 const guardian = new URL("../../mpep/christina-mode/process-posix-guardian-v3.mjs", import.meta.url);
-const legacy = new URL("../../mpep/christina-mode/process-posix-guardian.mjs", import.meta.url);
 const holdWriter = `
 	const fs = require('node:fs');
 	process.on('SIGTERM', () => { fs.writeFileSync('term', '1'); process.exit(0); });
@@ -130,67 +128,6 @@ test("POSIX synchronous Worker construction failure emits the authenticated empt
 	assert.equal(fs.readFileSync(join(f.dir, "drained"), "utf8"), `${proc.pid}:empty:${key}`);
 	assert.equal(fs.existsSync(join(f.dir, "writer")), false);
 	assert.equal(fs.existsSync(join(f.dir, "started")), false);
-});
-
-test("unversioned POSIX helper still runs the 3608556 argv, filesystem gate and scope protocol", options, async t => {
-	const f = fixture(t);
-	const probe = "require('node:fs').writeFileSync('scope', process.env.MPEP_CHRISTINA_PROCESS_SCOPE); process.exit(37);";
-	const proc = spawn(process.execPath, [fileURLToPath(legacy), f.dir, process.execPath, "-e", probe], {
-		cwd: f.dir, env: f.env, detached: true, stdio: ["ignore", "pipe", "pipe", "pipe"],
-	});
-	const { exited, output } = watch(proc);
-	await eventually(() => fs.existsSync(join(f.dir, "pid")));
-	assert.equal(fs.existsSync(join(f.dir, "scope")), false);
-	fs.writeFileSync(join(f.dir, "go"), "", { flag: "wx" });
-	assert.deepEqual(await exited, [37, null], output());
-	assert.equal(fs.readFileSync(join(f.dir, "scope"), "utf8"), `posix:${proc.pid}`);
-});
-
-test("resident POSIX launchers start gated writers through the upgraded helper on disk", options, async t => {
-	const f = fixture(t);
-	const repo = fileURLToPath(new URL("../../", import.meta.url));
-	const relative = "mpep/christina-mode";
-	for (const version of ["3608556", "b31dc5f"]) {
-		const installed = join(f.dir, version);
-		fs.mkdirSync(installed);
-		const files = ["process-posix.ts", version === "3608556" ? "process-posix-table.mjs" : "process-posix-control.ts"];
-		for (const file of files) {
-			let source: Buffer;
-			try {
-				source = execFileSync("git", ["show", `${version}:${relative}/${file}`], {
-					cwd: repo, stdio: ["ignore", "pipe", "pipe"],
-				});
-			} catch {
-				t.skip(`The ${version} Git baseline is unavailable.`);
-				return;
-			}
-			fs.writeFileSync(join(installed, file), source);
-		}
-		const resident = await import(pathToFileURL(join(installed, files[0]!)).href);
-		// Only the foreground is resident. Its yet-to-be-started helper and every
-		// private dependency come from the current installation at this same path.
-		for (const file of fs.readdirSync(join(repo, relative)).filter(name => /^process-posix-guardian.*\.mjs$/.test(name))) {
-			fs.copyFileSync(join(repo, relative, file), join(installed, file));
-		}
-		const control = resident.launchPosixChristinaProcess({ ...f.spec, args: ["-e",
-			"process.stdin.once('data', () => process.exit(0)); console.log(process.env.MPEP_CHRISTINA_PROCESS_SCOPE);"],
-		});
-		const { exited, output } = watch(control.proc);
-		try {
-			const pid = await control.waitForWriter();
-			assert.equal(output(), "", "legacy foreground has not authorized the writer");
-			control.authorizeWriter();
-			control.proc.stdin.end("probe\n");
-			const [code, signal] = await exited;
-			assert.equal(signal, null, output());
-			assert.equal(code, 0, output());
-			const marker = version === "3608556" ? `posix:${control.proc.pid}` : `posix-v2:${pid}:${control.proc.pid}`;
-			assert.ok(output().includes(marker), output());
-			assert.ok(control.confirmed(), "the resident launcher must recognize its own drain proof");
-		} finally {
-			if (control.proc.exitCode === null && control.proc.signalCode === null) await control.stop();
-		}
-	}
 });
 
 async function verifyDriver(command: string, args: string[], f: ReturnType<typeof fixture>) {

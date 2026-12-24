@@ -280,7 +280,7 @@ function ownerOf(proto: object, method: string): ResetHost | undefined {
  * applySelection runs first, so the highlighter still sees the markers.
  */
 export function installSelectionMarkerStrip(
-	mainLines: (host: object, frame: MainScreenFrame) => string[] = (_, frame) => frame.lines.map(stripSelectionMarkers),
+	mainLines: (host: object, frame: MainScreenFrame) => string[],
 ): () => void {
 	installs[stripSlot]?.();
 	const host = ownerOf(TuiAltScreen.prototype, "applyLineResets");

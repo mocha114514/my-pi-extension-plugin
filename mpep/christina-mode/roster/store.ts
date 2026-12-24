@@ -12,7 +12,6 @@ import { canonicalizeFsPath, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEAS
 
 const ACTIVE_ROSTERS = Symbol.for("mpep.christina-mode.active-roster-stores.v1");
 const PENDING_RELEASES = Symbol.for("mpep.christina-mode.pending-roster-lock-releases.v3");
-const LEGACY_PENDING_RELEASES = Symbol.for("mpep.christina-mode.pending-roster-lock-releases.v2");
 const IMPORTS_DIR = ".legacy-imports";
 const IMPORT_PAYLOAD = "payload";
 const LEGACY_IMPORT_PIN = "source-pin.json";
@@ -66,27 +65,8 @@ function releaseLease(lock: Lease, safe = () => true, onReleased?: () => void): 
 	return false;
 }
 
-function legacyPendingReleases(): Map<Lease, () => boolean> | undefined {
-	const globals = globalThis as typeof globalThis & { [LEGACY_PENDING_RELEASES]?: Map<Lease, () => boolean> };
-	return globals[LEGACY_PENDING_RELEASES];
-}
-
 function retryReleases(): void {
-	const previous = legacyPendingReleases();
 	const pending = pendingReleases();
-	// Old reload timers only retry while their entry remains in the v2 map.
-	// Keep each original safety predicate when transferring responsibility.
-	if (previous) {
-		for (const [lock, safe] of previous) {
-			const queued = pending.get(lock);
-			if (!queued) pending.set(lock, { safe, delay: 100 });
-			else {
-				const current = queued.safe;
-				queued.safe = () => safe() && current();
-			}
-			previous.delete(lock);
-		}
-	}
 	for (const lock of pending.keys()) releaseLease(lock);
 }
 
@@ -1007,7 +987,3 @@ export function withClosedChristinaRoster(storageKey: string, launchCwd: string,
 		releaseLease(lease);
 	}
 }
-
-// A hot handoff can retain its roster without opening a new one. Transfer old
-// retry responsibility on module reload even if open() never runs again.
-if (legacyPendingReleases()?.size) retryReleases();

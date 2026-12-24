@@ -150,7 +150,7 @@ export function canRecoverLegacyDrops(identity: MainSessionIdentity, key: string
 	return !plainDirectory(dirname(dir)) || !plainDirectory(dir) || readBoundMeta(dir, key, identity) !== undefined;
 }
 
-function moveV2(move: Move, matchesRelease?: (meta: InstanceMeta) => boolean): LegacyMigrationState {
+function moveV2(move: Move): LegacyMigrationState {
 	const { from, to, oldKey, newKey, key, meta, expected } = move;
 	const oldLeaseDir = instanceLeaseDir(oldKey, key);
 	const newLeaseDir = instanceLeaseDir(newKey, key);
@@ -173,7 +173,7 @@ function moveV2(move: Move, matchesRelease?: (meta: InstanceMeta) => boolean): L
 		}
 		if (!plainDirectory(dirname(from)) || !plainDirectory(from)) return "unavailable";
 		const current = readBoundMeta(from, key, expected);
-		if (!current || !sameMailbox(current, meta) || (matchesRelease && !matchesRelease(current))) return "unavailable";
+		if (!current || !sameMailbox(current, meta)) return "unavailable";
 		// A prepared drop did not commit: the authenticated mailbox is still at
 		// its live name. Roll back only that preparation under the old writer
 		// lease. Unresolved receipts still belong to the old layout.
@@ -199,24 +199,6 @@ function moveV2(move: Move, matchesRelease?: (meta: InstanceMeta) => boolean): L
 		if (source) releaseUnregisteredLease(oldKey, oldLeaseDir, source);
 		releaseUnregisteredLease(newKey, newLeaseDir, destination.lease);
 	}
-}
-
-/** Historical releases name a lossy v2 key. Authenticate the main-session binding
- * and the released incarnation before touching either lease. */
-export function migrateReleasedV2Mailbox(
-	identity: MainSessionIdentity, id: string, matches: (meta: InstanceMeta) => boolean,
-): "migrated" | "unrelated" | "retry" {
-	const key = canonicalId(id);
-	const oldKey = legacyV2MainSessionKey(identity);
-	const newKey = mainSessionStorageKey(identity);
-	const from = instanceDir(oldKey, key);
-	try {
-		if (!plainDirectory(dirname(from)) || !plainDirectory(from)) return "unrelated";
-		const meta = readBoundMeta(from, key, identity);
-		if (!meta || meta.id !== id || !matches(meta)) return "unrelated";
-		return moveV2({ from, to: instanceDir(newKey, key), oldKey, newKey, key, meta, expected: identity }, matches) === "migrated"
-			? "migrated" : "retry";
-	} catch { return "retry"; }
 }
 
 /** Probe legacy candidates on startup/list, or just one key for exact access.

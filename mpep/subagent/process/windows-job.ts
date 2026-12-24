@@ -464,10 +464,6 @@ export function compareWindowsLeaseBoot(id: unknown): "same-boot" | "prior-boot"
 	return bootId === id ? "same-boot" : "prior-boot";
 }
 
-export function isPriorWindowsBoot(id: unknown): boolean {
-	return compareWindowsLeaseBoot(id) === "prior-boot";
-}
-
 /** Call only after proving the old owner dead; otherwise it might still authorize a launch. */
 export function recoverWindowsProcessTree(token: string, receiptStem: string): WriterRecovery {
 	if (process.platform !== "win32" || !tokenPattern.test(token) || !receiptStem) return "blocked";

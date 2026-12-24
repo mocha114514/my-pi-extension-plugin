@@ -37,7 +37,7 @@ import {
 	canonicalId, instanceDir, instanceLeaseDir, legacyV2MainSessionKey, mainSessionDir, mainSessionStorageKey, type MainSessionIdentity,
 } from "./storage/paths.ts";
 import {
-	canRecoverLegacyDrops, matchesMainSessionIdentity, migrateLegacyMainSession, migrateReleasedV2Mailbox, PendingLegacyMoveError,
+	canRecoverLegacyDrops, matchesMainSessionIdentity, migrateLegacyMainSession, PendingLegacyMoveError,
 	resumeLegacyMainSessionMove, type VerifiedLegacyMailbox,
 } from "./storage/main-session-migration.ts";
 import {
@@ -139,7 +139,6 @@ type PendingAbort =
 	}
 	| { phase: "running"; client?: RpcSubprocess; mailbox: string }
 	| { phase: "stop"; client: RpcSubprocess; mailbox: string }
-	| { phase: "startup"; client: RpcSubprocess; stopped: boolean }
 	| { phase: "final"; stoppedClient?: RpcSubprocess; meta: InstanceMeta };
 
 export function emptyUsage(): UsageStats {
@@ -810,12 +809,6 @@ export class InstancePool {
 		// Keep the dispatch-scoped intent as a fence. A new dispatch gets a fresh ID.
 	}
 
-	finishAbortedStartup(instance: Instance, client: RpcSubprocess): void {
-		// Startup never committed a new run, so do not alter the previous mailbox.
-		this.pendingAborts.set(instance, { phase: "startup", client, stopped: false });
-		this.retryAbortedRun(instance);
-	}
-
 	retryAbortedRun(instance: Instance): boolean {
 		const pending = this.pendingAborts.get(instance);
 		if (!pending) return instance.meta.abortConfirmed === true && !instance.starting;
@@ -835,22 +828,13 @@ export class InstancePool {
 			this.saveAbortedRun(instance, "recovered", "Run interrupted; its process was confirmed stopped.", attached);
 			return true;
 		}
-		if (pending.phase === "startup") {
-			if (!pending.stopped) {
-				const error = pending.client.killSync();
-				if (error) throw error;
-				pending.stopped = true;
-			}
-			this.detachStoppedClient(instance, pending.client);
-		} else {
-			if (pending.stoppedClient) {
-				this.detachStoppedClient(instance, pending.stoppedClient);
-				pending.stoppedClient = undefined;
-			}
-			this.publishFinalAbort(instance, lease, pending.meta);
-			instance.meta = pending.meta;
-			instance.finalOutput = "";
+		if (pending.stoppedClient) {
+			this.detachStoppedClient(instance, pending.stoppedClient);
+			pending.stoppedClient = undefined;
 		}
+		this.publishFinalAbort(instance, lease, pending.meta);
+		instance.meta = pending.meta;
+		instance.finalOutput = "";
 		this.pendingAborts.delete(instance);
 		this.emit();
 		return true;
@@ -1249,7 +1233,6 @@ export class InstancePool {
 				this.dropDetachedClients.set(client, instance);
 				const abort = this.pendingAborts.get(instance);
 				if (abort?.phase === "final" && abort.stoppedClient === client) abort.stoppedClient = undefined;
-				if (abort?.phase === "startup" && abort.client === client) this.pendingAborts.delete(instance);
 			}
 			instance.client = undefined;
 			this.guardedClients.delete(instance);
@@ -1676,20 +1659,10 @@ export class InstancePool {
 
 	/** A retired writer releases one exact incarnation, not the whole directory tree. */
 	recoverReleasedInstance(release: ReleasedRetiredLease): ReleasedInstanceRecovery {
-		if (this.closed) return { state: "unrelated" };
-		const { sessionKey, instanceId: id, childSessionId, mailbox } = release;
+		if (this.closed || release.sessionKey !== this.sessionKey) return { state: "unrelated" };
+		const { instanceId: id, childSessionId, mailbox } = release;
 		const matches = (meta: InstanceMeta) => meta.id === id && meta.sessionId === childSessionId &&
-			(mailbox === undefined || recoveryMailbox(meta) === mailbox);
-		if (sessionKey !== this.sessionKey) {
-			if (!this.mainSession || sessionKey !== legacyV2MainSessionKey(this.mainSession)) return { state: "unrelated" };
-			const current = { ...release, sessionKey: this.sessionKey };
-			const recovered = this.recoverReleasedInstance(current);
-			if (recovered.state !== "unrelated") return recovered;
-			const migration = migrateReleasedV2Mailbox(this.mainSession, id, matches);
-			if (migration !== "migrated") return { state: migration };
-			this.discoveryRetry.forgetLegacyPath("v2", canonicalId(id));
-			return this.recoverReleasedInstance(current);
-		}
+			recoveryMailbox(meta) === mailbox;
 		const result = (instance: Instance): ReleasedInstanceRecovery => {
 			if (!matches(instance.meta)) return { state: "unrelated" };
 			if (!needsRecoveryReminder(instance.meta)) return { state: "done" };

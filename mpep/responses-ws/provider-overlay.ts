@@ -3,6 +3,4 @@
 export {
     installResponsesLayer as installResponsesOverlay,
     type Installation,
-    type RequestContextOverlay as ResponsesContextOverlay,
-    type RequestOptionsOverlay as ResponsesOptionsOverlay,
 } from "../shared/request-overlay.ts";

@@ -230,17 +230,3 @@ export function renderSubagentResult(
 	const output = rawText() || details.finalOutput;
 	return new Text([header, ...lines, "", output].join("\n"), 0, 0);
 }
-
-/**
- * Streaming view used via onUpdate while the subagent is mid-run: a simple
- * Text with the latest items. (Kept separate so the collapsed result view can
- * stay compact after completion.)
- */
-export function renderStreamingItems(theme: Theme, header: string, items: DisplayItem[]): Text {
-	const tail = items.slice(-COLLAPSED_ITEM_COUNT);
-	const lines = tail.map((item) => {
-		if (item.type === "toolCall") return theme.fg("toolTitle", `  ${item.text}`);
-		return theme.fg("muted", `  ${truncate(item.text, 120)}`);
-	});
-	return new Text(`${theme.fg("accent", "⏳")} ${header}\n${lines.join("\n")}`, 0, 0);
-}

@@ -483,27 +483,6 @@ test("a detached legacy epoch intent retires its lease using the exact old archi
 	assert.deepEqual(new ChristinaLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
 });
 
-test("a reloaded v1 direct retry cannot retarget after another cleaner drains its queue", (t) => {
-	const f = fixture(t);
-	const key = "ephemeral-v1-retry";
-	const queue = path.join(sessionsDir(f.cwd), ".ephemeral-cleanup", key);
-	const mark = Symbol.for("mpep.christina-mode.ephemeral-cleanup-retries.v1");
-	const globals = globalThis as typeof globalThis & { [mark]?: Set<string> };
-	const previous = globals[mark];
-	globals[mark] = new Set([queue]);
-	t.after(() => {
-		if (previous) globals[mark] = previous;
-		else delete globals[mark];
-	});
-
-	const replacement = f.open(key);
-	const history = writeHistory(workerDir(key, replacement.allocate(), f.cwd));
-	replacement.close();
-	assert.ok(cleanupPreservedEphemeralWorkerDir(key, f.cwd));
-	assert.equal(fs.readFileSync(history, "utf8"), "history");
-	assert.equal(globals[mark]?.has(queue), false);
-});
-
 test("a legacy claimant that stages after retirement cannot overtake the successor", (t) => {
 	const f = fixture(t);
 	const key = "ephemeral-old-staging";

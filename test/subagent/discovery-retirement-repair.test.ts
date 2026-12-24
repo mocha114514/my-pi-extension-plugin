@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { hostname } from "node:os";
@@ -14,12 +15,14 @@ import {
 	instanceDir, instanceLeaseDir, legacyV2MainSessionKey, mainSessionDir, mainSessionIdentity, mainSessionStorageKey,
 } from "../../mpep/subagent/storage/paths.ts";
 import { InstancePool } from "../../mpep/subagent/pool.ts";
-import { adoptV1Retirements, onRetiredLeaseRelease, reportRetiredLeaseRelease, retirementBlockReason } from "../../mpep/subagent/lifecycle/retired-pools.ts";
+import {
+	onRetiredLeaseRelease, reportRetiredLeaseRelease, retryRetiredLeaseReleases,
+} from "../../mpep/subagent/lifecycle/retired-pools.ts";
 import { compareWindowsLeaseBoot } from "../../mpep/subagent/process/windows-job.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 function fixture(t: TestContext) {
-	const { root, runner } = sandbox(t);
+	const { root } = sandbox(t);
 	const identity = mainSessionIdentity(path.join(root, "main.jsonl"), root, "main-session");
 	const key = mainSessionStorageKey(identity);
 	const old = legacyV2MainSessionKey(identity);
@@ -39,7 +42,7 @@ function fixture(t: TestContext) {
 		fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify(meta));
 		return { dir, meta };
 	};
-	return { identity, key, old, open, write, runner };
+	return { identity, key, old, open, write };
 }
 
 function storageError(message: string) {
@@ -200,94 +203,48 @@ test("Windows leases for another installation stay foreign even when the hostnam
 	assert.equal(fs.existsSync(path.join(dir, ".rolling", "1")), false);
 });
 
-test("an unrelated v2 observer does not consume a release before the matching runner binds", async t => {
+test("an unrelated observer cannot consume a release before the matching session and mailbox bind", async t => {
 	const { identity, key, old, open, write } = fixture(t);
 	const other = open({ ...identity, sessionId: "different-main-id" });
 	assert.equal(legacyV2MainSessionKey(other.mainSession!), old);
-	const { dir, meta } = write(old, "note", { status: "recovered", unread: true });
-	let unrelated = 0;
-	const stopWrong = onRetiredLeaseRelease(old, release => {
-		const result = other.recoverReleasedInstance(release);
-		assert.equal(result.state, "unrelated");
-		unrelated++;
+	assert.notEqual(other.sessionKey, key);
+
+	const dispatchId = randomUUID();
+	const { dir, meta } = write(key, "note", { status: "recovered", unread: true, dispatchId });
+	const expected = { sessionKey: key, instanceId: meta.id, childSessionId: meta.sessionId, mailbox: dispatchId };
+	const unrelated: string[] = [];
+	t.after(onRetiredLeaseRelease(key, release => {
+		unrelated.push(other.recoverReleasedInstance(release).state);
 		return "unrelated";
-	});
-	t.after(stopWrong);
-	reportRetiredLeaseRelease(old, meta);
+	}));
+	reportRetiredLeaseRelease(key, meta);
 	await Promise.resolve();
-	assert.equal(unrelated, 1);
+	assert.deepEqual(unrelated, ["unrelated"]);
 	assert.equal(fs.existsSync(dir), true);
-	assert.equal(fs.existsSync(instanceLeaseDir(old, meta.id)), false);
+	assert.equal(fs.existsSync(instanceLeaseDir(other.sessionKey, meta.id)), false);
 
 	const matching = open();
-	let handled = 0;
-	const stopRight = onRetiredLeaseRelease(old, release => {
-		const result = matching.recoverReleasedInstance(release);
-		assert.equal(result.state, "owned");
-		handled++;
+	// Neither a shared historical key nor a different child or dispatch authorizes an election.
+	for (const stale of [
+		{ ...expected, sessionKey: old },
+		{ ...expected, childSessionId: randomUUID() },
+		{ ...expected, mailbox: randomUUID() },
+	]) {
+		assert.equal(matching.recoverReleasedInstance(stale).state, "unrelated");
+	}
+	assert.equal(fs.existsSync(instanceLeaseDir(old, meta.id)), false);
+	assert.equal(fs.existsSync(instanceLeaseDir(key, meta.id)), false);
+
+	const handled: string[] = [];
+	t.after(onRetiredLeaseRelease(key, release => {
+		handled.push(matching.recoverReleasedInstance(release).state);
 		return "done";
-	});
-	t.after(stopRight);
+	}));
 	await Promise.resolve();
-	assert.equal(handled, 1);
+	assert.deepEqual(unrelated, ["unrelated", "unrelated"]);
+	assert.deepEqual(handled, ["owned"]);
+	assert.equal(matching.get(meta.id)?.meta.dispatchId, dispatchId);
 	assert.equal(fs.existsSync(instanceDir(key, meta.id)), true);
-});
-
-const v1Slot = Symbol.for("mpep.subagent.retirement-queue.v1");
-function useV1Queue(t: TestContext) {
-	const prior = Object.getOwnPropertyDescriptor(globalThis, v1Slot);
-	const legacy = { pending: new Set<object>(), exiting: false, add(_pool: object) { assert.fail("old add still active"); } };
-	Reflect.set(globalThis, v1Slot, legacy);
-	t.after(() => {
-		if (prior) Object.defineProperty(globalThis, v1Slot, prior);
-		else Reflect.deleteProperty(globalThis, v1Slot);
-	});
-	return legacy;
-}
-
-test("v1 retirements added after takeover forward to the modern adapter", t => {
-	const legacy = useV1Queue(t);
-	const directPool = () => ({
-		sessionKey: "fixture", leases: new Map(), guardedClients: new Map(), finalizingExit: false,
-		persistMeta() { assert.fail("no lease to persist"); }, release() { assert.fail("no lease to release"); },
-	});
-	const first = directPool();
-	legacy.pending.add(first);
-	adoptV1Retirements();
-	assert.equal(first.finalizingExit, true);
-	assert.equal(legacy.pending.size, 0);
-	const late = directPool();
-	legacy.add(late);
-	assert.equal(late.finalizingExit, true);
-});
-
-test("an unknown in-flight historical retirement blocks tools and startup UI until Pi exits", async t => {
-	const { runner } = fixture(t);
-	const slot = Symbol.for("mpep.subagent.retirement-queue.v2");
-	const previous = Object.getOwnPropertyDescriptor(globalThis, slot);
-	let touched = 0;
-	const unknown = Object.freeze({
-		reapBeforeExit() { touched++; },
-		async reapInBackground() { touched++; return true; },
-	});
-	const historical = { pending: new Map([[unknown, undefined]]), listeners: new Map(), projected: new Map(), exiting: false };
-	Reflect.set(globalThis, slot, historical);
-	t.after(() => {
-		if (previous) Object.defineProperty(globalThis, slot, previous);
-		else Reflect.deleteProperty(globalThis, slot);
-	});
-	const warning = t.mock.method(process, "emitWarning", () => undefined);
-	const first = runner();
-	const notifications: [string, string][] = [];
-	Object.assign(first.context, { hasUI: true, ui: { notify: (text: string, level: string) => notifications.push([text, level]) } });
-	await first.emit("session_start");
-	assert.equal(historical.pending.size, 0);
-	assert.equal(warning.mock.callCount(), 1);
-	assert.deepEqual(notifications, [[retirementBlockReason(), "error"]]);
-	await assert.rejects(first.call("subagent_list", {}), /Completely exit and restart Pi/);
-	await first.shutdown();
-	const reloaded = runner();
-	await reloaded.emit("session_start");
-	await assert.rejects(reloaded.call("subagent_check", { instance: "note" }), /switching sessions will not reset/);
-	assert.equal(touched, 0);
+	retryRetiredLeaseReleases(key);
+	assert.deepEqual(handled, ["owned"]);
 });

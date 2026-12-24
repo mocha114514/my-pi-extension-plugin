@@ -925,9 +925,6 @@ export class ChristinaRpcClient {
 		this.handleClose(null);
 	}
 
-	/** Legacy manager hook: containment is active continuously without snapshots. */
-	refreshUnixSnapshotAsync(): void {}
-
 	private recordContainmentError(error: unknown): void {
 		this.recordDiagnostic(error instanceof Error ? error.message : String(error));
 	}
