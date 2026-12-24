@@ -3,55 +3,31 @@ import { dirname, join } from "node:path";
 import { getCacheDir } from "../shared/paths.ts";
 
 const SAMPLE_RATE = 22050;
-const DURATION_S = 1.5;
-const BUBBLE_COUNT = 16;
-const SEED = 0xb0bb1e;
 
-/** Deterministic PRNG (LCG) so the synthesized waveform is stable across runs and tests. */
-function createRandom(): () => number {
-	let state = SEED >>> 0;
-	return () => {
-		state = (state * 1664525 + 1013904223) >>> 0;
-		return state / 0x100000000;
-	};
-};
+// Keep the final bubble from v1's seeded sequence, without the other 15 or the gaps.
+const BUBBLE_SAMPLES = 1911; // ~87 ms at 22.05 kHz
+const START_HZ = 511.25081481877714;
+const END_HZ = 1252.600207500905;
 
-/**
- * Synthesizes a ~1.5s "bubble stream": rapid bubble bloops that accelerate and
- * crescendo from quiet to loud. Each bubble is a sine chirp whose frequency rises
- * quickly (the acoustic signature of a real bubble) under a fast-attack,
- * exponentially-decaying envelope.
- */
+/** Renders a single upward chirp with the original attack and exponential decay. */
 export function synthesizeBubbleSamples(): Int16Array {
-	const random = createRandom();
-	const mix = new Float64Array(Math.round(SAMPLE_RATE * DURATION_S));
-	for (let i = 0; i < BUBBLE_COUNT; i++) {
-		const progress = i / (BUBBLE_COUNT - 1);
-		// Accelerating schedule: gaps shrink toward the end of the stream.
-		const startS = (DURATION_S - 0.12) * Math.pow(progress, 1.4);
-		const durationS = 0.045 + random() * 0.05;
-		const amplitude = 0.1 + 0.9 * Math.pow(progress, 1.6); // pronounced crescendo from quiet to loud
-		const startFreq = 350 + random() * 300;
-		const endFreq = startFreq * (1.6 + random() * 0.9);
-		renderBubble(mix, Math.round(startS * SAMPLE_RATE), Math.round(durationS * SAMPLE_RATE), startFreq, endFreq, amplitude);
-	}
-	return normalize(mix);
-}
-
-/** Renders one bubble: exponential frequency chirp, fast attack, exponential decay. */
-function renderBubble(mix: Float64Array, start: number, length: number, startFreq: number, endFreq: number, amplitude: number): void {
-	const attackSamples = Math.max(1, Math.round(0.004 * SAMPLE_RATE));
-	const decayTau = length / 3;
+	const samples = new Float64Array(BUBBLE_SAMPLES);
+	const rampSamples = Math.round(0.004 * SAMPLE_RATE);
+	const decayTau = samples.length / 3;
 	let phase = 0;
-	for (let n = 0; n < length && start + n < mix.length; n++) {
-		const freq = startFreq * Math.pow(endFreq / startFreq, n / length);
+
+	for (let n = 0; n < samples.length; n++) {
+		const freq = START_HZ * Math.pow(END_HZ / START_HZ, n / samples.length);
 		phase += (2 * Math.PI * freq) / SAMPLE_RATE;
-		const attack = Math.min(1, n / attackSamples);
-		mix[start + n] += Math.sin(phase) * attack * Math.exp(-n / decayTau) * amplitude;
+
+		// Mirror the 4 ms attack at the end so playback stops at silence, not mid-wave.
+		const ramp = Math.min(1, n / rampSamples, (samples.length - 1 - n) / rampSamples);
+		samples[n] = Math.sin(phase) * ramp * Math.exp(-n / decayTau);
 	}
+	return normalize(samples);
 }
 
-/** Scales the mix to 80% of full scale so overlapping bubbles never clip. */
+/** Scales the peak to 80% of full scale. */
 function normalize(mix: Float64Array): Int16Array {
 	let peak = 0;
 	for (const sample of mix) peak = Math.max(peak, Math.abs(sample));
@@ -84,9 +60,9 @@ export function encodeWav(samples: Int16Array): Buffer {
 const SOUND_DIR = "turn-notify";
 // Bump this version whenever the synthesis parameters change: the cached file is
 // keyed by name, and an unchanged duration would otherwise keep the stale WAV.
-const SOUND_VERSION = 1;
+const SOUND_VERSION = 2;
 const SOUND_FILE = `bubble-v${SOUND_VERSION}.wav`;
-const EXPECTED_SIZE = 44 + Math.round(SAMPLE_RATE * DURATION_S) * 2;
+const EXPECTED_SIZE = 44 + BUBBLE_SAMPLES * 2;
 
 /**
  * Writes the synthesized chime into the cache directory once and reuses it
