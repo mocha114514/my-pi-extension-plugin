@@ -9,7 +9,7 @@ const videoTools = () => import("../../mpep/responses-openai-hosted-tools/video-
 const overlay = () => import("../../mpep/responses-ws/provider-overlay.ts");
 const sdk = () => import("@earendil-works/pi-ai");
 
-const generic = "read_video";
+const media = "read_media";
 const attach = "attach_video";
 const physical = { api: "openai-responses", provider: "fixture", id: "explicit" } as Model<string>;
 const off = { ...physical, id: "other" };
@@ -20,20 +20,20 @@ const tool = (name: string, description = name): Tool => ({ name, description, p
 function history(): Message[] {
     return [
         {
-            role: "system", timestamp: 1, content: "Keep read_video in this text.",
-            toolsAdded: [tool("read"), tool(attach, "old"), tool(generic)],
+            role: "system", timestamp: 1, content: "Keep attach_video and read_media in this text.",
+            toolsAdded: [tool("read"), tool(attach, "old"), tool(media)],
         },
         { role: "user", timestamp: 2, content: "attach_video" },
         {
             role: "system", timestamp: 3, content: "Delta", sections: { other: "unchanged" },
-            toolsRemoved: [{ name: attach }, { name: generic }],
-            toolsAdded: [tool(attach, "current"), tool(generic), tool("edit")],
+            toolsRemoved: [{ name: attach }, { name: media }],
+            toolsAdded: [tool(attach, "current"), tool(media), tool("edit")],
         },
     ];
 }
 
 /** Use real Pi transcript semantics, but no provider, user profile or filesystem. */
-async function fixture(selection = selected, unavailable = false) {
+async function fixture(selection = selected) {
     const { installVideoTools } = await videoTools();
     const { normalizeContext, getCurrentTools } = await sdk();
     const active = new Set<string>();
@@ -48,9 +48,9 @@ async function fixture(selection = selected, unavailable = false) {
             video_read: model?.provider === physical.provider && model.id === physical.id && model.api === physical.api,
             web_search: true, image_generation: false,
         }),
-    }), () => unavailable);
+    }));
     // Registration happens after the hosted extension. No tool set should be frozen at install time.
-    for (const name of [generic, attach, "read", "edit"]) active.add(name);
+    for (const name of [media, attach, "read", "edit"]) active.add(name);
     function emit(name: string, event: object = {}) {
         return handlers.get(name)?.({ type: name, ...event }, { model: selection });
     }
@@ -86,35 +86,37 @@ test("video tools: route per physical request, including incremental redefinitio
     const snapshot = structuredClone(original);
     const baseline = prepare(original);
     assertAbsent(baseline, attach);
-    assert.deepEqual(names(baseline), ["read", generic, "edit"]);
+    assert.deepEqual(names(baseline), ["read", media, "edit"]);
     for (const model of [off, selected, { ...physical, provider: "unrelated" }]) {
         assert.equal(hooks.projectContext(model, baseline, request, true), baseline);
     }
     const routed = hooks.projectContext(physical, baseline, request, true);
-    assertAbsent(routed, generic);
-    assert.deepEqual(names(routed), ["read", attach, "edit"]);
+    assert.deepEqual(names(routed), ["read", attach, media, "edit"]);
+    const delta = routed.messages[2];
+    assert.equal(delta.role, "system");
+    assert.deepEqual(delta.toolsRemoved, [{ name: media }]);
     assert.equal(getCurrentTools(routed.messages).find(t => t.name === attach)?.description, "current");
     assert.equal(routed.messages[1], original[1]);
     assert.equal(routed.messages[0].content, original[0].content);
     assert.equal(routed.messages.length, original.length);
     assert.deepEqual(original, snapshot);
-    assert.deepEqual([...active], [generic, attach, "read", "edit"]);
-    assert.deepEqual(names(hooks.projectContext(off, prepare(original), request, true)), ["read", generic, "edit"]);
+    assert.deepEqual([...active], [media, attach, "read", "edit"]);
+    assert.deepEqual(names(hooks.projectContext(off, prepare(original), request, true)), ["read", media, "edit"]);
 });
 
-test("video tools: never revive a disabled, absent or removed attachment or fall back to the generic tool", async () => {
+test("video tools: never revive a disabled, absent or removed attachment", async () => {
     const { hooks, prepare, names, active } = await fixture();
     const baseline = prepare(history());
     active.delete(attach);
     assert.equal(hooks.canAttach(), false);
-    assert.deepEqual(names(hooks.projectContext(physical, baseline, request, true)), ["read", "edit"]);
+    assert.deepEqual(names(hooks.projectContext(physical, baseline, request, true)), ["read", media, "edit"]);
     const disabled = prepare(history());
     active.add(attach);
-    assert.deepEqual(names(hooks.projectContext(physical, disabled, request, true)), ["read", "edit"]);
+    assert.deepEqual(names(hooks.projectContext(physical, disabled, request, true)), ["read", media, "edit"]);
     const removed = prepare([...history(), { role: "system", content: "", timestamp: 4, toolsRemoved: [{ name: attach }] }]);
-    assert.deepEqual(names(hooks.projectContext(physical, removed, request, true)), ["read", "edit"]);
-    active.delete(generic);
-    assert.deepEqual(names(prepare(history())), ["read", "edit"]);
+    assert.deepEqual(names(hooks.projectContext(physical, removed, request, true)), ["read", media, "edit"]);
+    const absent = prepare([{ role: "system", content: "", timestamp: 1, toolsAdded: [tool("read")] }]);
+    assert.deepEqual(names(hooks.projectContext(physical, absent, request, true)), ["read"]);
     assert.deepEqual(names(hooks.projectContext(physical, prepare([]), request, true)), []);
 });
 
@@ -124,22 +126,22 @@ test("video tools: codemode-only exposure stays a sample, not a direct tool or u
         `### \`${name}\``, "Tool description.", "", "codemode tool declaration:", "```ts",
         `declare const tools: { ${name}(args: {`, "  // Local file", "  path: string;", "}): Promise<string>; };", "```",
     ].join("\n");
-    const codemode = [sample(attach), sample("read"), sample(generic)].join("\n\n");
+    const codemode = [sample(attach), sample("read"), sample(media)].join("\n\n");
     const baseline = prepare([{
         role: "system", content: "", timestamp: 1, sections: { codemode, other: attach },
-        toolsAdded: [tool(attach), tool(generic), tool("codemode")],
+        toolsAdded: [tool(attach), tool("codemode")],
     }]);
     const head = baseline.messages[0];
     assert.equal(head.role, "system");
     assert.ok(!head.sections?.codemode?.includes(attach));
-    assert.ok(head.sections?.codemode?.includes(generic));
+    assert.ok(head.sections?.codemode?.includes(media));
     const native = hooks.projectContext(physical, baseline, request, true);
     const projected = native.messages[0];
     assert.equal(projected.role, "system");
     assert.equal(projected.sections?.other, attach);
     assert.ok(projected.sections?.codemode?.includes(sample("read")));
     assert.ok(projected.sections?.codemode?.includes(sample(attach)));
-    assert.ok(!projected.sections?.codemode?.includes(generic));
+    assert.ok(projected.sections?.codemode?.includes(sample(media)));
     assert.deepEqual(names(native), ["codemode"]);
 });
 
@@ -150,7 +152,8 @@ test("video tools: check the issuing message's model and current active tools fo
     reply(physical, "call", attach);
     assert.deepEqual(hooks.modelForCall("call"), physical);
     assert.equal(blocked(attach, "call"), false);
-    assert.equal(blocked(generic, "call"), true);
+    // The native hook never decides whether the media reader can execute.
+    assert.equal(emit("tool_call", { toolName: media, toolCallId: "call", input: {} }), undefined);
     assert.equal(blocked("read", "unrelated"), false);
     active.delete(attach);
     assert.equal(blocked(attach, "call"), true);
@@ -162,36 +165,71 @@ test("video tools: check the issuing message's model and current active tools fo
     assert.equal(blocked(attach, "call"), true);
     prepare(history());
     reply(off, "script", "codemode");
-    assert.equal(blocked(generic, "script/1", "script"), false);
     assert.equal(blocked(attach, "script/2", "script"), true);
-    assert.equal(blocked(generic, "call"), true);
+    assert.equal(blocked(attach, "call"), true);
     hooks.projectContext(physical, prepare(history()), request, true);
     reply(physical, "next", "codemode");
-    assert.equal(blocked(generic, "next/1", "next"), true);
+    assert.equal(emit("tool_call", {
+        toolName: media, toolCallId: "next/1", parentToolCallId: "next", input: {},
+    }), undefined);
     assert.equal(blocked(attach, "next/1/1", "next/1"), false);
     emit("agent_end");
     assert.equal(hooks.modelForCall("next"), undefined);
     assert.equal(hooks.canAttach(), false);
 });
 
-test("video tools: a missing route or skipped bridge grants neither native attachment nor generic fallback", async () => {
+test("video tools: a missing route, skipped bridge or mismatched reply cannot authorize attachment", async () => {
     for (const selection of [physical, selected]) {
-        const f = await fixture(selection, true);
+        const f = await fixture(selection);
         const baseline = f.prepare(history());
-        assert.deepEqual(f.names(baseline), ["read", "edit"]);
+        assertAbsent(baseline, attach);
         f.reply(physical, "call", attach);
         assert.equal(f.blocked(attach, "call"), true);
-        assert.equal(f.blocked(generic, "call"), true);
     }
     const f = await fixture();
     const baseline = f.prepare(history());
-    assert.deepEqual(f.names(f.hooks.projectContext(physical, baseline, request, false)), ["read", "edit"]);
+    const skipped = f.hooks.projectContext(physical, baseline, request, false);
+    assert.deepEqual(f.names(skipped), ["read", media, "edit"]);
     f.reply(physical, "script", "codemode");
     assert.equal(f.blocked(attach, "script/1", "script"), true);
-    assert.equal(f.blocked(generic, "script/2", "script"), true);
     f.hooks.projectContext(physical, f.prepare(history()), request, true);
     f.reply({ ...physical, id: "changed" }, "wrong", attach);
     assert.equal(f.blocked(attach, "wrong"), true);
+});
+
+test("video tools: publish physical rules for the session, independently of routing and attachment", async () => {
+    const { usesNativeVideo } = await import("../../mpep/shared/media/access.ts");
+    const { hooks, prepare, active, emit } = await fixture();
+    const first = {} as ModelRegistry;
+    const next = {} as ModelRegistry;
+
+    assert.equal(usesNativeVideo(first, physical), false);
+    hooks.bindSession(first);
+    assert.equal(usesNativeVideo(first, physical), true);
+    for (const model of [off, selected, { ...physical, provider: "unrelated" }, { ...physical, api: "pi-virtual" }]) {
+        assert.equal(usesNativeVideo(first, model), false);
+    }
+
+    hooks.projectContext(physical, prepare(history()), request, false);
+    assert.equal(hooks.canAttach(), false);
+    assert.equal(usesNativeVideo(first, physical), true);
+    active.delete(attach);
+    hooks.projectContext(physical, prepare(history()), request, true);
+    assert.equal(hooks.canAttach(), false);
+    emit("model_select", { model: off });
+    emit("agent_end");
+    assert.equal(usesNativeVideo(first, physical), true);
+
+    hooks.bindSession(next);
+    assert.equal(usesNativeVideo(first, physical), false);
+    assert.equal(usesNativeVideo(next, physical), true);
+    emit("session_shutdown");
+    assert.equal(usesNativeVideo(next, physical), false);
+
+    // SDK disposal also runs the session reset without a shutdown event.
+    hooks.bindSession(first);
+    hooks.resetSession();
+    assert.equal(usesNativeVideo(first, physical), false);
 });
 
 test("video tools: both provider entry points compose with WS in either order and detach independently", async () => {
@@ -229,7 +267,7 @@ test("video tools: both provider entry points compose with WS in either order an
         provider.stream(physical, context, request);
         provider.streamSimple(physical, context, request);
         for (const call of calls) {
-            assert.deepEqual(names(call.context), ["read", attach, "edit"]);
+            assert.deepEqual(names(call.context), ["read", attach, media, "edit"]);
             assert.deepEqual(call.options?.headers, { ws: "on", search: "on" });
         }
         provider.streamSimple(physical, context, { ...request, disableContinuation: true });

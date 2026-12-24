@@ -5,9 +5,10 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test, { after, type TestContext } from "node:test";
 import { resolve as resolveModule } from "import-meta-resolve";
-import type { AssistantMessage, Message, Model, Provider, StreamOptions } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, Model, Provider, StreamOptions, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ContextEvent, Extension, ExtensionFactory, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { CitationCollector, type MpepWebSearchTextContent } from "../../mpep/responses-openai-hosted-tools/citations.ts";
+import type { MediaReader, VideoReader } from "../../mpep/shared/media/types.ts";
 
 // Redirect Pi before any runtime import. Only session lifecycle tests create
 // this isolated profile; other tests project history without a session_start.
@@ -28,6 +29,8 @@ assert.equal(getCacheDir(), cache);
 const { fauxAssistantMessage, fauxToolCall, getCurrentSystemMessage, normalizeContext, resolveTranscript } =
 	await import("@earendil-works/pi-ai");
 const { default: search } = await import("../../mpep/responses-openai-hosted-tools/index.ts");
+const { default: mediaReader } = await import("../../mpep/media-reader/index.ts");
+const { usesNativeVideo } = await import("../../mpep/shared/media/access.ts");
 
 // Pi's inline factory loader is internal. Resolve it next to the installed SDK
 // so registration and both event phases run without discovery of local extensions.
@@ -173,14 +176,7 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 		hasConfiguredAuth: () => true,
 	} as unknown as ModelRegistry;
 	const selected = { ...model, api: "pi-virtual", id: "virtual" };
-	const runner = await runnerFor([ws, search], ["read_video"], registry, selected);
-	const genericVisible = async () => {
-		const [head] = await runner.emitContext([{
-			role: "system", timestamp: 0, content: "",
-			toolsAdded: [{ name: "read_video", description: "Read video", parameters: { type: "object" } }],
-		}]);
-		return head.role === "system" && head.toolsAdded?.[0]?.name === "read_video";
-	};
+	const runner = await runnerFor([ws, search], [], registry, selected);
 	const sessionId = runner.createContext().sessionManager.getSessionId();
 	const start = () => runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
 	const fetch = async () => assert.fail("Unexpected HTTP request");
@@ -203,7 +199,10 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 	await runner.emit({ type: "session_start", reason: "startup" });
 	await start();
 	assert.equal(runtime.prepareRequest, original);
-	assert.equal(await genericVisible(), true);
+	// Native priority is published for the physical ID, not the virtual selection.
+	// It does not depend on whether the transport can currently be installed.
+	assert.equal(usesNativeVideo(registry, selected), false);
+	assert.equal(usesNativeVideo(registry, model), true);
 	catalog = [model];
 	await start();
 	await check(true);
@@ -221,27 +220,28 @@ test("Responses lifecycle: late models, changed APIs, external ownership and SDK
 	await start();
 	assert.equal(runtime.prepareRequest, original);
 	assert.equal(foreign, base);
-	assert.equal(await genericVisible(), false);
+	assert.equal(usesNativeVideo(registry, model), true);
 	foreign = undefined;
 	await start();
 	await check(true);
 	await runner.emit({ type: "session_shutdown", reason: "reload" });
+	assert.equal(usesNativeVideo(registry, model), false);
 	assert.equal(runtime.prepareRequest, original);
 
 	await runner.emit({ type: "session_start", reason: "reload" });
 	await start();
 	cleanupSessionResources("unrelated-session");
+	assert.equal(usesNativeVideo(registry, model), true);
 	await check(true);
 	// Direct SDK disposal invalidates extension APIs without sending shutdown.
 	runner.invalidate();
 	cleanupSessionResources(sessionId);
+	assert.equal(usesNativeVideo(registry, model), false);
 	assert.equal(runtime.prepareRequest, original);
 	await check(false);
 });
 
-test("hosted video: an unauthenticated external A cannot suppress read_video on virtual route B", async (t) => {
-	const external = "fixture-a";
-	await setupProfile(t, external, [{ id: "native", "openai-hosted-tools": { video_read: true } }]);
+async function offlineResponses(t: TestContext) {
 	// Registration queues availability checks for every built-in. Supply only
 	// synthetic state, including a dummy Vertex key to avoid ambient ADC probes.
 	const env = process.env;
@@ -259,9 +259,90 @@ test("hosted video: an unauthenticated external A cannot suppress read_video on 
 	});
 	t.after(() => runtime.dispose());
 	const registry = new ModelRegistry(runtime);
-	const b = runtime.getModels("openai").find(m => m.api === "openai-responses");
-	assert.ok(b);
-	await runtime.setRuntimeApiKey(b.provider, "sk-offline");
+	const model = runtime.getModels("openai").find(m => m.api === "openai-responses");
+	assert.ok(model);
+	await runtime.setRuntimeApiKey(model.provider, "sk-offline");
+	t.after(() => assert.equal(network.mock.callCount(), 0));
+	return { runtime, registry, model };
+}
+
+async function startMediaSession(
+	t: TestContext, registry: ModelRegistry, selected: Model<string>, active: string[],
+	factories: ExtensionFactory[] = [search, mediaReader],
+) {
+	const runner = await runnerFor(factories, active, registry, selected);
+	await runner.emit({ type: "session_start", reason: "startup" });
+	t.after(async () => { await runner.emit({ type: "session_shutdown", reason: "quit" }); });
+	await runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
+	await runner.emit({ type: "agent_start" });
+	return runner;
+}
+
+type MediaRunner = Awaited<ReturnType<typeof startMediaSession>>;
+
+function mediaDeclarations(runner: MediaRunner, names = ["read_media", "attach_video"]) {
+	return names.map(name => {
+		const definition = runner.getToolDefinition(name);
+		assert.ok(definition, `Expected Pi to register ${name}`);
+		return structuredClone({ name, description: definition.description, parameters: definition.parameters });
+	});
+}
+
+interface ResponsesBody {
+	tools?: { type: string; name?: string; parameters?: { properties?: Record<string, unknown> } }[];
+	input?: { type?: string; call_id?: string; output?: string | { type: string; audio_url?: string }[] }[];
+}
+
+// Capture the finalized HTTP body after Pi serialization and all request overlays.
+// Return one synthetic SSE item through the real Responses parser.
+async function sendResponses(
+	runner: MediaRunner, registry: ModelRegistry, selected: Model<string>, history: Message[], item: object,
+) {
+	const projected = await runner.emitContext(history);
+	const ctx = runner.createContext();
+	let body: ResponsesBody = {};
+	const reply = await registry.streamSimple(selected, { messages: convertToLlm(projected) }, {
+		maxRetries: 0,
+		sessionId: ctx.sessionManager.getSessionId(),
+		signal: ctx.signal,
+		onPayload: () => undefined,
+		fetch: async (input, init) => {
+			body = await new Request(input, init).json() as ResponsesBody;
+			const events = [
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { status: "completed", output: [item] } },
+			];
+			return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		},
+	}).result();
+	return { projected, body, reply };
+}
+
+async function mediaRequest(
+	runner: MediaRunner, registry: ModelRegistry, selected: Model<string>,
+	history: Message[], args: Record<string, unknown>,
+) {
+	const name = "read_media";
+	const { projected, body, reply } = await sendResponses(runner, registry, selected, history, {
+		type: "function_call", id: "fc_media", call_id: "call_media", name, arguments: JSON.stringify(args),
+	});
+	const tools = body.tools ?? [];
+	assert.equal(reply.stopReason, "toolUse", reply.errorMessage ?? "Expected a tool call");
+	const call = reply.content.find(block => block.type === "toolCall");
+	assert.ok(call && call.name === name);
+	await runner.emitMessageEnd({ type: "message_end", message: reply });
+	const event = { type: "tool_call" as const, toolName: call.name, toolCallId: call.id, input: call.arguments };
+	const permission = await runner.emitToolCall(event);
+	const names = tools.filter(tool => tool.type === "function").map(tool => tool.name);
+	return { projected, tools, names, reply, event, blocked: permission?.block === true };
+}
+
+test("hosted video: an unauthenticated external A cannot suppress read_media on virtual route B", async (t) => {
+	const external = "fixture-a";
+	await setupProfile(t, external, [{ id: "native", "openai-hosted-tools": { video_read: true } }]);
+	const { runtime, registry, model: b } = await offlineResponses(t);
 	registry.registerProvider(external, {
 		api: "openai-responses", baseUrl: "https://fixture.invalid/v1",
 		models: [{ id: "native", name: "Native", reasoning: false, input: ["text"],
@@ -280,49 +361,181 @@ test("hosted video: an unauthenticated external A cannot suppress read_video on 
 	const resolve = () => runtime.resolveModel(virtual, [], { reason: "direct", thinkingLevel: "off" });
 	assert.equal(registry.hasConfiguredAuth(a), false);
 	await assert.rejects(resolve, /no credentials/);
-	const runner = await runnerFor([search], ["read_video", "attach_video"], registry, virtual);
-	await runner.emit({ type: "session_start", reason: "startup" });
-	t.after(async () => { await runner.emit({ type: "session_shutdown", reason: "quit" }); });
-	await runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, { cwd: agentDir });
-	const context = () => runner.emitContext([{
-		role: "system", timestamp: 0, content: "",
-		toolsAdded: ["read_video", "attach_video"].map(name => ({ name, description: name, parameters: { type: "object" } })),
-	}]);
+	const runner = await startMediaSession(t, registry, virtual, ["read_media", "attach_video"]);
+	const history: Message[] = [{
+		role: "system", timestamp: 0, content: "", toolsAdded: mediaDeclarations(runner),
+	}];
+	const request = () => mediaRequest(runner, registry, virtual, history, { path: "clip.mp4" });
 
-	// Inspect what the real Responses adapter sends, not only the pre-route tool list.
 	target = b;
-	let names: string[] = [];
-	const reply = await registry.streamSimple(virtual, { messages: convertToLlm(await context()) }, {
-		maxRetries: 0,
-		fetch: async (input, init) => {
-			const body = await new Request(input, init).json() as { tools?: { name: string }[] };
-			names = body.tools?.map(tool => tool.name) ?? [];
-			const item = { type: "function_call", id: "fc_video", call_id: "call_video", name: "read_video", arguments: "{}" };
-			const events = [
-				{ type: "response.output_item.done", output_index: 0, item },
-				{ type: "response.completed", response: { status: "completed", output: [item] } },
-			];
-			return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), {
-				headers: { "content-type": "text/event-stream" },
-			});
-		},
-	}).result();
-	assert.equal(reply.provider, b.provider);
-	assert.equal(reply.stopReason, "toolUse", reply.errorMessage ?? "Expected a tool call from B");
-	const call = reply.content.find(block => block.type === "toolCall");
-	assert.ok(call);
-	await runner.emitMessageEnd({ type: "message_end", message: reply });
-	const permission = await runner.emitToolCall({ type: "tool_call", toolName: call.name, toolCallId: call.id, input: {} });
-	assert.deepEqual({ names, blocked: permission?.block === true }, { names: ["read_video"], blocked: false });
+	const ordinary = await request();
+	assert.equal(ordinary.reply.provider, b.provider);
+	assert.deepEqual(ordinary.names, ["read_media"]);
+	const properties = ordinary.tools.find(tool => tool.name === "read_media")?.parameters?.properties;
+	assert.ok(properties?.count);
+	assert.equal(properties.audio, undefined);
+	assert.equal(ordinary.blocked, false);
 
-	// Once A can actually be chosen, keep the existing fail-closed policy.
+	// A is externally owned: no attachment bridge, but native priority still
+	// rules out generic video. Assert at dispatch, not before virtual resolution.
 	await runtime.setRuntimeApiKey(external, "sk-offline-a");
 	target = a;
 	assert.equal((await resolve()).model.provider, external);
-	const [head] = await context();
-	assert.equal(head.role, "system");
-	assert.deepEqual(head.toolsAdded ?? [], []);
-	assert.equal(network.mock.callCount(), 0);
+	const externalRequest = await request();
+	assert.equal(externalRequest.reply.provider, external);
+	assert.deepEqual(externalRequest.names, []);
+	assert.equal(externalRequest.blocked, true);
+});
+
+test("media reader: audio and frame selection reach Responses without the hosted extension", async (t) => {
+	const { registry, model } = await offlineResponses(t);
+	await setupProfile(t, model.provider, [{ id: model.id, "media-reader": { audio: true } }]);
+	const active = ["read_media"];
+	const runner = await startMediaSession(t, registry, model, active, [mediaReader]);
+	const history: Message[] = [
+		{ role: "system", timestamp: 0, content: "", toolsAdded: mediaDeclarations(runner, active) },
+		{ role: "user", timestamp: 1, content: "Inspect the recording." },
+	];
+	const result = await mediaRequest(runner, registry, model, history, {
+		path: "clip.mp4", count: 1, audio: true,
+	});
+	assert.deepEqual(result.names, ["read_media"]);
+	const properties = result.tools.find(tool => tool.name === "read_media")?.parameters?.properties;
+	assert.ok(properties?.audio && properties.count);
+	assert.equal(result.blocked, false);
+});
+
+for (const audio of [false, true]) {
+	test(`hosted video: native attachment with generic audio ${audio ? "enabled" : "disabled"}`, async (t) => {
+		const { registry, model } = await offlineResponses(t);
+		await setupProfile(t, model.provider, [{
+			id: model.id, "openai-hosted-tools": { video_read: true }, "media-reader": { audio },
+		}]);
+		const runner = await startMediaSession(t, registry, model, ["read_media", "attach_video"]);
+		const history: Message[] = [
+			{ role: "system", timestamp: 0, content: "", toolsAdded: mediaDeclarations(runner) },
+			{ role: "user", timestamp: 1, content: "Inspect the recording." },
+		];
+		const result = await mediaRequest(runner, registry, model, history, {
+			path: "recording.wav", audio: true,
+		});
+		assert.ok(result.tools.some(tool => tool.type === "video_read"));
+		assert.deepEqual(result.names.sort(), audio ? ["attach_video", "read_media"] : ["attach_video"]);
+		assert.equal(result.blocked, !audio);
+		if (audio) {
+			const properties = result.tools.find(tool => tool.name === "read_media")?.parameters?.properties;
+			assert.ok(properties);
+			assert.deepEqual(Object.keys(properties).sort(), ["audio", "endSeconds", "path", "startSeconds"]);
+		}
+	});
+}
+
+// The production entry point constructs its decoder internally. Inject only the
+// reader here; permissions, clip retention and payload conversion stay connected.
+function withMediaReader(reader: MediaReader & VideoReader): ExtensionFactory {
+	return async pi => {
+		const { loadMediaRules } = await import("../../mpep/media-reader/config.ts");
+		const { installMediaPermissions } = await import("../../mpep/media-reader/permissions.ts");
+		const { installMediaRouting } = await import("../../mpep/media-reader/routing.ts");
+		const { createMediaTool } = await import("../../mpep/media-reader/tool.ts");
+		const { createToolAudioStore } = await import("../../mpep/shared/tool-audio.ts");
+		const permissions = installMediaPermissions(pi);
+		const store = createToolAudioStore(pi);
+		pi.registerTool(createMediaTool({
+			getReader: () => reader,
+			requireAccess: permissions.requireAccess,
+			stageAudio: store.register,
+		}));
+		let detach: (() => void) | undefined;
+		pi.on("session_start", async (_event, ctx) => {
+			const rules = await loadMediaRules(join(agentDir, "models.json"));
+			detach = installMediaRouting(ctx, rules, permissions, store);
+		});
+		pi.on("session_shutdown", () => detach?.());
+	};
+}
+
+test("media reader: a successful read reaches its Responses tool output alongside native video", async t => {
+	const { registry, model } = await offlineResponses(t);
+	await setupProfile(t, model.provider, [{
+		id: model.id, "openai-hosted-tools": { video_read: true }, "media-reader": { audio: true },
+	}]);
+	const { wavFromPcm } = await import("../../mpep/shared/media/audio/read.ts");
+	const silence = wavFromPcm(Buffer.alloc(320), 16_000, 1);
+	const encoded = silence.toString("base64");
+	const media = withMediaReader({
+		async probe() {
+			return { durationSeconds: 0.01, width: 0, height: 0, sourceFps: 0, hasAudio: true };
+		},
+		async readAudio(_path, { startSeconds }) {
+			return { startSeconds, mimeType: "audio/wav", data: silence };
+		},
+		readFrames: () => assert.fail("Unexpected frame decoding"),
+		readVideo: () => assert.fail("Unexpected video read"),
+	});
+	const runner = await startMediaSession(t, registry, model, ["read_media", "attach_video"], [search, media]);
+	const history: Message[] = [
+		{ role: "system", timestamp: 0, content: "", toolsAdded: mediaDeclarations(runner) },
+		{ role: "user", timestamp: 1, content: "Inspect the recording." },
+	];
+	const { reply, event, blocked } = await mediaRequest(runner, registry, model, history, {
+		path: "silence.wav", audio: true,
+	});
+	assert.equal(blocked, false);
+	const tool = runner.getToolDefinition(event.toolName);
+	assert.ok(tool);
+	const { toolCallId, toolName, input } = event;
+	const ctx = runner.createToolContext(toolCallId, runner.createContext().signal);
+	const started = performance.now();
+	const result = await tool.execute(toolCallId, input, ctx.signal, undefined, ctx);
+	const durationMs = Math.round(performance.now() - started);
+
+	// Pi reports the original input and details before finalizing the result.
+	// A listener can observe this call without returning any replacement.
+	const hook = await runner.emitToolResult({
+		type: "tool_result", toolCallId, toolName, input,
+		content: result.content, details: result.details, usage: result.usage,
+		...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+		isError: result.isError === true,
+	});
+	const isError = hook?.isError ?? (result.isError === true);
+	const finalized = {
+		...result,
+		content: hook?.content ?? result.content,
+		details: hook?.details ?? result.details,
+		usage: hook?.usage ?? result.usage,
+	};
+	if (hook?.structuredContent !== undefined) finalized.structuredContent = hook.structuredContent;
+	else if (hook?.content) delete finalized.structuredContent;
+	await runner.emit({ type: "tool_execution_end", toolCallId, toolName, result: finalized, isError, durationMs });
+
+	// Pi's extension API leaves details untyped. Check that the actual value
+	// survives session serialization, but pass the original to the message hooks.
+	const details = finalized.details;
+	assert.ok(details && typeof details === "object" && "mpepAudio" in details);
+	assert.deepEqual<ToolResultMessage["details"]>(details, JSON.parse(JSON.stringify(details)));
+	const message: ToolResultMessage = {
+		role: "toolResult", toolCallId, toolName, isError, durationMs, timestamp: Date.now(),
+		content: finalized.content ?? [], details, usage: finalized.usage,
+	};
+	await runner.emit({ type: "message_start", message });
+	const completed = (await runner.emitMessageEnd({ type: "message_end", message })) ?? message;
+	assert.ok(completed.role === "toolResult" && !completed.isError);
+	history.push(reply, structuredClone(completed));
+	const next = await sendResponses(runner, registry, model, history, {
+		type: "message", role: "assistant", id: "msg_done", status: "completed",
+		content: [{ type: "output_text", text: "Done.", annotations: [] }],
+	});
+	assert.equal(next.reply.stopReason, "stop", next.reply.errorMessage ?? "Expected the follow-up to complete");
+	assert.ok(next.body.tools?.some(tool => tool.type === "video_read"));
+	const output = next.body.input?.find(item =>
+		item.type === "function_call_output" && item.call_id === "call_media")?.output;
+	assert.ok(Array.isArray(output));
+	assert.ok(output.some(part => part.type === "input_text"));
+	assert.deepEqual(output.filter(part => part.type === "input_audio"), [
+		{ type: "input_audio", audio_url: `data:audio/wav;base64,${encoded}` },
+	]);
+	assert.equal(JSON.stringify(history).includes(encoded), false);
 });
 
 test("hosted images: publish image-only and mixed replies, then replay only the provider content", async (t) => {
@@ -406,31 +619,33 @@ test("search context: restore signed text only for the request, preserving promp
 	assert.deepEqual(projected, transcript(source));
 });
 
-test("hosted tools: Pi chains video permissions and citation restoration on the same request", async () => {
+test("hosted tools: Pi chains media permissions and citation restoration on the same request", async (t) => {
+	const { registry, model } = await offlineResponses(t);
+	await setupProfile(t, model.provider, [{ id: model.id, "openai-hosted-tools": { web_search: true } }]);
+	const active = ["check", "read_media"];
+	const runner = await startMediaSession(t, registry, model, active);
 	const { displayed, source } = citedAnswer();
 	const history = transcript(displayed);
 	const head = history[0];
 	assert.ok(head.role === "system");
-	const generic = { name: "read_video", description: "Read video", parameters: { type: "object" } };
-	head.toolsAdded = [...(head.toolsAdded ?? []), generic, { ...generic, name: "attach_video" }];
+	head.toolsAdded?.push(...mediaDeclarations(runner));
 	const snapshot = structuredClone(history);
-	const active = ["lookup", "read_video"];
-	const runner = await runnerFor([search], active);
-	const projected = await runner.emitContext(history);
-	const expected = transcript(source);
-	assert.ok(expected[0].role === "system");
-	expected[0].toolsAdded?.push(generic);
-	assert.deepEqual(projected, expected);
+	const result = await mediaRequest(runner, registry, model, history, { path: "clip.mp4" });
 	assert.deepEqual(history, snapshot);
+	assert.deepEqual(result.names.sort(), ["check", "read_media"]);
+	assert.ok(result.tools.some(tool => tool.type === "web_search"));
 
-	// The message_end observer must survive the search handler, and permissions
-	// must be checked again if Pi revokes the tool after building the request.
-	const call = fauxToolCall("read_video", {}, { id: "call_video" });
-	await runner.emitMessageEnd({ type: "message_end", message: { ...source, content: [call] } });
-	const event = { type: "tool_call" as const, toolName: call.name, toolCallId: call.id, input: {} };
-	assert.notEqual((await runner.emitToolCall(event))?.block, true);
+	// The generic declaration can be narrowed after routing. Everything else,
+	// including the original tool timeline, should match the signed transcript.
+	const restored = result.projected.map(message => message.role === "system" && message.toolsAdded
+		? { ...message, toolsAdded: message.toolsAdded.filter(tool => tool.name !== "read_media") }
+		: message);
+	assert.deepEqual(restored, transcript(source));
+
+	// Revoking the tool after the request must still prevent execution.
+	assert.equal(result.blocked, false);
 	active.pop();
-	assert.equal((await runner.emitToolCall(event))?.block, true);
+	assert.equal((await runner.emitToolCall(result.event))?.block, true);
 });
 
 test("search context: signature matching uses Pi's exact JSON prefix and preserves raw legacy IDs", () => {

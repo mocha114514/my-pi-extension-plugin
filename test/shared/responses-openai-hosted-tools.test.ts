@@ -19,6 +19,7 @@ import { installHostedToolsRouting } from "../../mpep/responses-openai-hosted-to
 import { installVideoTools } from "../../mpep/responses-openai-hosted-tools/video-tools.ts";
 import { parseWsRules } from "../../mpep/responses-ws/config.ts";
 import { installResponsesOverlay } from "../../mpep/responses-ws/provider-overlay.ts";
+import { usesNativeVideo } from "../../mpep/shared/media/access.ts";
 
 const model = { provider: "custom", id: "arbitrary/model", api: "openai-responses" };
 const off = { web_search: false, image_generation: false, video_read: false };
@@ -195,7 +196,7 @@ function captureProvider(physical: Model<string>, active: string[] = []) {
 
 test("hosted tools: physical routes project only permitted video tools and share WS without leaking state", async () => {
     const physical = model as Model<string>;
-    const active = ["lookup", "read_video", "attach_video"];
+    const active = ["lookup", "attach_video"];
     const { pi, registry, prepare, dispatch, sentTools } = captureProvider(physical, active);
     let rules = parseHostedToolsRules(documentFor({ image_generation: true }, {
         other: { [key]: all },
@@ -220,6 +221,7 @@ test("hosted tools: physical routes project only permitted video tools and share
         },
     };
     const videoTools = installVideoTools(pi, () => rules);
+    videoTools.bindSession(registry);
     const hosted = installHostedToolsRouting(registry, model.provider, () => rules, videoTools, bridge,
         () => assert.fail("Unexpected video setup failure"));
     assert.equal(hosted.status, "installed");
@@ -234,7 +236,7 @@ test("hosted tools: physical routes project only permitted video tools and share
     const onPayload = async () => replacement;
     for (const path of ["stream", "streamSimple"] as const) {
         const options = await dispatch(path, physical, { onPayload }, request);
-        assert.deepEqual(sentTools(), ["lookup", "read_video"]);
+        assert.deepEqual(sentTools(), ["lookup"]);
         assert.ok(options?.onPayload);
         assert.equal(options.headers?.["x-test-ws"], "active");
         assert.deepEqual(await options.onPayload({}, physical), {
@@ -248,11 +250,15 @@ test("hosted tools: physical routes project only permitted video tools and share
     }
 
     const video = { ...physical, id: "other" };
+    // The native extension publishes priority for the physical route. The generic
+    // tool owns its own declaration and is not installed in this transport fixture.
+    assert.equal(usesNativeVideo(registry, physical), false);
+    assert.equal(usesNativeVideo(registry, video), true);
     const onResponse = () => {};
     const onProviderStreamEvent = () => {};
     assert.equal((await dispatch("stream", video, {}))?.onPayload, undefined);
     const warm = await dispatch("streamSimple", video, { onPayload, disableContinuation: true }, request);
-    assert.deepEqual(sentTools(), ["lookup", "read_video"]);
+    assert.deepEqual(sentTools(), ["lookup"]);
     assert.equal(warm?.onPayload, onPayload);
     assert.deepEqual(wrapped, []);
 
@@ -271,13 +277,14 @@ test("hosted tools: physical routes project only permitted video tools and share
     assert.deepEqual(wrapped, [video, video]);
     assert.equal(observed.length, 2);
     assert.deepEqual(history, snapshot);
-    assert.deepEqual(getCurrentTools(request.messages).map(tool => tool.name), ["lookup", "read_video"]);
+    assert.deepEqual(getCurrentTools(request.messages).map(tool => tool.name), ["lookup"]);
 
     // A child may inherit a transcript but not its tools. Losing the local attachment
     // permission must not turn the physical model's native capability on or off.
     active.splice(1);
     const restricted = prepare(history);
     assert.equal(videoTools.canAttach(), false);
+    assert.equal(usesNativeVideo(registry, video), true);
     const allowed = await dispatch("stream", video, { onPayload }, restricted);
     assert.deepEqual(sentTools(), ["lookup"]);
     assert.ok(allowed?.onPayload);
@@ -289,6 +296,7 @@ test("hosted tools: physical routes project only permitted video tools and share
     rules = emptyHostedToolsRules();
     assert.equal(await hook(replacement, video), replacement);
     hosted.dispose();
+    videoTools.resetSession();
     assert.ok(ws.isCurrent());
     ws.dispose();
 });
@@ -299,11 +307,12 @@ test("hosted tools: a skipped or failed video bridge leaves search, images and t
     const skipped = { wrapOptions<T extends StreamOptions>(_model: Model<string>, options: T) { return options; } };
     const failed = { wrapOptions(): never { throw new Error("video setup failed"); } };
     for (const bridge of [skipped, undefined, failed]) {
-        const active = ["attach_video", "read_video"];
+        const active = ["attach_video"];
         const { pi, registry, prepare, dispatch, sentTools } = captureProvider(physical, active);
         let warnings = 0;
         let calls = 0;
         const videoTools = installVideoTools(pi, () => rules);
+        videoTools.bindSession(registry);
         const hosted = installHostedToolsRouting(registry, model.provider, () => rules, videoTools, bridge,
             () => { warnings++; });
         assert.equal(hosted.status, "installed");
@@ -314,6 +323,7 @@ test("hosted tools: a skipped or failed video bridge leaves search, images and t
         const options = await dispatch("streamSimple", physical, { onPayload: () => { calls++; } }, context);
         assert.deepEqual(sentTools(), []);
         assert.equal(videoTools.canAttach(), false);
+        assert.equal(usesNativeVideo(registry, physical), true);
         assert.ok(options?.onPayload);
         const payload = { store: false };
         assert.deepEqual(await options.onPayload(payload, physical), {
@@ -323,5 +333,6 @@ test("hosted tools: a skipped or failed video bridge leaves search, images and t
         assert.equal(calls, 1);
         assert.equal(warnings, bridge === skipped ? 0 : 1);
         hosted.dispose();
+        videoTools.resetSession();
     }
 });

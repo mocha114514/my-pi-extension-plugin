@@ -26,7 +26,7 @@ const builtinIds = [
 	"subagent",
 	"responses-ws",
 	"responses-openai-hosted-tools",
-	"video-reader",
+	"media-reader",
 	"tips",
 	"christina-mode",
 ] as const;

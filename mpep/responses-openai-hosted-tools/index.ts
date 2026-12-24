@@ -37,20 +37,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const routing = new Map<string, Installed>();
     const warned = new Set<string>();
     let unregisterCleanup: (() => void) | undefined;
-    // A virtual route may reach a foreign provider outside our dispatcher.
-    // Match Pi 1.11 resolveModel: the physical chat model must be present AND
-    // its provider must have configured auth. Recheck the snapshot per request
-    // so an unavailable route cannot disable read_video on unrelated models.
-    const videoTools = installVideoTools(pi, () => rules, registry => {
-        for (const provider of rules.videoProviders) {
-            if (routing.get(provider)?.isCurrent()) continue;
-            const models = registry.getProvider(provider)?.getModels();
-            if (models?.some(model => rules.forModel(model).video_read && registry.hasConfiguredAuth(model))) {
-                return true;
-            }
-        }
-        return false;
-    });
+    const videoTools = installVideoTools(pi, () => rules);
 
     const clearPendingResults = () => {
         for (const collector of collectors.values()) collector.clear();
@@ -66,7 +53,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const reset = () => {
         unregisterCleanup?.();
         unregisterCleanup = undefined;
-        videoTools.reset();
+        videoTools.resetSession();
         generation++;
         rules = inactiveRules;
         sessionId = undefined;
@@ -109,7 +96,11 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
             ctx.ui.notify(t("responsesHostedTools.configFailed", {
                 error: error instanceof Error ? error.message : "Invalid hosted tools configuration",
             }), "error");
+            return;
         }
+        // Publish the loaded rules before routing. A missing route or bridge cannot
+        // turn a configured native video model into a generic video fallback.
+        videoTools.bindSession(ctx.modelRegistry);
     });
 
     pi.on("before_agent_start", (_event, ctx) => {

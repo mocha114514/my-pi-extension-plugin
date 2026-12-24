@@ -1,6 +1,7 @@
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
-import type { MediaProbe, ReadFramesOptions } from "../shared/media/types.ts";
+import type { MediaMode } from "../shared/media/access.ts";
+import type { MediaInterval, MediaProbe, ReadFramesOptions } from "../shared/media/types.ts";
 
 export const MAX_FRAMES = 16;
 const MAX_EDGE = 2048;
@@ -9,11 +10,31 @@ const index = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const length = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const edge = Type.Integer({ minimum: 1, maximum: MAX_EDGE });
 
-export const videoParameters = Type.Object({
-	path: Type.String({
+function localPath(kind: string) {
+	return Type.String({
 		minLength: 1,
-		description: "One local video file. Absolute or relative to Pi's current working directory. No remote URLs.",
-	}),
+		description: `One local ${kind} file. Absolute or relative to Pi's current working directory. No remote URLs.`,
+	});
+}
+
+function intervalFields(target: string) {
+	return {
+		startSeconds: Type.Optional(Type.Number({
+			minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+			description: `Inclusive start for ${target}. Defaults to 0.`,
+		})),
+		endSeconds: Type.Optional(Type.Number({
+			exclusiveMinimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+			description: `Exclusive end for ${target}. Defaults to the file duration.`,
+		})),
+	};
+}
+
+const audio = Type.Optional(Type.Boolean({
+	description: "Set true to include WAV audio for the requested interval. Omit or set false to skip audio decoding.",
+}));
+
+const frameFields = {
 	timestamps: Type.Optional(Type.Array(seconds, {
 		minItems: 1, maxItems: MAX_FRAMES,
 		description: "Positions in seconds from the start of the original video, each strictly before its end. Fractions allowed.",
@@ -21,14 +42,6 @@ export const videoParameters = Type.Object({
 	frameIndices: Type.Optional(Type.Array(index, {
 		minItems: 1, maxItems: MAX_FRAMES,
 		description: "Exact zero-based frame numbers, not seconds. Use for frame-accurate reads, including variable frame rates.",
-	})),
-	startSeconds: Type.Optional(Type.Number({
-		minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
-		description: "Inclusive start for fps or count only. Defaults to 0.",
-	})),
-	endSeconds: Type.Optional(Type.Number({
-		exclusiveMinimum: 0, maximum: Number.MAX_SAFE_INTEGER,
-		description: "Exclusive end for fps or count only. Defaults to the video duration.",
 	})),
 	fps: Type.Optional(Type.Number({
 		exclusiveMinimum: 0, maximum: 120,
@@ -46,34 +59,84 @@ export const videoParameters = Type.Object({
 		additionalProperties: false,
 		description: `Output pixel dimensions after cropping, up to ${MAX_EDGE} per side. Omit to preserve aspect ratio.`,
 	})),
-}, { additionalProperties: false });
+};
 
-export type VideoInput = Static<typeof videoParameters>;
-type FrameOptions = Omit<VideoInput, "path">;
-const validator = Compile(videoParameters);
+// The registered tool accepts the superset. The same narrower schemas are used
+// for model declarations and for revalidating inputs at the execution boundary.
+export const mediaParameters = {
+	basic: Type.Object({
+		path: localPath("audio or video"),
+		...frameFields,
+		...intervalFields("fps or count only"),
+	}, { additionalProperties: false }),
+	full: Type.Object({
+		path: localPath("audio or video"),
+		audio,
+		...frameFields,
+		...intervalFields("audio:true, fps or count"),
+	}, { additionalProperties: false }),
+	"audio-only": Type.Object({
+		path: localPath("audio-only"),
+		audio,
+		...intervalFields("audio:true"),
+	}, { additionalProperties: false }),
+};
+
+export type MediaInput = Static<typeof mediaParameters.full>;
+type FrameOptions = Omit<MediaInput, "path" | "audio">;
+interface MediaRequest {
+	path: string;
+	audio?: Partial<MediaInterval>;
+	frames?: FrameOptions;
+}
+
+const validators = {
+	basic: Compile(mediaParameters.basic),
+	full: Compile(mediaParameters.full),
+	"audio-only": Compile(mediaParameters["audio-only"]),
+};
 
 // Pi validates before tool_call handlers, which may then edit the arguments. Validate
 // the final input and keep the selection stable while awaiting the metadata probe.
-export function parseRequest(input: VideoInput): { path: string; options?: FrameOptions } {
+export function parseRequest(input: MediaInput, mode: MediaMode): MediaRequest {
+	if (mode === "hidden") throw new Error("read_media is unavailable for this model.");
+	const validator = validators[mode];
 	if (!validator.Check(input)) {
 		const [problem] = validator.Errors(input);
-		throw new Error(`Invalid read_video arguments at ${problem.instancePath || "/"}: ${problem.message}`);
+		throw new Error(`Invalid read_media arguments at ${problem.instancePath || "/"}: ${problem.message}`);
 	}
-	const { path, ...options } = structuredClone(input);
+	const { path, audio, ...options } = structuredClone(input);
 	const { timestamps, frameIndices, fps, count, startSeconds, endSeconds, crop, size } = options;
 	const selectors = [timestamps, frameIndices, fps, count].filter(value => value !== undefined);
 	if (selectors.length > 1) throw new Error("Choose only one of timestamps, frameIndices, fps or count.");
-	if ((startSeconds !== undefined || endSeconds !== undefined) && fps === undefined && count === undefined) {
-		throw new Error("startSeconds and endSeconds require fps or count.");
+	const bounded = startSeconds !== undefined || endSeconds !== undefined;
+	if (bounded && fps === undefined && count === undefined && audio !== true) {
+		const required = {
+			basic: "fps or count",
+			full: "audio:true, fps or count",
+			"audio-only": "audio:true",
+		};
+		throw new Error(`startSeconds and endSeconds require ${required[mode]}.`);
 	}
 	if (endSeconds !== undefined && endSeconds <= (startSeconds ?? 0)) {
 		throw new Error("endSeconds must be greater than startSeconds.");
 	}
-	if (selectors.length === 0) {
-		if (crop || size) throw new Error("crop and size require a frame selection.");
-		return { path };
+	if (!selectors.length && (crop || size)) throw new Error("crop and size require a frame selection.");
+	return {
+		path,
+		audio: audio === true ? { startSeconds, endSeconds } : undefined,
+		frames: selectors.length ? options : undefined,
+	};
+}
+
+// Both tracks use the same half-open interval on the source playback timeline.
+export function planInterval(bounds: Partial<MediaInterval>, source: MediaProbe): MediaInterval {
+	const startSeconds = bounds.startSeconds ?? 0;
+	const endSeconds = bounds.endSeconds ?? source.durationSeconds;
+	if (startSeconds >= endSeconds || endSeconds > source.durationSeconds) {
+		throw new Error(`Expected 0 <= startSeconds < endSeconds <= ${source.durationSeconds}.`);
 	}
-	return { path, options };
+	return { startSeconds, endSeconds };
 }
 
 /** Validate source-dependent limits without guessing a frame count from average FPS. */
@@ -101,11 +164,7 @@ export function planFrames(options: FrameOptions, source: MediaProbe): ReadFrame
 		}
 		return { timestamps, ...transforms };
 	}
-	const startSeconds = options.startSeconds ?? 0;
-	const endSeconds = options.endSeconds ?? source.durationSeconds;
-	if (startSeconds >= endSeconds || endSeconds > source.durationSeconds) {
-		throw new Error(`Expected 0 <= startSeconds < endSeconds <= ${source.durationSeconds}.`);
-	}
+	const { startSeconds, endSeconds } = planInterval(options, source);
 	const range = { startSeconds, endSeconds, ...transforms };
 	if (count !== undefined) return { ...range, count };
 	if (fps === undefined) throw new Error("A frame selection is required.");

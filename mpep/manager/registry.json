@@ -147,10 +147,10 @@
     "enabled": true
   },
   {
-    "id": "video-reader",
-    "name": "通用视频读取",
-    "path": "./video-reader/index.ts",
-    "desc": "读取视频元数据，按时间、帧号或区间提取画面，支持裁剪与缩放",
+    "id": "media-reader",
+    "name": "通用媒体读取",
+    "path": "./media-reader/index.ts",
+    "desc": "读取音视频元数据，提取音频片段和视频帧，支持画面裁剪与缩放",
     "enabled": true
   },
   {

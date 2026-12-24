@@ -47,7 +47,7 @@
       "./user-bubble/index.ts",
       "./responses-ws/index.ts",
       "./responses-openai-hosted-tools/index.ts",
-      "./video-reader/index.ts",
+      "./media-reader/index.ts",
       "./shared/media/ffmpeg/distribution/notice.ts",
       "./tips/index.ts",
       "./christina-mode/index.ts",

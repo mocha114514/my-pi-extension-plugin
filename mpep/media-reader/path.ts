@@ -18,7 +18,7 @@ function variants(path: string): string[] {
 
 function localSpelling(input: string): string {
 	if (!input.trim() || input.includes("\0") || /^[\\/]{2}/.test(input.trimStart())) {
-		throw new Error("Invalid local video path.");
+		throw new Error("Invalid local media path.");
 	}
 	if (input.startsWith("file://")) {
 		// Decode once, before producing variants. Work with native paths from
@@ -32,10 +32,10 @@ function localSpelling(input: string): string {
 		} catch {
 			// URL parsing errors may include the entire input.
 		}
-		throw new Error("Invalid local video file URL.");
+		throw new Error("Invalid local media file URL.");
 	}
 	if (/^[a-z][a-z\d+.-]*:/i.test(input.trimStart()) && !(process.platform === "win32" && /^[a-z]:[\\/]/i.test(input))) {
-		throw new Error("read_video requires a local file path, not a URL or stream.");
+		throw new Error("read_media requires a local file path, not a URL or stream.");
 	}
 	return input;
 }
@@ -49,11 +49,11 @@ function place(path: string, cwd: string): string {
 	}
 	const file = isAbsolute(path) ? resolve(path) : resolve(cwd, path);
 	// Never probe a network share, including one inherited from the cwd.
-	if (/^[\\/]{2}/.test(file)) throw new Error("Invalid local video path.");
+	if (/^[\\/]{2}/.test(file)) throw new Error("Invalid local media path.");
 	return file;
 }
 
-export async function resolveVideoPath(
+export async function resolveMediaPath(
 	input: string,
 	cwd: string,
 	signal?: AbortSignal,
