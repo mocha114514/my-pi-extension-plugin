@@ -9,12 +9,12 @@ import { pathToFileURL } from "node:url";
 import * as Pi from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, McpExtensionOptions } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
-import { installMcpRegistryPolicy } from "./child-mcp-registry.ts";
+import { installMcpRegistryPolicy } from "./mcp/registry.ts";
 import {
 	isMcpDiscoveryTool, MCP_DIAGNOSTICS, MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV,
 	mcpGenerations, readMcpNames, selectMcpServers, type McpDiagnostic,
-} from "./mcp.ts";
-import { hostPackageRoot, usesHostSource } from "./pi-sdk-host.ts";
+} from "./mcp/policy.ts";
+import { hostPackageRoot, usesHostSource } from "./startup/pi-sdk-host.ts";
 
 type LoadedMcpConfig = ReturnType<NonNullable<McpExtensionOptions["loadConfig"]>>;
 

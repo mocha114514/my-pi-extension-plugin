@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { WorkerGuardChannel } from "../../mpep/christina-mode/worker/guard-channel.ts";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { notifyRadiusPayg, PI_PAYG_WARNING, radiusPublisher, RadiusReceiver } from "../../mpep/subagent/radius.ts";
 import { t } from "../../mpep/shared/i18n/index.ts";
 

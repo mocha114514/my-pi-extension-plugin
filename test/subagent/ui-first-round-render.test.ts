@@ -9,13 +9,13 @@ import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
 import {
 	aggregateUsage, extractFinalText, renderSubagentResult, terminalStopError, terminalStopReason,
 	type SubagentRenderDetails,
-} from "../../mpep/subagent/render.ts";
+} from "../../mpep/subagent/ui/render.ts";
 
 // Leave the user's locale settings untouched.
 process.env.PI_CODING_AGENT_DIR = join(tmpdir(), `subagent-ui-test-${randomUUID()}`);
 process.env.LC_ALL = "en_US.UTF-8";
 process.env.LANGUAGE = "en";
-const { installSubagentWidget } = await import("../../mpep/subagent/widget.ts");
+const { installSubagentWidget } = await import("../../mpep/subagent/ui/widget.ts");
 
 const theme = { fg: (_color: ThemeColor, text: string) => text, bold: (text: string) => text };
 const details: SubagentRenderDetails = {

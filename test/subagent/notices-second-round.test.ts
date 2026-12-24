@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DELETE_CANCEL_PREFIX, encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
-import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/client.ts";
-import { DeleteApprovalBroker, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approvals.ts";
-import { installSubagentNotices, type SubagentNoticeGuard } from "../../mpep/subagent/notices.ts";
+import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
+import { DeleteApprovalBroker, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approval/broker.ts";
+import { installSubagentNotices, type SubagentNoticeGuard } from "../../mpep/subagent/delivery/notices.ts";
 
 function pendingApprovals(queue: (content: string, guard: SubagentNoticeGuard) => void) {
 	let ownership: DeleteApprovalOwnership = "owned";

@@ -3,8 +3,8 @@
 // this holder only adds the path-link expander.
 
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { installSelectionCopy } from "../shared/selection-copy.ts";
-import { setCopiedTextExpander } from "../shared/selection-plan.ts";
+import { installSelectionCopy } from "../shared/selection/copy.ts";
+import { setCopiedTextExpander } from "../shared/selection/plan.ts";
 import { expandPathLinks } from "./paths.ts";
 
 const patchSlot = Symbol.for("mpep.path-links.copy");

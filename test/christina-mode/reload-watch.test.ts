@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { attachWorkerId } from "../../mpep/christina-mode/protocol.ts";
-import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
-import { claimForeground, forgetForegroundArchive, getSharedLifecycle, pendingFleetHandoff, releaseForeground, suspendForeground } from "../../mpep/christina-mode/foreground-lifecycle.ts";
+import { ReloadWatch } from "../../mpep/christina-mode/foreground/reload-watch.ts";
+import { claimForeground, forgetForegroundArchive, getSharedLifecycle, pendingFleetHandoff, releaseForeground, suspendForeground } from "../../mpep/christina-mode/foreground/lifecycle.ts";
 import { buildWorkerSessionKey } from "../../mpep/christina-mode/paths.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 

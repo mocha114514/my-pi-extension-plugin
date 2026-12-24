@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
-import { COMPACT_COMMAND } from "../../mpep/christina-mode/worker/manager-compact.ts";
-import { RELEASE_COMMAND, RELEASE_CAPABILITY } from "../../mpep/christina-mode/worker/release-guard.ts";
+import { COMPACT_COMMAND } from "../../mpep/christina-mode/worker/control/compact.ts";
+import { RELEASE_COMMAND, RELEASE_CAPABILITY } from "../../mpep/christina-mode/worker/release/guard.ts";
 import { META_FILE, CHRISTINA_COMPACT_PREFIX, type WorkerMeta } from "../../mpep/christina-mode/worker/types.ts";
 import { ChristinaRpcClient, RpcDeliveryUnknownError, type RpcUIResponder } from "../../mpep/christina-mode/rpc-client.ts";
 

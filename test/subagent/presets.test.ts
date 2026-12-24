@@ -4,11 +4,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { setLanguageMode, type Locale } from "../../mpep/shared/i18n/index.ts";
-import { discoverAgents, seedPresets } from "../../mpep/subagent/agents.ts";
-import { agentsDir } from "../../mpep/subagent/paths.ts";
+import { discoverAgents, seedPresets } from "../../mpep/subagent/agents/catalog.ts";
+import { agentsDir } from "../../mpep/subagent/storage/paths.ts";
 import {
 	defaultPresetHeader, isLegacyPresetHeader, PRESET_FILES, presetBody, type PresetFile,
-} from "../../mpep/subagent/presets.ts";
+} from "../../mpep/subagent/agents/presets.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 function fixture(t: TestContext, locale: Locale) {

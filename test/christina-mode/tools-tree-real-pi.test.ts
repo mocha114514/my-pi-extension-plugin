@@ -10,8 +10,8 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import { registerChristinaTools } from "../../mpep/christina-mode/tools.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
-import { encodeNavigationCommand, decodeNavigationReceipt } from "../../mpep/christina-mode/worker/navigation.ts";
-import { formatNodeDetail } from "../../mpep/christina-mode/tree.ts";
+import { encodeNavigationCommand, decodeNavigationReceipt } from "../../mpep/christina-mode/worker/navigation/commands.ts";
+import { formatNodeDetail } from "../../mpep/christina-mode/tool-pages/tree.ts";
 
 const dependency = fileURLToPath(new URL("../../node_modules/@earendil-works/pi-coding-agent", import.meta.url));
 const pi = join(process.env.MPEP_CHRISTINA_TEST_PI_ROOT ?? dependency, "dist", "bundle", "cli.js");

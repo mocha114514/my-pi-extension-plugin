@@ -22,7 +22,7 @@ import {
 	type VisualEditor,
 	type VisualLayout,
 	type VisualRow,
-} from "../shared/editor-visual-map.ts";
+} from "../shared/editor/visual-map.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 import { collapseLineVisual, encodePathHref, findCollapsibleTokens, identifyLink } from "./paths.ts";
 

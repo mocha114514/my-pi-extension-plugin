@@ -4,13 +4,13 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import type { RpcSubprocess } from "../../mpep/subagent/client.ts";
-import { commitDispatch } from "../../mpep/subagent/dispatch.ts";
-import { KEPT_READ_FILE, META_FILE } from "../../mpep/subagent/mailbox-meta.ts";
+import type { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
+import { commitDispatch } from "../../mpep/subagent/mailbox/dispatch.ts";
+import { KEPT_READ_FILE, META_FILE } from "../../mpep/subagent/mailbox/meta.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "../../mpep/subagent/pool.ts";
-import { onRetiredLeaseRelease, recoveryMailbox } from "../../mpep/subagent/retired-pools.ts";
-import { mainSessionKey } from "../../mpep/subagent/paths.ts";
-import { writeStartupPrompt } from "../../mpep/subagent/startup-artifacts.ts";
+import { onRetiredLeaseRelease, recoveryMailbox } from "../../mpep/subagent/lifecycle/retired-pools.ts";
+import { mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
+import { writeStartupPrompt } from "../../mpep/subagent/startup/artifacts.ts";
 
 function fixture(t: TestContext) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-subagent-pool-"));

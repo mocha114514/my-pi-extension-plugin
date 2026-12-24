@@ -8,8 +8,8 @@ import type {
 	MediaAudio, MediaFrame, MediaReader, ReadAudioOptions, ReadFramesOptions, VideoReader,
 } from "../../mpep/shared/media/types.ts";
 import type { ToolAudioRef } from "../../mpep/shared/tool-audio.ts";
-import { MAX_FRAMES, type MediaInput } from "../../mpep/media-reader/request.ts";
-import { createMediaTool, getMediaDeclaration } from "../../mpep/media-reader/tool.ts";
+import { MAX_FRAMES, type MediaInput } from "../../mpep/media-reader/tool/request.ts";
+import { createMediaTool, getMediaDeclaration } from "../../mpep/media-reader/tool/definition.ts";
 
 // The paths are lexical only. No actual media, profile, cache or decoder are used.
 const cwd = resolve(process.platform === "win32" ? "C:/virtual-pi-workspace" : "/virtual-pi-workspace");

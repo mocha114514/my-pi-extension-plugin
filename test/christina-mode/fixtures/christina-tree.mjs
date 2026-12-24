@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { registerWorkerNavigation } from "../../../mpep/christina-mode/worker/navigation.ts";
+import { registerWorkerNavigation } from "../../../mpep/christina-mode/worker/navigation/commands.ts";
 
 export default function (pi) {
 	if (existsSync(process.env.MPEP_CHRISTINA_TREE_TEST_ENABLED)) registerWorkerNavigation(pi);

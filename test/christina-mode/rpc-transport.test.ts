@@ -16,13 +16,13 @@ import {
 	type RpcEvent,
 	type RpcUIResponder,
 } from "../../mpep/christina-mode/rpc-client.ts";
-import type { ChristinaProcessContainment } from "../../mpep/christina-mode/process-containment.ts";
+import type { ChristinaProcessContainment } from "../../mpep/christina-mode/process/containment.ts";
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
-import { foregroundPiArgs, inspectPiRuntime } from "../../mpep/christina-mode/worker/pi-runtime.ts";
-import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals.ts";
-import { requestGuardedRelease, type IdleReleaseAttempt } from "../../mpep/christina-mode/worker/manager-release.ts";
-import { WorkerPrompt } from "../../mpep/christina-mode/worker/manager-prompt.ts";
-import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX, type NavigationResult } from "../../mpep/christina-mode/worker/navigation.ts";
+import { foregroundPiArgs, inspectPiRuntime } from "../../mpep/christina-mode/worker/launch/pi-runtime.ts";
+import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals/broker.ts";
+import { requestGuardedRelease, type IdleReleaseAttempt } from "../../mpep/christina-mode/worker/release/client.ts";
+import { WorkerPrompt } from "../../mpep/christina-mode/worker/control/prompt.ts";
+import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX, type NavigationResult } from "../../mpep/christina-mode/worker/navigation/commands.ts";
 import type { WorkerStatus } from "../../mpep/christina-mode/worker/types.ts";
 import { DELETE_CANCEL_PREFIX, encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 

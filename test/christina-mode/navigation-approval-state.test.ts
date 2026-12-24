@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NavigationReceiptStore } from "../../mpep/christina-mode/navigation-receipts.ts";
-import { ApprovalDetailsIncompleteError, WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals.ts";
+import { NavigationReceiptStore } from "../../mpep/christina-mode/worker/navigation/receipts.ts";
+import { ApprovalDetailsIncompleteError, WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals/broker.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 const result = { outcome: "noop", targetId: "entry", sessionId: "session" } as const;

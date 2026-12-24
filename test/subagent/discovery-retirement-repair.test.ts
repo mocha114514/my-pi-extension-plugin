@@ -4,18 +4,18 @@ import { syncBuiltinESMExports } from "node:module";
 import { hostname } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { DiscoveryRetry } from "../../mpep/subagent/discovery-retry.ts";
-import { prepareDrop } from "../../mpep/subagent/drop-storage.ts";
-import { DropStorage } from "../../mpep/subagent/durable-storage.ts";
-import { claimInstanceLease } from "../../mpep/subagent/lease.ts";
-import { META_FILE, type InstanceMeta } from "../../mpep/subagent/mailbox-meta.ts";
-import { migrateLegacyMainSession } from "../../mpep/subagent/main-session-migration.ts";
+import { DiscoveryRetry } from "../../mpep/subagent/storage/discovery-retry.ts";
+import { prepareDrop } from "../../mpep/subagent/drop/storage.ts";
+import { DropStorage } from "../../mpep/subagent/storage/durability.ts";
+import { claimInstanceLease } from "../../mpep/subagent/storage/lease.ts";
+import { META_FILE, type InstanceMeta } from "../../mpep/subagent/mailbox/meta.ts";
+import { migrateLegacyMainSession } from "../../mpep/subagent/storage/main-session-migration.ts";
 import {
 	instanceDir, instanceLeaseDir, legacyV2MainSessionKey, mainSessionDir, mainSessionIdentity, mainSessionStorageKey,
-} from "../../mpep/subagent/paths.ts";
+} from "../../mpep/subagent/storage/paths.ts";
 import { InstancePool } from "../../mpep/subagent/pool.ts";
-import { adoptV1Retirements, onRetiredLeaseRelease, reportRetiredLeaseRelease, retirementBlockReason } from "../../mpep/subagent/retired-pools.ts";
-import { compareWindowsLeaseBoot } from "../../mpep/subagent/windows-process-job.ts";
+import { adoptV1Retirements, onRetiredLeaseRelease, reportRetiredLeaseRelease, retirementBlockReason } from "../../mpep/subagent/lifecycle/retired-pools.ts";
+import { compareWindowsLeaseBoot } from "../../mpep/subagent/process/windows-job.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 function fixture(t: TestContext) {

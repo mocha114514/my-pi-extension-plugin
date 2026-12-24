@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
-import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
-import { getSharedLifecycle, pendingForegroundStop, retireFleet, type ForegroundOwner } from "../../mpep/christina-mode/foreground-lifecycle.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
+import { FleetSession } from "../../mpep/christina-mode/foreground/fleet-session.ts";
+import { getSharedLifecycle, pendingForegroundStop, retireFleet, type ForegroundOwner } from "../../mpep/christina-mode/foreground/lifecycle.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
 import { workerDir } from "../../mpep/christina-mode/paths.ts";
 import {
 	attachWorkerId,
@@ -16,7 +16,7 @@ import {
 	type ChristinaNoticeEvent,
 	type ChristinaWorkerEventPayload,
 } from "../../mpep/christina-mode/protocol.ts";
-import { TREE_INSTANCE_PROTOCOL } from "../../mpep/christina-mode/roster.ts";
+import { TREE_INSTANCE_PROTOCOL } from "../../mpep/christina-mode/roster/slots.ts";
 
 function samplePayload(text: string): ChristinaWorkerEventPayload {
 	return {

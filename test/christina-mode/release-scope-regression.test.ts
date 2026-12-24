@@ -9,13 +9,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { inspectPosixChristinaGroup } from "./helpers/posix-guardian.ts";
 import { parseDarwinProcessTable, parseLinuxPosixStat, posixProcMountIdentity } from "../../mpep/christina-mode/process-posix-table.mjs";
-import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process-windows.ts";
-import { decodeWindowsNativeScan } from "../../mpep/christina-mode/process-windows-scan.ts";
+import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process/windows/launcher.ts";
+import { decodeWindowsNativeScan } from "../../mpep/christina-mode/process/windows/scan.ts";
 import {
 	childStatus, classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsNativeReleaseProcesses,
 	probeWindowsReleaseProcesses, probeWindowsReleaseScope,
-} from "../../mpep/christina-mode/worker/release-children.ts";
-import { installMcpOwnership } from "../../mpep/christina-mode/worker/release-mcp.ts";
+} from "../../mpep/christina-mode/worker/release/children.ts";
+import { installMcpOwnership } from "../../mpep/christina-mode/worker/release/mcp.ts";
 
 function snapshot(...entries: [pid: number, parent: number, group: number, zombie?: boolean, session?: number][]) {
 	return {
@@ -369,8 +369,8 @@ test("MCP ownership follows only the selected stdio transport across extension r
 	const wrappedSpawn = Reflect.get(ChildProcess.prototype, "spawn");
 	const host = createRequire(entry);
 	assert.equal(host.cache[host.resolve(callerFile)], undefined, "a call site is not the connection implementation");
-	const reloadUrl = new URL("../../mpep/christina-mode/worker/release-mcp.ts?release-scope-unit", import.meta.url);
-	const { installMcpOwnership: reload } = await import(reloadUrl.href) as typeof import("../../mpep/christina-mode/worker/release-mcp.ts");
+	const reloadUrl = new URL("../../mpep/christina-mode/worker/release/mcp.ts?release-scope-unit", import.meta.url);
+	const { installMcpOwnership: reload } = await import(reloadUrl.href) as typeof import("../../mpep/christina-mode/worker/release/mcp.ts");
 	const reloaded = reload(canonicalRoot, true);
 	assert.equal(Reflect.get(ChildProcess.prototype, "spawn"), wrappedSpawn);
 

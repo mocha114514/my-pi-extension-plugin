@@ -23,9 +23,9 @@ async function setup(t: TestContext) {
 	const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
 	const { AssistantMessageComponent, InteractiveMode, initTheme } = await import("@earendil-works/pi-coding-agent");
 	const { setCapabilities, resetCapabilitiesCache } = await import("@earendil-works/pi-tui");
-	const { installActivityComponents } = await import("../../mpep/turn-fold/activity_components.ts");
-	const { installEntryCapture } = await import("../../mpep/turn-fold/entry_capture.ts");
-	const state = await import("../../mpep/turn-fold/turn_state_manager.ts");
+	const { installActivityComponents } = await import("../../mpep/turn-fold/view/activity-components.ts");
+	const { installEntryCapture } = await import("../../mpep/turn-fold/capture/entry.ts");
+	const state = await import("../../mpep/turn-fold/state/turn-manager.ts");
 	initTheme("dark");
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 	const disposeActivity = installActivityComponents();
@@ -93,7 +93,7 @@ test("late links follow the signed closing text once, folded or expanded", async
 
 test("hidden feedback and a follow-up keep the original link inside the process on live and history redraws", async (t) => {
 	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
-	const { toggleProcessFold } = await import("../../mpep/turn-fold/process_fold_state.ts");
+	const { toggleProcessFold } = await import("../../mpep/turn-fold/state/process-fold.ts");
 	const image = fauxAssistantMessage([{ type: "thinking", thinking: "prepare" }], { timestamp: 1 });
 	const answer = fauxAssistantMessage([
 		{ type: "thinking", thinking: "review" },
@@ -341,7 +341,7 @@ test("splitting consecutive tool calls preserves results, IDs and the next assis
 
 test("a cached tool view follows its call when a late text boundary splits the group", async (t) => {
 	const { state, finish, fauxAssistantMessage } = await setup(t);
-	const { createToolMouseRegion } = await import("../../mpep/turn-fold/mouse_interaction_handler.ts");
+	const { createToolMouseRegion } = await import("../../mpep/turn-fold/view/mouse-interaction-handler.ts");
 	const message = fauxAssistantMessage([call("left"), call("right")], { stopReason: "toolUse" });
 	let region: ReturnType<typeof createToolMouseRegion> | undefined;
 	await finish(message, (final) => {

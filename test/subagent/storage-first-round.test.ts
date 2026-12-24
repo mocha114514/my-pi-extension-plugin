@@ -4,18 +4,18 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
-import { commitDispatch, observeDispatch, recoverDispatch, recoverFailedDispatch } from "../../mpep/subagent/dispatch.ts";
-import { cleanWithTemporaryDropLease, hasTemporaryLeaseCleanup, pendingTemporaryLeaseCleanup } from "../../mpep/subagent/drop-cleanup.ts";
-import { detachDropHistoryWitness, hasDropHistoryAlias } from "../../mpep/subagent/drop-history-witness.ts";
-import { finishDrop, prepareDrop, retireDrop } from "../../mpep/subagent/drop-storage.ts";
-import { DropStorage, syncCacheDirectories } from "../../mpep/subagent/durable-storage.ts";
+import { commitDispatch, observeDispatch, recoverDispatch, recoverFailedDispatch } from "../../mpep/subagent/mailbox/dispatch.ts";
+import { cleanWithTemporaryDropLease, hasTemporaryLeaseCleanup, pendingTemporaryLeaseCleanup } from "../../mpep/subagent/drop/cleanup.ts";
+import { detachDropHistoryWitness, hasDropHistoryAlias } from "../../mpep/subagent/drop/history-witness.ts";
+import { finishDrop, prepareDrop, retireDrop } from "../../mpep/subagent/drop/storage.ts";
+import { DropStorage, syncCacheDirectories } from "../../mpep/subagent/storage/durability.ts";
 import {
 	acknowledgeKeepHandoff, assertCompletedKeepSource, handOffKeep, recoverKeepHandoff, restoreKeepReader, type PendingKeep,
-} from "../../mpep/subagent/keep-handoff.ts";
-import { META_FILE, readStoredMeta, type InstanceMeta } from "../../mpep/subagent/mailbox-meta.ts";
+} from "../../mpep/subagent/keep/handoff.ts";
+import { META_FILE, readStoredMeta, type InstanceMeta } from "../../mpep/subagent/mailbox/meta.ts";
 import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
-import type { KeptHistoryPin } from "../../mpep/subagent/spawn-policy.ts";
-import { WITNESS_PROOF } from "../../mpep/subagent/windows-drop-history-witness.ts";
+import type { KeptHistoryPin } from "../../mpep/subagent/startup/spawn-policy.ts";
+import { WITNESS_PROOF } from "../../mpep/subagent/drop/windows-history-witness.ts";
 
 const windows = process.platform === "win32";
 

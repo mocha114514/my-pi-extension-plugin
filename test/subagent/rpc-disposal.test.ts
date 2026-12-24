@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 
 function transport(authorized: boolean, mode: "exits" | "stuck" | "broken") {
 	const steps: string[] = [];

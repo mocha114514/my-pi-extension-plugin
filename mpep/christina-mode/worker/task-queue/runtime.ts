@@ -1,0 +1,319 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createRequire } from "node:module";
+import { AgentSession, type ExtensionContext, type PromptOptions } from "@earendil-works/pi-coding-agent";
+import { wrapMethod } from "../../../shared/method-wrappers.ts";
+import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
+import { inspectPiRuntime } from "../launch/pi-runtime.ts";
+
+type Delivery = "steer" | "followUp";
+type QueueMethod = (message: object, ...args: unknown[]) => unknown;
+type WorkerAgent = Record<Delivery, QueueMethod> & { followUpMode: string };
+type LiveSession = {
+	sessionManager: ExtensionContext["sessionManager"];
+	agent?: WorkerAgent;
+	clearQueue(): unknown;
+	readonly pendingMessageCount: number;
+};
+type Probe = { manager: LiveSession["sessionManager"]; agent?: WorkerAgent; session?: LiveSession };
+
+// Pi exposes only the next delivery via peekQueuedMessages(), not both FIFOs.
+// Keep this version-dependent shape local and refuse unsupported runtimes.
+interface PendingQueue { messages: unknown[] }
+type QueueAgent = WorkerAgent & { steeringQueue?: PendingQueue; followUpQueue?: PendingQueue };
+
+const key = Symbol.for("mpep.christina.worker.task-queue.v1");
+const carrier = process as NodeJS.Process & {
+	[key]?: {
+		probe?: Probe;
+		prototypes: WeakSet<object>;
+		agents: WeakSet<object>;
+		deliveries: WeakMap<object, Delivery>;
+		ordering?: { sequence: number; position: WeakMap<object, number> };
+	};
+};
+const shared: NonNullable<typeof carrier[typeof key]> = carrier[key] ??= {
+	prototypes: new WeakSet(), agents: new WeakSet(), deliveries: new WeakMap(),
+};
+// A live agent can retain the original method wrappers across a module reload.
+const ordering = shared.ordering ??= { sequence: 0, position: new WeakMap<object, number>() };
+
+/** Only used inside a worker. The same context witness as idle-release identifies
+ * the live session, including when a bundled CLI has its own copy of the SDK. */
+function observeSession(proto: object | undefined): void {
+	if (!proto || shared.prototypes.has(proto)) return;
+	const idle = Object.getOwnPropertyDescriptor(proto, "isIdle");
+	const getIdle = idle?.get;
+	if (!idle?.configurable || !getIdle) return;
+	Object.defineProperty(proto, "isIdle", {
+		...idle,
+		get(this: LiveSession) {
+			const probe = shared.probe;
+			if (probe && probe.manager === this.sessionManager) {
+				probe.agent = this.agent;
+				probe.session = this;
+			}
+			return getIdle.call(this);
+		},
+	});
+	shared.prototypes.add(proto);
+}
+
+function configureAgent(agent: WorkerAgent): boolean {
+	try {
+		if (!shared.agents.has(agent)) {
+			const steer = agent.steer;
+			const followUp = agent.followUp;
+			if (typeof steer !== "function" || typeof followUp !== "function" ||
+				(agent.followUpMode !== "all" && agent.followUpMode !== "one-at-a-time")) return false;
+			const mark = (kind: Delivery, method: QueueMethod) => function (this: WorkerAgent, message: object, ...args: unknown[]) {
+				if (message && typeof message === "object") {
+					shared.deliveries.set(message, kind);
+					ordering.position.set(message, ++ordering.sequence);
+				}
+				return method.call(this, message, ...args);
+			};
+			Object.defineProperties(agent, {
+				steer: { value: mark("steer", steer), configurable: true, writable: true },
+				followUp: { value: mark("followUp", followUp), configurable: true, writable: true },
+			});
+			shared.agents.add(agent);
+		}
+		// The RPC set_follow_up_mode command calls the SettingsManager and writes
+		// to shared preferences. Set only the live worker agent's queue instead.
+		agent.followUpMode = "one-at-a-time";
+		return agent.followUpMode === "one-at-a-time";
+	} catch {
+		return false;
+	}
+}
+
+function probeSession(ctx: ExtensionContext): Probe {
+	const prior = shared.probe;
+	const probe: Probe = { manager: ctx.sessionManager };
+	shared.probe = probe;
+	try { ctx.isIdle(); }
+	catch { return { manager: ctx.sessionManager }; }
+	finally { shared.probe = prior; }
+	return probe;
+}
+
+/** Read the actual user objects, not Pi's text mirrors: equal texts in the two
+ * queues can be removed from the wrong mirror at message_start. A message that
+ * has already drained into the loop is not evidence of a withdrawal. */
+function withdrawQueue(session: LiveSession): WithdrawnInstruction[] | undefined {
+	const agent = session.agent as QueueAgent | undefined;
+	const steering = agent?.steeringQueue;
+	const followUp = agent?.followUpQueue;
+	if (!steering || !followUp || !Array.isArray(steering.messages) || !Array.isArray(followUp.messages)) return;
+	const removed: Array<WithdrawnInstruction & { position: number }> = [];
+	const preserved: Array<{ queue: PendingQueue; before: unknown[]; other: object[] }> = [];
+	for (const [queue, mode] of [[steering, "steer"], [followUp, "followUp"]] as const) {
+		const other: object[] = [];
+		for (const value of queue.messages) {
+			if (!value || typeof value !== "object") return;
+			const message = value as { role?: string; content?: unknown };
+			if (message.role !== "user") {
+				other.push(value);
+				continue;
+			}
+			const position = ordering.position.get(value);
+			if (position === undefined || shared.deliveries.get(value) !== mode || !Array.isArray(message.content)) return;
+			const [part] = message.content;
+			if (part?.type !== "text" || typeof part.text !== "string") return;
+			removed.push({ mode, text: part.text, position });
+		}
+		preserved.push({ queue, before: queue.messages, other });
+	}
+	// A drain can precede message_start (e.g. while preparing a turn). Do not
+	// erase its bookkeeping or report it as removed. Retry once stopped instead.
+	if (session.pendingMessageCount > removed.length) return;
+	if (!removed.length) return [];
+	// clearQueue resets both text mirrors and emits Pi's queue_update. Restore
+	// only non-user objects in the same synchronous section, without invoking
+	// sendMessage/steer or touching Subagent's identity-based notice tickets.
+	try { session.clearQueue(); }
+	finally {
+		// Pi replaces the array on clear. A synchronous queue_update listener
+		// may already have appended new items; preserve those behind the old ones.
+		for (const { queue, before, other } of preserved) {
+			if (other.length && queue.messages !== before) queue.messages = [...other, ...queue.messages];
+		}
+	}
+	if (preserved.some(({ queue, before }) => queue.messages === before)) return;
+	return removed
+		.sort((a, b) => a.position - b.position)
+		.map(({ mode, text }) => ({ mode, text }));
+}
+
+type UserTrigger = { messageType: "user"; prompt: string; images?: PromptOptions["images"] };
+type QueueSession = LiveSession & Pick<AgentSession, "prompt" | "followUp" | "steer" | "isStreaming" | "isIdle"> & {
+	_isEmittingAgentSettled: boolean;
+	_deferredSettledActions: Array<() => Promise<void>>;
+	_startRun(trigger: UserTrigger | { messageType: "custom" }, started?: () => void): Promise<void>;
+	_queuePrompt(text: string, images: PromptOptions["images"], options: PromptOptions): Promise<void>;
+};
+
+/** Installed only for a withdrawal inside the reserved _startRun. Pi passes
+ * the prepared user object unchanged from agent.prompt to message_start, but
+ * serializes a separate event envelope. Mark that envelope, not the message:
+ * the nonce must never reach history, model input or a subsequent delivery. */
+function markAbortingResume(session: QueueSession, nonce: string, isContinuation: () => boolean) {
+	const agent = session.agent;
+	if (!agent || typeof Reflect.get(agent, "prompt") !== "function" || typeof Reflect.get(session, "_emit") !== "function") return;
+	type Envelope = { type: string; message?: object };
+	const restorePrompt = wrapMethod<WorkerAgent, unknown[], Promise<void>>(agent, "prompt", async (next, ...args) => {
+		if (!isContinuation() || !Array.isArray(args[0])) return next(...args);
+		restorePrompt();
+		// A system patch and custom messages may surround the starting user.
+		// Ambiguous batches get no exemption, even if their text is identical.
+		const users = args[0].filter(message => message?.role === "user");
+		if (users.length !== 1) return next(...args);
+		const restoreEmit = wrapMethod<QueueSession, [Envelope], void>(session, "_emit", (emit, event) => {
+			if (event.type !== "message_start" || event.message !== users[0]) return emit(event);
+			restoreEmit();
+			const marked = { ...event, [RESUME_WITHDRAWAL]: nonce };
+			return emit(marked);
+		});
+		try { await next(...args); }
+		finally { restoreEmit(); }
+	});
+	return restorePrompt;
+}
+
+/** An RPC preflight can start before the tool executes and finish after Pi has
+ * gone idle. Carry its own options to the atomic start-vs-queue decision; an
+ * input source, body or global "next prompt" flag cannot identify that call. */
+function bindCompactionQueue(ctx: ExtensionContext) {
+	const session = probeSession(ctx).session as QueueSession | undefined;
+	const queue = (session?.agent as QueueAgent | undefined)?.followUpQueue;
+	if (!session || !queue || !Array.isArray(queue.messages) ||
+		typeof Reflect.get(queue, "peek") !== "function" || typeof Reflect.get(queue, "hasItems") !== "function" ||
+		typeof session._startRun !== "function" || typeof session._queuePrompt !== "function" ||
+		!Array.isArray(session._deferredSettledActions)) return;
+
+	const prompts = new AsyncLocalStorage<PromptOptions | undefined>();
+	let held = false;
+	const dispose = wrapMethod<QueueSession, Parameters<AgentSession["prompt"]>, Promise<void>>(
+		session, "prompt", (next, text, options) => {
+			// Use Pi's real queue (including input processing and receipts) during
+			// the idle gap. Slash commands such as queue withdrawal must run now.
+			if (held && !session.isStreaming && options?.source === "rpc" && options.streamingBehavior &&
+				!text.startsWith("/")) {
+				return session[options.streamingBehavior](text, options.images, { source: "rpc" })
+					.then(result => options.preflightResult?.(result));
+			}
+			return prompts.run(options, next, text, options);
+		},
+	);
+
+	function hold() {
+		if (held || !session?.isStreaming || !queue) return;
+		held = true;
+		// drain() uses peek(); Pi also asks hasItems() before and after settling.
+		// Leave messages and text mirrors intact for withdrawal and queue_update.
+		const restorePeek = wrapMethod(queue, "peek", () => []);
+		const restoreItems = wrapMethod(queue, "hasItems", () => false);
+		let released = false;
+		let continuation: PromptOptions | undefined;
+		let dispatch: "waiting" | "preflight" | "starting" = "waiting";
+		let abortDuringStart = false;
+		let withdrawalNonce: string | undefined;
+		const restoreStart = wrapMethod<QueueSession, Parameters<QueueSession["_startRun"]>, Promise<void>>(
+			session, "_startRun", (next, trigger, started) => {
+				const options = prompts.getStore();
+				if (options && options === continuation) {
+					if (released) return Promise.resolve();
+					dispatch = "starting";
+				} else if (!released && trigger.messageType === "user" && options?.streamingBehavior) {
+					return session._queuePrompt(trigger.prompt, trigger.images, options);
+				}
+				return next(trigger, started);
+			},
+		);
+		let restoreAbort: (() => void) | undefined;
+		return {
+			requestId: ++ordering.sequence,
+			onlyDeferred: () => session.pendingMessageCount === queue.messages.filter(item =>
+				(item as { role?: unknown })?.role === "user").length,
+			// _startRun marks this exact continuation active before awaiting
+			// before_agent_start. Withdrawal still clears both queues, but only
+			// Pi can settle that run. A rejected preparation has no such event.
+			get starting() { return dispatch === "starting"; },
+			markWithdrawal(nonce: string) { withdrawalNonce = nonce; },
+			release() {
+				released = true;
+				held = false;
+				restorePeek();
+				restoreItems();
+				restoreAbort?.();
+				// A cancelled input hook may still reach _startRun. Keep its exact
+				// call fenced until the preflight unwinds, even across a rebind.
+				if (dispatch !== "preflight") restoreStart();
+			},
+			resume(text: string, done: (result: "resume" | "failed" | "aborted") => void) {
+				restoreAbort = wrapMethod(session, "abort", next => {
+					if (dispatch === "starting") abortDuringStart = true;
+					else if (!session.isStreaming) done("aborted");
+					return next();
+				});
+				const submit = async () => {
+					if (released) return;
+					if (!session.isIdle) return done("failed");
+					// As for sendUserMessage, but an unexpected concurrent start must
+					// reject rather than enqueue an obsolete notice behind a real task.
+					let restorePrompt: (() => void) | undefined;
+					continuation = {
+						source: "extension", expandPromptTemplates: false,
+						preflightResult: result => {
+							if (result !== "started") return done("failed");
+							// Only a verified start can produce the prepared prompt. A
+							// failed/rebound preparation must not arm any future event.
+							if (!released && withdrawalNonce && dispatch === "starting") {
+								restorePrompt = markAbortingResume(session, withdrawalNonce, () => prompts.getStore() === continuation);
+							}
+							done("resume");
+						},
+					};
+					dispatch = "preflight";
+					try { await session.prompt(text, continuation); }
+					catch { /* No preflight receipt: rejected rather than started. */ }
+					finally {
+						restorePrompt?.();
+						restoreStart();
+						if (!released) done(abortDuringStart ? "aborted" : "failed");
+					}
+				};
+				// prompt() itself resolves immediately inside agent_settled, losing
+				// any eventual rejection. Defer the guarded submission, not its result.
+				if (session._isEmittingAgentSettled) session._deferredSettledActions.unshift(submit);
+				else void submit();
+			},
+		};
+	}
+	return { hold, dispose };
+}
+
+export function installWorkerTaskQueue() {
+	observeSession(AgentSession?.prototype);
+	const { activeCli, root } = inspectPiRuntime();
+	if (root && activeCli?.bundle && (activeCli.kind === "node-dist" || activeCli.kind === "bun-dist")) {
+		try {
+			const host = createRequire(activeCli.file);
+			observeSession(host("./index.js").AgentSession?.prototype);
+		} catch { /* A foreign prototype cannot witness the live context. */ }
+	}
+	return {
+		bindCompactionQueue,
+		configure(ctx: ExtensionContext): boolean {
+			const { agent } = probeSession(ctx);
+			return !!agent && configureAgent(agent);
+		},
+		withdraw(ctx: ExtensionContext): WithdrawnInstruction[] | undefined {
+			const { session } = probeSession(ctx);
+			return session && withdrawQueue(session);
+		},
+		delivery(message: object): Delivery | undefined {
+			return shared.deliveries.get(message);
+		},
+	};
+}

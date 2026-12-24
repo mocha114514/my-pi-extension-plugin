@@ -28,7 +28,7 @@ import {
 	type ChristinaWakeupBatchEnvelope,
 	type ChristinaWorkerEventPayload,
 } from "../../mpep/christina-mode/protocol.ts";
-import { formatUnreadPage } from "../../mpep/christina-mode/unread-tool-page.ts";
+import { formatUnreadPage } from "../../mpep/christina-mode/tool-pages/unread.ts";
 
 test("serializeChristinaJson escapes terminal/bidi/line-separator controls while staying strictly valid JSON", () => {
 	const raw = "ok\x1b[31mred\x01\u009b\u202efake\u2028\u2029中文🧪";

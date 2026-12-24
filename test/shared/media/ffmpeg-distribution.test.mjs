@@ -233,7 +233,7 @@ async function session(t, agent, pair, request) {
 	const { getCacheDir } = await jiti.import("../../../mpep/shared/paths.ts");
 	const cacheDir = join(agent, "mpep-cache");
 	assert.equal(getCacheDir(), cacheDir);
-	const { default: register } = await jiti.import("../../../mpep/shared/media/ffmpeg/distribution/notice.ts");
+	const { default: register } = await jiti.import("../../../mpep/ffmpeg-notice/index.ts");
 	const handlers = new Map();
 	const pi = {
 		on: (event, handler) => handlers.set(event, handler),

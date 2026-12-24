@@ -14,7 +14,7 @@ import {
 	stripTerminalSequences,
 	TuiAltScreen,
 } from "@earendil-works/pi-tui";
-import { setupMarkdownEnhancements } from "../../mpep/markdown-enhancer/markdown_rendering_enhancer.ts";
+import { setupMarkdownEnhancements } from "../../mpep/markdown-enhancer/markdown-rendering-enhancer.ts";
 import { patchSelectionCopy } from "../../mpep/path-links/copy.ts";
 import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
 import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";

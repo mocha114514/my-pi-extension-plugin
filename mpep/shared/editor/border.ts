@@ -1,0 +1,307 @@
+import { CustomEditor } from "@earendil-works/pi-coding-agent";
+import {
+	Container,
+	ScrollView,
+	truncateToWidth,
+	visibleWidth,
+	type Component,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import { readRenderedChildLayout } from "../rendered-child-layout.ts";
+
+interface BorderStatus {
+	renderInBorder(width: number): string;
+	renderSpinnerInBorder(width: number): string;
+}
+
+interface EditorInternals {
+	workingStatusIndicator?: BorderStatus;
+	renderedVisibleLineCount?: number;
+	borderColor(text: string): string;
+	renderTopBorder(width: number, hiddenLineCount: number): string;
+	renderBottomBorder(width: number, hiddenLineCount: number): string;
+}
+
+interface LayoutBox {
+	component: Component;
+	rect: { x: number; y: number; width: number; height: number };
+	children: readonly LayoutBox[];
+	clip?: { y: number; width: number; height: number };
+	lines?: readonly string[];
+	lineOffset?: number;
+}
+
+export interface EditorAnchor {
+	row: number;
+	col: number;
+	width: number;
+}
+
+export interface EditorBorderContribution {
+	position: "idle-left" | "right" | "bottom-right";
+	/** Top-right labels run left to right in ascending order, independent of plugin load order. */
+	order?: number;
+	label(): string;
+	onClick?(event: TuiMouseEvent): void;
+}
+
+export interface EditorBorderHandle {
+	sync(): boolean;
+	/** Current mount only; callers must not retain it across dialog or editor changes. */
+	getEditor(): CustomEditor | undefined;
+	getAnchor(): EditorAnchor | undefined;
+	dispose(): void;
+}
+
+interface BorderMount {
+	contributions: Map<symbol, EditorBorderContribution>;
+	remove(token: symbol): void;
+}
+
+const REGISTRY = Symbol.for("mpep.editor-border.mounts.v1");
+const shared = globalThis as typeof globalThis & {
+	[REGISTRY]?: WeakMap<CustomEditor, BorderMount>;
+};
+// Pi may evaluate this shared source separately for each extension. One registry
+// keeps every border label on one hook, with independent disposal and hit targets.
+const mounts = shared[REGISTRY] ??= new WeakMap<CustomEditor, BorderMount>();
+
+function findEditor(components: readonly Component[]): CustomEditor | undefined {
+	for (let index = components.length - 1; index >= 0; index--) {
+		const component = components[index];
+		if (component instanceof CustomEditor) return component;
+		if (component instanceof Container && !(component instanceof ScrollView)) {
+			const editor = findEditor(component.children);
+			if (editor) return editor;
+		}
+	}
+	return undefined;
+}
+
+function restoreMethod(
+	editor: CustomEditor,
+	name: "renderTopBorder" | "renderBottomBorder" | "handleMouse",
+	wrapper: unknown,
+	descriptor: PropertyDescriptor | undefined,
+): boolean {
+	if (Reflect.get(editor, name) !== wrapper) return false;
+	if (descriptor) Object.defineProperty(editor, name, descriptor);
+	else Reflect.deleteProperty(editor, name);
+	return true;
+}
+
+function mountEditor(editor: CustomEditor): BorderMount {
+	const existing = mounts.get(editor);
+	if (existing) return existing;
+	const internals = editor as unknown as EditorInternals;
+	const originalRender = internals.renderTopBorder;
+	const originalRenderBottom = internals.renderBottomBorder;
+	const originalMouse = editor.handleMouse;
+	const renderDescriptor = Object.getOwnPropertyDescriptor(editor, "renderTopBorder");
+	const bottomDescriptor = Object.getOwnPropertyDescriptor(editor, "renderBottomBorder");
+	const mouseDescriptor = Object.getOwnPropertyDescriptor(editor, "handleMouse");
+	const contributions = new Map<symbol, EditorBorderContribution>();
+	let hits: { start: number; end: number; contribution: EditorBorderContribution }[] = [];
+	let bottomHit: { row: number; start: number; end: number; contribution: EditorBorderContribution } | undefined;
+
+	const render = function (this: EditorInternals, width: number, hidden: number): string {
+		hits = [];
+		if (contributions.size === 0) {
+			return originalRender.call(this, width, hidden);
+		}
+		const values = [...contributions.values()];
+		const left = values.findLast(value => value.position === "idle-left");
+		// Budget one leading space and the trailing " ──" per label. Leave the
+		// native status/overflow renderer a usable prefix even on narrow screens.
+		const minimum = hidden > 0 ? visibleWidth(` ↑ ${hidden} more `) + 2 : 5;
+		let available = width;
+		const labels = [];
+		for (const contribution of values
+			.filter(value => value.position === "right")
+			.sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
+			const label = contribution.label();
+			const size = visibleWidth(label);
+			if (!size || available - size - 4 < minimum) continue;
+			available -= size + 4;
+			labels.push({ contribution, label, size });
+		}
+		const idleLabel = !this.workingStatusIndicator && editor.embedWorkingStatus ? left?.label() : undefined;
+		const status: BorderStatus | undefined = idleLabel ? {
+			renderInBorder: space => truncateToWidth(idleLabel, space, ""),
+			renderSpinnerInBorder: () => "",
+		} : undefined;
+		if (status) this.workingStatusIndicator = status;
+		let base: string;
+		try {
+			base = originalRender.call(this, available, hidden);
+		} finally {
+			if (status && this.workingStatusIndicator === status) this.workingStatusIndicator = undefined;
+		}
+		if (!labels.length) return base;
+		const clipped = truncateToWidth(base, available, "");
+		let line = clipped + this.borderColor("─".repeat(Math.max(0, available - visibleWidth(clipped))));
+		// Hit-test just the painted text, never the spaces or separator between labels.
+		let column = available;
+		for (const { contribution, label, size } of labels) {
+			hits.push({ start: column + 1, end: column + 1 + size, contribution });
+			line += this.borderColor(" ") + label + this.borderColor(" ──");
+			column += size + 4;
+		}
+		return line;
+	};
+
+	const renderBottom = function (this: EditorInternals, width: number, hidden: number): string {
+		bottomHit = undefined;
+		if (contributions.size === 0) {
+			return originalRenderBottom.call(this, width, hidden);
+		}
+		const bottomRight = [...contributions.values()].findLast(value => value.position === "bottom-right");
+		const label = bottomRight?.label() ?? "";
+		const labelWidth = visibleWidth(label);
+		const suffixWidth = labelWidth + 4;
+		if (!bottomRight || labelWidth <= 0 || width < suffixWidth + 5) {
+			return originalRenderBottom.call(this, width, hidden);
+		}
+		const available = width - suffixWidth;
+		// When the editor is scrolled and hides lines below, yield the bottom
+		// border back to Pi's native `↓ N more` scroll indicator if sharing the
+		// row would truncate the scroll indicator itself.
+		if (hidden > 0) {
+			const minScrollWidth = visibleWidth(` ↓ ${hidden} more `) + 2;
+			if (available < minScrollWidth && width >= minScrollWidth) {
+				return originalRenderBottom.call(this, width, hidden);
+			}
+		}
+		const base = originalRenderBottom.call(this, available, hidden);
+		const clipped = truncateToWidth(base, available, "");
+		const padding = Math.max(0, available - visibleWidth(clipped));
+		const visibleRows = typeof this.renderedVisibleLineCount === "number" && this.renderedVisibleLineCount >= 0
+			? this.renderedVisibleLineCount
+			: 1;
+		// Row 0 is the top border, rows 1..visibleRows are editor content lines,
+		// so the bottom border always occupies row `visibleRows + 1` even when
+		// autocomplete renders additional rows beneath it.
+		bottomHit = {
+			row: visibleRows + 1,
+			start: available + 1,
+			end: available + 1 + labelWidth,
+			contribution: bottomRight,
+		};
+		return clipped + this.borderColor("─".repeat(padding) + " ") + label + this.borderColor(" ──");
+	};
+
+	const handleMouse = function (
+		this: CustomEditor,
+		event: TuiMouseEvent,
+	): TuiMouseEventResult | undefined {
+		const target = event.y === 0
+			? hits.find(hit => event.x >= hit.start && event.x < hit.end)
+			: bottomHit && event.y === bottomHit.row && event.x >= bottomHit.start && event.x < bottomHit.end
+				? bottomHit
+				: undefined;
+		if (target && event.button === "left" && target.contribution.onClick) {
+			// Claim the press before fullscreen word selection sees it. Otherwise a
+			// quick second click inside the label may copy text instead of toggling.
+			if (event.type === "press") return { handled: true, capture: true, focus: false };
+			if (event.type === "release" || event.type === "drag") return { handled: true, focus: false };
+			if (event.type === "click") {
+				target.contribution.onClick(event);
+				return { handled: true, focus: false };
+			}
+		}
+		return originalMouse.call(this, event);
+	};
+
+	internals.renderTopBorder = render;
+	internals.renderBottomBorder = renderBottom;
+	editor.handleMouse = handleMouse;
+	const mount: BorderMount = {
+		contributions,
+		remove(token) {
+			const removed = contributions.get(token);
+			hits = hits.filter(hit => hit.contribution !== removed);
+			if (bottomHit?.contribution === removed) bottomHit = undefined;
+			contributions.delete(token);
+			if (contributions.size > 0) return;
+			hits = [];
+			bottomHit = undefined;
+			// Restore all hooks together. If another extension wrapped any one,
+			// leave a dormant mount so later attachment reuses that wrapper chain.
+			if (
+				internals.renderTopBorder !== render ||
+				internals.renderBottomBorder !== renderBottom ||
+				editor.handleMouse !== handleMouse
+			) {
+				return;
+			}
+			restoreMethod(editor, "renderTopBorder", render, renderDescriptor);
+			restoreMethod(editor, "renderBottomBorder", renderBottom, bottomDescriptor);
+			restoreMethod(editor, "handleMouse", handleMouse, mouseDescriptor);
+			mounts.delete(editor);
+		},
+	};
+	mounts.set(editor, mount);
+	return mount;
+}
+
+/** Isolate Pi's non-public editor-border and fullscreen-layout adaptation here. */
+export function createEditorBorder(
+	tui: TUI,
+	contribution: EditorBorderContribution,
+): EditorBorderHandle {
+	const token = Symbol("editor-border-contribution");
+	let current: CustomEditor | undefined;
+	let mount: BorderMount | undefined;
+	let disposed = false;
+	return {
+		sync() {
+			if (disposed) return false;
+			const found = findEditor(tui.children ?? []);
+			const next = contribution.position === "idle-left" && !found?.embedWorkingStatus ? undefined : found;
+			if (next === current) return current !== undefined;
+			mount?.remove(token);
+			current = next;
+			mount = next ? mountEditor(next) : undefined;
+			mount?.contributions.set(token, contribution);
+			return next !== undefined;
+		},
+		getEditor: () => current,
+		getAnchor() {
+			if (!current || disposed) return undefined;
+			const host = tui.valueOf() as TUI & { currentLayout?: { root: LayoutBox } };
+			const visit = (box: LayoutBox): EditorAnchor | undefined => {
+				if (box.component instanceof ScrollView) return undefined;
+				for (let i = box.children.length - 1; i >= 0; i--) {
+					const found = visit(box.children[i]);
+					if (found) return found;
+				}
+				const { x, y, width } = box.rect;
+				let row = y - (box.lineOffset ?? 0);
+				if (box.component !== current) {
+					// InteractiveMode puts the editor inside a plain Container. Pi lays
+					// out that entire container as a leaf, so the editor itself may have
+					// no box. Read the painted rows, never re-render during hit testing.
+					if (box.children.length || !box.lines || !(box.component instanceof Container)) return undefined;
+					const leaves = readRenderedChildLayout(box.component, width, box.lines.length);
+					const editor = leaves?.find(leaf => leaf.component === current);
+					if (!editor) return undefined;
+					row += editor.row;
+				}
+				const clip = box.clip;
+				if (clip && (clip.width <= 0 || row < clip.y || row >= clip.y + clip.height)) return undefined;
+				return { row, col: x, width };
+			};
+			const root = host.currentLayout?.root;
+			return root ? visit(root) : undefined;
+		},
+		dispose() {
+			if (disposed) return;
+			disposed = true;
+			mount?.remove(token);
+			mount = undefined;
+			current = undefined;
+		},
+	};
+}

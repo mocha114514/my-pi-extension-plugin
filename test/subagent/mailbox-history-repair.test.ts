@@ -7,12 +7,12 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
-import { commitDispatch } from "../../mpep/subagent/dispatch.ts";
-import { readForeignResult, readResult, TERMINAL_FILE, terminalResultText } from "../../mpep/subagent/mailbox-result.ts";
-import { mainSessionKey } from "../../mpep/subagent/paths.ts";
+import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
+import { commitDispatch } from "../../mpep/subagent/mailbox/dispatch.ts";
+import { readForeignResult, readResult, TERMINAL_FILE, terminalResultText } from "../../mpep/subagent/mailbox/result.ts";
+import { mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "../../mpep/subagent/pool.ts";
-import { buildSpawn } from "../../mpep/subagent/spawn-policy.ts";
+import { buildSpawn } from "../../mpep/subagent/startup/spawn-policy.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 function fixture(t: TestContext) {

@@ -6,9 +6,9 @@ import { createMediaReader } from "../shared/media/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
 import { createToolAudioStore } from "../shared/tool-audio.ts";
 import { emptyMediaRules, loadMediaRules } from "./config.ts";
-import { installMediaPermissions } from "./permissions.ts";
-import { installMediaRouting } from "./routing.ts";
-import { createMediaTool } from "./tool.ts";
+import { installMediaPermissions } from "./access/permissions.ts";
+import { installMediaRouting } from "./access/routing.ts";
+import { createMediaTool } from "./tool/definition.ts";
 
 export default function mediaReaderExtension(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("media-reader")) return;

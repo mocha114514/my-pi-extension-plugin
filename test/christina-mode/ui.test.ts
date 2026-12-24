@@ -36,12 +36,12 @@ const { createChatViewport } = await import(new URL(
 	resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 ).href);
 assert.equal(getAgentDir(), isolatedAgentDir);
-const { createEditorBorder } = await import("../../mpep/shared/editor-border.ts");
-const { findChristinaEditorFrame } = await import("../../mpep/christina-mode/editor-layout.ts");
-const { ChristinaModePanel } = await import("../../mpep/christina-mode/panel.ts");
-const { formatChristinaRosterRow } = await import("../../mpep/christina-mode/roster-format.ts");
-const { createChristinaBorderBadge } = await import("../../mpep/christina-mode/widget.ts");
-import type { ChristinaRosterRow } from "../../mpep/christina-mode/roster-types.ts";
+const { createEditorBorder } = await import("../../mpep/shared/editor/border.ts");
+const { findChristinaEditorFrame } = await import("../../mpep/christina-mode/ui/editor-layout.ts");
+const { ChristinaModePanel } = await import("../../mpep/christina-mode/ui/panel.ts");
+const { formatChristinaRosterRow } = await import("../../mpep/christina-mode/ui/roster-format.ts");
+const { createChristinaBorderBadge } = await import("../../mpep/christina-mode/ui/widget.ts");
+import type { ChristinaRosterRow } from "../../mpep/christina-mode/roster/types.ts";
 import type { WorkerSnapshot } from "../../mpep/christina-mode/worker/index.ts";
 
 setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS));

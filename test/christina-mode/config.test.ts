@@ -10,7 +10,7 @@ import {
 	parseChristinaConfigText,
 	synchronizeChristinaConfig,
 } from "../../mpep/christina-mode/config.ts";
-import { resolveLaunchSettings } from "../../mpep/christina-mode/worker/launch-settings.ts";
+import { resolveLaunchSettings } from "../../mpep/christina-mode/worker/launch/settings.ts";
 
 const en = getDefaultTemplate("en");
 const zh = getDefaultTemplate("zh-CN");

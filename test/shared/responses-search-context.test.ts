@@ -435,9 +435,9 @@ for (const audio of [false, true]) {
 function withMediaReader(reader: MediaReader & VideoReader): ExtensionFactory {
 	return async pi => {
 		const { loadMediaRules } = await import("../../mpep/media-reader/config.ts");
-		const { installMediaPermissions } = await import("../../mpep/media-reader/permissions.ts");
-		const { installMediaRouting } = await import("../../mpep/media-reader/routing.ts");
-		const { createMediaTool } = await import("../../mpep/media-reader/tool.ts");
+		const { installMediaPermissions } = await import("../../mpep/media-reader/access/permissions.ts");
+		const { installMediaRouting } = await import("../../mpep/media-reader/access/routing.ts");
+		const { createMediaTool } = await import("../../mpep/media-reader/tool/definition.ts");
 		const { createToolAudioStore } = await import("../../mpep/shared/tool-audio.ts");
 		const permissions = installMediaPermissions(pi);
 		const store = createToolAudioStore(pi);

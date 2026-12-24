@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import test, { type TestContext } from "node:test";
-import { getSelfStartId, processStartIdsProveReuse, readProcessStartId } from "../../mpep/subagent/process-reaper.ts";
-import { WindowsProcessJob } from "../../mpep/subagent/windows-process-job.ts";
+import { getSelfStartId, processStartIdsProveReuse, readProcessStartId } from "../../mpep/subagent/process/reaper.ts";
+import { WindowsProcessJob } from "../../mpep/subagent/process/windows-job.ts";
 
 // Adjacent ticks above Number.MAX_SAFE_INTEGER must remain distinguishable.
 const created = "134123456789012341";

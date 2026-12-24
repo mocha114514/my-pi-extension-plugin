@@ -9,11 +9,11 @@ import {
 	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
-import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/abort-queue.ts";
-import { WorkerAbort } from "../../mpep/christina-mode/worker/manager-abort.ts";
+import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/task-queue/withdrawal.ts";
+import { WorkerAbort } from "../../mpep/christina-mode/worker/control/abort.ts";
 import compactForewarn from "../../mpep/compact-forewarn/index.ts";
 import { registerTurnNotifications } from "../../mpep/turn-notify/index.ts";
-import { decodeWorkerTaskBoundary, registerWorkerTaskBoundaries, type WorkerTaskBoundary } from "../../mpep/christina-mode/worker/task-boundaries.ts";
+import { decodeWorkerTaskBoundary, registerWorkerTaskBoundaries, type WorkerTaskBoundary } from "../../mpep/christina-mode/worker/task-queue/boundaries.ts";
 
 // Use a real Pi agent/session and a local synthetic stream. Same-text inputs must
 // remain distinguishable, and two pending follow-ups need independent turns.

@@ -1,65 +1,65 @@
 import * as fs from "node:fs";
 import { hostname } from "node:os";
 import * as path from "node:path";
-import type { RpcSubprocess } from "./client.ts";
-import type { UnconfirmedPreflightStop } from "./extension-preflight.ts";
+import type { RpcSubprocess } from "./rpc/client.ts";
+import type { UnconfirmedPreflightStop } from "./preflight/run.ts";
 import {
 	enqueueRetiredPool,
 	forgetRecoveryReminderProjection,
 	recoveryMailbox,
 	reportRetiredLeaseRelease,
 	type ReleasedRetiredLease,
-} from "./retired-pools.ts";
-import { hasFailedDispatch, recoverDispatch, recoverFailedDispatch } from "./dispatch.ts";
-import { DiscoveryRetry } from "./discovery-retry.ts";
-import { isAmbiguousWindowsReplaceError } from "./storage-recovery.ts";
+} from "./lifecycle/retired-pools.ts";
+import { hasFailedDispatch, recoverDispatch, recoverFailedDispatch } from "./mailbox/dispatch.ts";
+import { DiscoveryRetry } from "./storage/discovery-retry.ts";
+import { isAmbiguousWindowsReplaceError } from "./storage/recovery.ts";
 import {
 	cleanWithTemporaryDropLease,
 	deferDropHandoff,
 	hasTemporaryLeaseCleanup,
 	pendingTemporaryLeaseCleanup,
 	releaseUnregisteredLease,
-} from "./drop-cleanup.ts";
-import { clearDropHistoryAlias, detachDropHistoryWitness, recoverDropHistoryWitness } from "./drop-history-witness.ts";
+} from "./drop/cleanup.ts";
+import { clearDropHistoryAlias, detachDropHistoryWitness, recoverDropHistoryWitness } from "./drop/history-witness.ts";
 import {
 	acknowledgeKeepHandoff, assertCompletedKeepSource, completedKeepHistory, discardCompletedKeep, handOffKeep, recoverKeepHandoff, restoreKeepReader,
 	rollbackKeepHandoff, syncKeepAck, verifyAckWitness, type PendingKeep,
-} from "./keep-handoff.ts";
-import { DropStorage, publishDurable, syncFile } from "./durable-storage.ts";
-import { discoverDrops, finishDrop, prepareDrop, reapOrphanDrop, resolveDropMove, retireDrop, type Drop, type DropRecovery } from "./drop-storage.ts";
-import { assertDropRecoveryRoot, claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease, type PreparePreflight } from "./lease.ts";
+} from "./keep/handoff.ts";
+import { DropStorage, publishDurable, syncFile } from "./storage/durability.ts";
+import { discoverDrops, finishDrop, prepareDrop, reapOrphanDrop, resolveDropMove, retireDrop, type Drop, type DropRecovery } from "./drop/storage.ts";
+import { assertDropRecoveryRoot, claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease, type PreparePreflight } from "./storage/lease.ts";
 import {
 	ABORT_FILE, RESULT_FILE, TERMINAL_FILE,
 	readForeignResult, readResult, readTerminalResult, recoverAbortedRun, resultSuppressed,
 	terminalResultMeta, terminalResultText, type TerminalResult,
-} from "./mailbox-result.ts";
+} from "./mailbox/result.ts";
 import {
 	canonicalId, instanceDir, instanceLeaseDir, legacyV2MainSessionKey, mainSessionDir, mainSessionStorageKey, type MainSessionIdentity,
-} from "./paths.ts";
+} from "./storage/paths.ts";
 import {
 	canRecoverLegacyDrops, matchesMainSessionIdentity, migrateLegacyMainSession, migrateReleasedV2Mailbox, PendingLegacyMoveError,
 	resumeLegacyMainSessionMove, type VerifiedLegacyMailbox,
-} from "./main-session-migration.ts";
+} from "./storage/main-session-migration.ts";
 import {
 	assertWarmKeepSource, dispatchIdentity, errorCode, initialMailboxProof, KeptReads, metaText,
 	needsRecoveryReminder, sameDispatch, StartupRollbackStorage, statEntry, syncKeepFiles, writeAtomic, writerSessionFile, type DispatchIdentity,
-} from "./pool-mailbox.ts";
-import { getSelfStartId } from "./process-reaper.ts";
-import type { DisplayItem, UsageStats } from "./render.ts";
-import { finalizeOutcome, readSubmission, type PromptOutcome } from "./result-delivery.ts";
+} from "./mailbox/pool-io.ts";
+import { getSelfStartId } from "./process/reaper.ts";
+import type { DisplayItem, UsageStats } from "./ui/render.ts";
+import { finalizeOutcome, readSubmission, type PromptOutcome } from "./delivery/outcome.ts";
 import {
 	findHistory, releaseKeptHistoryPin, verifyKeptHistory, type KeptHistory,
-} from "./spawn-policy.ts";
-import { finishStartupArtifacts, trackStartupArtifacts } from "./startup-artifacts.ts";
-import { matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
-import { finishRunTiming } from "./timing.ts";
+} from "./startup/spawn-policy.ts";
+import { finishStartupArtifacts, trackStartupArtifacts } from "./startup/artifacts.ts";
+import { matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup/directory.ts";
+import { finishRunTiming } from "./mailbox/timing.ts";
 import {
 	META_FILE, SAFE_ID,
 	isValidMeta, probeMailboxIdentity, readKeptReadIntent, readMeta, readStoredMeta, reconcileReadIntent,
 	type InstanceMeta,
-} from "./mailbox-meta.ts";
+} from "./mailbox/meta.ts";
 
-export type { InstanceMeta, InstanceStatus } from "./mailbox-meta.ts";
+export type { InstanceMeta, InstanceStatus } from "./mailbox/meta.ts";
 
 interface StagedResult {
 	readonly client: RpcSubprocess;

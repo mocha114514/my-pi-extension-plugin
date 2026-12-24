@@ -11,12 +11,12 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import { legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/christina-mode/paths.ts";
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import { cleanupPreservedEphemeralWorkerDir } from "../../mpep/christina-mode/worker/disposal.ts";
-import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locks.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { cleanupPreservedEphemeralWorkerDir } from "../../mpep/christina-mode/worker/session/ephemeral-cleanup.ts";
+import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
-import { RELEASE_CAPABILITY, RELEASE_COMMAND, RELEASE_PREFIX } from "../../mpep/christina-mode/worker/release-guard.ts";
-import { REBASE_COMPLETE_FILE } from "../../mpep/christina-mode/worker/session-files.ts";
+import { RELEASE_CAPABILITY, RELEASE_COMMAND, RELEASE_PREFIX } from "../../mpep/christina-mode/worker/release/guard.ts";
+import { REBASE_COMPLETE_FILE } from "../../mpep/christina-mode/worker/session/files.ts";
 import { isSamePath, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
@@ -138,7 +138,7 @@ test("adopts the old singleton as w1 and hydrates stable disk reservations", asy
 	legacyHistory(legacy, f.root, f.sessionFile);
 	const store = f.open(key);
 	assert.deepEqual(store.ids(), ["w1"]);
-	const reloaded = await import(new URL("../../mpep/christina-mode/roster-store.ts?reload", import.meta.url).href);
+	const reloaded = await import(new URL("../../mpep/christina-mode/roster/store.ts?reload", import.meta.url).href);
 	assert.equal(reloaded.ChristinaRosterStore.current(key, f.root), store);
 	assert.throws(() => f.open(key), /claim christina roster/);
 	assert.equal(fs.existsSync(path.join(legacy, "old.jsonl")), true);
@@ -251,7 +251,7 @@ test("serializes competing foregrounds, recovers a crashed lease and gates an un
 	const f = fixture(t);
 	const key = "crash-recovery";
 	const script = `
-		import { ChristinaRosterStore } from "./mpep/christina-mode/roster-store.ts";
+		import { ChristinaRosterStore } from "./mpep/christina-mode/roster/store.ts";
 		const [key, cwd] = process.argv.slice(1);
 		let result = "blocked";
 		try {

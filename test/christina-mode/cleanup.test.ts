@@ -8,18 +8,18 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { legacyWorkerDir, mainSessionDir, rosterLockDir, sessionsDir, workerDir } from "../../mpep/christina-mode/paths.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locks.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
 import { WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
 import {
 	cleanupPreservedEphemeralWorkerDir,
 	recordEphemeralRosterCleanupOnExit,
 	recoverEphemeralRosterCleanup,
-} from "../../mpep/christina-mode/worker/disposal.ts";
+} from "../../mpep/christina-mode/worker/session/ephemeral-cleanup.ts";
 
 const moduleUrl = (file: string) => new URL(`../../mpep/christina-mode/${file}`, import.meta.url).href;
 const disposalImport = `import { cleanupPreservedEphemeralWorkerDir, recordEphemeralRosterCleanupOnExit,
-	recoverEphemeralRosterCleanup } from ${JSON.stringify(moduleUrl("worker/disposal.ts"))};`;
+	recoverEphemeralRosterCleanup } from ${JSON.stringify(moduleUrl("worker/session/ephemeral-cleanup.ts"))};`;
 
 async function stop(child: ChildProcess): Promise<void> {
 	if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -98,8 +98,8 @@ test("a new foreground recovers an exited roster only after every published slot
 		import * as fs from "node:fs";
 		import * as path from "node:path";
 		import { workerDir } from ${JSON.stringify(moduleUrl("paths.ts"))};
-		import { ChristinaRosterStore } from ${JSON.stringify(moduleUrl("roster-store.ts"))};
-		import { ChristinaLifecycleLock } from ${JSON.stringify(moduleUrl("worker/locks.ts"))};
+		import { ChristinaRosterStore } from ${JSON.stringify(moduleUrl("roster/store.ts"))};
+		import { ChristinaLifecycleLock } from ${JSON.stringify(moduleUrl("worker/locking/directory-lock.ts"))};
 		import { WORKER_LEASE_DIR } from ${JSON.stringify(moduleUrl("worker/types.ts"))};
 		${disposalImport}
 		const [cwd, key, a, b] = process.argv.slice(1);

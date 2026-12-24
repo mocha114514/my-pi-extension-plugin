@@ -12,10 +12,10 @@
  * Native pre-execution rejections, including schema errors, bypass them.
  */
 
-import { formatApprovalDetail, formatApprovalList } from "./approval-tool-page.ts";
-import type { WorkerOutput, WorkerOutputSummary } from "./output-store.ts";
-import { formatRosterList } from "./roster-tool-page.ts";
-import { LIST_BYTES } from "./sorted-tool-pages.ts";
+import { formatApprovalDetail, formatApprovalList } from "./tool-pages/approval.ts";
+import type { WorkerOutput, WorkerOutputSummary } from "./storage/output-store.ts";
+import { formatRosterList } from "./tool-pages/roster.ts";
+import { LIST_BYTES } from "./tool-pages/sorted-list.ts";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -33,27 +33,27 @@ import {
 	type ChristinaToolHint,
 	type ChristinaToolName,
 } from "./protocol.ts";
-import { ChristinaWorkerStartError } from "./roster.ts";
-import type { ChristinaRosterRow } from "./roster-types.ts";
-import { isUtf16Offset, pageHistoryText, pageUtf16Text } from "./history-text-page.ts";
-import { buildNodePageData, formatTreeToolPage } from "./tree.ts";
-import type { ChristinaUnreadPage, ChristinaUnreadPageOptions } from "./unread-events.ts";
-import { DEFAULT_UNREAD_LIMIT, formatUnreadPage, UNREAD_CURSOR, UNREAD_LIMIT } from "./unread-tool-page.ts";
+import { ChristinaWorkerStartError } from "./roster/slots.ts";
+import type { ChristinaRosterRow } from "./roster/types.ts";
+import { isUtf16Offset, pageHistoryText, pageUtf16Text } from "./tool-pages/history-text.ts";
+import { buildNodePageData, formatTreeToolPage } from "./tool-pages/tree.ts";
+import type { ChristinaUnreadPage, ChristinaUnreadPageOptions } from "./storage/unread-events.ts";
+import { DEFAULT_UNREAD_LIMIT, formatUnreadPage, UNREAD_CURSOR, UNREAD_LIMIT } from "./tool-pages/unread.ts";
 import type { ChristinaWorkerManager, WorkerLaunchOverrides, WorkerSnapshot } from "./worker/index.ts";
-import { ASK_AVAILABILITY_COMMAND } from "./worker/ask-availability.ts";
-import { ABORT_QUEUE_COMMAND } from "./worker/abort-queue.ts";
-import type { WorkerAbortResult } from "./worker/manager-abort.ts";
-import { COMPACT_COMMAND } from "./worker/manager-compact.ts";
+import { ASK_AVAILABILITY_COMMAND } from "./worker/control/ask-availability.ts";
+import { ABORT_QUEUE_COMMAND } from "./worker/task-queue/withdrawal.ts";
+import type { WorkerAbortResult } from "./worker/control/abort.ts";
+import { COMPACT_COMMAND } from "./worker/control/compact.ts";
 import {
 	NAVIGATION_COMMAND,
 	validateExpectedInstanceId,
 	validateExpectedSessionId,
 	validateNavigationRequest,
 	type NavigationResult,
-} from "./worker/navigation.ts";
-import { isReservedReleaseCommand } from "./worker/release-guard.ts";
-import type { WorkerApprovalDelivery } from "./worker/approvals.ts";
-import { formatWorkerLabel, normalizeWorkerName } from "./worker-name.ts";
+} from "./worker/navigation/commands.ts";
+import { isReservedReleaseCommand } from "./worker/release/guard.ts";
+import type { WorkerApprovalDelivery } from "./worker/approvals/broker.ts";
+import { formatWorkerLabel, normalizeWorkerName } from "./roster/worker-name.ts";
 
 // Optional during mixed foreground/worker upgrades. Delivery history is not a pending approval.
 type ApprovalDeliverySource = { listApprovalDeliveries?(): WorkerApprovalDelivery[] };

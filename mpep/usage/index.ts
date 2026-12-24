@@ -8,13 +8,13 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { parseDays } from "./data.ts";
-import { UsageLedger } from "./ledger.ts";
-import { PriceSync } from "./price-sync.ts";
-import { loadPrices, refreshPrices, savePrices } from "./pricing.ts";
+import { UsageLedger } from "./ledger/manager.ts";
+import { PriceSync } from "./pricing/sync.ts";
+import { loadPrices, refreshPrices, savePrices } from "./pricing/prices.ts";
 import { currentOwner } from "./process/index.ts";
-import { Recorder } from "./recorder.ts";
+import { Recorder } from "./ledger/recorder.ts";
 import { SessionUsageHistory, SessionUsageRecorder } from "./session-usage.ts";
-import { UsageJob, UsageUI } from "./ui.ts";
+import { UsageJob, UsageUI } from "./ui/controller.ts";
 
 export default function usageExtension(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("usage")) return;

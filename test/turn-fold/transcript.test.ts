@@ -20,12 +20,12 @@ async function setup(t: TestContext) {
 	const { InteractiveMode, AssistantMessageComponent, getMarkdownTheme, initTheme } =
 		await import("@earendil-works/pi-coding-agent");
 	const { Container, Text, stripTerminalSequences } = await import("@earendil-works/pi-tui");
-	const { applyPatches } = await import("../../mpep/turn-fold/core_components_patcher.ts");
-	const { installEntryCapture } = await import("../../mpep/turn-fold/entry_capture.ts");
-	const { installErrorCapture } = await import("../../mpep/turn-fold/error_capture.ts");
-	const { installNotifyCapture } = await import("../../mpep/turn-fold/notify_capture.ts");
-	const { getLatestTheme } = await import("../../mpep/turn-fold/summary_preview_renderer.ts");
-	const state = await import("../../mpep/turn-fold/turn_state_manager.ts");
+	const { applyPatches } = await import("../../mpep/turn-fold/core-components-patcher.ts");
+	const { installEntryCapture } = await import("../../mpep/turn-fold/capture/entry.ts");
+	const { installErrorCapture } = await import("../../mpep/turn-fold/capture/error.ts");
+	const { installNotifyCapture } = await import("../../mpep/turn-fold/capture/notify.ts");
+	const { getLatestTheme } = await import("../../mpep/turn-fold/view/summary-preview-renderer.ts");
+	const state = await import("../../mpep/turn-fold/state/turn-manager.ts");
 	initTheme("dark");
 	const disposers = [applyPatches(), installNotifyCapture(), installErrorCapture(), installEntryCapture()];
 	t.after(() => {

@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { setupEditorEnhancements } from "./terminal_editor_enhancer.ts";
+import { setupEditorEnhancements } from "./terminal-editor-enhancer.ts";
 
 // Standalone plugin: terminal input-editor interaction enhancements
 // (selection copy/cut, Ctrl+C double-confirm exit guard, hardware bar cursor).

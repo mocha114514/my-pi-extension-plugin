@@ -30,7 +30,7 @@ process.env.PI_CODING_AGENT_DIR = join(tmpdir(), `ask-ui-${randomUUID()}`);
 process.env.LANGUAGE = "en";
 process.env.LC_ALL = "en_US.UTF-8";
 const { CustomEditor } = await import("@earendil-works/pi-coding-agent");
-const { createEditorBorder } = await import("../../mpep/shared/editor-border.ts");
+const { createEditorBorder } = await import("../../mpep/shared/editor/border.ts");
 const { AskPanel } = await import("../../mpep/ask/panel.ts");
 const { installAskWidget } = await import("../../mpep/ask/widget.ts");
 

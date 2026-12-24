@@ -10,15 +10,15 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
-import { getPiInvocation, hostRpcArguments, isStandalonePi } from "../../mpep/subagent/pi-invocation.ts";
-import { usesHostSource } from "../../mpep/subagent/pi-sdk-host.ts";
-import { agentsDir, mainSessionIdentity } from "../../mpep/subagent/paths.ts";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { getPiInvocation, hostRpcArguments, isStandalonePi } from "../../mpep/subagent/startup/pi-invocation.ts";
+import { usesHostSource } from "../../mpep/subagent/startup/pi-sdk-host.ts";
+import { agentsDir, mainSessionIdentity } from "../../mpep/subagent/storage/paths.ts";
+import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { managedBash } from "../../mpep/subagent/macos-bash-extension.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
-import { PosixProcessSupervisor } from "../../mpep/subagent/posix-process-supervisor.ts";
-import { getSelfStartId } from "../../mpep/subagent/process-reaper.ts";
-import { recoverWindowsProcessTree, WindowsProcessJob } from "../../mpep/subagent/windows-process-job.ts";
+import { PosixProcessSupervisor } from "../../mpep/subagent/process/posix-supervisor.ts";
+import { getSelfStartId } from "../../mpep/subagent/process/reaper.ts";
+import { recoverWindowsProcessTree, WindowsProcessJob } from "../../mpep/subagent/process/windows-job.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 function fixtureDir(t: TestContext) {

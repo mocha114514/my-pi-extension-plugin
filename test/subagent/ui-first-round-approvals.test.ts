@@ -5,9 +5,9 @@ import {
 	decodeDeleteDecision,
 	encodeDeleteRequest,
 } from "../../mpep/shared/delete-approval.ts";
-import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/client.ts";
+import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { DeleteApprovalBroker, registerDeleteApprovalTool, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approvals.ts";
+import { DeleteApprovalBroker, registerDeleteApprovalTool, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approval/broker.ts";
 
 class FakeClient {
 	alive = true;

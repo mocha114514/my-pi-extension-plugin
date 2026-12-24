@@ -14,15 +14,15 @@ import {
 } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient, type RpcEvent, type RpcUIResponder } from "../../mpep/christina-mode/rpc-client.ts";
 import { workerDir } from "../../mpep/christina-mode/paths.ts";
-import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
-import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
-import { ChristinaUnreadEvents } from "../../mpep/christina-mode/unread-events.ts";
-import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-activity.ts";
-import { COMPACT_COMMAND, type WorkerCompaction } from "../../mpep/christina-mode/worker/manager-compact.ts";
+import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/roster/worker-name.ts";
+import { FleetSession } from "../../mpep/christina-mode/foreground/fleet-session.ts";
+import { ChristinaUnreadEvents } from "../../mpep/christina-mode/storage/unread-events.ts";
+import type { WorkerActivity } from "../../mpep/christina-mode/worker/control/activity.ts";
+import { COMPACT_COMMAND, type WorkerCompaction } from "../../mpep/christina-mode/worker/control/compact.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
-import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX } from "../../mpep/christina-mode/worker/navigation.ts";
-import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/abort-queue.ts";
-import { TASK_BOUNDARY_PREFIX } from "../../mpep/christina-mode/worker/task-boundaries.ts";
+import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX } from "../../mpep/christina-mode/worker/navigation/commands.ts";
+import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/task-queue/withdrawal.ts";
+import { TASK_BOUNDARY_PREFIX } from "../../mpep/christina-mode/worker/task-queue/boundaries.ts";
 import { MAX_SETTLE_RETRIES, CHRISTINA_COMPACT_PREFIX, SETTLE_CONFIRM_MS, type ChristinaWorkerHooks } from "../../mpep/christina-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
@@ -1273,8 +1273,8 @@ test("overlapping run events cannot clear waiting while the approval broker hold
 
 test("loading a new MCP observer module does not wrap native spawn again", async () => {
 	const jiti = createJiti(import.meta.url);
-	const specifier = "../../mpep/christina-mode/worker/release-mcp.ts";
-	type ObserverModule = typeof import("../../mpep/christina-mode/worker/release-mcp.ts");
+	const specifier = "../../mpep/christina-mode/worker/release/mcp.ts";
+	type ObserverModule = typeof import("../../mpep/christina-mode/worker/release/mcp.ts");
 	const first = await jiti.import<ObserverModule>(specifier);
 	first.installMcpOwnership(process.cwd());
 	const installed = ChildProcess.prototype as ChildProcess & { spawn: unknown };

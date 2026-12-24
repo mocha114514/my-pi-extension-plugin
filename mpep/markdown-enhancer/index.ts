@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { setupMarkdownEnhancements } from "./markdown_rendering_enhancer.ts";
+import { setupMarkdownEnhancements } from "./markdown-rendering-enhancer.ts";
 
 // Standalone plugin: terminal Markdown rendering enhancements
 // (rounded code blocks, typographic list bullets, bold emphasis lift,

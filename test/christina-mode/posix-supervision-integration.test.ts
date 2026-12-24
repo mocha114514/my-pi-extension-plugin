@@ -7,12 +7,12 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { encodePosixChristinaBootstrap, encodePosixChristinaHandshake } from "../../mpep/christina-mode/process-posix-control-v3.ts";
-import { launchPosixChristinaProcess } from "../../mpep/christina-mode/process-posix.ts";
+import { encodePosixChristinaBootstrap, encodePosixChristinaHandshake } from "../../mpep/christina-mode/process/posix/control-v3.ts";
+import { launchPosixChristinaProcess } from "../../mpep/christina-mode/process/posix/launcher.ts";
 
 const supported = ["linux", "darwin"].includes(process.platform) && typeof process.execve === "function";
 const options = { skip: !supported, timeout: 15_000 };
-const launcher = new URL("../../mpep/christina-mode/process-posix.ts", import.meta.url).href;
+const launcher = new URL("../../mpep/christina-mode/process/posix/launcher.ts", import.meta.url).href;
 const guardian = new URL("../../mpep/christina-mode/process-posix-guardian-v3.mjs", import.meta.url);
 const legacy = new URL("../../mpep/christina-mode/process-posix-guardian.mjs", import.meta.url);
 const holdWriter = `

@@ -6,14 +6,14 @@ import { syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { DiscoveryRetry } from "../../mpep/subagent/discovery-retry.ts";
-import { claimInstanceLease } from "../../mpep/subagent/lease.ts";
-import { migrateLegacyMainSession } from "../../mpep/subagent/main-session-migration.ts";
+import { DiscoveryRetry } from "../../mpep/subagent/storage/discovery-retry.ts";
+import { claimInstanceLease } from "../../mpep/subagent/storage/lease.ts";
+import { migrateLegacyMainSession } from "../../mpep/subagent/storage/main-session-migration.ts";
 import {
 	instanceDir, instanceLeaseDir, legacyV2MainSessionKey, mainSessionIdentity, mainSessionKey,
 	mainSessionStorageKey, sessionsDir,
-} from "../../mpep/subagent/paths.ts";
-import { getPosixLeaseIdentity } from "../../mpep/subagent/posix-lease-identity.ts";
+} from "../../mpep/subagent/storage/paths.ts";
+import { getPosixLeaseIdentity } from "../../mpep/subagent/process/posix-lease-identity.ts";
 
 function fixture(t: TestContext): string {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-subagent-identity-"));
@@ -77,7 +77,7 @@ test("only a proven and idle v2 mailbox moves; old lease paths stay fenced", (t)
 	const leaseDir = instanceLeaseDir(v2Key, "move");
 	const active = claimInstanceLease(leaseDir);
 	assert.ok("lease" in active);
-	const moduleURL = new URL("../../mpep/subagent/main-session-migration.ts", import.meta.url).href;
+	const moduleURL = new URL("../../mpep/subagent/storage/main-session-migration.ts", import.meta.url).href;
 	// A different host process cannot migrate under our live lease. Load the
 	// entry through jiti directly: the register hook only exposes a default
 	// wrapper and would spin up another loader thread for this one import.

@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { askReplyPrompt, askResultDetails, createAskCard, createAskChannel } from "../../mpep/shared/ask.ts";
-import { hasUnansweredAsk } from "../../mpep/subagent/ask-submission.ts";
-import { framePrompt, framePromptSeal, observeCommandWork, readCommandWork } from "../../mpep/subagent/command-work.ts";
+import { hasUnansweredAsk } from "../../mpep/subagent/rpc/ask-submission.ts";
+import { framePrompt, framePromptSeal, observeCommandWork, readCommandWork } from "../../mpep/subagent/rpc/command-work.ts";
 
 test("framed answers keep the original async work and gate; queued is not model consumption", async () => {
 	const channel = createAskChannel();

@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
-import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor-border.ts";
+import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import type { ListState } from "./model.ts";
 import { ListPanel, PANEL_WIDTH } from "./panel.ts";

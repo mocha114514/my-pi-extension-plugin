@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { getPiInvocation, setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
-import { readSessionChristinaState, SESSION_STATE_ENTRY } from "../../mpep/christina-mode/foreground-session-state.ts";
+import { readSessionChristinaState, SESSION_STATE_ENTRY } from "../../mpep/christina-mode/foreground/session-state.ts";
 import { saveChristinaPreferences } from "../../mpep/christina-mode/preferences.ts";
 import {
 	attachWorkerId,
@@ -13,8 +13,8 @@ import {
 	type ChristinaWakeupBatchEnvelope,
 	type ChristinaNoticeEvent,
 } from "../../mpep/christina-mode/protocol.ts";
-import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
-import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/unread-events.ts";
+import { ReloadWatch } from "../../mpep/christina-mode/foreground/reload-watch.ts";
+import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/storage/unread-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { type BeforeAgentStartUserEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -58,7 +58,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 	process.argv = [process.execPath, entry]; // Also exercise the predecessor's argv-based launcher.
 	const keepAlive = setInterval(() => {}, 1000); // Idle RPC pipes are deliberately unreferenced.
 	let shutdown: (() => Promise<void>) | undefined;
-	const { getSharedLifecycle, releaseForeground } = await import("../../mpep/christina-mode/foreground-lifecycle.ts");
+	const { getSharedLifecycle, releaseForeground } = await import("../../mpep/christina-mode/foreground/lifecycle.ts");
 	try {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { ChristinaWorkerManager } = await import("../../mpep/christina-mode/worker/index.ts");

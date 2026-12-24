@@ -3,10 +3,10 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { terminalResultMeta, type TerminalResult } from "../../mpep/subagent/mailbox-result.ts";
+import { terminalResultMeta, type TerminalResult } from "../../mpep/subagent/mailbox/result.ts";
 import { emptyUsage, type Instance, type InstancePool } from "../../mpep/subagent/pool.ts";
-import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approvals.ts";
-import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
+import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
+import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
 
 /** Exercise the real mailbox pipeline; substitute only the process and disk boundary. */
 function dispatchFixture(t: TestContext, handled = false) {

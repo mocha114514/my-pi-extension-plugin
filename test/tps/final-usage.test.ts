@@ -10,7 +10,7 @@ test("TPS samples finalized turns once across retries and sums the four token co
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
 	});
-	const { default: install } = await import("../../mpep/tps.ts");
+	const { default: install } = await import("../../mpep/tps/index.ts");
 	const { t: translate } = await import("../../mpep/shared/i18n/index.ts");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	install({

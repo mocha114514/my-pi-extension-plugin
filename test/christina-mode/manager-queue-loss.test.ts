@@ -5,9 +5,9 @@ import { setImmediate as tick } from "node:timers/promises";
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
-import { WorkerAbort } from "../../mpep/christina-mode/worker/manager-abort.ts";
-import { WorkerPrompt } from "../../mpep/christina-mode/worker/manager-prompt.ts";
-import { WorkerMutationQueue } from "../../mpep/christina-mode/worker/manager-queue.ts";
+import { WorkerAbort } from "../../mpep/christina-mode/worker/control/abort.ts";
+import { WorkerPrompt } from "../../mpep/christina-mode/worker/control/prompt.ts";
+import { WorkerMutationQueue } from "../../mpep/christina-mode/worker/control/queue.ts";
 
 /** Feed the real client parser and manager callbacks, never a real worker or archive. */
 function fixture() {

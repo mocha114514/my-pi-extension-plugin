@@ -6,7 +6,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // Use ESM resolution from this file without jiti rewriting import.meta.resolve.
 import { resolve as resolveModule } from "import-meta-resolve";
-import { getPiInvocation, hostRpcArguments } from "../../mpep/subagent/pi-invocation.ts";
+import { getPiInvocation, hostRpcArguments } from "../../mpep/subagent/startup/pi-invocation.ts";
 
 test("an asset override and an absent application script do not change the selected SDK executable", t => {
 	const assets = fs.mkdtempSync(path.join(tmpdir(), "mpep-sdk-assets-"));

@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { getLocale, type Locale } from "../shared/i18n/index.ts";
 import { configFilePath, ensureChristinaDirs } from "./paths.ts";
-import { fsyncDirectoryBestEffort } from "./storage-fs.ts";
+import { fsyncDirectoryBestEffort } from "./storage/fs.ts";
 
 export const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export const DEFAULT_MAX_LIVE_WORKERS = 6;

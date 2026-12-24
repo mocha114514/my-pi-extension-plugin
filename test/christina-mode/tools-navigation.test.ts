@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { NavigationReceiptStore } from "../../mpep/christina-mode/navigation-receipts.ts";
+import { NavigationReceiptStore } from "../../mpep/christina-mode/worker/navigation/receipts.ts";
 import type { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import {
@@ -11,12 +11,12 @@ import {
 	NAVIGATION_COMMAND,
 	NAVIGATION_PREFIX,
 	registerWorkerNavigation,
-} from "../../mpep/christina-mode/worker/navigation.ts";
-import { WorkerAbort } from "../../mpep/christina-mode/worker/manager-abort.ts";
-import { WorkerMutationQueue } from "../../mpep/christina-mode/worker/manager-queue.ts";
-import { NavigationDispatch } from "../../mpep/christina-mode/worker/navigation-dispatch.ts";
-import { WorkerRelayApprovals } from "../../mpep/christina-mode/worker/relay-approvals.ts";
-import { parseTreeChannel, readTreeChannel } from "../../mpep/christina-mode/worker/tree-protocol.ts";
+} from "../../mpep/christina-mode/worker/navigation/commands.ts";
+import { WorkerAbort } from "../../mpep/christina-mode/worker/control/abort.ts";
+import { WorkerMutationQueue } from "../../mpep/christina-mode/worker/control/queue.ts";
+import { NavigationDispatch } from "../../mpep/christina-mode/worker/navigation/dispatch.ts";
+import { WorkerRelayApprovals } from "../../mpep/christina-mode/worker/approvals/relay.ts";
+import { parseTreeChannel, readTreeChannel } from "../../mpep/christina-mode/worker/navigation/tree-protocol.ts";
 
 const targetId = "entry";
 const oldSession = "old-session";

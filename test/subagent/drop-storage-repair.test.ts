@@ -4,8 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { finishDrop, prepareDrop, reapOrphanDrop, retireDrop } from "../../mpep/subagent/drop-storage.ts";
-import { DropStorage } from "../../mpep/subagent/durable-storage.ts";
+import { finishDrop, prepareDrop, reapOrphanDrop, retireDrop } from "../../mpep/subagent/drop/storage.ts";
+import { DropStorage } from "../../mpep/subagent/storage/durability.ts";
 
 async function fixture(t: TestContext, populate?: (dir: string) => void) {
 	const root = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "mpep-drop-repair-")));

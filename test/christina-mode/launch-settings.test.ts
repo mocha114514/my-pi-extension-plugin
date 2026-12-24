@@ -18,8 +18,8 @@ import {
 	sampleForegroundLaunch,
 	selectWorkerLaunchSettings,
 	verifyForegroundApiKey,
-} from "../../mpep/christina-mode/worker/launch-settings.ts";
-import { planWorkerLaunch } from "../../mpep/christina-mode/worker/manager-launch.ts";
+} from "../../mpep/christina-mode/worker/launch/settings.ts";
+import { planWorkerLaunch } from "../../mpep/christina-mode/worker/launch/plan.ts";
 
 const config: ChristinaConfig = { remindIntervalPercent: 0, stallTimeoutSeconds: 50, christinaPrompt: "", remindPrompt: "", filePath: "" };
 const catalog = [
@@ -292,7 +292,7 @@ test("new slots sample current settings; retained and archived slots keep struct
 		process.argv = [process.execPath, piCli,
 			"--api-key", key, "--models", "not-inherited"];
 		const { ChristinaWorkerManager } = await import("../../mpep/christina-mode/worker/manager.ts");
-		const { ChristinaRosterStore } = await import("../../mpep/christina-mode/roster-store.ts");
+		const { ChristinaRosterStore } = await import("../../mpep/christina-mode/roster/store.ts");
 		let index = 0;
 		const { registry, runtime } = foregroundRegistry();
 		const ctx = { get model() { return catalog[index]; }, modelRegistry: registry } as unknown as ExtensionContext;

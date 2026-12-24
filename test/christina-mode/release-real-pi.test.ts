@@ -6,11 +6,11 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release-guard.ts";
+import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release/guard.ts";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
-import { ChristinaRoster } from "../../mpep/christina-mode/roster.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-activity.ts";
+import { ChristinaRoster } from "../../mpep/christina-mode/roster/slots.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import type { WorkerActivity } from "../../mpep/christina-mode/worker/control/activity.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { setChristinaPiEntryForTest, type ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { readPosixProcessTable } from "../../mpep/christina-mode/process-posix-table.mjs";
@@ -122,8 +122,8 @@ export default function(pi) {
 // Backends that can verify a worker's release scope.
 const supportsRelease = ["win32", "linux", "darwin"].includes(process.platform);
 const hasCli = supportsRelease && fs.existsSync(cli);
-const runtimeUrl = new URL("../../mpep/christina-mode/worker/release-runtime.ts", import.meta.url).href;
-const mcpUrl = new URL("../../mpep/christina-mode/worker/release-mcp.ts", import.meta.url).href;
+const runtimeUrl = new URL("../../mpep/christina-mode/worker/release/runtime.ts", import.meta.url).href;
+const mcpUrl = new URL("../../mpep/christina-mode/worker/release/mcp.ts", import.meta.url).href;
 
 function hasBuiltInMcp(): boolean {
 	if (fs.existsSync(path.join(agentRoot, "dist/extensions/mcp/runtime.js"))) return true;

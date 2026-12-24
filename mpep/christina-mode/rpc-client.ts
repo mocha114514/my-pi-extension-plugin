@@ -11,17 +11,17 @@ import type { ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { launchChristinaProcess, type ChristinaProcessContainment } from "./process-containment.ts";
-import { launchWindowsChristinaProcess } from "./process-windows.ts";
+import { launchChristinaProcess, type ChristinaProcessContainment } from "./process/containment.ts";
+import { launchWindowsChristinaProcess } from "./process/windows/launcher.ts";
 import type { WindowsSupervisor } from "./windows-supervisor-cache.ts";
 import { RadiusReceiver } from "../subagent/radius.ts";
 import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
-import { AbortQueueChannel } from "./worker/abort-queue.ts";
-import { waitWithSignal } from "./worker/manager-queue.ts";
-import { inspectPiRuntime } from "./worker/pi-runtime.ts";
-import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/tree-protocol.ts";
+import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
+import { waitWithSignal } from "./worker/control/queue.ts";
+import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
+import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/navigation/tree-protocol.ts";
 
 function anchorAgentDir(raw: string): string {
 	const home = homedir();

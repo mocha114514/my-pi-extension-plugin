@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { workerDir } from "../../mpep/christina-mode/paths.ts";
-import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
+import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/roster/worker-name.ts";
 import { setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
 
 const root = new URL("../../", import.meta.url);
@@ -70,7 +70,7 @@ async function verifySdkUpgrade(baseline: string, t: TestContext): Promise<void>
 	const agentDir = process.env.PI_CODING_AGENT_DIR;
 	const offline = process.env.PI_OFFLINE;
 	const workerRole = process.env.MPEP_CHRISTINA_WORKER;
-	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground-lifecycle.ts");
+	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground/lifecycle.ts");
 	const keepAlive = setInterval(() => {}, 1_000);
 	process.env.PI_CODING_AGENT_DIR = dir;
 	process.env.PI_OFFLINE = "1";
@@ -83,7 +83,7 @@ async function verifySdkUpgrade(baseline: string, t: TestContext): Promise<void>
 	// tree transport. A replacement PID alone would not prove a protocol upgrade.
 	writeFileSync(entry, `
 import { readFileSync } from "node:fs";
-import { openTreeChannel, TREE_CHANNEL_PREFIX } from ${JSON.stringify(new URL("worker/tree-protocol.ts", christina).href)};
+import { openTreeChannel, TREE_CHANNEL_PREFIX } from ${JSON.stringify(new URL("worker/navigation/tree-protocol.ts", christina).href)};
 const args = process.argv.slice(2);
 const arg = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
 const archive = arg("--session");
@@ -287,12 +287,12 @@ function fixtureUI(notices: string[], widgetOps: string[] = [], failMount = fals
 async function withForegroundSdk<T>(run: (fixture: {
 	dir: string;
 	sdk: typeof import("@earendil-works/pi-coding-agent");
-	shared: ReturnType<typeof import("../../mpep/christina-mode/foreground-lifecycle.ts").getSharedLifecycle>;
+	shared: ReturnType<typeof import("../../mpep/christina-mode/foreground/lifecycle.ts").getSharedLifecycle>;
 	create: (manager: import("@earendil-works/pi-coding-agent").SessionManager, getFactory: () => ExtensionFactory) =>
 		Promise<import("@earendil-works/pi-coding-agent").AgentSession>;
 }) => Promise<T>): Promise<T> {
 	const sdk = await import("@earendil-works/pi-coding-agent");
-	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground-lifecycle.ts");
+	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground/lifecycle.ts");
 	const shared = getSharedLifecycle();
 	const dir = mkdtempSync(join(tmpdir(), "christina-foreground-sdk-"));
 	const priorDir = process.env.PI_CODING_AGENT_DIR;

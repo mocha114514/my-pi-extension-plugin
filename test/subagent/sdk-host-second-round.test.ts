@@ -13,9 +13,9 @@ const piRoot = fileURLToPath(new URL("../", resolveModule("@earendil-works/pi-co
 // observed runtime as headroom for slower runs.
 test("Pi 1.8 handles a command in the supervised child, then continues the same warm session", { timeout: 135_000 }, async t => {
 	const { sandbox } = await import("./helpers/lifecycle-runner.ts");
-	const { agentsDir } = await import("../../mpep/subagent/paths.ts");
+	const { agentsDir } = await import("../../mpep/subagent/storage/paths.ts");
 	const { InstancePool } = await import("../../mpep/subagent/pool.ts");
-	const { getPiInvocation } = await import("../../mpep/subagent/pi-invocation.ts");
+	const { getPiInvocation } = await import("../../mpep/subagent/startup/pi-invocation.ts");
 	const { root, runner } = sandbox(t);
 	const r = runner();
 	const launch = getPiInvocation([]);

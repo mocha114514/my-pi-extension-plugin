@@ -7,13 +7,13 @@ import {
 	askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel,
 	type AskBridge, type AskCard, type ChildAsk,
 } from "../../mpep/shared/ask.ts";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
-import { framePrompt, framePromptSeal } from "../../mpep/subagent/command-work.ts";
-import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approvals.ts";
-import { terminalResultMeta } from "../../mpep/subagent/mailbox-result.ts";
+import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
+import { framePrompt, framePromptSeal } from "../../mpep/subagent/rpc/command-work.ts";
+import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
+import { terminalResultMeta } from "../../mpep/subagent/mailbox/result.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
-import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
-import { planChildAsk } from "../../mpep/subagent/spawn-policy.ts";
+import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
+import { planChildAsk } from "../../mpep/subagent/startup/spawn-policy.ts";
 
 test("Ask defaults follow the preset file, not an editable role name, and require a live parent", () => {
 	const enabled = () => true;

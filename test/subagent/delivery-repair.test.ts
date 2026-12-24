@@ -4,8 +4,8 @@ import test from "node:test";
 import { createAgentSession, DefaultResourceLoader, SessionManager, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import extension from "../../mpep/subagent/index.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
-import { renderSubagentResult } from "../../mpep/subagent/render.ts";
-import { finalizeOutcome, TOKEN_LIMIT_NOTICE } from "../../mpep/subagent/result-delivery.ts";
+import { renderSubagentResult } from "../../mpep/subagent/ui/render.ts";
+import { finalizeOutcome, TOKEN_LIMIT_NOTICE } from "../../mpep/subagent/delivery/outcome.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 const theme = { fg: (_color: ThemeColor, text: string) => text, bold: (text: string) => text };

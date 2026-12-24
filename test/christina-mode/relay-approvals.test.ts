@@ -5,15 +5,15 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient, type RpcUIResponder } from "../../mpep/christina-mode/rpc-client.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/christina-mode/tools.ts";
-import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals.ts";
+import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals/broker.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
-import { WorkerActivity, type WorkerActivityPort } from "../../mpep/christina-mode/worker/manager-activity.ts";
-import { WorkerRelayApprovals } from "../../mpep/christina-mode/worker/relay-approvals.ts";
+import { WorkerActivity, type WorkerActivityPort } from "../../mpep/christina-mode/worker/control/activity.ts";
+import { WorkerRelayApprovals } from "../../mpep/christina-mode/worker/approvals/relay.ts";
 import {
 	DELETE_CANCEL_PREFIX, DELETE_RELAY_END_PREFIX, DELETE_RELAY_PREFIX,
 	encodeDeleteRelay, encodeDeleteRequest, type DeleteRelayRequest,
 } from "../../mpep/shared/delete-approval.ts";
-import { DeleteApprovalRelay, type ApprovalContext } from "../../mpep/subagent/delete-approval-relay.ts";
+import { DeleteApprovalRelay, type ApprovalContext } from "../../mpep/subagent/delete-approval/relay.ts";
 
 function child(instanceId = "fixture-1"): DeleteRelayRequest {
 	return {

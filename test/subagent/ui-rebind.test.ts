@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
-import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/client.ts";
-import { DeleteApprovalBroker } from "../../mpep/subagent/delete-approvals.ts";
+import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
+import { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
 import extension from "../../mpep/subagent/index.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 

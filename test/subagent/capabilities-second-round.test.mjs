@@ -16,15 +16,15 @@ import { createJiti } from "jiti";
 // The register hook gives native ESM only a default wrapper for TypeScript.
 // Use jiti directly so these imports share the actual exports and module cache.
 const jiti = createJiti(import.meta.url);
-const { framePrompt } = await jiti.import("../../mpep/subagent/command-work.ts");
-const { RpcSubprocess } = await jiti.import("../../mpep/subagent/client.ts");
+const { framePrompt } = await jiti.import("../../mpep/subagent/rpc/command-work.ts");
+const { RpcSubprocess } = await jiti.import("../../mpep/subagent/rpc/client.ts");
 const {
 	CHILD_CAPABILITY_ENV,
 	CHILD_CAPABILITY_NOTICE,
 } = await jiti.import("../../mpep/subagent/extension-guard.ts");
-const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/extensions.ts");
+const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/startup/extensions.ts");
 const { managedBash } = await jiti.import("../../mpep/subagent/macos-bash-extension.ts");
-const { MCP_DIAGNOSTICS, MCP_SERVERS_ENV } = await jiti.import("../../mpep/subagent/mcp.ts");
+const { MCP_DIAGNOSTICS, MCP_SERVERS_ENV } = await jiti.import("../../mpep/subagent/mcp/policy.ts");
 
 const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));

@@ -11,7 +11,7 @@ import {
 	DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
-import type { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
+import type { FleetSession } from "../../mpep/christina-mode/foreground/fleet-session.ts";
 import type { ChristinaWorkerHooks, ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 
 const EARLIER = "Earlier extension text";
@@ -29,7 +29,7 @@ function textOf(messages: Message[]): string {
 // Replace the manager factory, not the fleet hooks: completion recording,
 // delayed wakeups, unread consumption and the foreground queue are all real.
 async function offlineWorker(fleet: FleetSession) {
-	const { TREE_INSTANCE_PROTOCOL } = await import("../../mpep/christina-mode/roster.ts");
+	const { TREE_INSTANCE_PROTOCOL } = await import("../../mpep/christina-mode/roster/slots.ts");
 	const { binding } = fleet as unknown as { binding: Parameters<FleetSession["bind"]>[0] };
 	const approvals = new Set<string>();
 	const cleanup = new Set<() => void>();
@@ -84,7 +84,7 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	delete process.env.MPEP_CHRISTINA_WORKER;
 
 	const { default: christina } = await import("../../mpep/christina-mode/index.ts");
-	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground-lifecycle.ts");
+	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground/lifecycle.ts");
 	const { buildRosterReadyEvent } = await import("../../mpep/christina-mode/protocol.ts");
 	// Leave the only server connecting. Codemode must list its pending namespace
 	// before any tools arrive, leaving no separate MCP server section.

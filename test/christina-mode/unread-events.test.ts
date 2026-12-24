@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { mainSessionDir } from "../../mpep/christina-mode/paths.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import { ChristinaUnreadEvents } from "../../mpep/christina-mode/unread-events.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { ChristinaUnreadEvents } from "../../mpep/christina-mode/storage/unread-events.ts";
 
 function fixture(t: TestContext, key = "unread-events") {
 	const root = fs.mkdtempSync(join(tmpdir(), "christina-unread-test-"));

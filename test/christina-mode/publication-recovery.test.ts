@@ -6,10 +6,10 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
-import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locks.ts";
+import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
 import {
 	createWorkerSessionFile, discoverOrphanSession, findExistingSessionFile, verifyCompleteWorkerArchive, verifyReopenableWorkerArchive,
-} from "../../mpep/christina-mode/worker/session-files.ts";
+} from "../../mpep/christina-mode/worker/session/files.ts";
 import { WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
 
 function slot(t: TestContext): string {
@@ -25,8 +25,8 @@ function crashAfterLink(dir: string, id: string, lease: string): string {
 		import assert from "node:assert/strict";
 		import fs from "node:fs";
 		import { syncBuiltinESMExports } from "node:module";
-		import { ChristinaLifecycleLock } from ${JSON.stringify(moduleUrl("locks"))};
-		import { createWorkerSessionFile } from ${JSON.stringify(moduleUrl("session-files"))};
+		import { ChristinaLifecycleLock } from ${JSON.stringify(moduleUrl("locking/directory-lock"))};
+		import { createWorkerSessionFile } from ${JSON.stringify(moduleUrl("session/files"))};
 		const [dir, id, lease] = process.argv.slice(1);
 		assert.ok(new ChristinaLifecycleLock(lease).acquireOwnership().ok);
 		const link = fs.linkSync;

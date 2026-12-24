@@ -12,34 +12,34 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ChristinaConfig } from "../config.ts";
-import { NavigationReceiptStore, type NavigationResultWithReceipt } from "../navigation-receipts.ts";
+import { NavigationReceiptStore, type NavigationResultWithReceipt } from "./navigation/receipts.ts";
 import { workerDir } from "../paths.ts";
 import { workerText } from "../protocol.ts";
-import { ChristinaRosterStore } from "../roster-store.ts";
+import { ChristinaRosterStore } from "../roster/store.ts";
 import { ChristinaRpcClient, type RpcUIResponder } from "../rpc-client.ts";
-import { WORKER_SLOT_FILE } from "../worker-name.ts";
+import { WORKER_SLOT_FILE } from "../roster/worker-name.ts";
 import {
 	DELETE_CANCEL_PREFIX,
 	type DeleteApprovalDecision,
 } from "../../shared/delete-approval.ts";
-import { WorkerActivity } from "./manager-activity.ts";
-import { ASK_AVAILABILITY_COMMAND, syncWorkerAskAvailability } from "./ask-availability.ts";
-import { ABORT_QUEUE_COMMAND } from "./abort-queue.ts";
-import { WorkerAbort, type WorkerAbortResult } from "./manager-abort.ts";
-import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-boundaries.ts";
-import { isRelayApprovalId, WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals.ts";
-import { WorkerRelayApprovals } from "./relay-approvals.ts";
-import { planWorkerLaunch } from "./manager-launch.ts";
-import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch-settings.ts";
-import { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
+import { WorkerActivity } from "./control/activity.ts";
+import { ASK_AVAILABILITY_COMMAND, syncWorkerAskAvailability } from "./control/ask-availability.ts";
+import { ABORT_QUEUE_COMMAND } from "./task-queue/withdrawal.ts";
+import { WorkerAbort, type WorkerAbortResult } from "./control/abort.ts";
+import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-queue/boundaries.ts";
+import { isRelayApprovalId, WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals/broker.ts";
+import { WorkerRelayApprovals } from "./approvals/relay.ts";
+import { planWorkerLaunch } from "./launch/plan.ts";
+import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch/settings.ts";
+import { cleanupPreservedEphemeralWorkerDir } from "./session/ephemeral-cleanup.ts";
 import {
 	authorizeReleaseCommand, createManagedRpcClient, drainedReleaseExit, requestGuardedRelease, type IdleReleaseAttempt,
-} from "./manager-release.ts";
-import { WorkerPrompt } from "./manager-prompt.ts";
-import { COMPACT_COMMAND, WorkerCompaction } from "./manager-compact.ts";
-import { waitWithSignal, WorkerMutationQueue } from "./manager-queue.ts";
-import { loadWorkerMeta, withReleaseIdentity, writeWorkerMeta } from "./manager-meta.ts";
-import { ChristinaLifecycleLock } from "./locks.ts";
+} from "./release/client.ts";
+import { WorkerPrompt } from "./control/prompt.ts";
+import { COMPACT_COMMAND, WorkerCompaction } from "./control/compact.ts";
+import { waitWithSignal, WorkerMutationQueue } from "./control/queue.ts";
+import { loadWorkerMeta, withReleaseIdentity, writeWorkerMeta } from "./session/metadata.ts";
+import { ChristinaLifecycleLock } from "./locking/directory-lock.ts";
 import {
 	decodeNavigationReceipt,
 	NAVIGATION_CAPABILITY,
@@ -50,9 +50,9 @@ import {
 	validateNavigationRequest,
 	type NavigationInput,
 	type NavigationResult,
-} from "./navigation.ts";
-import { NavigationDispatch } from "./navigation-dispatch.ts";
-import { fetchVerifiedTree, type VerifiedTree } from "./navigation-tree.ts";
+} from "./navigation/commands.ts";
+import { NavigationDispatch } from "./navigation/dispatch.ts";
+import { fetchVerifiedTree, type VerifiedTree } from "./navigation/tree-channel.ts";
 import {
 	decodeReleaseRefusal,
 	isReservedReleaseCommand,
@@ -67,13 +67,13 @@ import {
 	validateReleaseIdentity,
 	type ReleaseIdentity,
 	type ReleaseRefusal,
-} from "./release-guard.ts";
+} from "./release/guard.ts";
 import {
 	checkExistingSessionIdentityConflict,
 	createWorkerSessionFile,
 	ensureSessionMatchesCwd,
 	findExistingSessionFile,
-} from "./session-files.ts";
+} from "./session/files.ts";
 import {
 	isSamePath,
 	CHRISTINA_COMPACT_PREFIX,

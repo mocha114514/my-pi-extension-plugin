@@ -37,7 +37,7 @@
   {
     "id": "cooking-timer",
     "name": "动态烹饪计时器",
-    "path": "./cooking-timer.ts",
+    "path": "./cooking-timer/index.ts",
     "desc": "7 帧烹饪剧情动画与自适应进位（天/时/分/秒）实时耗时指示",
     "enabled": true
   },
@@ -65,14 +65,14 @@
   {
     "id": "statusline",
     "name": "高对比彩色状态栏",
-    "path": "./statusline.ts",
+    "path": "./statusline/index.ts",
     "desc": "彩色模型与项目路径信息、Git 分支、Token 容量预警及吃豆人动画计数器",
     "enabled": true
   },
   {
     "id": "tps",
     "name": "Token 吞吐率统计 (TPS)",
-    "path": "./tps.ts",
+    "path": "./tps/index.ts",
     "desc": "每轮 Agent 输出结束后，实时计算并通知每秒生成 Token 速度",
     "enabled": true
   },

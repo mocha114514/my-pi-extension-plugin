@@ -7,10 +7,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcUIResponder } from "../rpc-client.ts";
 import type { ChristinaWorkerEventPayload } from "../protocol.ts";
-import type { WorkerCompletionOutput } from "../output-store.ts";
+import type { WorkerCompletionOutput } from "../storage/output-store.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import type { DeleteApprovalRequest } from "../../shared/delete-approval.ts";
-import type { NavigationResult } from "./navigation.ts";
+import type { NavigationResult } from "./navigation/commands.ts";
 
 export const CHRISTINA_WORKER_ENV = "MPEP_CHRISTINA_WORKER";
 export const CHRISTINA_TRUSTED_CWD_ENV = "MPEP_CHRISTINA_TRUSTED_CWD";
@@ -30,7 +30,7 @@ export type WorkerStatus =
 export interface WorkerMeta {
 	sessionId: string;
 	/** Immutable startup defaults; model/thinking below are observational and may change. */
-	launchDefaults?: import("./launch-settings.ts").LaunchDefaults;
+	launchDefaults?: import("./launch/settings.ts").LaunchDefaults;
 	/** Exact archive path verified before the most recent idle release. */
 	sessionFile?: string;
 	/** New exact pins are explicit; older exact pins may have launchDefaults without pinFormat. */

@@ -1,7 +1,7 @@
 import { UserMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown } from "@earendil-works/pi-tui";
-import { installSelectionCopy } from "../shared/selection-copy.ts";
-import { UserBubbleBox } from "./bubble_component.ts";
+import { installSelectionCopy } from "../shared/selection/copy.ts";
+import { UserBubbleBox } from "./bubble-component.ts";
 
 export type BubbleTheme = Pick<Theme, "fg">;
 

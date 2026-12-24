@@ -18,9 +18,9 @@ import {
 } from "@earendil-works/pi-tui";
 import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
 import { decodePathHref } from "../../mpep/path-links/paths.ts";
-import { readEditorLayout, visualMaps } from "../../mpep/shared/editor-visual-map.ts";
+import { readEditorLayout, visualMaps } from "../../mpep/shared/editor/visual-map.ts";
 import { wrapMethod } from "../../mpep/shared/method-wrappers.ts";
-import { setupEditorEnhancements, StylizedDesignEditor } from "../../mpep/terminal-interaction/terminal_editor_enhancer.ts";
+import { setupEditorEnhancements, StylizedDesignEditor } from "../../mpep/terminal-interaction/terminal-editor-enhancer.ts";
 import { editorTheme, MemoryTerminal, pathTheme } from "../path-links/terminal.ts";
 
 const image = process.platform === "win32" ? "C:\\images\\project\\sample.png" : "/images/project/sample.png";

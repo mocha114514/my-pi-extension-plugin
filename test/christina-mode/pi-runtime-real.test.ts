@@ -42,10 +42,10 @@ function fixture(t: TestContext) {
 	writeFileSync(extension, `
 import { writeFileSync } from "node:fs";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { foregroundPiArgs, inspectPiRuntime } from ${localModule("worker/pi-runtime.ts")};
+import { foregroundPiArgs, inspectPiRuntime } from ${localModule("worker/launch/pi-runtime.ts")};
 import { buildInheritedCliArgs } from ${localModule("worker/cli.ts")};
-import { workerReleaseRuntime } from ${localModule("worker/release-runtime.ts")};
-import { planWorkerLaunch } from ${localModule("worker/manager-launch.ts")};
+import { workerReleaseRuntime } from ${localModule("worker/release/runtime.ts")};
+import { planWorkerLaunch } from ${localModule("worker/launch/plan.ts")};
 export default function(pi) {
 	const release = workerReleaseRuntime();
 	pi.registerCommand("christina-r2-runtime-probe", { handler: async (arg, ctx) => {

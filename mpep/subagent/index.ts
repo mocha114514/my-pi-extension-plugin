@@ -2,7 +2,7 @@
  * Subagent plugin: delegate tasks to specialized agents running as resident
  * `pi --mode rpc` subprocesses with isolated context windows.
  *
- * Layout (see paths.ts):
+ * Layout (see storage/paths.ts):
  *   mpep-cache/subagent/agents/             agent definitions (.md)
  *   mpep-cache/subagent/sessions/<main>/<instance>/   session files + metadata
  *
@@ -25,18 +25,18 @@ import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
 import { notifyRadiusPayg } from "./radius.ts";
-import { attachRunner } from "./runner-lifecycle.ts";
-import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
-import { registerSubagentResetCommand } from "./reset-command.ts";
-import { RpcSessionMismatchError, RpcSubprocess } from "./client.ts";
-import { DELETE_APPROVAL_SUPERVISOR_PROMPT, registerDeleteApprovalTool } from "./delete-approvals.ts";
-import { DELETE_APPROVAL_RELAY_PROMPT } from "./delete-approval-relay.ts";
+import { attachRunner } from "./lifecycle/runner.ts";
+import { discoverAgents, seedPresets, type AgentConfig } from "./agents/catalog.ts";
+import { registerSubagentResetCommand } from "./agents/reset-command.ts";
+import { RpcSessionMismatchError, RpcSubprocess } from "./rpc/client.ts";
+import { DELETE_APPROVAL_SUPERVISOR_PROMPT, registerDeleteApprovalTool } from "./delete-approval/broker.ts";
+import { DELETE_APPROVAL_RELAY_PROMPT } from "./delete-approval/relay.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
-import { UnconfirmedPreflightStop } from "./extension-preflight.ts";
-import { DiscoveryRetry } from "./discovery-retry.ts";
-import { unknownRetirementBlock } from "./legacy-retirement-latch.ts";
-import { installSubagentNotices } from "./notices.ts";
-import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "./run-dispatcher.ts";
+import { UnconfirmedPreflightStop } from "./preflight/run.ts";
+import { DiscoveryRetry } from "./storage/discovery-retry.ts";
+import { unknownRetirementBlock } from "./lifecycle/legacy-retirement-latch.ts";
+import { installSubagentNotices } from "./delivery/notices.ts";
+import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "./delivery/dispatcher.ts";
 import {
 	adoptLegacyPendingReaps,
 	adoptV1Retirements,
@@ -47,18 +47,18 @@ import {
 	retirementBlockReason,
 	retryRetiredLeaseReleases,
 	type ReleasedRetiredLease,
-} from "./retired-pools.ts";
-import { ensureSubagentDirs, legacyV2MainSessionKey, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./paths.ts";
-import { buildSpawn, resolveWorkingDirectory } from "./spawn-policy.ts";
-import { commitDispatch } from "./dispatch.ts";
-import { formatRunTiming } from "./timing.ts";
-import { installSubagentWidget, type SubagentWidgetController } from "./widget.ts";
+} from "./lifecycle/retired-pools.ts";
+import { ensureSubagentDirs, legacyV2MainSessionKey, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./storage/paths.ts";
+import { buildSpawn, resolveWorkingDirectory } from "./startup/spawn-policy.ts";
+import { commitDispatch } from "./mailbox/dispatch.ts";
+import { formatRunTiming } from "./mailbox/timing.ts";
+import { installSubagentWidget, type SubagentWidgetController } from "./ui/widget.ts";
 import {
 	renderSubagentCall,
 	renderSubagentResult,
 	snapshotProgress,
 	truncate,
-} from "./render.ts";
+} from "./ui/render.ts";
 
 export default function (pi: ExtensionAPI): void {
 	// Adopt outstanding historical work, never dispose another SDK runner.

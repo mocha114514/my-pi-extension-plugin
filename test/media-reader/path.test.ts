@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { resolveMediaPath } from "../../mpep/media-reader/path.ts";
+import { resolveMediaPath } from "../../mpep/media-reader/tool/path.ts";
 
 // Keep even the cwd synthetic. A path variant must never rewrite its parents.
 const cwd = resolve("virtual\u3000workspace", "café");

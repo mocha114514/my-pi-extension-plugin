@@ -5,9 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 import extension from "../../mpep/subagent/index.ts";
-import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release-guard.ts";
-import { RpcSubprocess, type RpcEvent } from "../../mpep/subagent/client.ts";
-import { agentsDir, instanceDir, legacyV2MainSessionKey, mainSessionIdentity, mainSessionStorageKey } from "../../mpep/subagent/paths.ts";
+import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release/guard.ts";
+import { RpcSubprocess, type RpcEvent } from "../../mpep/subagent/rpc/client.ts";
+import { agentsDir, instanceDir, legacyV2MainSessionKey, mainSessionIdentity, mainSessionStorageKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool } from "../../mpep/subagent/pool.ts";
 
 import { sandbox } from "./helpers/lifecycle-runner.ts";

@@ -13,14 +13,14 @@ const jiti = createJiti(import.meta.url);
 const {
 	identifyPreflightDirectory,
 	removePreflightDirectory,
-} = await jiti.import("../../mpep/subagent/extension-preflight-assets.ts");
+} = await jiti.import("../../mpep/subagent/preflight/assets.ts");
 const {
 	preflightRemoteExtension,
 	UnconfirmedPreflightStop,
-} = await jiti.import("../../mpep/subagent/extension-preflight.ts");
-const { claimInstanceLease } = await jiti.import("../../mpep/subagent/lease.ts");
-const { instanceDir, instanceLeaseDir } = await jiti.import("../../mpep/subagent/paths.ts");
-const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup-directory.ts");
+} = await jiti.import("../../mpep/subagent/preflight/run.ts");
+const { claimInstanceLease } = await jiti.import("../../mpep/subagent/storage/lease.ts");
+const { instanceDir, instanceLeaseDir } = await jiti.import("../../mpep/subagent/storage/paths.ts");
+const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup/directory.ts");
 
 const nativeFs = createRequire(import.meta.url)("node:fs");
 const windows = process.platform === "win32";

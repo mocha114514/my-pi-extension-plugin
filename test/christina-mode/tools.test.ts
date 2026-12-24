@@ -5,20 +5,20 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
-import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
+import { FleetSession } from "../../mpep/christina-mode/foreground/fleet-session.ts";
 import {
 	CHRISTINA_PROTOCOL_SOURCE,
 	CHRISTINA_PROTOCOL_VERSION,
 	type ChristinaToolErrorEnvelope,
 	type ChristinaToolSuccessEnvelope,
 } from "../../mpep/christina-mode/protocol.ts";
-import { ChristinaRoster, ChristinaWorkerStartError } from "../../mpep/christina-mode/roster.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import type { ChristinaRosterRow } from "../../mpep/christina-mode/roster-types.ts";
+import { ChristinaRoster, ChristinaWorkerStartError } from "../../mpep/christina-mode/roster/slots.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import type { ChristinaRosterRow } from "../../mpep/christina-mode/roster/types.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/christina-mode/tools.ts";
 import type { ChristinaWorkerManager, WorkerSnapshot } from "../../mpep/christina-mode/worker/index.ts";
-import { WorkerApprovalBroker, type WorkerApprovalDelivery } from "../../mpep/christina-mode/worker/approvals.ts";
-import { ChristinaUnreadEvents } from "../../mpep/christina-mode/unread-events.ts";
+import { WorkerApprovalBroker, type WorkerApprovalDelivery } from "../../mpep/christina-mode/worker/approvals/broker.ts";
+import { ChristinaUnreadEvents } from "../../mpep/christina-mode/storage/unread-events.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 const ctx = {} as ExtensionToolContext;

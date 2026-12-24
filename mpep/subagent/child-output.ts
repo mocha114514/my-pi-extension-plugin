@@ -19,8 +19,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Compile } from "typebox/compile";
-import { hasUnansweredAsk } from "./ask-submission.ts";
-import { isOutputSchema, toTypeBox } from "./schema.ts";
+import { hasUnansweredAsk } from "./rpc/ask-submission.ts";
+import { isOutputSchema, toTypeBox } from "./agents/output-schema.ts";
 
 const LINK_UNAVAILABLE = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"]);
 

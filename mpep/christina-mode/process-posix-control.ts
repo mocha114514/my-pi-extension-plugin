@@ -1,6 +1,6 @@
 import { basename, isAbsolute, resolve } from "node:path";
 import type { Writable } from "node:stream";
-import type { ChristinaProcessSpec } from "./process-containment.ts";
+import type { ChristinaProcessSpec } from "./process/containment.ts";
 
 export const POSIX_CHRISTINA_STATE_FILES = ["writer", "writer.tmp", "drained", "drained.tmp"] as const;
 const MAX_PACKET_BYTES = 8 * 1024 * 1024;

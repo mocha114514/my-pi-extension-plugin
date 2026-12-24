@@ -7,9 +7,9 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPluginEnabled } from "../../manager/preferences.ts";
-import { foregroundPiArgs, inspectPiRuntime } from "./pi-runtime.ts";
-import type { LaunchModelTarget } from "./launch-settings.ts";
-export { splitThinkingSuffix } from "./launch-settings.ts";
+import { foregroundPiArgs, inspectPiRuntime } from "./launch/pi-runtime.ts";
+import type { LaunchModelTarget } from "./launch/settings.ts";
+export { splitThinkingSuffix } from "./launch/settings.ts";
 import { isSamePath, normalizeWindowsShellPath } from "./types.ts";
 
 function isCliLocalResourcePath(value: string): boolean {

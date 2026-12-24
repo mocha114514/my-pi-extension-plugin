@@ -9,15 +9,15 @@ import { createJiti } from "jiti";
 // Use jiti directly so these imports share the actual exports and module cache.
 const jiti = createJiti(import.meta.url);
 const { setLanguageMode } = await jiti.import("../../mpep/shared/i18n/index.ts");
-const { discoverAgents, seedPresets } = await jiti.import("../../mpep/subagent/agents.ts");
-const { RpcSubprocess } = await jiti.import("../../mpep/subagent/client.ts");
+const { discoverAgents, seedPresets } = await jiti.import("../../mpep/subagent/agents/catalog.ts");
+const { RpcSubprocess } = await jiti.import("../../mpep/subagent/rpc/client.ts");
 const { CHILD_CAPABILITY_NOTICE } = await jiti.import("../../mpep/subagent/extension-guard.ts");
 const {
 	MCP_DIAGNOSTIC_NOTICE,
 	MCP_DIAGNOSTICS,
 	MCP_SERVERS_ENV,
-} = await jiti.import("../../mpep/subagent/mcp.ts");
-const { agentsDir } = await jiti.import("../../mpep/subagent/paths.ts");
+} = await jiti.import("../../mpep/subagent/mcp/policy.ts");
+const { agentsDir } = await jiti.import("../../mpep/subagent/storage/paths.ts");
 
 test("built-in roles repair by content without rewriting unchanged or custom roles", (t) => {
 	const temp = mkdtempSync(join(tmpdir(), "mpep-roles-repair-"));

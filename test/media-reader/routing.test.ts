@@ -6,9 +6,9 @@ import {
 import type { ExtensionAPI, ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { getAudioAdapter } from "../../mpep/media-reader/adapters/index.ts";
 import { parseMediaRules } from "../../mpep/media-reader/config.ts";
-import { installMediaPermissions, mediaMode } from "../../mpep/media-reader/permissions.ts";
-import { installMediaRouting } from "../../mpep/media-reader/routing.ts";
-import { getMediaDeclaration } from "../../mpep/media-reader/tool.ts";
+import { installMediaPermissions, mediaMode } from "../../mpep/media-reader/access/permissions.ts";
+import { installMediaRouting } from "../../mpep/media-reader/access/routing.ts";
+import { getMediaDeclaration } from "../../mpep/media-reader/tool/definition.ts";
 import { installResponsesOverlay } from "../../mpep/responses-ws/provider-overlay.ts";
 import { registerNativeVideoPolicy, type MediaAccess } from "../../mpep/shared/media/access.ts";
 import type { ToolAudioPlan } from "../../mpep/shared/tool-audio.ts";

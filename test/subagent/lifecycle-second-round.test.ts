@@ -5,15 +5,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { RpcSessionMismatchError, RpcSubprocess, RpcTransportError } from "../../mpep/subagent/client.ts";
-import { UnconfirmedPreflightStop } from "../../mpep/subagent/extension-preflight.ts";
+import { RpcSessionMismatchError, RpcSubprocess, RpcTransportError } from "../../mpep/subagent/rpc/client.ts";
+import { UnconfirmedPreflightStop } from "../../mpep/subagent/preflight/run.ts";
 import extension from "../../mpep/subagent/index.ts";
-import { agentsDir } from "../../mpep/subagent/paths.ts";
+import { agentsDir } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import {
 	enqueueRetiredPool, hasProjectedRecoveryReminder, markRecoveryReminderProjected,
 	onRetiredLeaseRelease, reportRetiredLeaseRelease,
-} from "../../mpep/subagent/retired-pools.ts";
+} from "../../mpep/subagent/lifecycle/retired-pools.ts";
 
 function sandbox(t: TestContext) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-subagent-lifecycle-"));

@@ -3,11 +3,11 @@ import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import test from "node:test";
-import { buildNodePageData, buildTreeIndexData, formatNodeDetail, formatTreeIndex, formatTreeToolPage } from "../../mpep/christina-mode/tree.ts";
+import { buildNodePageData, buildTreeIndexData, formatNodeDetail, formatTreeIndex, formatTreeToolPage } from "../../mpep/christina-mode/tool-pages/tree.ts";
 
-import { pageUtf16Text } from "../../mpep/christina-mode/history-text-page.ts";
+import { pageUtf16Text } from "../../mpep/christina-mode/tool-pages/history-text.ts";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
-import { openTreeChannel, TREE_CHANNEL_PREFIX, type VerifiedTree } from "../../mpep/christina-mode/worker/tree-protocol.ts";
+import { openTreeChannel, TREE_CHANNEL_PREFIX, type VerifiedTree } from "../../mpep/christina-mode/worker/navigation/tree-protocol.ts";
 
 const targetId = "entry";
 const oldSession = "old-session";

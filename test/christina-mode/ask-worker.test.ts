@@ -7,10 +7,10 @@ import { setImmediate as tick } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
-import { ASK_AVAILABILITY_COMMAND, registerWorkerAskAvailability } from "../../mpep/christina-mode/worker/ask-availability.ts";
-import { createLaunchDefaults } from "../../mpep/christina-mode/worker/launch-settings.ts";
+import { ASK_AVAILABILITY_COMMAND, registerWorkerAskAvailability } from "../../mpep/christina-mode/worker/control/ask-availability.ts";
+import { createLaunchDefaults } from "../../mpep/christina-mode/worker/launch/settings.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
-import { planWorkerLaunch } from "../../mpep/christina-mode/worker/manager-launch.ts";
+import { planWorkerLaunch } from "../../mpep/christina-mode/worker/launch/plan.ts";
 import {
 	ASK_CHANNEL_ENV, askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel,
 	readAskChannel, type AskBridge, type ChildAsk,

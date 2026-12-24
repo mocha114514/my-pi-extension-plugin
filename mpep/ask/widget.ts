@@ -12,7 +12,7 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import type { AskCard } from "../shared/ask.ts";
-import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor-border.ts";
+import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import { AskPanel } from "./panel.ts";
 

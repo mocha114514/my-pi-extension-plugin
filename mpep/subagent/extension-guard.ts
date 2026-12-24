@@ -8,10 +8,10 @@ import { runnerEntries } from "../delete-guard/managed-proof.ts";
 import { readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 
-import { verifyMcpBridge } from "./child-mcp-registry.ts";
+import { verifyMcpBridge } from "./mcp/registry.ts";
 import { radiusPublisher } from "./radius.ts";
-import { observeCommandWork } from "./command-work.ts";
-import { MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, mcpGenerations, readMcpNames, type McpDiagnostic, type McpGeneration } from "./mcp.ts";
+import { observeCommandWork } from "./rpc/command-work.ts";
+import { MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, mcpGenerations, readMcpNames, type McpDiagnostic, type McpGeneration } from "./mcp/policy.ts";
 
 const requireFromHere = createRequire(import.meta.url);
 

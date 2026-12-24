@@ -11,15 +11,15 @@ import {
 } from "@earendil-works/pi-tui";
 import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
 import { readFullscreenLines } from "../../mpep/shared/fullscreen-lines.ts";
-import { installSelectionCopy } from "../../mpep/shared/selection-copy.ts";
+import { installSelectionCopy } from "../../mpep/shared/selection/copy.ts";
 import {
 	decorateFrame,
 	markWrapLines,
 	parseSelectionMarkers,
 	SELECTION_MARKER_PREFIX,
-} from "../../mpep/shared/selection-markers.ts";
-import { planSelection } from "../../mpep/shared/selection-plan.ts";
-import { UserBubbleBox } from "../../mpep/user-bubble/bubble_component.ts";
+} from "../../mpep/shared/selection/markers.ts";
+import { planSelection } from "../../mpep/shared/selection/plan.ts";
+import { UserBubbleBox } from "../../mpep/user-bubble/bubble-component.ts";
 
 const RESET = "\x1b[0m\x1b]8;;\x07";
 const UP = "\x1b[1A";

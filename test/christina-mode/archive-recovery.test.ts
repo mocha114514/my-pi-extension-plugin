@@ -8,14 +8,14 @@ import test, { type TestContext } from "node:test";
 import type { SystemMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { buildWorkerSessionKey } from "../../mpep/christina-mode/paths.ts";
-import { linkPrivateArchive } from "../../mpep/christina-mode/storage-fs.ts";
-import { recordedBranchProof } from "../../mpep/christina-mode/worker/archive-active-branch.ts";
-import { loadWorkerMeta } from "../../mpep/christina-mode/worker/manager-meta.ts";
-import { validateReleaseIdentity } from "../../mpep/christina-mode/worker/release-guard.ts";
+import { linkPrivateArchive } from "../../mpep/christina-mode/storage/fs.ts";
+import { recordedBranchProof } from "../../mpep/christina-mode/worker/session/archive-active-branch.ts";
+import { loadWorkerMeta } from "../../mpep/christina-mode/worker/session/metadata.ts";
+import { validateReleaseIdentity } from "../../mpep/christina-mode/worker/release/guard.ts";
 import {
 	createWorkerSessionFile, discoverOrphanSession, ensureSessionMatchesCwd, findExistingSessionFile, inspectLegacyForkRecovery,
 	REBASE_COMPLETE_FILE, verifyReopenableWorkerArchive, workerArchiveMatchesActiveBranch,
-} from "../../mpep/christina-mode/worker/session-files.ts";
+} from "../../mpep/christina-mode/worker/session/files.ts";
 import { canonicalizeFsPath, META_FILE } from "../../mpep/christina-mode/worker/types.ts";
 
 function slot(t: TestContext): string {

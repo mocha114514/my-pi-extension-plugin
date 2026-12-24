@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { retirementBlockReason } from "../../mpep/subagent/retired-pools.ts";
+import { retirementBlockReason } from "../../mpep/subagent/lifecycle/retired-pools.ts";
 
 // The restart requirement is deliberately irreversible, so this case owns a
 // separate test process. Model the immediately preceding version, not just v1.

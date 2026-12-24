@@ -10,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepareWindowsSupervisor } from "../../mpep/christina-mode/windows-supervisor-cache.ts";
-import { launchChristinaProcess, type ChristinaProcessContainment } from "../../mpep/christina-mode/process-containment.ts";
+import { launchChristinaProcess, type ChristinaProcessContainment } from "../../mpep/christina-mode/process/containment.ts";
 
 const options = { skip: process.platform !== "win32", timeout: 25_000 };
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -25,7 +25,7 @@ function isolatedEnvironment(dir: string) {
 	};
 }
 
-// rpc-client imports the Pi SDK through worker/pi-runtime. Cold module loading
+// rpc-client imports the Pi SDK through worker/launch/pi-runtime. Cold module loading
 // can exhaust the recovery deadline before the first launch. Load only the
 // module here, before registering any tests, with no ambient profile or keys.
 // The writer fixture, client construction and both launches stay in the test.
@@ -618,10 +618,16 @@ test("resident 3608556 and b31dc5f Windows launchers use the upgraded on-disk he
 
 	// Both historical modules are already loaded from this same install path.
 	// Neither has started its native helper before the on-disk replacement.
-	for (const name of [launcherName, legacyHelper, "process-windows-job-v2.cs", exitDecoder, "process-windows-scan.ts"]) {
+	const currentLauncher = "process/windows/launcher.ts";
+	fs.mkdirSync(dirname(join(installed, currentLauncher)), { recursive: true });
+	for (const name of [
+		legacyHelper, "process-windows-job-v2.cs",
+		currentLauncher, "process/windows/exit.ts", "process/windows/scan.ts",
+	]) {
 		fs.copyFileSync(join(root, christinaDir, name), join(installed, name));
 	}
-	const { launchWindowsChristinaProcess: current } = await import(`${url}?updated`);
+	const currentUrl = pathToFileURL(join(installed, currentLauncher)).href;
+	const { launchWindowsChristinaProcess: current } = await import(`${currentUrl}?updated`);
 	launchers.push({ version: "current", launch: current });
 
 	for (const { version, launch } of launchers) {

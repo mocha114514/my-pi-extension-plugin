@@ -4,8 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
-import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locks.ts";
-import { liveLockPid } from "../../mpep/christina-mode/worker/lock-process.ts";
+import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
+import { liveLockPid } from "../../mpep/christina-mode/worker/locking/owner-process.ts";
 
 function fixture(t: TestContext): string {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-lock-lifecycle-"));

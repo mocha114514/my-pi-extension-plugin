@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import { ChristinaRoster, TREE_INSTANCE_PROTOCOL } from "../../mpep/christina-mode/roster.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { ChristinaRoster, TREE_INSTANCE_PROTOCOL } from "../../mpep/christina-mode/roster/slots.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import type { WorkerSnapshot } from "../../mpep/christina-mode/worker/types.ts";
 

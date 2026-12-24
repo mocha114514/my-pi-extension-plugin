@@ -6,13 +6,13 @@ import {
 	DELETE_CANCEL_PREFIX, DELETE_RELAY_END_PREFIX, decodeDeleteDecision, decodeDeleteRelay, encodeDeleteRequest,
 	type DeleteRelayRequest,
 } from "../../mpep/shared/delete-approval.ts";
-import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/client.ts";
+import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
 import {
 	DeleteApprovalRelay, isChristinaApprovalWorker, type ApprovalContext,
-} from "../../mpep/subagent/delete-approval-relay.ts";
+} from "../../mpep/subagent/delete-approval/relay.ts";
 import {
 	DeleteApprovalBroker, registerDeleteApprovalTool, type DeleteApprovalOwnership,
-} from "../../mpep/subagent/delete-approvals.ts";
+} from "../../mpep/subagent/delete-approval/broker.ts";
 
 // No process, model, command or filesystem. The fake UI deliberately allows a
 // response *after* abort, so stale grants cannot hide behind Pi's own cleanup.

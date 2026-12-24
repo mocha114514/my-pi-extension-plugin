@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DELETE_APPROVAL_SUPERVISOR_PROMPT } from "../../mpep/subagent/delete-approvals.ts";
+import { DELETE_APPROVAL_SUPERVISOR_PROMPT } from "../../mpep/subagent/delete-approval/broker.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 // Regression: this hook used to return `{ systemPrompt: event.systemPrompt + ... }`.

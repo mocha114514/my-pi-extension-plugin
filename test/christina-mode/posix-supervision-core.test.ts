@@ -10,7 +10,7 @@ import {
 	posixChristinaTempPrefix,
 	readPosixChristinaWriter,
 	requirePosixChristinaPipes,
-} from "../../mpep/christina-mode/process-posix-control-v3.ts";
+} from "../../mpep/christina-mode/process/posix/control-v3.ts";
 import {
 	FORCE, STOP, stopPinnedPosixChristinaWriter,
 	POSIX_CHRISTINA_TERM_GRACE_MS, POSIX_CHRISTINA_UNKNOWN_GRACE_MS, inspectPosixChristinaGroup, posixChristinaStopAction,

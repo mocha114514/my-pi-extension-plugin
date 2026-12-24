@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { ChristinaOutputStore } from "../../mpep/christina-mode/output-store.ts";
+import { ChristinaOutputStore } from "../../mpep/christina-mode/storage/output-store.ts";
 
 function archive(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "christina-outputs-"));

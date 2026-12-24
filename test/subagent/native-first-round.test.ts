@@ -9,9 +9,9 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 // Use ESM resolution from this file without jiti rewriting import.meta.resolve.
 import { resolve as resolveModule } from "import-meta-resolve";
-import { getPiInvocation, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { getPiInvocation, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE } from "../../mpep/subagent/extension-guard.ts";
-import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
+import { resolveSpawnExtensions } from "../../mpep/subagent/startup/extensions.ts";
 import { resolveShell } from "../../mpep/subagent/macos-bash-group.cjs";
 
 const busyState = { isStreaming: true, isCompacting: false, pendingMessageCount: 0 };

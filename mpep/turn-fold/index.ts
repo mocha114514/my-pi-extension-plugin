@@ -1,11 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { registerBuiltInToolRenderers } from "./builtin_tools_override.ts";
-import { installEntryCapture, releaseUnboundEntryViews } from "./entry_capture.ts";
-import { installErrorCapture } from "./error_capture.ts";
-import { installNotifyCapture, releasePendingNotifications } from "./notify_capture.ts";
-import { completeProcessFolds } from "./process_fold_state.ts";
-import { applyPatches } from "./core_components_patcher.ts";
+import { registerBuiltInToolRenderers } from "./builtin-tools-override.ts";
+import { installEntryCapture, releaseUnboundEntryViews } from "./capture/entry.ts";
+import { installErrorCapture } from "./capture/error.ts";
+import { installNotifyCapture, releasePendingNotifications } from "./capture/notify.ts";
+import { completeProcessFolds } from "./state/process-fold.ts";
+import { applyPatches } from "./core-components-patcher.ts";
 // Note: editor/keyboard enhancements were extracted into the standalone
 // "terminal-interaction" plugin (see ../terminal-interaction/).
 import {
@@ -18,7 +18,7 @@ import {
 	releaseTrailingCustomMessages,
 	resetTurnState,
 	sealActiveGroup,
-} from "./turn_state_manager.ts";
+} from "./state/turn-manager.ts";
 
 export default function (pi: ExtensionAPI): void {
 	if (!isPluginEnabled("turn-fold")) return;

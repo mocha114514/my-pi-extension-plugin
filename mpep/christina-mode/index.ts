@@ -25,18 +25,18 @@ import { getAskBridge } from "../shared/ask.ts";
 import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
-import { FleetSession, refreshFleetWorker } from "./fleet-session.ts";
+import { FleetSession, refreshFleetWorker } from "./foreground/fleet-session.ts";
 import {
 	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, clearParkedFleets, departingHandoffs,
 	forgetForegroundArchive, forgetHandoff, foregroundStorageKey, getSharedLifecycle, matchesForeground,
 	maybeDetachGlobalSignalHandlers, parkedForeground, parkFleet, pendingFleetHandoff, pendingForegroundStop,
 	purgePreservedEphemeralKeys, releaseForeground, retireFleet, suspendForeground, waitForForegroundStop,
 	watchPausedForeground, type ForegroundOwner, type ParkedFleet,
-} from "./foreground-lifecycle.ts";
+} from "./foreground/lifecycle.ts";
 import {
 	readSessionChristinaState, resolveInitialChristinaEnabled, SESSION_STATE_ENTRY, type SessionChristinaStateEntry,
-} from "./foreground-session-state.ts";
-import { ChristinaModePanel, type ChristinaModePanelOptions } from "./panel.ts";
+} from "./foreground/session-state.ts";
+import { ChristinaModePanel, type ChristinaModePanelOptions } from "./ui/panel.ts";
 import { buildLegacyWindowsWorkerSessionKey, legacyWorkerSessionKeys } from "./paths.ts";
 import { loadChristinaPreferences, saveChristinaPreferences } from "./preferences.ts";
 import {
@@ -52,11 +52,11 @@ import {
 	type ChristinaWorkerNoticeEvent,
 } from "./protocol.ts";
 import { notifyRadiusPayg } from "../subagent/radius.ts";
-import { TREE_INSTANCE_PROTOCOL } from "./roster.ts";
+import { TREE_INSTANCE_PROTOCOL } from "./roster/slots.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "./tools.ts";
-import { createChristinaBorderBadge, type ChristinaBorderBadgeHandle } from "./widget.ts";
-import { normalizeWorkerName } from "./worker-name.ts";
-import { sampleForegroundLaunch, verifyForegroundApiKey } from "./worker/launch-settings.ts";
+import { createChristinaBorderBadge, type ChristinaBorderBadgeHandle } from "./ui/widget.ts";
+import { normalizeWorkerName } from "./roster/worker-name.ts";
+import { sampleForegroundLaunch, verifyForegroundApiKey } from "./worker/launch/settings.ts";
 import {
 	isSamePath,
 	CHRISTINA_COMPACT_PREFIX,
@@ -66,13 +66,13 @@ import {
 	type ChristinaWorkerHooks,
 	type WorkerLaunchOverrides,
 } from "./worker/index.ts";
-import { recordEphemeralRosterCleanupOnExit, recoverEphemeralRosterCleanup } from "./worker/disposal.ts";
-import { registerWorkerAskAvailability } from "./worker/ask-availability.ts";
-import { registerWorkerNavigation } from "./worker/navigation.ts";
-import { registerWorkerReleaseGuard } from "./worker/release-guard.ts";
-import { registerWorkerTaskBoundaries } from "./worker/task-boundaries.ts";
+import { recordEphemeralRosterCleanupOnExit, recoverEphemeralRosterCleanup } from "./worker/session/ephemeral-cleanup.ts";
+import { registerWorkerAskAvailability } from "./worker/control/ask-availability.ts";
+import { registerWorkerNavigation } from "./worker/navigation/commands.ts";
+import { registerWorkerReleaseGuard } from "./worker/release/guard.ts";
+import { registerWorkerTaskBoundaries } from "./worker/task-queue/boundaries.ts";
 
-export { resolveInitialChristinaEnabled } from "./foreground-session-state.ts";
+export { resolveInitialChristinaEnabled } from "./foreground/session-state.ts";
 
 const WORKER_APIS_SLOT = Symbol.for("mpep.christina-mode.worker-apis.v1");
 const globals = globalThis as unknown as Record<symbol, unknown>;

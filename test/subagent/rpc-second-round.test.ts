@@ -7,16 +7,16 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { framePromptSeal, observeCommandWork } from "../../mpep/subagent/command-work.ts";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { framePromptSeal, observeCommandWork } from "../../mpep/subagent/rpc/command-work.ts";
+import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { CHILD_CAPABILITY_NOTICE } from "../../mpep/subagent/extension-guard.ts";
-import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approvals.ts";
-import { commitDispatch } from "../../mpep/subagent/dispatch.ts";
-import { META_FILE } from "../../mpep/subagent/mailbox-meta.ts";
-import { OUTPUT_FILE, RESULT_FILE, TERMINAL_FILE } from "../../mpep/subagent/mailbox-result.ts";
-import { mainSessionKey } from "../../mpep/subagent/paths.ts";
+import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
+import { commitDispatch } from "../../mpep/subagent/mailbox/dispatch.ts";
+import { META_FILE } from "../../mpep/subagent/mailbox/meta.ts";
+import { OUTPUT_FILE, RESULT_FILE, TERMINAL_FILE } from "../../mpep/subagent/mailbox/result.ts";
+import { mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
-import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
+import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
 
 const idleState = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
 

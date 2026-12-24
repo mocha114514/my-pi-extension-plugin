@@ -10,17 +10,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import { ChristinaRoster } from "../../mpep/christina-mode/roster.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { ChristinaRoster } from "../../mpep/christina-mode/roster/slots.ts";
 import type { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { registerChristinaTools } from "../../mpep/christina-mode/tools.ts";
-import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locks.ts";
+import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
 import {
 	finishReleaseArchive, isReservedReleaseCommand, registerWorkerReleaseGuard, releaseCommand, RELEASE_CAPABILITY, RELEASE_COMMAND,
 	RELEASE_IDENTITY_FENCE, releaseIdentityUnresolved, setReleaseIdentityUnresolved,
-} from "../../mpep/christina-mode/worker/release-guard.ts";
-import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "../../mpep/christina-mode/worker/release-authority.ts";
-import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-activity.ts";
+} from "../../mpep/christina-mode/worker/release/guard.ts";
+import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "../../mpep/christina-mode/worker/release/authority.ts";
+import type { WorkerActivity } from "../../mpep/christina-mode/worker/control/activity.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { META_FILE, WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
 
@@ -142,8 +142,8 @@ test("a final process refusal rolls back a verified lazy checkpoint before retur
 
 // Simulate Pi's transport and command context, but run the actual release guard
 // in its own process so the child-process check sees real OS processes.
-const guard = new URL("../../mpep/christina-mode/worker/release-guard.ts", import.meta.url).href;
-const childProbe = new URL("../../mpep/christina-mode/worker/release-children.ts", import.meta.url).href;
+const guard = new URL("../../mpep/christina-mode/worker/release/guard.ts", import.meta.url).href;
+const childProbe = new URL("../../mpep/christina-mode/worker/release/children.ts", import.meta.url).href;
 const worker = `
 import { spawn } from "node:child_process";
 import fsMutable, * as fs from "node:fs";

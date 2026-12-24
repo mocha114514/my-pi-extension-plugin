@@ -8,14 +8,14 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { launchChristinaProcess } from "../../mpep/christina-mode/process-containment.ts";
-import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process-windows.ts";
+import { launchChristinaProcess } from "../../mpep/christina-mode/process/containment.ts";
+import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process/windows/launcher.ts";
 import { prepareWindowsSupervisor } from "../../mpep/christina-mode/windows-supervisor-cache.ts";
 import { readPosixProcessTable } from "../../mpep/christina-mode/process-posix-table.mjs";
-import { decodeWindowsWriterExitReceipt } from "../../mpep/christina-mode/process-windows-exit.ts";
+import { decodeWindowsWriterExitReceipt } from "../../mpep/christina-mode/process/windows/exit.ts";
 import { setChristinaPiEntryForTest, type ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
-import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locks.ts";
-import { requestGuardedRelease } from "../../mpep/christina-mode/worker/manager-release.ts";
+import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
+import { requestGuardedRelease } from "../../mpep/christina-mode/worker/release/client.ts";
 
 const windows = process.platform === "win32";
 const options = { timeout: 25_000 };
@@ -30,7 +30,7 @@ const childCode = `
 	setTimeout(() => clearInterval(check), 20_000);
 	fs.writeFileSync(name, String(process.pid));
 `;
-const release = new URL("../../mpep/christina-mode/worker/release-children.ts", import.meta.url).href;
+const release = new URL("../../mpep/christina-mode/worker/release/children.ts", import.meta.url).href;
 const christinaFixture = `
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -304,8 +304,8 @@ test("forced stop confirms the writer and managed descendant have stopped", opti
 
 test("abrupt foreground death with a live guardian stops managed members even if the writer ignores EOF", options, async t => {
 	const f = fixture(t);
-	const containment = new URL("../../mpep/christina-mode/process-containment.ts", import.meta.url).href;
-	const native = new URL("../../mpep/christina-mode/process-windows.ts", import.meta.url).href;
+	const containment = new URL("../../mpep/christina-mode/process/containment.ts", import.meta.url).href;
+	const native = new URL("../../mpep/christina-mode/process/windows/launcher.ts", import.meta.url).href;
 	const cache = new URL("../../mpep/christina-mode/windows-supervisor-cache.ts", import.meta.url).href;
 	const source = `
 		import { launchChristinaProcess } from ${JSON.stringify(containment)};

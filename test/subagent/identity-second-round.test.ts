@@ -4,15 +4,15 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { finishDrop, prepareDrop, retireDrop } from "../../mpep/subagent/drop-storage.ts";
-import { DropStorage } from "../../mpep/subagent/durable-storage.ts";
-import { claimInstanceLease } from "../../mpep/subagent/lease.ts";
-import { META_FILE, type InstanceMeta } from "../../mpep/subagent/mailbox-meta.ts";
-import { migrateLegacyMainSession } from "../../mpep/subagent/main-session-migration.ts";
+import { finishDrop, prepareDrop, retireDrop } from "../../mpep/subagent/drop/storage.ts";
+import { DropStorage } from "../../mpep/subagent/storage/durability.ts";
+import { claimInstanceLease } from "../../mpep/subagent/storage/lease.ts";
+import { META_FILE, type InstanceMeta } from "../../mpep/subagent/mailbox/meta.ts";
+import { migrateLegacyMainSession } from "../../mpep/subagent/storage/main-session-migration.ts";
 import {
 	instanceDir, instanceLeaseDir, legacySessionIdDirectory, legacyV2MainSessionKey, mainSessionDir,
 	mainSessionIdentity, mainSessionStorageKey,
-} from "../../mpep/subagent/paths.ts";
+} from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool } from "../../mpep/subagent/pool.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 

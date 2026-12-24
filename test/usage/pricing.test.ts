@@ -11,7 +11,7 @@ async function setup(t: TestContext) {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
 	});
-	const { priceDraft, updatedPriceDocument } = await import("../../mpep/usage/pricing.ts");
+	const { priceDraft, updatedPriceDocument } = await import("../../mpep/usage/pricing/prices.ts");
 	const { t: translate } = await import("../../mpep/shared/i18n/index.ts");
 	const { parse } = await import("jsonc-parser");
 	const target = { provider: "p", model: "m", chatApi: "openai-completions" };
@@ -89,7 +89,7 @@ test("duplicate chat targets, duplicate keys, stale drafts and changed registry 
 test("pi-messages usage stays reportable without authorizing local prices, even for same-name models", async t => {
 	const { target, prices } = await setup(t);
 	const { sessionUsageSample } = await import("../../mpep/usage/session-usage.ts");
-	const { modelRows } = await import("../../mpep/usage/table.ts");
+	const { modelRows } = await import("../../mpep/usage/ui/table.ts");
 	const { rowBucket, dateFormatter } = await import("../../mpep/usage/data.ts");
 	const bucket = (api: string, sameName: boolean, explicitFalse: boolean) => rowBucket(sessionUsageSample({
 		type: "message", timestamp: "2026-01-01T00:00:00Z", id: "reply",
@@ -130,7 +130,7 @@ test("a matching pi-messages registry entry cannot authorize saving or loading a
 test("response aliases remain reportable but cannot authorize a price edit, even in mixed rows", async t => {
 	const { priceDraft, registry, translate, target, prices } = await setup(t);
 	const { sessionUsageSample } = await import("../../mpep/usage/session-usage.ts");
-	const { modelRows } = await import("../../mpep/usage/table.ts");
+	const { modelRows } = await import("../../mpep/usage/ui/table.ts");
 	const { rowBucket, dateFormatter } = await import("../../mpep/usage/data.ts");
 	const bucket = (model: string, billed = false) => rowBucket(sessionUsageSample({
 		type: "message", timestamp: "2026-01-01T00:00:00Z", id: model,

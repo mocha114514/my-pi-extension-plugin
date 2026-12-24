@@ -7,11 +7,11 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { createJiti } from "jiti";
 import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/christina-mode/paths.ts";
-import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
-import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
-import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locks.ts";
-import { loadWorkerMeta } from "../../mpep/christina-mode/worker/manager-meta.ts";
-import { findExistingSessionFile, REBASE_COMPLETE_FILE } from "../../mpep/christina-mode/worker/session-files.ts";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/roster/worker-name.ts";
+import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
+import { loadWorkerMeta } from "../../mpep/christina-mode/worker/session/metadata.ts";
+import { findExistingSessionFile, REBASE_COMPLETE_FILE } from "../../mpep/christina-mode/worker/session/files.ts";
 import { isPidAlive, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
 
 function fixture(t: TestContext) {
@@ -484,7 +484,7 @@ test("reload transfers v2 pending releases without dropping their safety predica
 		else delete globals[mark];
 	});
 	const jiti = createJiti(import.meta.url);
-	const specifier = "../../mpep/christina-mode/roster-store.ts";
+	const specifier = "../../mpep/christina-mode/roster/store.ts";
 	const filename = jiti.resolve(specifier);
 	const previousModule = jiti.cache[filename];
 	assert.ok(previousModule);
@@ -495,7 +495,7 @@ test("reload transfers v2 pending releases without dropping their safety predica
 	// would also re-evaluate dependencies that this fixture already uses.
 	delete jiti.cache[filename];
 	try {
-		const reloaded = await jiti.import<typeof import("../../mpep/christina-mode/roster-store.ts")>(specifier);
+		const reloaded = await jiti.import<typeof import("../../mpep/christina-mode/roster/store.ts")>(specifier);
 		assert.notEqual(reloaded.ChristinaRosterStore, ChristinaRosterStore);
 	} finally {
 		jiti.cache[filename] = previousModule;
