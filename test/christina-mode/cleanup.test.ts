@@ -7,6 +7,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { legacyWorkerDir, mainSessionDir, rosterLockDir, sessionsDir, workerDir } from "../../mpep/christina-mode/paths.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
 import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locking/directory-lock.ts";
@@ -83,6 +84,26 @@ function writeHistory(dir: string): string {
 	return file;
 }
 
+function describeRetainedRoster(key: string, cwd: string): string {
+	// Report only fixture state, never paths, process IDs, lock contents or raw errors.
+	const probe = (read: () => string | number) => {
+		try { return read(); } catch { return "unknown"; }
+	};
+	const leaseState = (dir: string) => probe(() =>
+		new ChristinaLifecycleLock(dir).activePid() === undefined ? "idle" : "possibly live",
+	);
+	const queue = path.join(sessionsDir(cwd), ".ephemeral-cleanup", key);
+	const pending = probe(() => fs.readdirSync(queue).filter(name => name.startsWith("pending-")).length);
+	return [
+		`roster=${leaseState(rosterLockDir(key, cwd))}`,
+		...["w2", "w3"].map(id => {
+			const dir = path.join(workerDir(key, id, cwd), WORKER_LEASE_DIR);
+			return `${id}=${leaseState(dir)}`;
+		}),
+		`pending=${pending}`,
+	].join(", ");
+}
+
 test("a new foreground recovers an exited roster only after every published slot writer dies", async (t) => {
 	const f = fixture(t);
 	const key = "ephemeral-exited-foreground";
@@ -136,9 +157,21 @@ test("a new foreground recovers an exited roster only after every published slot
 	} finally {
 		process.env.PI_CODING_AGENT_DIR = f.agent;
 	}
-	assert.ok(fs.existsSync(mainSessionDir(key, f.cwd)));
+	const root = mainSessionDir(key, f.cwd);
+	assert.ok(fs.existsSync(root));
+
+	// Both children have exited and the other cache left the roster untouched.
+	// Retry only recovery: a transient lock or rename failure can defer a pass.
+	const deadline = performance.now() + 3_000;
 	recoverEphemeralRosterCleanup(f.cwd);
-	assert.equal(fs.existsSync(mainSessionDir(key, f.cwd)), false);
+	while (fs.existsSync(root) && performance.now() + 50 < deadline) {
+		await wait(50);
+		if (performance.now() >= deadline || !fs.existsSync(root)) break;
+		recoverEphemeralRosterCleanup(f.cwd);
+	}
+	const retained = fs.existsSync(root);
+	if (retained) t.diagnostic(`Recovery left the fixture roster in place: ${describeRetainedRoster(key, f.cwd)}`);
+	assert.equal(retained, false);
 	assert.deepEqual(new ChristinaLifecycleLock(rosterLockDir(key, f.cwd)).generation(), { activity: null, activityEpoch: 0 });
 	for (const file of [unrelated, saved, unclaimedArchive, projectFile]) {
 		assert.equal(fs.readFileSync(file, "utf8"), "history");
