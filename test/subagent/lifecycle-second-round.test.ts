@@ -8,6 +8,7 @@ import { DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from 
 import { RpcSessionMismatchError, RpcSubprocess, RpcTransportError } from "../../mpep/subagent/rpc/client.ts";
 import { UnconfirmedPreflightStop } from "../../mpep/subagent/preflight/run.ts";
 import extension from "../../mpep/subagent/index.ts";
+import { stampStartupDirectory } from "../../mpep/subagent/startup/directory.ts";
 import { agentsDir, mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import {
@@ -233,6 +234,68 @@ async function residentFixture(t: TestContext) {
 	client.alive = true;
 	return { runner, pool, instance, client, history };
 }
+
+test("a warm probe cannot authorize a replacement cwd or consume the keep receipt", async t => {
+	const { root, open } = sandbox(t);
+	const runner = open();
+	const recover = t.mock.method(InstancePool.prototype, "recoverFromDisk", () => []);
+	await runner.start();
+	const pool = recover.mock.calls[0]!.this as InstancePool;
+	const cwd = path.join(root, "project");
+	const original = cwd + "-original";
+	fs.mkdirSync(cwd);
+	const startupDirectory = stampStartupDirectory(fs.statSync(cwd, { bigint: true }));
+	assert.ok(startupDirectory);
+	const sessionId = randomUUID();
+	const instance: Instance = {
+		meta: { id: drop.instance, agent: "plain", cwd, startupDirectory, sessionId, dispatchId: randomUUID(),
+			task: "previous", status: "kept", unread: false, createdAt: 1, updatedAt: 2 },
+		dir: pool.directoryFor(drop.instance), displayItems: [], usage: emptyUsage(), finalOutput: "previous result",
+	};
+	fs.mkdirSync(instance.dir, { recursive: true });
+	const body = path.join(instance.dir, "result.md");
+	fs.writeFileSync(body, instance.finalOutput);
+	const before = instance.meta;
+	const meta = path.join(instance.dir, "meta.json");
+	const saved = JSON.stringify(before);
+	fs.writeFileSync(meta, saved);
+	// A locally handled command can have an assigned path and a confirmed empty
+	// keep. Simulate election and the receipt without starting native helpers.
+	const history = path.join(instance.dir, `fixture_${sessionId}.jsonl`);
+	const receipt = { meta: before, freezeEmpty: true, historyPin: { startupCwd: cwd, startupDirectory } };
+	const lease = { assertDirectory() {}, recordWriterStopped() {}, release() {} };
+	Object.assign(pool, {
+		instances: new Map([[drop.instance, instance]]),
+		leases: new Map([[instance, lease]]),
+		completedKeeps: new WeakMap([[instance, receipt]]),
+	});
+	const client = new RpcSubprocess(cwd, []);
+	pool.attachClient(instance, client);
+	client.alive = true;
+	// Even a regression must stop before commitDispatch can invoke native storage helpers.
+	const checkSource = pool.assertWarmResumeSource.bind(pool);
+	const guard = t.mock.method(pool, "assertWarmResumeSource", (...args: Parameters<typeof checkSource>) => {
+		checkSource(...args);
+		throw new Error("Unexpected authorization of a replacement cwd.");
+	});
+	t.mock.method(client, "verifySession", async () => {
+		fs.renameSync(cwd, original);
+		fs.mkdirSync(cwd);
+		return history;
+	});
+	await assert.rejects(runner.call("subagent", { instance: drop.instance, task: "next" }), /working directory was replaced/);
+	assert.equal(guard.mock.callCount(), 1);
+	guard.mock.restore();
+	assert.equal(instance.meta, before);
+	assert.equal(client.alive, true);
+	assert.equal(fs.readFileSync(meta, "utf8"), saved);
+	assert.equal(fs.readFileSync(body, "utf8"), "previous result");
+	fs.rmdirSync(cwd);
+	fs.renameSync(original, cwd);
+	pool.assertWarmResumeSource(instance, history, client);
+	pool.retire();
+	assert.equal(await pool.reapInBackground(), true);
+});
 
 test("busy warm probes cannot commit over the previous mailbox", async t => {
 	const { runner, pool, instance, client, history } = await residentFixture(t);

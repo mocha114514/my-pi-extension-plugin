@@ -63,6 +63,70 @@ function writeHistory(instance: Instance, file = historyFile(instance)): void {
 	fs.writeFileSync(file, `${JSON.stringify({ type: "session", id: instance.meta.sessionId, version: 3, timestamp: "2026-11-24T00:00:00.000Z", cwd: instance.meta.cwd })}\n`);
 }
 
+/** Use only simulated leases and writers: no OS probes, journal I/O or process handles. */
+function retiringPool() {
+	const pool = new InstancePool("synthetic-retirement");
+	const leases = new Map<Instance, object>();
+	Object.assign(pool, { closed: true, leases });
+	const writers = ["slow", "fast", "unconfirmed"].map(id => {
+		const stop = Promise.withResolvers<void>();
+		const calls = { stops: 0, confirmed: false, journals: 0, releases: 0, forced: 0 };
+		const client = {
+			stopAndConfirm() { calls.stops++; return stop.promise; },
+			hasConfirmedExit() { return calls.confirmed; },
+			killSync() { calls.forced++; calls.confirmed = true; },
+		} as unknown as RpcSubprocess;
+		const instance: Instance = {
+			meta: { id, sessionId: id, status: "kept", unread: false, agent: "test", task: "", createdAt: 1, updatedAt: 1 },
+			dir: id, displayItems: [], finalOutput: "", usage: emptyUsage(), client,
+		};
+		leases.set(instance, {
+			assertDirectory() {},
+			recordWriterStopped() { calls.journals++; },
+			release() { calls.releases++; },
+		});
+		return { calls, finish(confirmed = true) { calls.confirmed = confirmed; stop.resolve(); } };
+	});
+	return { pool, writers };
+}
+
+test("retirement overlaps only two stops and hands off each proven writer independently", async () => {
+	const { pool, writers } = retiringPool();
+	const [slow, fast, unconfirmed] = writers;
+	const pass = pool.reapInBackground();
+	assert.equal(pool.reapInBackground(), pass);
+	await Promise.resolve();
+	assert.deepEqual(writers.map(w => w.calls.stops), [1, 1, 0]);
+	fast.finish();
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.deepEqual(writers.map(w => w.calls.releases), [0, 1, 0]);
+	assert.deepEqual(writers.map(w => w.calls.stops), [1, 1, 1]);
+	unconfirmed.finish(false);
+	slow.finish();
+	assert.equal(await pass, false);
+	assert.deepEqual(writers.map(w => w.calls.journals), [1, 1, 0]);
+	assert.deepEqual(writers.map(w => w.calls.releases), [1, 1, 0]);
+	unconfirmed.calls.confirmed = true;
+	assert.equal(await pool.reapInBackground(), true);
+	assert.deepEqual(writers.map(w => w.calls.stops), [1, 1, 2]);
+	assert.deepEqual(writers.map(w => w.calls.releases), [1, 1, 1]);
+});
+
+test("synchronous exit takes over both in-flight stops without a second handoff", async () => {
+	const { pool, writers } = retiringPool();
+	const pass = pool.reapInBackground();
+	await Promise.resolve();
+	pool.reapBeforeExit();
+	for (const writer of writers) writer.finish();
+	await pass;
+	assert.deepEqual(writers.map(w => w.calls.stops), [1, 1, 0]);
+	for (const { calls } of writers) {
+		assert.equal(calls.forced, 1);
+		assert.equal(calls.journals, 1);
+		assert.equal(calls.releases, 1);
+	}
+});
+
 test("sweep fixes eligible dispatches before waiting for its first writer to stop", async t => {
 	const { key, track, add } = fixture(t);
 	const pool = track(new InstancePool(key));

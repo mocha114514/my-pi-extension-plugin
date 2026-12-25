@@ -180,6 +180,7 @@ export class InstancePool {
 	private readonly listeners = new Set<() => void>();
 	private closed = false;
 	private finalizingExit = false;
+	private reaping?: Promise<boolean>;
 	readonly sessionKey: string;
 
 	private readonly onDiscoveredUnread?: (instance: Instance) => void;
@@ -419,6 +420,16 @@ export class InstancePool {
 		const bound = this.writerHistories.get(writer);
 		const file = writerSessionFile(instance, sessionFile, receipt?.proof !== undefined || bound !== undefined);
 		if (receipt) assertWarmKeepSource(instance, receipt, file);
+
+		// The resident still resolves tools against its original cwd string. A valid
+		// session file does not prove that the path still names the launch directory.
+		const { cwd, startupDirectory } = instance.meta;
+		if (startupDirectory) {
+			const current = cwd && fs.statSync(cwd, { bigint: true });
+			if (!current || !current.isDirectory() || !matchesStartupDirectory(startupDirectory, current)) {
+				throw new Error(`The original subagent working directory was replaced: "${cwd}".`);
+			}
+		}
 		this.bindWriterHistory(writer, file, false);
 	}
 
@@ -1557,9 +1568,20 @@ export class InstancePool {
 
 	/** The retirement queue serializes attempts. Failed stops and journal writes
 	 * leave the original lease and client available for the next attempt. */
-	async reapInBackground(): Promise<boolean> {
+	reapInBackground(): Promise<boolean> {
+		// Publish the pass before any stop can synchronously notify exit listeners.
+		return this.reaping ??= Promise.resolve()
+			.then(() => this.reapPass())
+			.finally(() => { this.reaping = undefined; });
+	}
+
+	private async reapPass(): Promise<boolean> {
+		// Keep admission and installer cleanup serial. Overlap at most two RPC
+		// stops (each Windows stop can itself launch a helper). Each completion
+		// owns only its original lease and can hand it off without its neighbor.
+		const stopping = new Set<Promise<void>>();
 		for (const [instance, lease] of this.leases) {
-			if (this.finalizingExit) return false;
+			if (this.finalizingExit) break;
 			try {
 				this.trySealRetiredAbortIntent(instance, lease);
 				if (this.dropStorageInFlight(instance)) {
@@ -1569,27 +1591,43 @@ export class InstancePool {
 				if (this.activeStartups.has(instance)) continue;
 				const cleanup = this.retryPreflightCleanup(instance);
 				if (cleanup) await cleanup;
-				if (this.finalizingExit) return false;
+				if (this.finalizingExit) break;
 				if (this.dropStorageInFlight(instance) || this.leases.get(instance) !== lease) continue;
 				const client = this.processFor(instance);
-				await client?.stopAndConfirm();
-				if (this.finalizingExit) return false;
-				if (this.dropStorageInFlight(instance) || this.leases.get(instance) !== lease) continue;
-				if (this.finishRetiredLease(instance, lease, client)) {
-					const { meta } = instance;
-					// The reporter filters explicit unread:false. A recovered mailbox
-					// with no body is still actionable until explicitly checked.
-					const notice = meta.status === "recovered" && needsRecoveryReminder(meta) ? { ...meta, unread: true } : meta;
-					reportRetiredLeaseRelease(this.sessionKey, notice);
-				}
+				const stop = this.stopRetiredWriter(instance, lease, client)
+					.finally(() => { stopping.delete(stop); });
+				stopping.add(stop);
+				if (stopping.size === 2) await Promise.race(stopping);
 			} catch {
-				if (this.finalizingExit) return false;
-				// A failed stop cannot clear the journal, but it need not cost the
-				// terminal drop record at a separately verified live name.
-				try { this.publishFailedDrop(instance, lease); } catch { /* Retry under this lease. */ }
+				this.retryRetiredDropRecord(instance, lease);
 			}
 		}
-		return !this.leases.size;
+		await Promise.all(stopping);
+		return !this.finalizingExit && !this.leases.size;
+	}
+
+	private async stopRetiredWriter(instance: Instance, lease: InstanceLease, client?: RpcSubprocess): Promise<void> {
+		try {
+			await client?.stopAndConfirm();
+			if (this.finalizingExit || this.dropStorageInFlight(instance) || this.leases.get(instance) !== lease) return;
+			// finishRetiredLease still verifies the exact writer's exit before
+			// touching its journal. Publication and release remain synchronous.
+			if (this.finishRetiredLease(instance, lease, client)) {
+				const { meta } = instance;
+				// A recovered mailbox with no body is actionable until checked.
+				const notice = meta.status === "recovered" && needsRecoveryReminder(meta) ? { ...meta, unread: true } : meta;
+				reportRetiredLeaseRelease(this.sessionKey, notice);
+			}
+		} catch {
+			this.retryRetiredDropRecord(instance, lease);
+		}
+	}
+
+	private retryRetiredDropRecord(instance: Instance, lease: InstanceLease): void {
+		if (this.finalizingExit || this.leases.get(instance) !== lease) return;
+		// A failed stop cannot clear the journal, but it need not cost the
+		// terminal drop record at a separately verified live name.
+		try { this.publishFailedDrop(instance, lease); } catch { /* Retry under this lease. */ }
 	}
 
 	/** Take over unfinished asynchronous stops only for actual process exit. */
