@@ -37,7 +37,7 @@ import {
 import { ChristinaWorkerStartError, DISPATCH_PROOF } from "./roster/slots.ts";
 import type { ChristinaRosterRow } from "./roster/types.ts";
 import { isUtf16Offset, pageHistoryText, pageUtf16Text } from "./tool-pages/history-text.ts";
-import { buildNodePageData, formatTreeToolPage } from "./tool-pages/tree.ts";
+import { inspectSnapshot, type InspectionQuery } from "./tool-pages/inspection.ts";
 import type { ChristinaUnreadPage, ChristinaUnreadPageOptions } from "./storage/unread-events.ts";
 import { DEFAULT_UNREAD_LIMIT, formatUnreadPage, UNREAD_CURSOR, UNREAD_LIMIT } from "./tool-pages/unread.ts";
 import type { ChristinaWorkerManager, WorkerLaunchOverrides, WorkerSnapshot } from "./worker/index.ts";
@@ -1175,23 +1175,28 @@ export function registerChristinaTools(
 
 			return host.useWorker(context, workerId, async (worker) => {
 				const name = knownWorkerName(host, context, workerId);
+				const { offset = 0 } = params;
+				const read = async (query: InspectionQuery) => {
+					// A retained manager may predate the page reader. A failure from an
+					// existing reader is not a reason to retry, rebind, or change protocol.
+					if (worker.fetchInspectionPage === undefined) return inspectSnapshot(query, await worker.fetchTree(signal));
+					return worker.fetchInspectionPage(query, signal);
+				};
 				if (view === "tree") {
-					const snapshot = await worker.fetchTree(signal);
-					if (!snapshot.instanceId) {
-						throw new Error("The tree did not return verified instance provenance. Explicitly recover the worker before navigating.");
-					}
-					const { text } = formatTreeToolPage(workerId, { ...snapshot, instanceId: snapshot.instanceId }, {
-						includeTools: params.includeTools, limit: params.limit, offset: params.offset, treeRevision: params.treeRevision,
-					}, name);
+					const { limit = 100, includeTools = false, treeRevision } = params;
+					const result = await read({ view, workerId, name, includeTools, limit, offset, treeRevision });
+					if (result.view !== view) throw new Error("Unexpected worker inspection view.");
+					const { text, sessionId, instanceId, leafId } = result;
 					return {
 						content: [{ type: "text" as const, text }],
-						details: { workerId, ...namedDetails(name), view, sessionId: snapshot.sessionId, instanceId: snapshot.instanceId, leafId: snapshot.leafId },
+						details: { workerId, ...namedDetails(name), view, sessionId, instanceId, leafId },
 					};
 				}
 				if (view === "node") {
 					const entryId = requireExactId(params.entryId, "entryId");
-					const { tree, sessionId } = await worker.fetchTree(signal);
-					const nodeData = buildNodePageData(workerId, tree, entryId, params.offset, undefined, params.nodeRevision);
+					const result = await read({ view, workerId, entryId, offset, nodeRevision: params.nodeRevision });
+					if (result.view !== view) throw new Error("Unexpected worker inspection view.");
+					const { nodeData, sessionId } = result;
 					const nextOffset = nodeData.page?.nextOffset;
 					return jsonToolResult(
 						{

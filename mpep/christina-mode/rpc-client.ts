@@ -22,6 +22,13 @@ import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
 import { waitWithSignal } from "./worker/control/queue.ts";
 import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
 import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/navigation/tree-protocol.ts";
+import { PAGE_OFFER, requestPage, verifyOffer, type PageBinding } from "./worker/navigation/page-transport.ts";
+import {
+	checkInspectionQuery, inspectSnapshot, reviewInspection, type InspectionQuery, type InspectionResult,
+} from "./tool-pages/inspection.ts";
+import { ChristinaToolError } from "./protocol.ts";
+
+type BoundTreeChannel = { capability: TreeChannel; proc: ChildProcess | null; pages?: PageBinding };
 
 function anchorAgentDir(raw: string): string {
 	const home = homedir();
@@ -140,7 +147,8 @@ export class ChristinaRpcClient {
 	private radius?: RadiusReceiver;
 	private guardChannel?: WorkerGuardChannel;
 	private approvalRequired = false;
-	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
+	private treeChannel?: BoundTreeChannel;
+	private treeOffer?: { proc: ChildProcess | null; pending?: string };
 	private exitListeners = new Set<(code: number | null) => void>();
 	private processExitListeners = new Set<() => void>();
 	private uiRequestHandler: RpcUIRequestHandler | undefined;
@@ -590,8 +598,7 @@ export class ChristinaRpcClient {
 				}
 				if (message.message.startsWith(TREE_CHANNEL_PREFIX)) {
 					// The local channel capability is private and never forwarded as worker activity.
-					const channel = parseTreeChannel(message.message);
-					if (channel) this.treeChannel = { capability: channel, proc: this.proc };
+					this.receiveTreeChannel(message.message);
 					return;
 				}
 				if (message.message.startsWith("MPEP_CHRISTINA_TREE_PROOF:")) return; // Private legacy receipts.
@@ -788,10 +795,51 @@ export class ChristinaRpcClient {
 		return this.sendWithTimeout({ type: "get_state" }, 5_000) as Promise<Record<string, unknown>>;
 	}
 
-	async getVerifiedTree(signal?: AbortSignal): Promise<VerifiedTree> {
+	private receiveTreeChannel(message: string): void {
+		// Invalidate in-flight reads immediately. Once a process announces
+		// pages, an unpaired v1 notice cannot downgrade that same process.
+		this.treeChannel = undefined;
+		const proc = this.proc;
+		const capability = parseTreeChannel(message);
+		if (!capability) {
+			this.treeOffer = { proc, pending: message.startsWith(PAGE_OFFER) && message.length <= 8192 ? message : undefined };
+			return;
+		}
+		if (this.treeOffer?.proc !== proc) {
+			this.treeOffer = undefined;
+			this.treeChannel = { capability, proc };
+			return;
+		}
+		const pending = this.treeOffer.pending;
+		this.treeOffer.pending = undefined;
+		const pages = pending && verifyOffer(capability, pending);
+		if (pages) this.treeChannel = { capability, proc, pages };
+	}
+
+	getVerifiedTree(signal?: AbortSignal): Promise<VerifiedTree> {
+		return this.readInspection(async ({ capability, pages }) => {
+			const tree = await readTreeChannel(capability, signal);
+			if (pages && (tree.sessionId !== pages.sessionId || tree.instanceId !== pages.instanceId)) {
+				throw new TreeInspectionError("Worker tree identity changed during inspection.");
+			}
+			return tree;
+		}, signal);
+	}
+
+	async getInspectionPage(query: InspectionQuery, signal?: AbortSignal): Promise<InspectionResult> {
+		checkInspectionQuery(query);
+		return this.readInspection(async ({ capability, pages }) => {
+			// Choose exactly once, never retry a failed page against another binding.
+			if (!pages) return inspectSnapshot(query, await readTreeChannel(capability, signal));
+			const page = await requestPage(capability, query, signal);
+			return reviewInspection(query, pages, page);
+		}, signal);
+	}
+
+	private async readInspection<T>(read: (channel: BoundTreeChannel) => Promise<T>, signal?: AbortSignal): Promise<T> {
 		if (signal?.aborted) throw new Error("Worker tree inspection was cancelled.");
 		const proc = this.proc;
-		if (this.alive && this.isProcessRunning(proc) && this.treeChannel?.proc !== proc) {
+		if (this.alive && this.isProcessRunning(proc) && this.treeChannel?.proc !== proc && this.treeOffer?.proc !== proc) {
 			// The startup notice arrives before the first native reply. This probe
 			// only waits for startup, never supplies the tree's session identity.
 			try { await this.sendWithTimeout({ type: "get_state" }, 5_000, signal); }
@@ -799,17 +847,19 @@ export class ChristinaRpcClient {
 		}
 		if (signal?.aborted) throw new Error("Worker tree inspection was cancelled.");
 		const channel = this.treeChannel;
-		if (!this.alive || !channel || proc !== this.proc || channel.proc !== proc) {
+		if (!this.alive || !channel || proc !== this.proc || channel.proc !== proc || (proc && !this.isProcessRunning(proc))) {
 			throw new Error("Worker read-only tree channel is unavailable. Reload or restart the worker before reading its tree.");
 		}
 		try {
-			const tree = await readTreeChannel(channel.capability, signal);
-			if (!this.alive || proc !== this.proc || channel !== this.treeChannel) {
+			const tree = await read(channel);
+			if (signal?.aborted) throw new TreeInspectionError("Worker tree inspection was cancelled.");
+			if (!this.alive || proc !== this.proc || channel !== this.treeChannel || (proc && !this.isProcessRunning(proc))) {
 				throw new TreeInspectionError("Worker tree channel changed during inspection. Read the current tree again.");
 			}
 			return tree;
 		} catch (error) {
-			if (error instanceof TreeInspectionError) throw error;
+			if (signal?.aborted) throw new TreeInspectionError("Worker tree inspection was cancelled.");
+			if (error instanceof TreeInspectionError || error instanceof ChristinaToolError) throw error;
 			throw new Error("Worker read-only tree channel is unavailable or was interrupted. Read the current tree again or restart the worker.");
 		}
 	}

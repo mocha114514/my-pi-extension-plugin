@@ -36,7 +36,7 @@ export interface TreeNodeLike {
 	label?: string;
 }
 
-const DEFAULT_PREVIEW_CHARS = 90;
+export const DEFAULT_PREVIEW_CHARS = 90;
 
 function singleLineParts(parts: Iterable<string>, maxChars = DEFAULT_PREVIEW_CHARS): string {
 	let preview = "";
@@ -567,8 +567,27 @@ export function formatTreeIndex(
 	return serializeChristinaJson(buildTreeIndexData(workerId, tree, leafId, includeTools, offset, limit));
 }
 
-const TREE_TOOL_BYTES = 24 * 1024;
-const TREE_ROW_BYTES = 8 * 1024;
+export const TREE_TOOL_BYTES = 24 * 1024;
+export const TREE_ROW_BYTES = 8 * 1024;
+export const NODE_CONTENT_BYTES = 7_400;
+
+// Only these codes may cross the inspection channel. Error text is local.
+export const cursorErrors = {
+	treeCursor: "A tree continuation requires an exact offset and treeRevision. Start again at offset 0.",
+	treeLimit: "Tree limit must be an integer from 1 to 500.",
+	treeRevision: "The tree revision changed. Read it again from offset 0 without treeRevision.",
+	treeOffset: "Tree offset is past the end of this outline. Use the exact nextOffset.",
+	nodeCursor: "A node continuation requires an exact UTF-16 offset and nodeRevision. Start again at offset 0.",
+	nodeMissing: "The node changed or no longer exists. Read the current tree and start again at offset 0.",
+	nodeRevision: "The node revision changed. Read it again from offset 0 without nodeRevision.",
+	nodeOffset: "Node offset is past the end or splits a UTF-16 surrogate pair. Use the exact nextOffset.",
+};
+
+export class InspectionCursorError extends ChristinaToolError {
+	constructor(readonly reason: keyof typeof cursorErrors) {
+		super("invalid_arguments", cursorErrors[reason]);
+	}
+}
 
 interface TreeToolPageOptions {
 	includeTools?: boolean;
@@ -609,6 +628,10 @@ function boundTreeRow(row: TreeOutlineEntry): TreeOutlineEntry {
 	};
 }
 
+export function outlineRevision(workerId: string, includeTools: boolean, digest: string): string {
+	return createHash("sha256").update(serializeChristinaJson([workerId, includeTools, digest])).digest("hex");
+}
+
 /** Format the same final JSON the tool sends, including its continuation and leaf marker. */
 export function formatTreeToolPage(
 	workerId: string,
@@ -617,27 +640,38 @@ export function formatTreeToolPage(
 	name?: string,
 ): { text: string; data: TreeToolData } {
 	if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && requestedRevision === undefined)) {
-		throw new ChristinaToolError("invalid_arguments", "A tree continuation requires an exact offset and treeRevision. Start again at offset 0.");
+		throw new InspectionCursorError("treeCursor");
 	}
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
-		throw new ChristinaToolError("invalid_arguments", "Tree limit must be an integer from 1 to 500.");
+		throw new InspectionCursorError("treeLimit");
 	}
 	const { tree, leafId, sessionId, instanceId } = snapshot;
 	// The digest covers exact order, entries, labels, leaf and provenance. The
 	// view filter also forms part of the revision because it changes row offsets.
-	const treeRevision = createHash("sha256")
-		.update(serializeChristinaJson([workerId, includeTools, verifiedTreeDigest(snapshot)]))
-		.digest("hex");
+	const treeRevision = outlineRevision(workerId, includeTools, verifiedTreeDigest(snapshot));
 	if (requestedRevision !== undefined && requestedRevision !== treeRevision) {
-		throw new ChristinaToolError("invalid_arguments", "The tree revision changed. Read it again from offset 0 without treeRevision.");
+		throw new InspectionCursorError("treeRevision");
 	}
 	const index = buildTreeIndexData(workerId, tree, leafId, includeTools, offset, limit);
 	if (index.offset !== offset) {
-		throw new ChristinaToolError("invalid_arguments", "Tree offset is past the end of this outline. Use the exact nextOffset.");
+		throw new InspectionCursorError("treeOffset");
 	}
 
-	const entries = index.entries.map(boundTreeRow);
-	const leafEntry = index.leafEntry ? boundTreeRow(index.leafEntry) : entries.find((entry) => entry.isLeaf);
+	return assembleTreePage(workerId, { sessionId, instanceId, treeRevision }, index, name);
+}
+
+/** The foreground always owns the final envelope, row budget and actions. */
+export function assembleTreePage(
+	workerId: string,
+	{ sessionId, instanceId, treeRevision }: Pick<TreeToolData, "sessionId" | "instanceId" | "treeRevision">,
+	index: TreeIndexData,
+	name?: string,
+	mode: "fit" | "exact" = "fit",
+): { text: string; data: TreeToolData } {
+	const { offset, limit, includeTools } = index;
+	const entries = mode === "fit" ? index.entries.map(boundTreeRow) : index.entries;
+	const separate = index.leafEntry && mode === "fit" ? boundTreeRow(index.leafEntry) : index.leafEntry;
+	const leafEntry = separate ?? entries.find(entry => entry.isLeaf);
 	const render = (count: number) => {
 		const page = entries.slice(0, count);
 		const nextOffset = offset + count;
@@ -674,6 +708,13 @@ export function formatTreeToolPage(
 		};
 	};
 
+	// A received page already passed individual row checks. Size its final
+	// envelope once, without searching for a smaller page that might hide a fault.
+	if (mode === "exact") {
+		const page = render(entries.length);
+		if (utf8ByteLength(page.text) > TREE_TOOL_BYTES) throw new Error("Worker tree page exceeds the inspection budget.");
+		return page;
+	}
 	let low = entries.length === 0 ? 0 : 1;
 	let high = entries.length;
 	let best = render(low);
@@ -711,16 +752,25 @@ function findNode(nodes: TreeNodeLike[], targetId: string): TreeNodeLike | undef
 	return undefined;
 }
 
-function renderEntryBody(node: TreeNodeLike): string {
-	const entry = node.entry ?? {};
+/** The page reader checks the same header wherever it overlaps the slice. */
+export function nodeHeader(entry: TreeEntryLike, label?: string): string[] {
 	const lines: string[] = [
 		`Entry ID: ${String(entry.id ?? "?")}`,
 		`Parent ID: ${entry.parentId ? String(entry.parentId) : "(root)"}`,
 		`Type: ${String(entry.type ?? "unknown")}`,
 	];
 	if (typeof entry.timestamp === "string") lines.push(`Timestamp: ${entry.timestamp}`);
-	if (node.label) lines.push(`Label: ${node.label}`);
+	if (label) lines.push(`Label: ${label}`);
+	if (entry.type === "message") {
+		const role = (entry.message as Record<string, unknown> | undefined)?.role;
+		lines.push(`Role: ${typeof role === "string" ? role : "unknown"}`);
+	}
+	return lines;
+}
 
+function renderEntryBody(node: TreeNodeLike): string {
+	const entry = node.entry ?? {};
+	const lines = nodeHeader(entry, node.label);
 	if (entry.type === "compaction") {
 		if (typeof entry.tokensBefore === "number") lines.push(`Tokens Before: ${entry.tokensBefore}`);
 		lines.push("", "--- Compaction Summary ---", String(entry.summary ?? "(empty)"));
@@ -759,7 +809,6 @@ function renderEntryBody(node: TreeNodeLike): string {
 
 	const msg = (entry.message ?? {}) as Record<string, unknown>;
 	const role = typeof msg.role === "string" ? msg.role : "unknown";
-	lines.push(`Role: ${role}`);
 
 	if (role === "assistant") {
 		if (typeof msg.model === "string") lines.push(`Model: ${msg.model}`);
@@ -829,22 +878,32 @@ function formatMessageBody(msg: Record<string, unknown>): string {
 	return formatMessageContent(msg.content) || "(empty)";
 }
 
+export function renderedNodeRevision(fullText: string): string {
+	// Hash the rendered, redacted body, preserving even isolated UTF-16 surrogates.
+	// Small updates avoid allocating a second buffer the size of a large node.
+	const hash = createHash("sha256");
+	for (let start = 0; start < fullText.length; start += 65_536) {
+		hash.update(fullText.slice(start, start + 65_536), "utf16le");
+	}
+	return hash.digest("hex");
+}
+
 export function buildNodePageData(
 	workerId: string,
 	tree: unknown[],
 	entryId: string,
 	requestedOffset = 0,
-	maxBytes = 7_400,
+	maxBytes = NODE_CONTENT_BYTES,
 	requestedRevision?: string,
 ): NodePageData {
 	if (!Number.isSafeInteger(requestedOffset) || requestedOffset < 0 || (requestedOffset > 0 && requestedRevision === undefined)) {
-		throw new ChristinaToolError("invalid_arguments", "A node continuation requires an exact UTF-16 offset and nodeRevision. Start again at offset 0.");
+		throw new InspectionCursorError("nodeCursor");
 	}
 	const trimmedId = entryId.trim();
 	const node = Array.isArray(tree) ? findNode(tree as TreeNodeLike[], trimmedId) : undefined;
 	if (!node) {
 		if (requestedRevision !== undefined) {
-			throw new ChristinaToolError("invalid_arguments", "The node changed or no longer exists. Read the current tree and start again at offset 0.");
+			throw new InspectionCursorError("nodeMissing");
 		}
 		return {
 			found: false,
@@ -857,31 +916,21 @@ export function buildNodePageData(
 	const entry = node.entry ?? {};
 	const msg = entry.type === "message" ? (entry.message as Record<string, unknown> | undefined) : undefined;
 	const fullText = renderEntryBody(node);
-	// Hash the rendered, redacted body, preserving even isolated UTF-16 surrogates.
-	// Small updates avoid allocating a second buffer the size of a large node.
-	const hash = createHash("sha256");
-	for (let start = 0; start < fullText.length; start += 65_536) {
-		hash.update(fullText.slice(start, start + 65_536), "utf16le");
-	}
-	const nodeRevision = hash.digest("hex");
+	const nodeRevision = renderedNodeRevision(fullText);
 	if (requestedRevision !== undefined && requestedRevision !== nodeRevision) {
-		throw new ChristinaToolError("invalid_arguments", "The node revision changed. Read it again from offset 0 without nodeRevision.");
+		throw new InspectionCursorError("nodeRevision");
 	}
 	if (!isUtf16Offset(fullText, requestedOffset)) {
-		throw new ChristinaToolError("invalid_arguments", "Node offset is past the end or splits a UTF-16 surrogate pair. Use the exact nextOffset.");
+		throw new InspectionCursorError("nodeOffset");
 	}
 	const budget = Math.max(500, Math.min(20_000, Math.floor(maxBytes)));
-	const { offset, end, nextOffset, text } = pageHistoryText(
+	const { offset, text } = pageHistoryText(
 		fullText,
 		requestedOffset,
 		budget,
 		jsonEscapedContentBytes,
 	);
-	const truncated = offset > 0 || nextOffset !== undefined;
-
-	return {
-		found: true,
-		nodeRevision,
+	return assembleNodePage(workerId, {
 		entryId: typeof entry.id === "string" ? entry.id : trimmedId,
 		parentId: typeof entry.parentId === "string" ? entry.parentId : null,
 		type: typeof entry.type === "string" ? entry.type : "unknown",
@@ -889,10 +938,26 @@ export function buildNodePageData(
 		...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
 		...(node.label ? { label: node.label } : {}),
 		content: text,
+	}, nodeRevision, offset, fullText.length);
+}
+
+export type NodeSlice = Pick<NodePageData, "entryId" | "parentId" | "type" | "role" | "timestamp" | "label"> & { content: string };
+
+export function assembleNodePage(
+	workerId: string, slice: NodeSlice, nodeRevision: string, offset: number, totalLength: number,
+): NodePageData {
+	const trimmedId = slice.entryId;
+	const end = offset + slice.content.length;
+	const nextOffset = end < totalLength ? end : undefined;
+	const truncated = offset > 0 || nextOffset !== undefined;
+	return {
+		found: true,
+		nodeRevision,
+		...slice,
 		page: {
 			offset,
 			end,
-			totalLength: fullText.length,
+			totalLength,
 			truncated,
 			...(nextOffset !== undefined
 				? {

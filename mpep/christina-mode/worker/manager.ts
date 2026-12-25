@@ -54,6 +54,7 @@ import {
 } from "./navigation/commands.ts";
 import { NavigationDispatch } from "./navigation/dispatch.ts";
 import { fetchVerifiedTree, type VerifiedTree } from "./navigation/tree-channel.ts";
+import { inspectSnapshot, type InspectionQuery, type InspectionResult } from "../tool-pages/inspection.ts";
 import {
 	decodeReleaseRefusal,
 	isReservedReleaseCommand,
@@ -1593,13 +1594,28 @@ export class ChristinaWorkerManager {
 		}
 	}
 
-	async fetchTree(signal?: AbortSignal): Promise<VerifiedTree> {
+	fetchTree(signal?: AbortSignal): Promise<VerifiedTree> {
+		return this.readInspection(client => fetchVerifiedTree(client, signal), signal);
+	}
+
+	fetchInspectionPage(query: InspectionQuery, signal?: AbortSignal): Promise<InspectionResult> {
+		return this.readInspection(async client => {
+			if (client.getInspectionPage === undefined) return inspectSnapshot(query, await fetchVerifiedTree(client, signal));
+			return client.getInspectionPage(query, signal);
+		}, signal);
+	}
+
+	/** Both paths hold the same lease and recheck generation and ownership
+	 * before binding navigation receipts to the observed session. */
+	private readInspection<T extends { sessionId: string }>(
+		read: (client: ChristinaRpcClient) => Promise<T>, signal?: AbortSignal,
+	): Promise<T> {
 		return this.trackRequest(async () => {
 			const gen = this.generation;
 			this.assertActive(gen, signal);
 			const client = await this.ensureReadyClient(signal);
 			this.assertActive(gen, signal);
-			const tree = await fetchVerifiedTree(client, signal);
+			const tree = await read(client);
 			this.assertActive(gen, signal);
 			if (this.client !== client || !client.alive) {
 				throw new Error("Worker changed while reading the tree. Read the current tree again.");

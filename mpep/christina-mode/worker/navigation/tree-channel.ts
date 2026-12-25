@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ChristinaRpcClient } from "../../rpc-client.ts";
+import { serveInspection } from "../../tool-pages/inspection.ts";
+import { offerPages } from "./page-transport.ts";
 import { openTreeChannel, TREE_CHANNEL_PREFIX, type VerifiedTree } from "./tree-protocol.ts";
 
 export type { VerifiedTree } from "./tree-protocol.ts";
@@ -22,14 +24,26 @@ export function registerWorkerTreeChannel(pi: ExtensionAPI): () => string | unde
 		// It is independent of the private capability that authenticates the channel.
 		const instanceId = randomUUID();
 		try {
+			const session = ctx.sessionManager;
+			const binding = { sessionId: session.getSessionId(), instanceId };
+			const assertCurrent = () => {
+				if (active?.instanceId !== instanceId || session !== ctx.sessionManager || session.getSessionId() !== binding.sessionId) {
+					throw new Error("Worker tree binding is no longer active.");
+				}
+			};
 			const channel = await openTreeChannel(() => {
-				if (active?.instanceId !== instanceId) throw new Error("Worker tree binding is no longer active.");
-				// Resolve identity, leaf and tree in the same synchronous observation.
-				const session = ctx.sessionManager;
-				return { instanceId, sessionId: session.getSessionId(), leafId: session.getLeafId(), tree: session.getTree() };
+				assertCurrent();
+				return { ...binding, leafId: session.getLeafId(), tree: session.getTree() };
+			}, query => {
+				assertCurrent();
+				const page = serveInspection(session, binding, query);
+				assertCurrent();
+				return page;
 			});
 			if (started !== epoch) { channel.close(); return; }
 			active = { instanceId, channel };
+			assertCurrent();
+			ctx.ui.notify(offerPages(channel, binding), "info");
 			ctx.ui.notify(`${TREE_CHANNEL_PREFIX}${channel.port}:${channel.token}`, "info");
 		} catch {
 			// Without the channel there is no attested instance and no navigation.
