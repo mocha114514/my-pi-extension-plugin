@@ -2,17 +2,45 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { askResultDetails, createAskCard, provideAskBridge, readAskChannel } from "../shared/ask.ts";
 import { COMPACTION_HANDOFF, type CompactionHandoff } from "../shared/compaction-request.ts";
+import { reportAttention } from "../shared/human-attention.ts";
 import { AskInbox } from "./core.ts";
 import { AskDelivery } from "./delivery.ts";
 import { AskHistory } from "./history.ts";
 import type { installAskWidget } from "./widget.ts";
 
+// Only a local execution creates a candidate. History and remounts can
+// restore a card, but cannot manufacture a new attention request.
+type Attention = { callId: string; signal?: AbortSignal } | { token: object };
+
 interface Binding {
 	manager: ExtensionContext["sessionManager"];
 	sessionId: string;
 	inbox: AskInbox;
+	attention: Map<string, Attention>;
 	unpublish: () => void;
 	widget?: ReturnType<typeof installAskWidget>;
+}
+
+function syncAttention(session: Binding, ctx: ExtensionContext, phase: "commit" | "discard" | "refresh"): void {
+	for (const [id, item] of session.attention) {
+		const saved = session.inbox.history.waiting.get(id);
+		if ("token" in item) {
+			if (saved && saved.answer === undefined) continue;
+			session.attention.delete(id);
+			reportAttention(ctx, "withdraw", item.token);
+			continue;
+		}
+		if (phase === "refresh") continue;
+		// finishTurn validates nested receipts and applies any early answers.
+		if (phase !== "commit" || !session.widget || item.signal?.aborted ||
+			saved?.callId !== item.callId || saved.answer !== undefined) {
+			session.attention.delete(id);
+			continue;
+		}
+		const token = {};
+		session.attention.set(id, { token });
+		reportAttention(ctx, "question", token);
+	}
 }
 
 /** Keep the transport and UI local to this extension runtime, not the shared import. */
@@ -53,7 +81,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 				if (current?.inbox !== inbox || manager.getSessionId() !== sessionId) return;
 				return inbox.register(request);
 			});
-			current = { manager, sessionId, inbox, unpublish };
+			current = { manager, sessionId, inbox, unpublish, attention: new Map() };
 		}
 
 		// SDK UI rebinding can emit session_start again for the same session.
@@ -64,10 +92,15 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		oldWidget?.dispose();
 		const local = ctx.mode === "tui" && ctx.hasUI;
 		session.inbox.bindLocal(local, navigated);
+		if (navigated) session.attention.clear();
+		syncAttention(session, ctx, local ? "refresh" : "discard");
 		if (!local) return;
 		const widget: ReturnType<typeof installAskWidget> = mount(ctx, () => session.inbox.pending(), (id, answer) => {
 			if (current !== session || session.widget !== widget || !matches(session, ctx)) return;
-			if (session.inbox.confirm(id, answer)) widget.changed();
+			if (session.inbox.confirm(id, answer)) {
+				syncAttention(session, ctx, "refresh");
+				widget.changed();
+			}
 		});
 		session.widget = widget;
 		if (session.inbox.pending().length) widget.changed();
@@ -100,6 +133,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			const channel = ctx.mode === "rpc" ? readAskChannel(env) : undefined;
 			if (ctx.mode === "tui" && ctx.hasUI && session.widget) {
 				session.inbox.add(callId, card, signal);
+				session.attention.set(card.questionId, { callId, signal });
 				session.widget.changed();
 			} else if (!channel) {
 				throw new Error("Ask requires the local interactive UI or an explicit direct-parent RPC channel.");
@@ -155,7 +189,11 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			current.inbox.delivery.treeReady();
 		}),
 		pi.on("tool_execution_end", (event, ctx) => {
-			if (current && matches(current, ctx) && current.inbox.toolEnded(event)) current.widget?.changed();
+			if (!current || !matches(current, ctx) || !current.inbox.toolEnded(event)) return;
+			for (const [id, item] of current.attention) {
+				if ("callId" in item && item.callId === event.toolCallId) current.attention.delete(id);
+			}
+			current.widget?.changed();
 		}),
 		pi.on("session_before_compact", (_event, ctx) => delivery(ctx)?.beforeCompact()),
 		pi.on("session_compact", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, event.willRetry)),
@@ -180,6 +218,8 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 				// could not be saved, the proven question must be actionable again.
 				current.widget?.changed();
 				throw error;
+			} finally {
+				syncAttention(current, ctx, "commit");
 			}
 		}),
 		pi.on("agent_before_settle", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
@@ -193,6 +233,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			if (!current || !matches(current, ctx)) return;
 			// An aborted run may leave no turn_end for an in-flight call.
 			if (current.inbox.discardUnresolved()) current.widget?.changed();
+			syncAttention(current, ctx, "discard");
 			current.inbox.delivery.agentSettled(event.aborted);
 		}),
 	];

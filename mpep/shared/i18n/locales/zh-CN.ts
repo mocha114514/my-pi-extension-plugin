@@ -282,6 +282,8 @@ export const zhCN = {
   "navigator.unsupported": "轮次导航：当前全屏布局不受支持。",
   "tps.report": "模型 TPS {tps} tok/s，输出 {output}，输入 {input}，缓存读/写 {cacheRead}/{cacheWrite}，合计 {total}，模型耗时 {elapsed}",
   "turnNotify.title": "Pi",
+  "turnNotify.question": "有问题等你回答。",
+  "turnNotify.approval": "有删除请求等你审批。",
   "turnNotify.body": "本轮回复已完成。",
   "turnNotify.bodyWithSeconds": "本轮回复已完成，耗时 {elapsed}。",
   "turnNotify.truncated": "本轮回复已截断。",

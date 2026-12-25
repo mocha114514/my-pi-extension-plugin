@@ -281,6 +281,8 @@ export const en = {
   "navigator.unsupported": "Turn navigator: unsupported fullscreen layout.",
   "tps.report": "Model TPS {tps} tok/s. out {output}, in {input}, cache r/w {cacheRead}/{cacheWrite}, total {total}, model time {elapsed}",
   "turnNotify.title": "Pi",
+  "turnNotify.question": "A question needs your answer.",
+  "turnNotify.approval": "A deletion needs your review.",
   "turnNotify.body": "Reply finished.",
   "turnNotify.bodyWithSeconds": "Reply finished in {elapsed}.",
   "turnNotify.truncated": "The reply was truncated.",

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { DELETE_GUARD_CHILD_ENV, type DeleteApprovalRequest } from "../shared/delete-approval.ts";
+import { reportAttention } from "../shared/human-attention.ts";
 import { t } from "../shared/i18n/index.ts";
 import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
 import { provideManagedGuard } from "./managed-proof.ts";
@@ -255,14 +256,20 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			return await queue.run(async () => {
 				if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 				if (!ctx.hasUI) return blocked("Deletion blocked: no interactive approval UI is available. Nothing was executed.");
-				const decision = await askHuman(ctx.ui, {
+				const ui = ctx.ui;
+				const decision = await askHuman(ui, {
 					title: t("deleteGuard.title"),
 					...describeRequest(request, sessionDir, info),
 					labels: {
 						deny: t("deleteGuard.deny"),
 						approve: t("deleteGuard.approve"),
 					},
-				}, signal, ctx.mode);
+				}, signal, ctx.mode, () => {
+					// A late mount from a retired UI must not alert the replacement.
+					if (ctx.ui === ui && ctx.sessionManager.getSessionId() === guard.sessionId) {
+						reportAttention(ctx, "approval", {});
+					}
+				});
 				if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 				if (decision === "timeout") {
 					return blocked("Deletion blocked: the user did not respond within 60 seconds and may be away from the window. " +

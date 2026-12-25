@@ -59,6 +59,7 @@ export function askHuman(
 	prompt: DeleteApprovalPrompt,
 	signal: AbortSignal,
 	mode: ExtensionContext["mode"],
+	onVisible?: () => void,
 ): Promise<HumanDecision> {
 	if (signal.aborted) return Promise.resolve("cancelled");
 	return new Promise((resolve, reject) => {
@@ -128,6 +129,15 @@ export function askHuman(
 						// settled, close this dialog as soon as its handle is assigned.
 						closePanel = cancelPanel;
 						if (settled) closePanel?.();
+						else if (onVisible && cancelPanel && !signal.aborted && Date.now() < deadline) {
+							// Mounting, not enqueueing, is the first actionable moment.
+							try {
+								if (handle.isHidden?.() || handle.isFocused?.() === false) return;
+								const report = onVisible;
+								onVisible = undefined;
+								report();
+							} catch { /* An optional observer cannot decide or cancel a request. */ }
+						}
 					},
 				});
 			} else {

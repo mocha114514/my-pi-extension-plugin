@@ -2,11 +2,13 @@ import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionCompactFai
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../shared/compaction-request.ts";
 import { formatCompactDuration } from "../shared/duration.ts";
+import { listenForAttention, type AttentionKind } from "../shared/human-attention.ts";
 import { t } from "../shared/i18n/index.ts";
 import { notifyTurnComplete } from "./notify.ts";
 import { ensureBubbleSound } from "./sound.ts";
 
 const PLUGIN_ID = "turn-notify";
+const QUESTION_BURST_MS = 1000;
 const CHRISTINA_WORKER_ENV = "MPEP_CHRISTINA_WORKER";
 
 type Outcome = "completed" | "toolStep" | "failed" | "truncated" | "aborted";
@@ -21,8 +23,15 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 	let resumeText: string | undefined;
 	let resumeInput = false;
 
-	const reset = () => {
-		startMs = undefined;
+	const seen = new WeakSet<object>();
+	const awaiting = new Set<object>();
+	let lastQuestion = -Infinity;
+
+	const reset = (inherit = false) => {
+		if (!inherit) {
+			startMs = undefined;
+			awaiting.clear();
+		}
 		outcome = undefined;
 		held = undefined;
 		resumeText = undefined;
@@ -30,7 +39,29 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 	};
 
 	return {
-		reset,
+		reset() {
+			reset();
+			lastQuestion = -Infinity;
+		},
+		attention(kind: AttentionKind, token: object) {
+			if (kind === "withdraw") {
+				awaiting.delete(token);
+				return;
+			}
+			if (seen.has(token)) return;
+			seen.add(token);
+			if (kind === "approval") {
+				notify(t("turnNotify.title"), t("turnNotify.approval"));
+				return;
+			}
+			// Notify on the leading edge, with no delayed work that could outlive
+			// the UI. Even a coalesced card can still be awaiting an answer.
+			awaiting.add(token);
+			const time = now();
+			if (time >= lastQuestion && time - lastQuestion < QUESTION_BURST_MS) return;
+			lastQuestion = time;
+			notify(t("turnNotify.title"), t("turnNotify.question"));
+		},
 		handoff(signal: CompactionHandoff) {
 			if (signal.kind === "hold") {
 				held = signal.request;
@@ -50,9 +81,7 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 			// Only a matching extension prompt may inherit the old clock. Native
 			// retries do not go through before_agent_start again.
 			const inherit = held && resumeInput && resumeText === prompt;
-			const previous = startMs;
-			reset();
-			if (inherit) startMs = previous;
+			reset(Boolean(inherit));
 		},
 		agentStart() {
 			startMs ??= now();
@@ -88,9 +117,10 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 				return;
 			}
 			const result = outcome;
+			const waiting = awaiting.size > 0 && (result === "completed" || result === "toolStep");
 			const seconds = startMs === undefined ? undefined : (now() - startMs) / 1000;
 			reset();
-			if (!result) return;
+			if (!result || waiting) return;
 			const elapsed = seconds === undefined ? undefined : formatCompactDuration(seconds);
 			let body: string;
 			if (result === "truncated") {
@@ -146,11 +176,16 @@ export function registerTurnNotifications(pi: ExtensionAPI, notify: Notifier, no
 
 		current?.detach();
 		const handler = createTurnNotify(notify, now);
-		const detach = pi.events.on(COMPACTION_HANDOFF, value => {
+		const offHandoff = pi.events.on(COMPACTION_HANDOFF, value => {
 			const signal = value as CompactionHandoff;
 			if (signal?.request?.sessionManager !== manager || signal.request.sessionId !== id || manager.getSessionId() !== id) return;
 			handler.handoff(signal);
 		});
+		const offAttention = listenForAttention(key, handler.attention);
+		const detach = () => {
+			offAttention();
+			offHandoff();
+		};
 		observers.set(key, { owner, manager, id, handler, detach });
 		return handler;
 	}
