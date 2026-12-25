@@ -25,6 +25,17 @@ interface TuiInternals {
 	handleViewportInput?: (data: string) => ViewportInputResult;
 	openUrl?: (url: string) => void;
 	isOverlayFocused?: () => boolean;
+	renderFrame?: () => void;
+	stopped?: boolean;
+	currentLayout?: { width: number; height: number; primaryScrollView?: object };
+	selectionAnchor?: { scrollView?: object };
+	pressedUrl?: string;
+}
+
+interface Hover {
+	href: string;
+	x: number;
+	y: number;
 }
 
 const HOVER_DELAY_MS = 160;
@@ -83,18 +94,32 @@ export function installPathLinkInteraction(options: {
 
 		let preview: OverlayHandle | undefined;
 		let previewTimer: ReturnType<typeof setTimeout> | undefined;
-		let pendingHref: string | undefined;
+		let hover: Hover | undefined;
+		let paintedTop = tui.viewportTop;
+		let staleRelease: string | undefined;
+
+		// Only the OSC 8 target under this exact cell identifies a link. Never
+		// clamp an invalid mouse report onto an unrelated row after a resize.
+		const hrefAt = (x: number, y: number) => {
+			const frame = internals.currentLayout;
+			if (internals.stopped || !frame || x < 0 || x >= frame.width || y < 0 || y >= frame.height) return;
+			if (x >= tui.terminal.columns || y >= tui.terminal.rows) return;
+			const line = readFullscreenLines(tui, "borrow")?.[y];
+			return line ? getOsc8LinkAtColumn(line, x) : undefined;
+		};
+
+		const stillHovered = (hit: Hover) => !internals.isOverlayFocused?.() &&
+			tui.viewportTop === paintedTop && hrefAt(hit.x, hit.y) === hit.href;
 
 		const hidePreview = () => {
 			if (previewTimer) clearTimeout(previewTimer);
 			previewTimer = undefined;
-			pendingHref = undefined;
+			hover = undefined;
 			preview?.hide();
 			preview = undefined;
 		};
 
 		const showPreview = (path: string, x: number, y: number) => {
-			if (internals.isOverlayFocused?.()) return;
 			const width = Math.min(72, Math.max(16, Math.min(tui.terminal.columns - 2, visibleWidth(path) + 4)));
 			if (width < 12) return;
 			const component = new PathPreview(path, options.theme);
@@ -110,39 +135,72 @@ export function installPathLinkInteraction(options: {
 			});
 		};
 
+		// Observe the committed screen on this instance, without pinning Pi's
+		// doRender implementation or asking for a frame on a stable hover.
+		const unwrapFrame = typeof internals.renderFrame === "function"
+			? wrapMethod<TuiAltScreen, [], void>(tui, "renderFrame", next => {
+				next();
+				paintedTop = tui.viewportTop;
+				if (hover && !stillHovered(hover)) hidePreview();
+			})
+			: undefined;
+
+		const updateHover = (x: number, y: number) => {
+			const href = hrefAt(x, y);
+			if (hover && hover.href === href) {
+				// Motion inside a link does not restart its dwell timer.
+				hover.x = x;
+				hover.y = y;
+				return;
+			}
+			hidePreview();
+			const target = decodePathHref(href) ?? (isWebHref(href) ? href : undefined);
+			if (!href || !target) return;
+			const hit = { href, x, y };
+			hover = hit;
+			previewTimer = setTimeout(() => {
+				if (hover !== hit) return;
+				previewTimer = undefined;
+				if (!stillHovered(hit)) return hidePreview();
+				showPreview(target, hit.x, hit.y);
+			}, HOVER_DELAY_MS);
+			previewTimer.unref();
+		};
+
 		const unwrapInput = wrapMethod<TuiAltScreen, [data: string], ViewportInputResult>(tui, "handleViewportInput", (next, data) => {
-			// Only unpressed motion can preview a link. Leave presses, releases,
-			// selection drags and wheel events to Pi without consulting the screen.
-			const mouse = /^\x1b\[<(\d+);(\d+);(\d+)M$/.exec(data);
-			const button = mouse ? Number(mouse[1]) : 0;
-			const hovering = (button & 32) !== 0 && (button & 3) === 3 && (button & 64) === 0;
-			if (!mouse || !hovering || internals.isOverlayFocused?.()) {
+			const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
+			if (!mouse || !unwrapFrame) {
 				hidePreview();
 				return next(data);
 			}
-
+			const button = Number(mouse[1]);
 			const x = Number(mouse[2]) - 1;
 			const y = Number(mouse[3]) - 1;
-			const lines = readFullscreenLines(tui, "borrow");
-			const line = lines?.[Math.max(0, Math.min(lines.length - 1, y))] ?? "";
-			const href = getOsc8LinkAtColumn(line, Math.max(0, x));
-			const target = decodePathHref(href) ?? (isWebHref(href) ? href : undefined);
-			if (!target) {
-				hidePreview();
-			} else if (pendingHref !== href) {
-				hidePreview();
-				pendingHref = href;
-				previewTimer = setTimeout(() => {
-					previewTimer = undefined;
-					if (pendingHref !== href) return;
-					showPreview(target, x, y);
-				}, HOVER_DELAY_MS);
-				previewTimer.unref();
+			const release = mouse[4] === "m";
+			const hovering = !release && (button & 32) !== 0 && (button & 3) === 3 && !(button & 64);
+			if (hovering && !internals.isOverlayFocused?.()) updateHover(x, y);
+			else hidePreview();
+
+			const href = internals.pressedUrl;
+			if (!release || !href || !(isWebHref(href) || href.startsWith(PATH_HREF_PREFIX))) return next(data);
+			// A wheel can update the primary scroll position before repaint.
+			// Only invalidate that viewport, never a fixed component beside it.
+			const view = internals.selectionAnchor?.scrollView;
+			const scrolled = view && view === internals.currentLayout?.primaryScrollView && tui.viewportTop !== paintedTop;
+			if (!scrolled && hrefAt(x, y) === href) return next(data);
+
+			// Pi alone decides whether to click, select or copy. Veto only an
+			// obsolete opener call during this synchronous mouse-up dispatch.
+			staleRelease = href;
+			try {
+				return next(data);
+			} finally {
+				staleRelease = undefined;
 			}
-			return next(data);
 		});
 
 		const unwrapOpen = wrapMethod<TuiAltScreen, [url: string], void>(tui, "openUrl", (next, url) => {
+			if (url === staleRelease) return;
 			// Pi owns click/drag arbitration and opens standard URLs (including file:).
 			if (!url.startsWith(PATH_HREF_PREFIX)) return next(url);
 			const source = decodePathHref(url);
@@ -152,6 +210,7 @@ export function installPathLinkInteraction(options: {
 
 		attachments.set(tui, () => {
 			hidePreview();
+			unwrapFrame?.();
 			unwrapInput();
 			unwrapOpen();
 		});
