@@ -58,14 +58,23 @@ export class StderrToastComponent extends StderrOverlay {
 		this.timer.unref();
 	}
 
+	private get label(): string {
+		const countLabel = this.newCount > 1 ? ` (${this.newCount} logs)` : "";
+		return ` ⚠ stderr${countLabel} (Click to view) [${this.remainingSec}s] `;
+	}
+
+	get preferredWidth(): number {
+		// Keep Pi's default overlay ceiling. Pi also clamps to the available columns.
+		return Math.min(80, visibleWidth(this.label));
+	}
+
 	render(width: number): string[] {
 		if (!this.active || this.remainingSec <= 0) return [];
 
 		// Styled notification label:
 		// Hover: bright amber background + underlined text
 		// Normal: inverted amber/yellow warning badge
-		const countLabel = this.newCount > 1 ? ` (${this.newCount} logs)` : "";
-		const rawText = ` ⚠ stderr${countLabel} (Click to view) [${this.remainingSec}s] `;
+		const rawText = this.label;
 
 		let styled: string;
 		if (this.isHovered) {
@@ -143,6 +152,9 @@ export function showStderrToast(
 	owner.toast = toast;
 	toast.mount({
 		anchor: "top-right",
+		// Pi reads the options again for each frame. Resize in place without
+		// remounting or changing the hit area before the next paint.
+		get width() { return toast.preferredWidth; },
 		margin: 1,
 		nonCapturing: true,
 	});

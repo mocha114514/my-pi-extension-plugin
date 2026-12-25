@@ -28,7 +28,10 @@ export class StderrModalComponent extends StderrOverlay {
 	private readonly buffer: StderrLogBuffer;
 	private readonly getTheme: () => Theme;
 	private readonly onClose: () => void;
-	private scrollOffset = 0;
+	// No history anchor means follow the tail. A taller viewport can expose
+	// earlier rows without changing the row the reader chose to keep in view.
+	private historyAnchorId?: number;
+	private topId?: number;
 	private viewportHeight = 0;
 	private closeColumn: number | undefined;
 	private isCopying = false;
@@ -41,16 +44,30 @@ export class StderrModalComponent extends StderrOverlay {
 		this.getTheme = options.getTheme;
 		this.onClose = options.onClose;
 
-		// Update if new logs arrive while modal is open
-		this.unsubscribeBuffer = this.buffer.subscribe(() => {
-			this.scrollToBottom();
-			this.requestRender();
-		});
+		this.unsubscribeBuffer = this.buffer.subscribe(() => this.requestRender());
 	}
 
-	private scrollToBottom(): void {
-		const count = this.buffer.getCount();
-		this.scrollOffset = Math.max(0, count - this.viewportHeight);
+	private offsetFor(id: number | undefined, maxOffset: number): number {
+		const first = this.buffer.getEntries()[0];
+		if (id === undefined || !first) return maxOffset;
+
+		// The buffer retains consecutive IDs. Eviction can move an existing row
+		// up or remove it entirely, in which case the oldest survivor is closest.
+		return Math.max(0, Math.min(maxOffset, id - first.id));
+	}
+
+	private scrollBy(delta: number): void {
+		const entries = this.buffer.getEntries();
+		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
+		// Scrolling up while a temporary expansion fits every row must not resume following.
+		if (delta < 0 && maxOffset === 0) return;
+
+		// Start from the last paint (or the preceding input), not an unseen append.
+		const current = this.offsetFor(this.topId, maxOffset);
+		const next = Math.max(0, Math.min(maxOffset, current + delta));
+		this.topId = entries[next]?.id;
+		this.historyAnchorId = next === maxOffset ? undefined : this.topId;
+		this.requestRender();
 	}
 
 	render(width: number): string[] {
@@ -72,10 +89,14 @@ export class StderrModalComponent extends StderrOverlay {
 		const footer = height >= 3 && header;
 		const columns = height >= 4 && width >= 26;
 		const entries = this.buffer.getEntries();
-		const atTail = this.viewportHeight === 0 || this.scrollOffset + this.viewportHeight >= entries.length;
-		this.viewportHeight = height - Number(header) - Number(footer) - Number(columns);
-		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
-		this.scrollOffset = atTail ? maxOffset : Math.min(maxOffset, this.scrollOffset);
+		const viewportHeight = height - Number(header) - Number(footer) - Number(columns);
+		const maxOffset = Math.max(0, entries.length - viewportHeight);
+		// Restore the chosen anchor on resize. Between resizes, pin the actual
+		// first row even if the previous frame happened to fit the entire tail.
+		const anchor = viewportHeight === this.viewportHeight ? this.topId : this.historyAnchorId;
+		const scrollOffset = this.historyAnchorId === undefined ? maxOffset : this.offsetFor(anchor, maxOffset);
+		this.viewportHeight = viewportHeight;
+		this.topId = entries[scrollOffset]?.id;
 
 		const lines: string[] = [];
 		const border = (text: string) => text ? theme.fg(box.color, text) : "";
@@ -107,9 +128,9 @@ export class StderrModalComponent extends StderrOverlay {
 		}
 
 		const thumbHeight = Math.max(1, Math.floor(this.viewportHeight ** 2 / Math.max(1, entries.length)));
-		const thumbTop = maxOffset ? Math.round(this.scrollOffset / maxOffset * (this.viewportHeight - thumbHeight)) : 0;
+		const thumbTop = maxOffset ? Math.round(scrollOffset / maxOffset * (this.viewportHeight - thumbHeight)) : 0;
 		for (let row = 0; row < this.viewportHeight; row++) {
-			const entry = entries[this.scrollOffset + row];
+			const entry = entries[scrollOffset + row];
 			const prefix = columns && entry ? `${time}${entry.timeStr}${reset}  ` : "";
 			const empty = !entries.length && row === Math.min(2, this.viewportHeight - 1);
 			const text = entry?.plain ?? (empty ? "(No stderr output captured yet. System is clean.)" : "");
@@ -123,7 +144,7 @@ export class StderrModalComponent extends StderrOverlay {
 			lines.push(`${side} ${content}${padding}${thumb ? scrollThumb : " "}${side}`);
 		}
 		if (footer) {
-			const lastVisible = Math.min(entries.length, this.scrollOffset + this.viewportHeight);
+			const lastVisible = Math.min(entries.length, scrollOffset + this.viewportHeight);
 			const percent = entries.length ? Math.round(lastVisible / entries.length * 100) : 100;
 			const hint = this.copyStatus ?? "↑/↓: Scroll • PgUp/PgDn: Page • c: Copy • Esc/q: Close";
 			lines.push(edge(false, ` ${hint} `, ` [${percent}%] `));
@@ -155,54 +176,24 @@ export class StderrModalComponent extends StderrOverlay {
 		if (data === "x" || data === "X") {
 			this.buffer.clear();
 			this.copyStatus = undefined;
-			this.scrollOffset = 0;
+			this.historyAnchorId = undefined;
+			this.topId = undefined;
 			this.requestRender();
 			return true;
 		}
 
-		const entries = this.buffer.getEntries();
-		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
-
-		// Up
 		if (matchesKey(data, "up") || data === "k") {
-			this.scrollOffset = Math.max(0, this.scrollOffset - 1);
-			this.requestRender();
-			return true;
-		}
-
-		// Down
-		if (matchesKey(data, "down") || data === "j") {
-			this.scrollOffset = Math.min(maxOffset, this.scrollOffset + 1);
-			this.requestRender();
-			return true;
-		}
-
-		// Page Up
-		if (matchesKey(data, "pageUp") || data === "\x1b[5~") {
-			this.scrollOffset = Math.max(0, this.scrollOffset - this.viewportHeight);
-			this.requestRender();
-			return true;
-		}
-
-		// Page Down
-		if (matchesKey(data, "pageDown") || data === "\x1b[6~") {
-			this.scrollOffset = Math.min(maxOffset, this.scrollOffset + this.viewportHeight);
-			this.requestRender();
-			return true;
-		}
-
-		// Home
-		if (matchesKey(data, "home") || data === "\x1b[H" || data === "\x1b[1~") {
-			this.scrollOffset = 0;
-			this.requestRender();
-			return true;
-		}
-
-		// End
-		if (matchesKey(data, "end") || data === "\x1b[F" || data === "\x1b[4~") {
-			this.scrollOffset = maxOffset;
-			this.requestRender();
-			return true;
+			this.scrollBy(-1);
+		} else if (matchesKey(data, "down") || data === "j") {
+			this.scrollBy(1);
+		} else if (matchesKey(data, "pageUp") || data === "\x1b[5~") {
+			this.scrollBy(-this.viewportHeight);
+		} else if (matchesKey(data, "pageDown") || data === "\x1b[6~") {
+			this.scrollBy(this.viewportHeight);
+		} else if (matchesKey(data, "home") || data === "\x1b[H" || data === "\x1b[1~") {
+			this.scrollBy(-this.buffer.getCount());
+		} else if (matchesKey(data, "end") || data === "\x1b[F" || data === "\x1b[4~") {
+			this.scrollBy(this.buffer.getCount());
 		}
 
 		// Consume other input while modal is active to prevent leaking to editor
@@ -236,17 +227,9 @@ export class StderrModalComponent extends StderrOverlay {
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
 		if (!this.active) return { handled: false };
 
-		const entries = this.buffer.getEntries();
-		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
-
-		// Mouse wheel scrolling
-		if (event.type === "wheel") {
-			const delta = event.wheelDelta ?? 0;
-			if (delta !== 0) {
-				this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset + delta));
-				this.requestRender();
-				return { handled: true };
-			}
+		if (event.type === "wheel" && event.wheelDelta) {
+			this.scrollBy(event.wheelDelta);
+			return { handled: true };
 		}
 
 		// The close hit area follows the rendered label, not the nominal terminal width.
