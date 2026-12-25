@@ -108,7 +108,15 @@ export function askHuman(
 				});
 			}
 			choice.then(value => {
-				finish(value === prompt.labels.approve ? "approved" : value === prompt.labels.deny ? "denied" : "cancelled");
+				// A delayed timer can lose the race to a queued UI response after sleep.
+				// Keep cancellation distinct, but never accept a choice past the deadline.
+				if (signal.aborted || (value !== prompt.labels.approve && value !== prompt.labels.deny)) {
+					finish("cancelled");
+				} else if (Date.now() >= deadline) {
+					finish("timeout");
+				} else {
+					finish(value === prompt.labels.approve ? "approved" : "denied");
+				}
 			}, fail);
 		} catch (error) {
 			fail(error);
