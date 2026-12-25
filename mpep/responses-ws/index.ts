@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { Api, Model, StreamOptions } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { onResponsesSession } from "../shared/responses-owner.ts";
@@ -21,9 +21,19 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
 
     let disposeSession: (() => void) | undefined;
     let reconcile: (() => void) | undefined;
+    let sameSession: ((next: ExtensionContext) => boolean) | undefined;
     onResponsesSession(pi, async ctx => {
+        // Pi 1.11 re-emits session_start when binding a UI. Keep both the pool
+        // and layer revision: a request may still be awaiting header preparation.
+        if (sameSession?.(ctx)) {
+            reconcile?.();
+            return;
+        }
         disposeSession?.();
-        const sessionId = ctx.sessionManager.getSessionId();
+        const { sessionManager: manager, modelRegistry: registry } = ctx;
+        const sessionId = manager.getSessionId();
+        const file = manager.getSessionFile();
+        const header = manager.getHeader();
         const pool = new ResponsesWsPool();
         const overlays = new Map<string, Extract<Installation, { status: "installed" }>>();
         const warnings = new Map<string, string>();
@@ -33,6 +43,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
         const dispose = () => {
             if (!active) return;
             active = false;
+            sameSession = undefined;
             reconcile = undefined;
             for (const installation of overlays.values()) installation.dispose();
             overlays.clear();
@@ -84,8 +95,14 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
             } as Options;
         };
 
-        const registry = ctx.modelRegistry;
-        const notify = ctx.ui.notify.bind(ctx.ui);
+        // The registry is runner-local. Pi replaces the header on an in-place
+        // reset (even with the same ID and no file), but not on tree navigation.
+        // Reuse only a loaded session's rules. A real reload runs shutdown first.
+        if (header) {
+            sameSession = next => next.modelRegistry === registry &&
+                next.sessionManager === manager && manager.getHeader() === header &&
+                manager.getSessionId() === sessionId && manager.getSessionFile() === file;
+        }
         reconcile = () => {
             for (const providerId of rules.providers) {
                 const previous = overlays.get(providerId);
@@ -95,7 +112,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                 const report = (status: string, text: string, level: "warning" | "error") => {
                     if (warnings.get(providerId) === status) return;
                     warnings.set(providerId, status);
-                    notify(text, level);
+                    ctx.ui.notify(text, level);
                 };
                 try {
                     const result = installResponsesOverlay(registry, providerId, "ws", matches, withTransport);
