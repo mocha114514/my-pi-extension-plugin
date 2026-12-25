@@ -32,6 +32,70 @@ test("the per-side diff limit counts blank lines but not a phantom row after the
 	assert.throws(() => createFullFileDiff("a\n".repeat(2001), "b\n".repeat(2001)), error);
 });
 
+test("the patch search only receives the budgeted line ranges", async t => {
+	const { generateUnifiedPatch } = await import("@earendil-works/pi-coding-agent");
+	const patch = t.mock.fn(generateUnifiedPatch);
+	const tail = "a\n".repeat(32);
+	const block = "b\n".repeat(32);
+	const inserted = createFullFileDiff(tail, block + tail, patch);
+	const deleted = createFullFileDiff(block + tail, tail, patch);
+	assert.equal(patch.mock.callCount(), 0);
+	assert.deepEqual(inserted.rows[32], { kind: "context", oldLine: 1, newLine: 33 });
+	assert.deepEqual(deleted.rows[32], { kind: "context", oldLine: 33, newLine: 1 });
+
+	createFullFileDiff("top\nold\n" + tail, "top\nnew\n" + tail, patch);
+	assert.deepEqual(patch.mock.calls.map(call => call.arguments), [["file", "old\n", "new\n", 0]]);
+});
+
+test("zero-length hunk ranges and unchanged gaps use full-file coordinates", () => {
+	const diff = createFullFileDiff("head\nold\nmid\nlast\nend", "head\nmid\nnew\nlast\nmore\nend");
+	assert.deepEqual(diff.rows, [
+		{ kind: "context", oldLine: 1, newLine: 1 },
+		{ kind: "removed", oldLine: 2 },
+		{ kind: "context", oldLine: 3, newLine: 2 },
+		{ kind: "added", newLine: 3 },
+		{ kind: "context", oldLine: 4, newLine: 4 },
+		{ kind: "added", newLine: 5 },
+		{ kind: "context", oldLine: 5, newLine: 6 },
+	]);
+});
+
+test("line endings participate in alignment but not display", () => {
+	const bare = "head\nx";
+	const terminated = "head\r\nx\r\n";
+	for (const [before, after] of [[bare, terminated], [terminated, bare]]) {
+		const diff = createFullFileDiff(before, after);
+		assert.deepEqual(diff.oldLines, ["head", "x"]);
+		assert.deepEqual(diff.newLines, diff.oldLines);
+		assert.deepEqual(diff.rows, [
+			{ kind: "context", oldLine: 1, newLine: 1 },
+			{ kind: "removed", oldLine: 2 },
+			{ kind: "added", newLine: 2 },
+		]);
+	}
+	assert.deepEqual(createFullFileDiff("x\r\n", "x\n").rows, [{ kind: "context", oldLine: 1, newLine: 1 }]);
+	assert.deepEqual(createFullFileDiff("", "").rows, []);
+	assert.deepEqual(createFullFileDiff("", "\n").rows, [{ kind: "added", newLine: 1 }]);
+	assert.deepEqual(createFullFileDiff("\n", "").rows, [{ kind: "removed", oldLine: 1 }]);
+	const blanks = createFullFileDiff("x\r", "x\n\n");
+	assert.deepEqual(blanks.oldLines, ["x\r"]);
+	assert.deepEqual(blanks.newLines, ["x", ""]);
+});
+
+test("repeated lines keep Pi's choice of context on either side of a shared tail", () => {
+	const alignment = (before: string, after: string) => createFullFileDiff(
+		before.replace(/./g, "$&\n"),
+		after.replace(/./g, "$&\n"),
+	).rows.map(row => row.kind === "context" ? "=" : row.kind === "added" ? "+" : "-").join("");
+
+	assert.equal(alignment("a", "baa"), "+=+");
+	assert.equal(alignment("baa", "a"), "-=-");
+	assert.equal(alignment("aa", "ba"), "+=-");
+	assert.equal(alignment("ba", "aa"), "-=+");
+	assert.equal(alignment("abbab", "babab"), "+==-==");
+	assert.equal(alignment("aaabab", "bbbaab"), "+++==-=--");
+});
+
 /** A command stays pending until the test supplies output or its owner cancels. */
 function pendingGit(t: TestContext) {
 	const calls: {

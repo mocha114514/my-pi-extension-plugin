@@ -2,10 +2,8 @@
  * Read-only full-file diffs for the Git history / worktree preview.
  *
  * Rows cover every line, not a context window: unchanged lines stay in place and
- * removed lines sit where they were. The row order comes from a context-0 unified
- * patch (the public pi-coding-agent helper, which already depends on `diff`).
- * Gaps the patch omits are filled from the same normalized line arrays, so this
- * module does not carry its own diff algorithm.
+ * removed lines sit where they were. Only the bounded middle needs Pi's
+ * context-0 patch helper. Reattach the common edges in full-file coordinates.
  *
  * Nothing here checks out, stages, or writes the worktree. Blobs are read with
  * bounded `cat-file` calls. Worktree bytes are read in place, without following a
@@ -90,12 +88,13 @@ function normalizeNewlines(text: string): string {
 	return text.replace(/\r\n/g, "\n");
 }
 
-/** Drop the separator but keep a trailing empty line when the text ends in a blank line. */
-function splitLines(text: string): string[] {
-	if (text.length === 0) return [];
-	const lines = text.split("\n");
-	if (text.endsWith("\n")) lines.pop();
-	return lines;
+/** Keep the line terminator in the comparison key, just as Pi's patch helper does. */
+function lineTokens(text: string): string[] {
+	return text ? text.split(/(?<=\n)/) : [];
+}
+
+function displayLine(token: string): string {
+	return token.endsWith("\n") ? token.slice(0, -1) : token;
 }
 
 function parseHunkHeader(line: string): Omit<Hunk, "body"> | undefined {
@@ -134,7 +133,7 @@ function parseHunks(patch: string): Hunk[] {
  * A zero-length hunk range is the unified-diff quirk: the start was already
  * decremented, so that start is the last line *before* the insertion or deletion.
  */
-function rowsFromPatch(patch: string, oldCount: number, newCount: number): GitDiffRow[] {
+function rowsFromPatch(patch: string, offset: number, oldEnd: number, newEnd: number): GitDiffRow[] {
 	const hunks = parseHunks(patch);
 	const rows: GitDiffRow[] = [];
 	let oldLine = 1;
@@ -154,8 +153,8 @@ function rowsFromPatch(patch: string, oldCount: number, newCount: number): GitDi
 	};
 	for (const hunk of hunks) {
 		pushContext(
-			hunk.oldCount === 0 ? hunk.oldStart : hunk.oldStart - 1,
-			hunk.newCount === 0 ? hunk.newStart : hunk.newStart - 1,
+			offset + hunk.oldStart - (hunk.oldCount === 0 ? 0 : 1),
+			offset + hunk.newStart - (hunk.newCount === 0 ? 0 : 1),
 		);
 		for (const line of hunk.body) {
 			// The marker belongs to the previous line; it is not content and has no line number.
@@ -176,58 +175,138 @@ function rowsFromPatch(patch: string, oldCount: number, newCount: number): GitDi
 			}
 		}
 	}
-	pushContext(oldCount, newCount);
-	if (oldLine !== oldCount + 1 || newLine !== newCount + 1) {
+	pushContext(oldEnd, newEnd);
+	if (oldLine !== oldEnd + 1 || newLine !== newEnd + 1) {
 		throw new Error("Could not align the full-file diff");
 	}
 	return rows;
 }
 
-/** Pure full-file diff. Both sides are normalized the same way before the patch is parsed. */
-export function createFullFileDiff(before: string, after: string): GitTextDiff {
+/**
+ * A repeated line can move the first match of the common suffix into either
+ * middle. Find the shortest prefix on each side that still achieves the full
+ * longest common subsequence length. Keep just one row of lengths, not a second
+ * edit script. The caller has already checked the product of the two spans.
+ */
+function earliestMatchEnds(before: string[], after: string[]) {
+	const lengths = new Uint32Array(after.length + 1);
+	let oldEnd = 0;
+	for (let i = 0; i < before.length; i++) {
+		const previousBest = lengths[after.length];
+		let diagonal = 0;
+		for (let j = 0; j < after.length; j++) {
+			const above = lengths[j + 1];
+			lengths[j + 1] = before[i] === after[j] ? diagonal + 1 : Math.max(above, lengths[j]);
+			diagonal = above;
+		}
+		if (lengths[after.length] > previousBest) oldEnd = i + 1;
+	}
+	return { oldEnd, newEnd: lengths.indexOf(lengths[after.length]) };
+}
+
+/** How far can this side match the suffix before its last extra line? */
+function suffixReach(lines: string[], from: number, end: number): number {
+	let matched = 0;
+	while (from < end + matched && end + matched < lines.length) {
+		if (lines[from++] === lines[end + matched]) matched++;
+	}
+	return matched;
+}
+
+function patchWindow(before: string[], after: string[]) {
+	let prefix = 0;
+	while (prefix < before.length && before[prefix] === after[prefix]) prefix++;
+	let oldEnd = before.length;
+	let newEnd = after.length;
+	while (oldEnd > prefix && newEnd > prefix && before[oldEnd - 1] === after[newEnd - 1]) {
+		oldEnd--;
+		newEnd--;
+	}
+	if ((oldEnd - prefix) * (newEnd - prefix) > MAX_DIFF_CELLS) throw new DiffLimitError();
+
+	// For a pure insertion or deletion, the shorter remainder is a subsequence
+	// of the longer one. Match forwards, not backwards: a -> b,a,a keeps the first a.
+	if (oldEnd === prefix || newEnd === prefix) return { prefix, oldEnd: prefix, newEnd: prefix };
+	if (oldEnd === before.length) return { prefix, oldEnd, newEnd };
+
+	const first = before[oldEnd];
+	if (before.indexOf(first, prefix) === oldEnd && after.indexOf(first, prefix) === newEnd) {
+		return { prefix, oldEnd, newEnd };
+	}
+
+	// In a shortest edit script, once one side reaches the suffix, every
+	// remaining line on that side must match. Pi's Myers search takes the
+	// furthest-reaching last edit, preferring an insertion on equal reach.
+	// Hand that one-sided tail to the linear pass, never back to the patcher.
+	const ends = earliestMatchEnds(before.slice(prefix, oldEnd), after.slice(prefix, newEnd));
+	const removed = suffixReach(before, prefix + ends.oldEnd, oldEnd);
+	const added = suffixReach(after, prefix + ends.newEnd, newEnd);
+	if (removed > added) oldEnd = before.indexOf(first, prefix + ends.oldEnd);
+	else if (added > 0) newEnd = after.indexOf(first, prefix + ends.newEnd);
+	return { prefix, oldEnd, newEnd };
+}
+
+/** Build the full-file view without asking Pi to search outside the checked window. */
+export function createFullFileDiff(
+	before: string,
+	after: string,
+	makePatch = generateUnifiedPatch,
+): GitTextDiff {
 	checkLineCount(before);
 	checkLineCount(after);
 	const oldText = normalizeNewlines(before);
 	const newText = normalizeNewlines(after);
-	const oldLines = splitLines(oldText);
-	const newLines = splitLines(newText);
 	if (oldText === newText) {
+		const lines = oldText.split("\n");
+		if (lines.at(-1) === "") lines.pop();
 		return {
 			kind: "text",
-			oldLines,
-			newLines,
-			rows: oldLines.map((_, index) => ({
+			oldLines: lines,
+			newLines: lines.slice(),
+			rows: lines.map((_, index) => ({
 				kind: "context",
 				oldLine: index + 1,
 				newLine: index + 1,
 			})),
 		};
 	}
-	// Pi's public patch helper has no abort/timeout argument. Bound its worst
-	// edit-grid size before invoking it on the UI thread. Common edges do not
-	// contribute: a tiny change in a large file can still be previewed fully.
-	let prefix = 0;
-	while (
-		prefix < oldLines.length && prefix < newLines.length &&
-		oldLines[prefix] === newLines[prefix]
-	) prefix++;
-	let suffix = 0;
-	while (
-		suffix < oldLines.length - prefix && suffix < newLines.length - prefix &&
-		oldLines[oldLines.length - suffix - 1] === newLines[newLines.length - suffix - 1]
-	) suffix++;
-	const oldSpan = oldLines.length - prefix - suffix;
-	const newSpan = newLines.length - prefix - suffix;
-	if (oldSpan * newSpan > MAX_DIFF_CELLS) throw new DiffLimitError();
-	const patch = generateUnifiedPatch(PATCH_PATH, oldText, newText, 0);
-	const rows = rowsFromPatch(patch, oldLines.length, newLines.length);
+
+	const oldLines = lineTokens(oldText);
+	const newLines = lineTokens(newText);
+	const { prefix, oldEnd, newEnd } = patchWindow(oldLines, newLines);
+	const patch = oldEnd === prefix && newEnd === prefix ? "" : makePatch(
+		PATCH_PATH,
+		oldLines.slice(prefix, oldEnd).join(""),
+		newLines.slice(prefix, newEnd).join(""),
+		0,
+	);
+	const rows = rowsFromPatch(patch, prefix, oldEnd, newEnd);
 	for (const row of rows) {
 		if (row.kind !== "context") continue;
 		if (oldLines[row.oldLine! - 1] !== newLines[row.newLine! - 1]) {
 			throw new Error("Could not align the full-file diff");
 		}
 	}
-	return { kind: "text", oldLines, newLines, rows };
+
+	let i = oldEnd;
+	let j = newEnd;
+	while (i < oldLines.length || j < newLines.length) {
+		if (oldLines[i] === newLines[j]) {
+			rows.push({ kind: "context", oldLine: ++i, newLine: ++j });
+		} else if (oldLines.length - i > newLines.length - j) {
+			rows.push({ kind: "removed", oldLine: ++i });
+		} else if (oldLines.length - i < newLines.length - j) {
+			rows.push({ kind: "added", newLine: ++j });
+		} else {
+			throw new Error("Could not align the full-file diff");
+		}
+	}
+	return {
+		kind: "text",
+		oldLines: oldLines.map(displayLine),
+		newLines: newLines.map(displayLine),
+		rows,
+	};
 }
 
 function isOid(value: string): boolean {
