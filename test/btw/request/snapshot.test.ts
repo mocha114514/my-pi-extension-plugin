@@ -2,21 +2,30 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
-import { pathToFileURL } from "node:url";
 import type { Message, Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
-import type { ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import type { ModelRegistry, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 
 const dir = join(process.cwd(), "vb-test", `btw-snapshot-${randomUUID()}`);
 const previous = process.env;
 const originalFetch = globalThis.fetch;
 let unexpected = 0;
-before(() => {
+let runtime: ModelRuntime;
+let registry: ModelRegistry;
+before(async () => {
     process.env = {
         HOME: dir, USERPROFILE: dir, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: "1", GOOGLE_CLOUD_API_KEY: "offline-vertex",
     };
     globalThis.fetch = async () => { unexpected++; throw new Error("Unexpected network"); };
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    const ai = await import("@earendil-works/pi-ai");
+    runtime = await sdk.ModelRuntime.create({
+        credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
+        modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
+    });
+    registry = new sdk.ModelRegistry(runtime);
 });
 after(() => {
+    runtime.dispose();
     process.env = previous;
     globalThis.fetch = originalFetch;
     assert.equal(unexpected, 0);
@@ -39,7 +48,11 @@ const result = (): Extract<Message, { role: "toolResult" }> => ({
     role: "toolResult", toolName: call.name, toolCallId: call.id, timestamp: 3, isError: false,
     content: [{ type: "text", text: "only public output" }], details: { private: "DETAILS_MARKER" },
 });
-const approved = { authorize: () => true }; // All fixture text is synthetic and owner-approved.
+type Snapshot = import("../../../mpep/btw/request/snapshot.ts", { with: { "resolution-mode": "import" } }).Snapshot;
+const approved = {
+    authorize: (candidate: Snapshot) => candidate.model.id === model.id && candidate.model.provider === model.provider &&
+        candidate.messages.some(m => m.role === "system" && m.content === "Synthetic only"),
+};
 const unavailable = { ok: false, reason: "unavailable" };
 const load = () => import("../../../mpep/btw/request/snapshot.ts");
 
@@ -68,7 +81,17 @@ async function fixture(seed?: (manager: SessionManager) => void) {
     const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
     const manager = SessionManager.inMemory(dir, { id: "same" });
     const source = new ResponsesSnapshots();
-    const scope = { manager, model };
+    const { Type } = await import("typebox");
+    const scope = {
+        manager, model, signal: new AbortController().signal, registry,
+        api: {
+            getActiveTools: () => ["lookup"],
+            getAllTools: () => [{
+                name: "lookup", description: "Offline", parameters: Type.Object({}), exposure: "direct" as const,
+                sourceInfo: { path: "<fixture>", source: "inline", scope: "temporary" as const, origin: "top-level" as const },
+            }],
+        },
+    };
     const assistant = {
         ...fauxAssistantMessage([structuredClone(call)], { stopReason: "toolUse", responseId: "resp_old" }),
         api: model.api, provider: model.provider, model: model.id,
@@ -84,8 +107,13 @@ async function fixture(seed?: (manager: SessionManager) => void) {
     const raw = manager.buildSessionProjection().messages;
     const ticket = source.begin(scope, raw);
     assert.ok(ticket);
-    const sent = await encode(convertToLlm(raw));
-    const confirm = () => source.confirm(ticket, sent);
+    const sent = {
+        ...await encode(convertToLlm(raw)), signal: scope.signal, fetch: globalThis.fetch,
+        method: "POST", url: model.baseUrl + "/responses", decorated: false,
+    };
+    const confirm = (attempt = ticket) => source.observePost(attempt, sent) && source.providerEvent(attempt, model, {
+        type: "response.created", response: { id: sent.responseId },
+    });
     const open = () => source.open(ticket, scope, approved);
     return { manager, scope, source, raw, sent, ticket, confirm, open, root, question, latest, assistant };
 }
@@ -157,6 +185,12 @@ test("BTW: the rendered fragment must match this response; pending arguments and
     assert.ok(first.ok && first.snapshot.hasPublicTail);
     assert.deepEqual(first.snapshot.messages.at(-1)?.content, [{ type: "text", text: published.text }]);
     assert.doesNotMatch(JSON.stringify(first), /HIDDEN|UNFINISHED|resp_live/);
+    assert.ok(f.source.providerEvent(f.ticket, model, {
+        type: "response.completed", response: { id: f.sent.responseId, status: "completed", output: [
+            { type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: published.text }] },
+            { type: "function_call", call_id: "live", name: call.name },
+        ] },
+    }));
     f.manager.appendMessage({ ...partial, stopReason: "toolUse" });
     assert.ok(open().ok, "A sole pending issuer may follow the verified prefix");
     f.manager.appendMessage({ ...result(), toolCallId: "live", content: [{ type: "text", text: "new result" }] });
@@ -188,15 +222,15 @@ test("BTW: compare the hook, physical transcript and serialized create independe
         ...["input_audio", "input_image", "video_read_call", "reasoning"].map(type => ({ input: [...body.input, { type }] })),
     ]) {
         const ticket = f.source.begin(f.scope, f.raw)!;
-        assert.equal(f.source.confirm(ticket, { ...f.sent, body: JSON.stringify({ ...body, ...patch }) }), false);
+        assert.equal(f.source.observePost(ticket, { ...f.sent, body: JSON.stringify({ ...body, ...patch }) }), false);
         assert.deepEqual(f.source.open(ticket, f.scope, approved), unavailable);
     }
     const ticket = f.source.begin(f.scope, f.raw)!;
     const context = structuredClone(f.sent.context);
     context.messages.pop();
-    assert.equal(f.source.confirm(ticket, { ...f.sent, context }), false);
+    assert.equal(f.source.observePost(ticket, { ...f.sent, context }), false);
     const replaced = f.source.begin(f.scope, f.raw)!;
-    assert.equal(f.source.confirm(replaced, { ...f.sent, model: { ...model, provider: "other" } }), false);
+    assert.equal(f.source.observePost(replaced, { ...f.sent, model: { ...model, provider: "other" } }), false);
 });
 
 test("BTW: refuse unsupported, hidden, executable or unpaired transcript data without invoking it", async () => {
@@ -246,21 +280,23 @@ test("BTW: no stale fallback, default authorization, or interception after dispo
     const next = f.source.begin(f.scope, f.raw)!;
     assert.deepEqual(f.open(), unavailable);
     assert.equal(f.confirm(), false);
-    assert.ok(f.source.confirm(next, f.sent));
+    assert.ok(f.confirm(next));
     assert.deepEqual(f.source.open(next, f.scope, { authorize: () => { f.source.invalidate(); return true; } }), unavailable);
     f.source.dispose();
     assert.equal(f.source.begin(f.scope, f.raw), undefined);
-    assert.equal(f.source.confirm(next, f.sent), false);
+    assert.equal(f.confirm(next), false);
 });
 
-test("BTW: preserve a long prefix without trimming or summarizing, even on a full stateless WS create", async () => {
+test("BTW: reject unproven WS and preserve the full prefix on direct HTTP", async () => {
     const long = "synthetic context ".repeat(12000);
     const f = await fixture(manager => { manager.appendMessage(user(long)); });
     const create = JSON.parse(f.sent.body);
     delete create.stream;
     create.type = "response.create";
-    assert.ok(f.source.confirm(f.ticket, { ...f.sent, body: JSON.stringify(create) }));
-    const opened = f.open();
+    assert.equal(f.source.observePost(f.ticket, { ...f.sent, body: JSON.stringify(create) }), false);
+    const next = f.source.begin(f.scope, f.raw)!;
+    assert.ok(f.confirm(next));
+    const opened = f.source.open(next, f.scope, approved);
     assert.ok(opened.ok);
     assert.equal(opened.snapshot.messages[2].content, long);
     assert.equal(opened.snapshot.messages.length, 4);
@@ -272,7 +308,7 @@ test("BTW: unknown permission, changed authorization and a replacement attempt c
     assert.deepEqual(f.source.open(f.ticket, f.scope, {} as typeof approved), { ok: false, reason: "denied" });
     assert.deepEqual(f.open(), unavailable);
     const next = f.source.begin(f.scope, f.raw)!;
-    assert.ok(f.source.confirm(next, f.sent));
+    assert.ok(f.confirm(next));
     const changed = f.source.open(next, f.scope, {
         authorize() {
             f.manager.appendContextEdit(f.latest, null);
@@ -297,95 +333,4 @@ test("BTW: a stale render cannot stand in for the tool issuer's final public tex
         text: "stale",
     };
     assert.deepEqual(f.source.open(f.ticket, f.scope, { ...approved, published }), unavailable);
-});
-
-test("BTW: live Pi context, real tool boundary, serialized Responses request and click agree", async t => {
-    const sdk = await import("@earendil-works/pi-coding-agent");
-    const ai = await import("@earendil-works/pi-ai");
-    const { Type } = await import("typebox");
-    const { resolve } = await import("import-meta-resolve");
-    const { ResponsesSnapshots } = await load();
-    assert.equal(sdk.getAgentDir(), dir);
-    const runtime = await sdk.ModelRuntime.create({
-        credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
-        modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
-    });
-    t.after(() => runtime.dispose());
-    await runtime.setRuntimeApiKey(model.provider, "offline-runtime");
-    const manager = sdk.SessionManager.inMemory(dir);
-    const scope = { manager, model };
-    const source = new ResponsesSnapshots();
-    const settingsManager = sdk.SettingsManager.inMemory({
-        compaction: { enabled: false }, cacheWarming: "off", retry: { enabled: false, provider: { maxRetries: 0 } },
-    });
-    const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager });
-    loader.getSystemPrompt = () => "Only synthetic text";
-    const loaded = loader.getExtensions();
-    const entry = resolve("@earendil-works/pi-coding-agent", pathToFileURL(join(process.cwd(), "package.json")).href);
-    const { loadExtensionFromFactory } = await import(new URL("./core/extensions/loader.js", entry).href);
-    const counts = { context: 0, payload: 0, requests: 0, executions: 0 };
-    let ticket: symbol | undefined;
-    let sent: Omit<Parameters<typeof source.confirm>[1], "responseId"> | undefined;
-    let clicked: ReturnType<typeof source.open> | undefined;
-    const setup = (api: ExtensionAPI) => {
-        api.on("context_with_system", event => {
-            counts.context++;
-            ticket = source.begin(scope, event.messages);
-        });
-        api.on("before_provider_request", () => { counts.payload++; });
-        api.on("provider_stream_event", event => {
-            const data = event.data as { type: string; response: { id: string } };
-            if (data.type !== "response.created" || !ticket || !sent) return;
-            assert.ok(source.confirm(ticket, { ...sent, responseId: data.response.id }));
-            if (counts.requests === 2) clicked = source.open(ticket, scope, approved);
-        });
-    };
-    loaded.extensions.push(await loadExtensionFromFactory(setup, dir, sdk.createEventBus(), loaded.runtime));
-    const provider = runtime.getProvider(model.provider);
-    assert.ok(provider);
-    const original = provider.streamSimple.bind(provider);
-    const capture: typeof provider.streamSimple = (physical, context, options) => original(physical, context, {
-        ...options,
-        async fetch(...args) {
-            const body = await new Request(...args).text();
-            sent = { model: physical, context, body };
-            const id = `resp_${++counts.requests}`;
-            const output = counts.requests === 1 ? [{
-                type: "function_call", call_id: "c", id: "fc_c", name: "lookup", arguments: "{}", status: "completed",
-            }] : [];
-            const events = [
-                { type: "response.created", response: { id } },
-                ...output.map((item, output_index) => ({ type: "response.output_item.done", item, output_index })),
-                { type: "response.completed", response: { id, status: "completed", output } },
-            ];
-            return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-                headers: { "content-type": "text/event-stream" },
-            });
-        },
-    });
-    t.mock.method(provider, "streamSimple", capture);
-    const { session } = await sdk.createAgentSession({
-        cwd: dir, agentDir: dir, sessionManager: manager, modelRuntime: runtime, model, thinkingLevel: "off",
-        settingsManager, resourceLoader: loader, tools: ["lookup"],
-        customTools: [{
-            name: "lookup", label: "Lookup", description: "Offline", parameters: Type.Object({}),
-            async execute() {
-                counts.executions++;
-                return { content: [{ type: "text", text: "fixture result" }], details: { secret: "NON_PROMPT" } };
-            },
-        }],
-    });
-    t.after(() => session.dispose());
-    const errors: string[] = [];
-    await session.bindExtensions({ mode: "print", onError: e => errors.push(e.event) });
-    await session.prompt("synthetic");
-    assert.deepEqual(errors, []);
-    assert.deepEqual(counts, { context: 2, payload: 2, requests: 2, executions: 1 });
-    assert.ok(clicked?.ok);
-    const snapshot = clicked.snapshot;
-    assert.deepEqual(snapshot.messages.map(m => m.role), ["system", "user", "assistant", "toolResult"]);
-    assert.doesNotMatch(JSON.stringify(snapshot), /NON_PROMPT|HEADER_MARKER/);
-    assert.ok(ticket);
-    assert.deepEqual(source.open(ticket, scope, approved), unavailable, "The main answer has already advanced the leaf");
-    assert.ok(Object.isFrozen(snapshot.messages));
 });

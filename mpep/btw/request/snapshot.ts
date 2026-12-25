@@ -1,26 +1,26 @@
-import type { Api, AssistantMessage, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { fingerprint, identify, matchesSnapshotModel, verifyCreate, type SnapshotModel } from "./evidence.ts";
-import { project, publicTail, requireEvidence, type Transcript } from "./transcript.ts";
+import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
+import type { ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { identify, matchesSnapshotModel, verifyCreate, type SnapshotModel } from "./evidence.ts";
+import { inspectBranch, type SnapshotScope } from "./origin.ts";
+import { finalReply, matchesOutput, observeReply, sameReply, type Reply } from "./reply.ts";
+import { copyData, fingerprint, project, publicTail, requireEvidence, type Transcript } from "./transcript.ts";
 
 export { matchesSnapshotModel } from "./evidence.ts";
+export type { SnapshotScope } from "./origin.ts";
 
-type Manager = Pick<ExtensionContext["sessionManager"],
-    "getHeader" | "getSessionId" | "getSessionFile" | "getLeafId" | "getLeafEntry" | "buildSessionProjection">;
-
-export interface SnapshotScope {
-    readonly manager: Manager;
-    /** The current physical route, not a virtual selection. */
-    readonly model: Model<Api>;
-}
+type Manager = SnapshotScope["manager"];
 
 export interface SentRequest {
     readonly model: Model<Api>;
     readonly context: TranscriptContext;
-    /** Final create bytes as UTF-8 text, observed at the transport boundary. */
+    readonly signal: AbortSignal;
+    /** The actual callee before observation, not a transport response header. */
+    readonly fetch: FetchFunction;
+    readonly url: string;
+    readonly method: string;
     readonly body: string;
-    /** From response.created on this exact attempt, not a historical response. */
-    readonly responseId: string;
+    /** The provider-specific layer wrapped the original Pi payload callback. */
+    readonly decorated: boolean;
 }
 
 export interface Snapshot {
@@ -41,7 +41,18 @@ export type SnapshotResult =
     | { readonly ok: true; readonly snapshot: Snapshot }
     | { readonly ok: false; readonly reason: "unavailable" | "denied" };
 
-interface Candidate {
+/** For the stock session: accept only the live, trusted project and physical
+ * route that supplied the checked branch. A caller can always impose a stricter
+ * veto. This does not infer permission from a previous delivery of the text. */
+export function sessionAccess(scope: SnapshotScope, ctx: ExtensionContext): SnapshotAccess {
+    return {
+        authorize: snapshot => ctx.isProjectTrusted() && ctx.sessionManager === scope.manager &&
+            ctx.modelRegistry === scope.registry && !!ctx.model && matchesSnapshotModel(snapshot.model, ctx.model) &&
+            (ctx.signal === scope.signal || (!ctx.signal && ctx.isIdle())),
+    };
+}
+
+interface Candidate extends Reply {
     ticket: symbol;
     owner: Manager;
     header: ReturnType<Manager["getHeader"]>;
@@ -49,8 +60,16 @@ interface Candidate {
     file?: string;
     leaf: string;
     model: SnapshotModel;
-    digest: string;
-    responseId?: string;
+    signal: AbortSignal;
+    api: SnapshotScope["api"];
+    registry: SnapshotScope["registry"];
+    branch: string;
+    physical: string;
+    hosted: boolean;
+    native: boolean;
+    beforeTools?: string;
+    messages?: Message[];
+    final?: { entry: string; digest: string };
 }
 
 function freeze<T>(value: T): T {
@@ -64,36 +83,49 @@ function freeze<T>(value: T): T {
 function current(candidate: Candidate, scope: SnapshotScope): boolean {
     const { manager, model } = scope;
     return candidate.owner === manager && manager.getHeader() === candidate.header &&
+        candidate.signal === scope.signal && !scope.signal.aborted && candidate.api === scope.api &&
+        candidate.registry === scope.registry &&
         manager.getSessionId() === candidate.id && manager.getSessionFile() === candidate.file &&
         matchesSnapshotModel(candidate.model, model);
 }
 
-function sameReply(candidate: Candidate, message: AssistantMessage): boolean {
-    return message.role === "assistant" && message.responseId === candidate.responseId &&
-        message.api === candidate.model.api && message.provider === candidate.model.provider &&
-        message.model === candidate.model.id;
+function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
+    const { manager } = scope;
+    let projection = manager.buildSessionProjection();
+    let issuer: AssistantMessage | undefined;
+    let final: AssistantMessage | undefined;
+    if (manager.getLeafId() !== candidate.leaf) {
+        // Only this attempt's direct child can extend its input. Results,
+        // edits, further user messages and new attempts all need a new ticket.
+        const leaf = manager.getLeafEntry();
+        const last = projection.entries.at(-1);
+        requireEvidence(leaf?.type === "message" && leaf.parentId === candidate.leaf && last?.sourceEntry.id === leaf.id);
+        const reply = leaf.message;
+        requireEvidence(reply.role === "assistant" && sameReply(candidate, candidate.model, reply));
+        requireEvidence(last.messages.length === 1 && last.messages[0] === projection.messages.at(-1) && last.messages[0] === reply);
+        if (candidate.final) {
+            requireEvidence(candidate.final.entry === leaf.id);
+            const checked = finalReply(candidate, candidate.model, reply);
+            requireEvidence(checked.digest === candidate.final.digest);
+            final = checked.message;
+        } else {
+            requireEvidence(reply.stopReason === "toolUse" && matchesOutput(candidate, reply));
+            requireEvidence(reply.content.some(block => block.type === "toolCall"));
+            issuer = reply;
+        }
+        projection = { ...projection, messages: projection.messages.slice(0, -1), entries: projection.entries.slice(0, -1) };
+    } else {
+        requireEvidence(!candidate.final);
+    }
+    const branch = inspectBranch(scope, projection);
+    requireEvidence(candidate.messages && branch.digest === candidate.branch && branch.native === candidate.native);
+    // Only the checked physical view can supply content. The branch is a
+    // revocation/identity witness, never a source of missing declarations.
+    return { messages: candidate.messages.slice(), issuer, final };
 }
 
-function activePrefix(candidate: Candidate, manager: Manager): { prefix: Transcript; issuer?: AssistantMessage } {
-    const projection = manager.buildSessionProjection();
-    if (manager.getLeafId() === candidate.leaf) return { prefix: projection.messages };
-
-    // A tool may be running. The ONLY permitted change is this exact request's
-    // newly persisted issuing assistant. Never expose the unfinished batch or
-    // synthesize a result, even if its arguments happen to be valid JSON.
-    const leaf = manager.getLeafEntry();
-    const last = projection.entries.at(-1);
-    requireEvidence(leaf?.type === "message" && leaf.parentId === candidate.leaf && last?.sourceEntry.id === leaf.id);
-    const reply = leaf.message;
-    requireEvidence(reply.role === "assistant" && reply.stopReason === "toolUse" && sameReply(candidate, reply));
-    requireEvidence(reply.content.some(block => block.type === "toolCall"));
-    requireEvidence(last.messages.length === 1 && last.messages[0] === projection.messages.at(-1));
-    return { prefix: projection.messages.slice(0, -1), issuer: reply };
-}
-
-/** One observer per main runtime. It installs no hooks, holds no request bodies
- * and receives no frame stream. Every attempt, including retries, needs a fresh
- * ticket. Invalidate on navigation, cancellation, policy changes and shutdown. */
+/** One observer per main runtime. Install no hooks and retain no bodies. The
+ * integration must invalidate on navigation, cancellation, retries and shutdown. */
 export class ResponsesSnapshots {
     #candidate?: Candidate;
     #disposed = false;
@@ -105,12 +137,29 @@ export class ResponsesSnapshots {
             const { manager, model } = scope;
             const header = manager.getHeader();
             const leaf = manager.getLeafId();
-            requireEvidence(header && leaf);
+            requireEvidence(header && leaf && !scope.signal.aborted);
+            const projection = manager.buildSessionProjection();
+            const branch = inspectBranch(scope, projection);
+            const hook = project(messages, model);
+            // Pi can stage, withdraw or filter plugin messages before conversion.
+            // Compare all non-plugin slots to their source, then bind the FULL
+            // converted sequence (including every custom slot) to the POST.
+            const core = (input: Transcript, view: Message[]) => view.filter((_, i) => input[i].role !== "custom");
+            requireEvidence(fingerprint(core(messages, hook.messages)) ===
+                fingerprint(core(projection.messages, branch.hook.messages)));
+            requireEvidence(fingerprint(hook.reasoning) === fingerprint(branch.hook.reasoning));
+            if (branch.physical !== branch.hook) {
+                const index = hook.messages.findIndex(message => message.role === "system");
+                const physical = branch.physical.messages.find(message => message.role === "system");
+                requireEvidence(index >= 0 && physical);
+                hook.messages[index] = physical;
+            }
             const ticket = Symbol();
             this.#candidate = {
                 ticket, owner: manager, header, leaf,
                 id: manager.getSessionId(), file: manager.getSessionFile(),
-                model: identify(model), digest: fingerprint(project(messages)),
+                model: identify(model), signal: scope.signal, api: scope.api, registry: scope.registry,
+                branch: branch.digest, physical: fingerprint(hook), hosted: branch.hosted, native: branch.native,
             };
             return ticket;
         } catch {
@@ -118,44 +167,89 @@ export class ResponsesSnapshots {
         }
     }
 
-    confirm(ticket: symbol, sent: SentRequest): boolean {
+    #check(ticket: symbol, check: (candidate: Candidate) => void): boolean {
         const candidate = this.#candidate;
         if (!candidate || candidate.ticket !== ticket) return false;
         try {
-            requireEvidence(!candidate.responseId && typeof sent.responseId === "string" && sent.responseId.trim());
-            requireEvidence(current(candidate, { manager: candidate.owner, model: sent.model }));
-            requireEvidence(candidate.owner.getLeafId() === candidate.leaf);
-            const messages = project(sent.context.messages);
-            requireEvidence(fingerprint(messages) === candidate.digest);
-            verifyCreate(sent.model, messages, sent.body);
-            candidate.responseId = sent.responseId;
-            return true;
+            requireEvidence(!candidate.signal.aborted && candidate.owner.getHeader() === candidate.header &&
+                candidate.owner.getSessionId() === candidate.id && candidate.owner.getSessionFile() === candidate.file);
+            check(candidate);
+            return this.#candidate === candidate;
         } catch {
-            this.invalidate();
+            if (this.#candidate === candidate) this.invalidate();
             return false;
         }
     }
 
-    /** Open or explicit refresh only. Reuse Pi's own live projection if it is
-     * structurally identical to both observations; never rebuild from raw history. */
+    /** Last before_provider_request hook, before any hosted declarations. */
+    beforeProvider(ticket: symbol, payload: unknown): boolean {
+        return this.#check(ticket, candidate => {
+            requireEvidence(!candidate.messages && !candidate.beforeTools);
+            const tools = (payload as { tools?: unknown }).tools;
+            requireEvidence(tools === undefined || Array.isArray(tools));
+            candidate.beforeTools = fingerprint(copyData(tools ?? []));
+        });
+    }
+
+    /** Consume bytes synchronously at the fetch boundary. A delegated fetch
+     * (including WS and its fallbacks) cannot prove the final serialized create. */
+    observePost(ticket: symbol, sent: SentRequest): boolean {
+        return this.#check(ticket, candidate => {
+            requireEvidence(!candidate.messages && candidate.owner.getLeafId() === candidate.leaf);
+            requireEvidence(sent.signal === candidate.signal && matchesSnapshotModel(candidate.model, sent.model));
+            requireEvidence(sent.fetch === globalThis.fetch && sent.method === "POST");
+            requireEvidence(sent.url === sent.model.baseUrl.replace(/\/$/, "") + "/responses");
+            const actual = project(sent.context.messages, sent.model);
+            requireEvidence(fingerprint(actual) === candidate.physical);
+            verifyCreate(sent.model, actual, sent.body, {
+                beforeTools: candidate.beforeTools, decorated: sent.decorated, hosted: candidate.hosted, native: candidate.native,
+            });
+            candidate.messages = actual.messages;
+        });
+    }
+
+    /** From the same prepared request's onProviderStreamEvent closure. */
+    providerEvent(ticket: symbol, route: Model<Api>, data: unknown): boolean {
+        return this.#check(ticket, candidate => {
+            requireEvidence(candidate.messages && matchesSnapshotModel(candidate.model, route));
+            observeReply(candidate, data);
+        });
+    }
+
+    /** The committed turn boundary associates the physical completion with
+     * exactly one persisted child. A later leaf alone cannot prove this. */
+    finish(ticket: symbol, scope: SnapshotScope, event: TurnEndEvent): boolean {
+        return this.#check(ticket, candidate => {
+            const leaf = scope.manager.getLeafEntry();
+            requireEvidence(!candidate.final && current(candidate, scope) && event.outcome === "completed");
+            requireEvidence(!event.toolResults.length && !event.toolResultEntryIds.length && event.message.role === "assistant");
+            requireEvidence(leaf?.type === "message" && leaf.id === event.messageEntryId && leaf.parentId === candidate.leaf);
+            requireEvidence(leaf.message === event.message);
+            const { digest } = finalReply(candidate, candidate.model, event.message);
+            candidate.final = { entry: leaf.id, digest };
+        });
+    }
+
+    /** Open or explicit refresh only. Never fall back to the persisted template. */
     open(ticket: symbol, scope: SnapshotScope, access: SnapshotAccess): SnapshotResult {
         const candidate = this.#candidate;
         if (!candidate || candidate.ticket !== ticket || !candidate.responseId) return { ok: false, reason: "unavailable" };
         try {
             requireEvidence(current(candidate, scope));
             const leaf = scope.manager.getLeafId();
-            const { prefix, issuer } = activePrefix(candidate, scope.manager);
-            const messages = project(prefix);
-            requireEvidence(fingerprint(messages) === candidate.digest);
+            const { messages, issuer, final } = verifyPrefix(candidate, scope);
             const { published } = access;
-            if (published) {
+            if (final) {
+                requireEvidence(!published);
+                messages.push(final);
+            } else if (published) {
                 const { message, text } = published;
-                requireEvidence(sameReply(candidate, message));
+                requireEvidence(sameReply(candidate, candidate.model, message));
                 requireEvidence(message.stopReason === "pending" || (issuer && message.stopReason === "toolUse"));
                 // Once Pi persisted the issuer its final text supersedes any stale UI delta.
                 messages.push(publicTail(issuer ?? message, text));
             }
-            const snapshot = freeze({ model: { ...candidate.model }, messages, hasPublicTail: !!published });
+            const snapshot = freeze({ model: { ...candidate.model }, messages, hasPublicTail: !!(final || published) });
             if (access.authorize?.(snapshot) !== true) {
                 if (this.#candidate === candidate) this.invalidate();
                 return { ok: false, reason: "denied" };

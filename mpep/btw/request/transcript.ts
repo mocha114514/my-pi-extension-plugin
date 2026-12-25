@@ -1,7 +1,25 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { createHash } from "node:crypto";
+import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import { convertToLlm, type ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 
 export type Transcript = ContextWithSystemEvent["messages"];
+
+export function fingerprint(value: unknown): string {
+    return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/** A witness is relative to public assistant items, not message indices: Pi
+ * can emit several items per message and fold system updates differently. */
+interface ReasoningWitness {
+    before: number;
+    signature: string;
+    summary: string;
+}
+
+export interface Projection {
+    messages: Message[];
+    reasoning: ReasoningWitness[];
+}
 
 /** Never interpolate rejected data or provider diagnostics into a failure. */
 export function requireEvidence(value: unknown): asserts value {
@@ -124,13 +142,17 @@ function validate(messages: Message[]): void {
 const fields = {
     system: ["content", "sections", "toolsAdded", "toolsRemoved"],
     user: ["content"],
+    // Only the portion Pi itself converts. No renderer state, drafts or details.
+    custom: ["content"],
     assistant: ["content", "api", "provider", "model", "providerThinkingLevel", "stopReason"],
     toolResult: ["content", "toolCallId", "toolName", "isError"],
     compactionSummary: ["summary"],
     branchSummary: ["summary"],
 };
 
-export function project(source: Transcript): Message[] {
+export function project(source: Transcript, model: Pick<Model<Api>, "api" | "provider" | "id">): Projection {
+    const reasoning: ReasoningWitness[] = [];
+    let ordinal = 0;
     const data = source.map(message => {
         const role = Object.getOwnPropertyDescriptor(message, "role")?.value;
         requireEvidence(typeof role === "string" && Object.hasOwn(fields, role));
@@ -140,9 +162,35 @@ export function project(source: Transcript): Message[] {
             const field = Object.getOwnPropertyDescriptor(message, key);
             if (!field) continue;
             requireEvidence("value" in field);
-            if (field.value !== undefined) item[key] = copyData(field.value);
+            if (role !== "assistant" || key !== "content") {
+                if (field.value !== undefined) item[key] = copyData(field.value);
+                continue;
+            }
+
+            // Never pass hidden blocks to copyData, convertToLlm or Pi's encoder.
+            // In particular, never rehydrate a provider item from its signature.
+            const blocks = field.value;
+            requireEvidence(Array.isArray(blocks));
+            const visible: unknown[] = [];
+            for (let index = 0; index < blocks.length; index++) {
+                const block = Object.getOwnPropertyDescriptor(blocks, index)?.value;
+                if (Object.getOwnPropertyDescriptor(block, "type")?.value !== "thinking") {
+                    visible.push(copyData(block));
+                    ordinal++;
+                    continue;
+                }
+                keysOnly(block, ["type", "thinking", "thinkingSignature"]);
+                const signature = Object.getOwnPropertyDescriptor(block, "thinkingSignature")?.value;
+                const summary = Object.getOwnPropertyDescriptor(block, "thinking")?.value;
+                requireEvidence(typeof signature === "string" && signature && typeof summary === "string");
+                reasoning.push({ before: ordinal, signature: fingerprint(signature), summary: fingerprint(summary) });
+            }
+            // A signed item without its adjacent public message/call is ambiguous.
+            requireEvidence(reasoning.at(-1)?.before !== ordinal);
+            item.content = visible;
         }
         if (role === "assistant") {
+            requireEvidence(item.api === model.api && item.provider === model.provider && item.model === model.id);
             // Usage is required by Pi but is not prompt data. Never copy accounting metadata.
             item.usage = emptyUsage();
         }
@@ -152,7 +200,7 @@ export function project(source: Transcript): Message[] {
     const messages = convertToLlm(data as Transcript);
     requireEvidence(messages.length === source.length);
     validate(messages);
-    return messages;
+    return { messages, reasoning };
 }
 
 function emptyUsage(): AssistantMessage["usage"] {
