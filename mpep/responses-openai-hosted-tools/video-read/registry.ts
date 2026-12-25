@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, ExtensionContext, ProjectedSessionEntry, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { MediaReader } from "../../shared/media/types.ts";
 import type { HostedToolsModel } from "../config.ts";
@@ -78,17 +79,25 @@ export function registerAttachment(
     });
 }
 
+type Manager = ExtensionContext["sessionManager"];
+type Result = TurnEndEvent["toolResults"][number];
+
 interface Source {
     path: string;
+    issuer: string;
     anchor: string;
+    callId: string;
     model: HostedToolsModel;
 }
 
 // An outer script can catch an inner failure. Pi records each nested call's
 // final status after tool_result hooks, even when only the outer result persists.
-function confirmedAttachment(result: TurnEndEvent["toolResults"][number], callId: string): boolean {
-    if (callId === result.toolCallId) return !result.isError;
+function confirmedAttachment(result: Result, callId: string): boolean {
     if (result.isError !== false) return false;
+    if (callId === result.toolCallId) return result.toolName === "attach_video";
+    if (!callId.startsWith(result.toolCallId + "/") || !/^(?:\/\d+)+$/.test(callId.slice(result.toolCallId.length))) {
+        return false;
+    }
     const calls = result.nestedCalls?.calls;
     let id = callId;
     while (id !== result.toolCallId) {
@@ -99,35 +108,74 @@ function confirmedAttachment(result: TurnEndEvent["toolResults"][number], callId
     return true;
 }
 
+// Check the original pair before request-only tool hiding. An omitted entry can
+// still have a sourceEntry, and a replacement inherits even the nested metadata.
+function retained(source: Source, entries: ReadonlyMap<string, ProjectedSessionEntry>): boolean {
+    const receipt = entries.get(source.anchor);
+    const result = receipt?.messages[0];
+    if (receipt?.sourceEntry.type !== "message" || receipt.sourceEntry.message.role !== "toolResult" ||
+        result?.role !== "toolResult" || !confirmedAttachment(result, source.callId) ||
+        !isDeepStrictEqual(result.content, receipt.sourceEntry.message.content)) return false;
+
+    const issuer = entries.get(source.issuer);
+    const assistant = issuer?.messages[0];
+    if (issuer?.sourceEntry.type !== "message" || issuer.sourceEntry.message.role !== "assistant" ||
+        assistant?.role !== "assistant") return false;
+    const original = issuer.sourceEntry.message.content.find(block =>
+        block.type === "toolCall" && block.id === result.toolCallId && block.name === result.toolName);
+    return !!original && assistant.content.some(block => block.type === "toolCall" && isDeepStrictEqual(block, original));
+}
+
 /** In-memory only. A failed/intercepted batch cannot grant a native read. */
 export class VideoRegistry {
     private readonly files = new Map<string, Source>();
 
-    commit(batch: AttachmentBatch, event: TurnEndEvent): string[] {
+    commit(batch: AttachmentBatch, event: TurnEndEvent, manager: Manager): string[] {
+        if (!batch.staged.length) return [];
+        // Pi 1.11 appends the actual result object and can omit unresolved IDs
+        // from toolResultEntryIds. Neither position nor the assistant is a receipt.
+        const anchors = new Map<Result, string>();
+        for (const id of event.toolResultEntryIds) {
+            const entry = manager.getEntry(id);
+            if (entry?.type === "message" && entry.message.role === "toolResult") anchors.set(entry.message, id);
+        }
         const added: string[] = [];
         for (const { id, path, callId } of batch.staged) {
-            // A codemode call is persisted under its outer tool's result. Only
-            // Pi-generated numeric path segments may identify a nested call.
-            const index = event.toolResults.findIndex(({ toolCallId }) => callId === toolCallId ||
-                (callId.startsWith(`${toolCallId}/`) && /^(?:\/\d+)+$/.test(callId.slice(toolCallId.length))));
-            if (index < 0) continue;
-            const result = event.toolResults[index];
-            if (!confirmedAttachment(result, callId)) continue;
-            const anchor = event.toolResultEntryIds[index] ?? event.messageEntryId;
-            this.files.set(id, { path, anchor, model: batch.model });
+            const result = event.toolResults.find(item => confirmedAttachment(item, callId));
+            const anchor = result && anchors.get(result);
+            if (!anchor) continue;
+            this.files.set(id, { path, issuer: event.messageEntryId, anchor, callId, model: batch.model });
             added.push(id);
         }
         return added;
     }
 
-    active(ctx: ExtensionContext, model: HostedToolsModel): ReadonlyMap<string, Source> {
-        if (this.files.size) {
-            // Virtual selections can change physical routes without a model_select event.
-            const branch = new Set(ctx.sessionManager.getBranch().map(entry => entry.id));
-            for (const [id, source] of this.files) {
-                if (!branch.has(source.anchor) || !sameModel(source.model, model)) this.files.delete(id);
-            }
+    prune(manager: Manager): void {
+        if (!this.files.size) return;
+        const anchors = new Set<string>();
+        for (const source of this.files.values()) {
+            anchors.add(source.issuer);
+            anchors.add(source.anchor);
         }
+        const entries = new Map<string, ProjectedSessionEntry>();
+        for (const entry of manager.buildSessionProjection().entries) {
+            const raw = entry.sourceEntry;
+            if (anchors.has(raw.id)) entries.set(raw.id, entry);
+            // Edits follow their target. Pi shows only the last replacement,
+            // but a previous omission already ended this in-memory grant.
+            if (raw.type === "context_edit" && raw.replacement === null) entries.delete(raw.targetId);
+        }
+        for (const [id, source] of this.files) {
+            if (!retained(source, entries)) this.files.delete(id);
+        }
+    }
+
+    active(manager: Manager, model: HostedToolsModel): ReadonlyMap<string, Source> {
+        // Virtual selections can change physical routes without a model_select event.
+        for (const [id, source] of this.files) {
+            if (!sameModel(source.model, model)) this.files.delete(id);
+        }
+        this.prune(manager);
         return this.files;
     }
 

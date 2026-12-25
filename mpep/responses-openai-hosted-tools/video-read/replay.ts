@@ -43,10 +43,17 @@ function requireImagesAllowed(imagesBlocked: () => boolean): void {
 }
 
 /** Pi retries the same params without rerunning onPayload. Recheck at each SDK JSON encoding. */
-export function guardVideoPayload(payload: VideoPayload, imagesBlocked: () => boolean): VideoPayload {
-    const index = payload.input.findIndex(carriesImage);
-    if (index < 0) return payload;
-    requireImagesAllowed(imagesBlocked);
+export function guardVideoPayload(
+    payload: VideoPayload,
+    imagesBlocked: () => boolean,
+    checkGrants?: () => void,
+): VideoPayload {
+    const image = payload.input.findIndex(carriesImage);
+    if (image < 0 && !checkGrants) return payload;
+    if (image >= 0) requireImagesAllowed(imagesBlocked);
+    const index = image >= 0 ? image : payload.input.findIndex(item => Array.isArray(item.content) &&
+        item.content.some(part => record(part) && part.type === "input_video_reference"));
+    if (index < 0) throw alignmentError();
 
     // One check covers the entire request. Keep it off Pi's source objects and
     // the stored retry snapshot. The audio overlay may copy tool result arrays
@@ -57,7 +64,8 @@ export function guardVideoPayload(payload: VideoPayload, imagesBlocked: () => bo
     const guarded = { ...(output && part >= 0 ? output[part] : item) };
     Object.defineProperty(guarded, "toJSON", {
         value() {
-            requireImagesAllowed(imagesBlocked);
+            checkGrants?.();
+            if (image >= 0) requireImagesAllowed(imagesBlocked);
             return this;
         },
     });

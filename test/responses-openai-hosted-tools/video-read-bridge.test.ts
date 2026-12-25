@@ -75,16 +75,13 @@ async function fixture() {
     };
     installDisplayProjection(pi);
     const bridge = createVideoReadBridge(pi, { media, enabled, videoTools });
-    const branch: (Wire & { id: string })[] = [];
+    const { SessionManager, convertToLlm } = await import("@earendil-works/pi-coding-agent");
+    const manager = SessionManager.inMemory(cwd, { id: "one" });
     let owner = new AbortController();
-    let sessionId = "one";
     const ctx = {
         cwd, hasUI: false, model: { api: "pi-virtual", id: "virtual" },
         get signal() { return owner.signal; },
-        sessionManager: {
-            getBranch: () => branch, getSessionId: () => sessionId,
-            getLeafId: () => branch.at(-1)?.id ?? null,
-        },
+        sessionManager: manager,
         abort() { owner.abort(); },
     };
     async function emit(type: string, fields: Wire = {}): Promise<any> {
@@ -99,11 +96,17 @@ async function fixture() {
         }
         return result;
     }
-    const history: Wire[] = [{ role: "user", content: "Analyze the clip.", timestamp: 1 }];
+    const initial = { role: "user" as const, content: "Analyze the clip.", timestamp: 1 };
+    manager.appendMessage(initial);
+    // Keep a separate request view: a hook can retain stale text after a session edit.
+    const history: Wire[] = [initial];
+    function refreshHistory() {
+        history.splice(0, history.length, ...convertToLlm(manager.buildSessionProjection().messages));
+    }
     const events: unknown[] = [];
     const tools = [{ type: "function", name: active }, { type: "function", name: "lookup" }];
     const original: StreamOptions = {
-        get sessionId() { return sessionId; },
+        get sessionId() { return manager.getSessionId(); },
         get signal() { return owner.signal; },
         async onPayload(payload) {
             await emit("before_provider_request", { payload });
@@ -146,10 +149,11 @@ async function fixture() {
         history.push(message);
         return message;
     }
-    async function finish(message: AssistantMessage, toolResults: Wire[] = []) {
-        const messageEntryId = `msg_${sequence}`;
-        const toolResultEntryIds = toolResults.map(result => `entry_${result.toolCallId}`);
-        for (const id of [messageEntryId, ...toolResultEntryIds]) branch.push({ id });
+    async function finish(message: AssistantMessage, results: Wire[] = [], reorderIds = false) {
+        const messageEntryId = manager.appendMessage(message);
+        const toolResults = results.map(result => ({ isError: false, timestamp: sequence, ...result }));
+        const toolResultEntryIds = toolResults.map(result => manager.appendMessage(result as Message));
+        if (reorderIds) toolResultEntryIds.reverse();
         history.push(...toolResults);
         const result = await emit("turn_end", {
             message, messageEntryId, toolResults, toolResultEntryIds, entries: [], outcome: "completed",
@@ -163,16 +167,15 @@ async function fixture() {
             role: "assistant", api: physical.api, provider: physical.provider, model: physical.id,
             stopReason: "error", errorMessage, content: [{ type: "text", text: "partial response" }],
         };
-        const id = `failure_${++sequence}`;
         await emit("message_end", { message });
-        branch.push({ type: "message", id, message });
+        const id = manager.appendMessage(message as AssistantMessage);
         assert.equal(await emit("turn_end", {
             message, messageEntryId: id, toolResults: [], toolResultEntryIds: [], outcome: "error", entries: [],
         }), undefined);
         await emit("agent_end", { messages: [message] });
         // Pi retains the failed entry in the raw branch. Only its omission
         // is appended after agent_end; the next model projection excludes it.
-        if (omit) branch.push({ type: "context_edit", id: `omit_${id}`, parentId: id, targetId: id, replacement: null });
+        if (omit) manager.appendContextEdit(id, null);
     }
     async function invoke(id: string, file = path) {
         return tool.execute(id, { path: file }, owner.signal, undefined, ctx);
@@ -190,14 +193,17 @@ async function fixture() {
         assert.equal(boundary, undefined);
         return video_id as string;
     }
-    async function start(id = sessionId) {
+    async function start(id = manager.getSessionId()) {
         owner = new AbortController();
-        sessionId = id;
+        if (id !== manager.getSessionId()) manager.newSession({ id });
         await emit("agent_start");
     }
     await emit("session_start");
     await start();
-    return { images, request, reply, finish, fail, register, invoke, emit, start, bridge, original, flags, ctx, reads, events, history, branch, selection, media };
+    return {
+        images, request, reply, finish, fail, register, invoke, emit, start, bridge, original,
+        flags, ctx, reads, events, history, manager, refreshHistory, selection, media,
+    };
 }
 
 test("video: real Pi serialization from attachment through metadata, frames and final answer", async () => {
@@ -573,7 +579,7 @@ test("video: never infer a retry from agent_start alone or replay into a changed
     for (const change of ["missing edit", "different target", "input", "model"]) {
         const { f } = await preparedRead();
         await f.fail("503 Service Unavailable", change !== "missing edit");
-        if (change === "different target") f.branch.at(-1)!.targetId = "other";
+        if (change === "different target") Object.assign(f.manager.getLeafEntry()!, { targetId: "other" });
         if (change === "input") f.history[0].content = "rewritten";
         await f.start();
         await assert.rejects(f.request(change === "model" ? { ...model, id: "other" } : model), /history/);
@@ -657,6 +663,161 @@ test("video: only finalized successful nested attachments grant reads", async ()
     }
 });
 
+function references(payload: Wire): string[] {
+    return payload.input.flatMap((item: Wire) => item.content ?? [])
+        .filter((part: Wire) => part.type === "input_video_reference")
+        .map((part: Wire) => part.video_id);
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+function receipts(f: Fixture) {
+    return f.manager.getBranch().flatMap(entry => entry.type === "message" && entry.message.role === "toolResult"
+        ? [{ id: entry.id, message: entry.message, parent: entry.parentId }]
+        : []);
+}
+
+async function nextTurn(f: Fixture) {
+    await f.emit("agent_end");
+    f.manager.appendMessage({ role: "user", content: "Continue", timestamp: 10 });
+    f.refreshHistory();
+    await f.start();
+    return f.request();
+}
+
+for (const keep of [true, false]) {
+    test(`video grants: Pi compaction ${keep ? "retains the original receipt" : "leaves only a summary"}`, async () => {
+        const f = await fixture();
+        const id = await f.register();
+        const [receipt] = receipts(f);
+        assert.deepEqual(references(await f.request()), [id]);
+        await f.finish(await f.reply([answer]));
+        await f.emit("agent_end");
+        f.manager.appendCompaction(`Attachment ${id}`, keep ? receipt.parent : null, 200, { receipt: receipt.message });
+        await f.emit("session_compact");
+        assert.ok(f.manager.getBranch().some(entry => entry.id === receipt.id));
+        assert.equal(f.manager.buildSessionProjection().entries.some(entry => entry.sourceEntry.id === receipt.id), keep);
+        f.manager.appendMessage({ role: "user", content: "Continue", timestamp: 10 });
+        f.refreshHistory();
+        await f.start();
+        const payload = await f.request();
+        assert.deepEqual(references(payload), keep ? [id] : []);
+        assert.deepEqual(f.reads, [`probe:${path}`]);
+        const call = await f.reply([read(id)]);
+        if (keep) {
+            await f.finish(call);
+            assert.equal((await f.request()).input.at(-1).output.frames.length, 1);
+        } else {
+            await assert.rejects(f.finish(call), /history/);
+            assert.deepEqual(f.reads, [`probe:${path}`]);
+        }
+    });
+}
+
+for (const edit of ["omit", "replace", "omit issuer"]) {
+    test(`video grants: ${edit} cannot be undone by a same-ID tool copy or metadata`, async () => {
+        const f = await fixture();
+        const id = await f.register();
+        const [receipt] = receipts(f);
+        if (edit === "omit issuer") f.manager.appendContextEdit(receipt.parent!, null);
+        else f.manager.appendContextEdit(receipt.id, edit === "omit" ? null : { content: "Removed" });
+        f.manager.appendCustomEntry("receipt-copy", { video_id: id, ...receipt.message });
+        f.manager.appendMessage(structuredClone(receipt.message));
+        assert.deepEqual(references(await nextTurn(f)), []);
+        // Editing the same text back cannot recreate a discarded in-memory grant.
+        f.manager.appendContextEdit(receipt.id, { content: receipt.message.content });
+        assert.deepEqual(references(await nextTurn(f)), []);
+        assert.deepEqual(f.reads, [`probe:${path}`]);
+    });
+}
+
+test("video grants: restoring omitted text before the next request cannot revive a grant", async () => {
+    const f = await fixture();
+    const id = await f.register();
+    const [receipt] = receipts(f);
+    const sent = await f.request();
+    assert.deepEqual(references(sent), [id]);
+    assert.doesNotThrow(() => JSON.stringify(sent));
+    f.manager.appendContextEdit(receipt.id, null);
+    f.manager.appendContextEdit(receipt.id, { content: structuredClone(receipt.message.content) });
+    // Pi shows the latest edit, but restoring a copied string is not a new attachment.
+    assert.throws(() => JSON.stringify(sent), /history/);
+    assert.deepEqual(references(await nextTurn(f)), []);
+    assert.deepEqual(f.reads, [`probe:${path}`]);
+});
+
+test("video grants: reordered result entries bind same-name calls to their own successful receipt", async () => {
+    const f = await fixture();
+    await f.request();
+    const other = { ...attach, id: "fc_other", call_id: "other" };
+    const message = await f.reply([attach, other]);
+    const results = [];
+    for (const toolCallId of ["attach|fc_attach", "other|fc_other"]) {
+        results.push({ role: "toolResult", toolName: active, toolCallId, ...await f.invoke(toolCallId) });
+    }
+    await f.finish(message, results, true);
+    const [left, right] = results.map(result => JSON.parse(result.content[0].text).video_id);
+    const [first] = receipts(f);
+    f.manager.appendContextEdit(first.id, null);
+    const payload = await nextTurn(f);
+    assert.deepEqual(references(payload), [right]);
+    assert.ok(!references(payload).includes(left));
+    assert.equal(f.reads.length, 2);
+});
+
+test("video grants: a nested success follows the outer result, not displayed video_id text", async () => {
+    const f = await fixture();
+    await f.request();
+    const message = await f.reply([ordinary]);
+    const parent = "lookup|fc_lookup";
+    const child = `${parent}/1`;
+    const result = await f.invoke(child);
+    const { video_id } = JSON.parse(result.content[0].text);
+    await f.finish(message, [{
+        role: "toolResult", toolName: "lookup", toolCallId: parent, content: [{ type: "text", text: "handled" }],
+        nestedCalls: { complete: true, calls: [{ id: child, name: active, status: "ok" }] },
+    }]);
+    assert.deepEqual(references(await nextTurn(f)), [video_id]);
+    f.manager.appendContextEdit(receipts(f)[0].id, null);
+    assert.deepEqual(references(await nextTurn(f)), []);
+    assert.equal(f.reads.length, 1);
+});
+
+for (const phase of ["pending", "probe", "agent retry", "provider retry"]) {
+    test(`video grants: revoke during ${phase} even if the request copy still matches`, async () => {
+        const f = await fixture();
+        const id = await f.register();
+        const [receipt] = receipts(f);
+        const revoke = () => f.manager.appendContextEdit(receipt.id, null);
+        await f.request();
+        await f.finish(await f.reply([read(id)]));
+        if (phase === "probe") {
+            const probe = f.media.probe;
+            f.media.probe = async (...args) => {
+                const info = await probe(...args);
+                revoke();
+                return info;
+            };
+        } else if (phase === "pending") {
+            revoke();
+        } else {
+            const sent = await f.request();
+            assert.match(JSON.stringify(sent), /data:image\/jpeg/);
+            if (phase === "provider retry") {
+                revoke();
+                assert.throws(() => JSON.stringify(sent), /history/);
+                return;
+            }
+            await f.fail();
+            await f.start();
+            revoke();
+        }
+        const before = [...f.reads];
+        await assert.rejects(f.request(), /history/);
+        assert.deepEqual(f.reads, phase === "probe" ? [...before, `probe:${path}`] : before);
+    });
+}
+
 test("video: auxiliary requests, stale branches, shutdown and same-instance restart", async () => {
     const f = await fixture();
     await f.register();
@@ -664,7 +825,7 @@ test("video: auxiliary requests, stale branches, shutdown and same-instance rest
         { ...f.original, disableContinuation: true }, { ...f.original, sessionId: "aux" },
         { ...f.original, onPayload: undefined }, { ...f.original, signal: new AbortController().signal },
     ]) assert.equal(f.bridge.wrapOptions(model, options), options);
-    f.branch.length = 0;
+    f.manager.resetLeaf();
     await assert.rejects(f.request(), /history/);
     await f.emit("session_shutdown", { reason: "fork" });
     await f.emit("session_start", { reason: "fork" });

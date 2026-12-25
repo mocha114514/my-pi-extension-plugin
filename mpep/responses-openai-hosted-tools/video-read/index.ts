@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { isContextOverflow, isRetryableAssistantError, type Model, type StreamOptions } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { MediaReader } from "../../shared/media/types.ts";
 import type { HostedToolsModel } from "../config.ts";
 import type { HostedVideoBridge } from "../request-routing.ts";
 import {
@@ -24,6 +25,25 @@ import {
 } from "./replay.ts";
 
 const marker = "mpep.video-continuation";
+
+// Probing and track reads are separate awaits. An edit during one of them
+// must take effect before the next decoder starts, not just at the next turn.
+function checkedReader(media: MediaReader, check: () => void): MediaReader {
+    return {
+        probe(...args) {
+            check();
+            return media.probe(...args);
+        },
+        readFrames(...args) {
+            check();
+            return media.readFrames(...args);
+        },
+        readAudio(...args) {
+            check();
+            return media.readAudio(...args);
+        },
+    };
+}
 
 interface Request extends AttachmentBatch {
     token: symbol;
@@ -166,6 +186,8 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
         if (retry || run?.pending) {
             reset();
             ctx.abort();
+        } else if (manager === ctx.sessionManager) {
+            registry.prune(manager);
         }
     });
 
@@ -210,7 +232,7 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
         try {
             const physical = { api: message.api, provider: message.provider, id: message.model };
             if (!sameModel(request.model, physical) || !enabled(physical)) throw alignmentError();
-            const added = registry.commit(request, event);
+            const added = registry.commit(request, event, ctx.sessionManager);
             const output = request.stream.finish(event, !!(request.sent.ids.size || added.length));
             if (!output) return;
             const pending = planContinuation(request.sent, output, added, event);
@@ -264,11 +286,24 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
                 try {
                     if (!owns(current, current.ctx) || !sameModel(model, requested) || !enabled(requested) ||
                         (current.route && !sameModel(current.route, requested))) throw alignmentError();
-                    const sources = registry.active(current.ctx, model);
+                    const session = current.ctx.sessionManager;
+                    const sources = registry.active(session, model);
                     if (!clientPayload(finalized)) {
                         if (retry || current.pending || sources.size) throw alignmentError();
                         return finalized;
                     }
+                    // The registry only removes grants during a request. Pi appends
+                    // edits and compactions, so unchanged leaves need no new projection.
+                    const ids = [...sources.keys()];
+                    let leaf = session.getLeafId();
+                    const check = () => {
+                        if (!owns(current, current.ctx) || !enabled(requested)) throw alignmentError();
+                        if (leaf !== session.getLeafId()) {
+                            registry.prune(session);
+                            leaf = session.getLeafId();
+                        }
+                        if (ids.some(id => !sources.has(id))) throw alignmentError();
+                    };
                     let prepared: Pick<Request, "sent" | "payload">;
                     if (retry) {
                         // A new abort signal or a 503 alone proves nothing. Require
@@ -285,15 +320,16 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
                         retry = undefined;
                     } else {
                         const effortMode = mode && mode === piEffortMode(requested, finalized) ? mode : undefined;
+                        const reader = current.pending?.hasVideoCalls ? checkedReader(media, check) : media;
                         prepared = await prepareVideoRequest(
-                            finalized, current.pending, sources, media, signal, effortMode, imagesBlocked,
+                            finalized, current.pending, sources, reader, signal, effortMode, imagesBlocked,
                         );
                     }
                     signal.throwIfAborted();
-                    if (!owns(current, current.ctx) || !enabled(requested)) throw alignmentError();
+                    check();
                     // Both newly decoded media and a previously assembled retry must
                     // still be allowed after all asynchronous work has finished.
-                    const outgoing = guardVideoPayload(prepared.payload, imagesBlocked);
+                    const outgoing = guardVideoPayload(prepared.payload, imagesBlocked, ids.length ? check : undefined);
                     current.request = {
                         token, model: { api: model.api, provider: model.provider, id: model.id },
                         signal, staged: [], sent: prepared.sent, payload: prepared.payload, stream: new VideoStream(),
