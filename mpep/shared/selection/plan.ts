@@ -222,7 +222,7 @@ function logicalRowComplete(
 	if (entryCount !== lastSelected - firstSelected + 1) return false;
 	const sameLogicalRow = (row: number): boolean => {
 		if (row < 0 || row >= lines.length) return false;
-		const marker = parseSelectionMarkers(lines[row] ?? "").table;
+		const marker = parseSelectionMarkers(lines[row] ?? "", false).table;
 		return !!marker && marker.id === tableId && marker.logicalRow === logicalRow;
 	};
 	return !sameLogicalRow(firstSelected - 1) && !sameLogicalRow(lastSelected + 1);
@@ -234,6 +234,7 @@ function planTableOccurrence(
 	tableId: number,
 	selection: SelectionBounds,
 	columns: ColumnFn,
+	copy: boolean,
 ): SelectionPlan | null {
 	const sample = rows.find((row) => row.parsed.table?.id === tableId && row.parsed.table.cells.length > 0);
 	const table = sample?.parsed.table;
@@ -245,15 +246,11 @@ function planTableOccurrence(
 	// A single line that stays inside one cell keeps the characters the user actually dragged.
 	if (selection.start.row === selection.end.row && cols.length <= 1) return null;
 
-	const payload = findMarkedAbove(
-		lines,
-		sample.row,
-		(parsed) => parsed.table?.id === tableId && parsed.tableRows !== undefined,
-	)?.tableRows;
 	const firstCol = cols[0] ?? 0;
 	const lastCol = cols[cols.length - 1] ?? firstCol;
 
 	const highlight = new Map<number, HighlightAction>();
+	let hasCells = false;
 	const groups: Array<{ logicalRow: number; entries: SelectedTableRow[]; covered: boolean }> = [];
 	const groupByLogical = new Map<number, (typeof groups)[number]>();
 
@@ -278,6 +275,8 @@ function planTableOccurrence(
 		const clipEnd = Math.min(native.end, blockEnd);
 		highlight.set(row.row, clipEnd > clipStart ? { kind: "span", start: clipStart, end: clipEnd } : { kind: "none" });
 
+		hasCells = true;
+		if (!copy) continue;
 		let covered = true;
 		for (const index of cols) {
 			const cell = marker.cells[index];
@@ -294,6 +293,15 @@ function planTableOccurrence(
 		group.covered = group.covered && covered;
 	}
 
+	// Rules alone stay a stream selection in both paths. A drag needs only
+	// the clipped geometry, not a search back to the top of a large table.
+	if (!hasCells) return null;
+	if (!copy) return { highlight, lines: [] };
+	const payload = findMarkedAbove(
+		lines,
+		sample.row,
+		(parsed) => parsed.table?.id === tableId && parsed.tableRows !== undefined,
+	)?.tableRows;
 	const copied: string[] = [];
 	for (const group of groups) {
 		// A logical row is complete only when every one of its visual rows is inside the
@@ -323,8 +331,6 @@ function planTableOccurrence(
 		}
 	}
 
-	// A drag that only touched rules has no cell to snap to; keep the glyphs the user selected.
-	if (copied.length === 0) return null;
 	return { highlight, lines: copied };
 }
 
@@ -333,6 +339,7 @@ function planTable(
 	rows: readonly RowRef[],
 	selection: SelectionBounds,
 	columns: ColumnFn,
+	copy: boolean,
 ): SelectionPlan | null {
 	let tableId: number | undefined;
 	const occurrences: RowRef[][] = [[]];
@@ -344,26 +351,28 @@ function planTable(
 		tableId = table.id;
 		// Pi can reuse an identical table's cached lines, including its ID. The
 		// logical payload occurs on its top rule only, so it starts a new occurrence.
-		if (row.parsed.tableRows && current.length > 0) {
+		if (row.parsed.tableStart && current.length > 0) {
 			current = [];
 			occurrences.push(current);
 		}
 		current.push(row);
 	}
 	if (tableId === undefined) return null;
-	if (occurrences.length === 1) return planTableOccurrence(lines, current, tableId, selection, columns);
+	if (occurrences.length === 1) return planTableOccurrence(lines, current, tableId, selection, columns, copy);
 
 	const plan: SelectionPlan = { highlight: new Map(), lines: [] };
+	let claimed = false;
 	for (const occurrence of occurrences) {
-		const table = planTableOccurrence(lines, occurrence, tableId, selection, columns);
+		const table = planTableOccurrence(lines, occurrence, tableId, selection, columns, copy);
 		if (!table) {
 			for (const row of occurrence) plan.highlight.set(row.row, { kind: "none" });
 			continue;
 		}
+		claimed = true;
 		for (const [row, action] of table.highlight) plan.highlight.set(row, action);
 		plan.lines.push(...table.lines);
 	}
-	return plan.lines.length > 0 ? plan : null;
+	return claimed ? plan : null;
 }
 
 /** Stream copy used when no table or code frame claims the selection. */
@@ -420,6 +429,7 @@ function planBlocks(
 	rows: readonly RowRef[],
 	selection: SelectionBounds,
 	columns: ColumnFn,
+	copy: boolean,
 ): SelectionPlan | null {
 	if (selection.end.row <= selection.start.row) return null;
 	if (!rows.some((row) => row.parsed.frame || row.parsed.wrap)) return null;
@@ -442,6 +452,7 @@ function planBlocks(
 				continue;
 			}
 			highlight.set(row.row, { kind: "span", start, end });
+			if (!copy) continue;
 			const slice = expandCopiedText(sliceByColumn(row.line, start, end - start, true)).trimEnd();
 			const full = stream.start <= inner.start && stream.end >= inner.end;
 			// Prose inside a bubble or other frame still rejoins, but the slice stays
@@ -474,6 +485,8 @@ function planBlocks(
 			});
 			continue;
 		}
+		// Unframed prose keeps Pi's stream highlight unchanged.
+		if (!copy) continue;
 		const wrap = row.parsed.wrap;
 		if (!wrap) {
 			pieces.push({ kind: "line", text: streamCopy(row.line, row.row, selection, columns) });
@@ -494,7 +507,7 @@ function planBlocks(
 		});
 	}
 
-	return { highlight, lines: collapsePieces(lines, pieces) };
+	return { highlight, lines: copy ? collapsePieces(lines, pieces) : [] };
 }
 
 /**
@@ -503,14 +516,13 @@ function planBlocks(
  * still copies only the inside. A drag already inside the frame returns null.
  */
 function planSingleFrameRow(
-	lines: readonly string[],
+	rows: readonly RowRef[],
 	selection: SelectionBounds,
 	columns: ColumnFn,
+	copy: boolean,
 ): SelectionPlan | null {
 	if (selection.start.row !== selection.end.row) return null;
-	const row = selection.start.row;
-	const line = lines[row] ?? "";
-	const parsed = parseSelectionMarkers(line);
+	const { row, line, parsed } = rows[0]!;
 	const inner = frameInner(parsed);
 	if (!parsed.frame || !inner) return null;
 	const stream = columns(line, row, selection);
@@ -523,6 +535,7 @@ function planSingleFrameRow(
 		return { highlight, lines: [] };
 	}
 	highlight.set(row, { kind: "span", start, end });
+	if (!copy) return { highlight, lines: [] };
 	const wrap = parsed.wrap;
 	const coversInside = stream.start <= inner.start && stream.end >= inner.end;
 	if (wrap && coversInside && wrap.part === 0 && wrap.partCount === 1 && parsed.wrapText !== undefined) {
@@ -574,67 +587,50 @@ function rejoinWrapGroup(
 		if (!group[index]?.full) return undefined;
 	}
 
-	// Visible text of each covered row after its marker prefix: this is the
-	// substring the row occupies inside the payload.
-	const partTexts: string[] = [];
-	const origins: number[] = [];
-	for (const piece of group) {
-		const line = lines[piece.row] ?? "";
-		const parsed = parseSelectionMarkers(line);
-		if (parsed.wrap?.id !== first.id) return undefined;
-		const partText = visibleWrapPart(line, parsed);
-		if (partText === "") return undefined;
-		partTexts.push(partText);
-		origins.push(parsed.wrap.origin);
-	}
-
-	// Locate every covered part inside the payload. The group may start in the
-	// middle of the logical line, so the first part is searched for; repeated
-	// phrases are disambiguated by picking the occurrence from which all
-	// remaining parts match sequentially. Wrap points consume the break
-	// whitespace, so later parts match after skipping spaces.
-	const matchFrom = (candidate: number): number[] | undefined => {
-		const starts: number[] = [candidate];
-		let pointer = candidate + (partTexts[0]?.length ?? 0);
-		for (const partText of partTexts.slice(1)) {
-			while (text[pointer] === " ") pointer += 1;
-			if (!text.startsWith(partText, pointer)) return undefined;
-			starts.push(pointer);
-			pointer += partText.length;
+	// Start at the actual leader, not the first matching substring. Identical
+	// visual rows can have different break spaces or different OSC 8 targets.
+	// A clipped/missing predecessor makes the mapping unsafe: keep the slices.
+	const leader = first.row - first.part;
+	if (leader < 0 || first.part < 0 || last.part >= first.partCount) return undefined;
+	let pointer = 0;
+	let payloadStart = 0;
+	let payloadEnd = 0;
+	for (let row = leader; row <= last.row; row++) {
+		const line = lines[row] ?? "";
+		const parsed = parseSelectionMarkers(line, false);
+		const wrap = parsed.wrap;
+		if (!wrap || wrap.id !== first.id || wrap.part !== row - leader || wrap.partCount !== first.partCount) {
+			return undefined;
 		}
-		return starts;
-	};
-	let starts: number[] | undefined;
-	let candidate = text.indexOf(partTexts[0] ?? "");
-	while (candidate !== -1) {
-		starts = matchFrom(candidate);
-		if (starts) break;
-		candidate = text.indexOf(partTexts[0] ?? "", candidate + 1);
+		const partText = visibleWrapPart(line, parsed);
+		if (!partText) return undefined;
+		// Pi can drop spaces at a soft break, but it cannot skip a word.
+		if (row !== leader && !text.startsWith(partText, pointer)) {
+			while (text[pointer] === " ") pointer++;
+		}
+		if (!text.startsWith(partText, pointer)) return undefined;
+		if (row === first.row) {
+			payloadStart = pointer + (first.full ? 0 : charOffset(partText, first.start - wrap.origin));
+		}
+		if (row === last.row) {
+			payloadEnd = pointer + (last.full ? partText.length : charOffset(partText, last.end - wrap.origin));
+		}
+		pointer += partText.length;
 	}
-	if (!starts) return undefined;
 
 	// Character offset covering `column` visible cells of a part (wide-char safe).
-	const charOffset = (partText: string, column: number): number => {
+	function charOffset(partText: string, column: number): number {
 		if (column <= 0) return 0;
 		return sliceByColumn(partText, 0, column, true).length;
-	};
+	}
 
-	const firstStart = starts[0] ?? 0;
-	const lastStart = starts[starts.length - 1] ?? 0;
-	const lastText = partTexts[partTexts.length - 1] ?? "";
-	const payloadStart = first.full
-		? firstStart
-		: firstStart + charOffset(partTexts[0] ?? "", first.start - (origins[0] ?? 0));
-	const payloadEnd = last.full
-		? lastStart + lastText.length
-		: lastStart + charOffset(lastText, last.end - (origins[origins.length - 1] ?? 0));
 	if (payloadEnd < payloadStart) return undefined;
 
 	const startCell = visibleWidth(text.slice(0, payloadStart));
 	const endCell = visibleWidth(text.slice(0, payloadEnd));
 	const result = sliceByColumn(ansiText, startCell, Math.max(0, endCell - startCell), true);
 	const head = lines[first.row] ?? "";
-	const prefix = payloadStart === 0 ? wrapPrefix(head, parseSelectionMarkers(head), first.start) : "";
+	const prefix = payloadStart === 0 ? wrapPrefix(head, parseSelectionMarkers(head, false), first.start) : "";
 	return expandCopiedText(prefix + result).replace(/\r$/, "");
 }
 
@@ -651,25 +647,14 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 		sources.set(piece.id, found);
 		return found;
 	};
-	const wrapTexts = new Map<number, string | undefined>();
+	// Bind the source to this occurrence. Pi may reuse marked rows in later
+	// blocks, so a matching ID alone is not a position in the document.
 	const wrapTextFor = (piece: WrapPieceCopy): string | undefined => {
-		const cached = wrapTexts.get(piece.id);
-		if (cached !== undefined || wrapTexts.has(piece.id)) return cached;
-		// Parts of one logical line are consecutive rows sharing the id; stop at the first
-		// row that belongs to something else instead of scanning the whole document.
-		let found: string | undefined;
-		for (let row = piece.row; row >= 0; row--) {
-			const line = lines[row] ?? "";
-			if (!line.includes(SELECTION_MARKER_PREFIX)) break;
-			const parsed = parseSelectionMarkers(line);
-			if (parsed.wrap?.id !== piece.id) break;
-			if (parsed.wrapText !== undefined) {
-				found = parsed.wrapText;
-				break;
-			}
-		}
-		wrapTexts.set(piece.id, found);
-		return found;
+		if (piece.part < 0 || piece.part >= piece.partCount) return undefined;
+		const leader = parseSelectionMarkers(lines[piece.row - piece.part] ?? "");
+		const marker = leader.wrap;
+		if (marker?.id !== piece.id || marker.part !== 0 || marker.partCount !== piece.partCount) return undefined;
+		return leader.wrapText;
 	};
 
 	const collapsed: string[] = [];
@@ -703,7 +688,7 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 				// Keep the selected part of the first row's indent or bullet, not the
 				// enclosing bubble's border or any continuation-line indentation.
 				const head = lines[piece.row] ?? "";
-				const prefix = wrapPrefix(head, parseSelectionMarkers(head), piece.start);
+				const prefix = wrapPrefix(head, parseSelectionMarkers(head, false), piece.start);
 				collapsed.push(expandCopiedText(prefix + text).replace(/\r$/, ""));
 				continue;
 			}
@@ -735,15 +720,12 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 	return collapsed;
 }
 
-/**
- * Returns null when the selection should keep the normal stream copy.
- * A non-null plan is the whole clipboard (already expanded and trimmed) plus
- * one highlight instruction per content row.
- */
-export function planSelection(
+/** Share all hit testing and fallback decisions between drag and copy. */
+function buildPlan(
 	lines: readonly string[],
 	selection: SelectionBounds,
 	columns: ColumnFn,
+	copy: boolean,
 ): SelectionPlan | null {
 	if (selection.end.row < selection.start.row) return null;
 	const rows: RowRef[] = [];
@@ -751,14 +733,31 @@ export function planSelection(
 	for (let row = selection.start.row; row <= selection.end.row; row++) {
 		const line = lines[row] ?? "";
 		if (line.includes(SELECTION_MARKER_PREFIX)) sawMarker = true;
-		rows.push({ row, line, parsed: parseSelectionMarkers(line) });
+		rows.push({ row, line, parsed: parseSelectionMarkers(line, copy) });
 	}
 	if (!sawMarker) return null;
 	return (
-		planTable(lines, rows, selection, columns) ??
-		planBlocks(lines, rows, selection, columns) ??
-		planSingleFrameRow(lines, selection, columns)
+		planTable(lines, rows, selection, columns, copy) ??
+		planBlocks(lines, rows, selection, columns, copy) ??
+		planSingleFrameRow(rows, selection, columns, copy)
 	);
+}
+
+/** Return null when Pi should keep normal stream selection. */
+export function planSelection(
+	lines: readonly string[],
+	selection: SelectionBounds,
+	columns: ColumnFn,
+): SelectionPlan | null {
+	return buildPlan(lines, selection, columns, true);
+}
+
+export function planSelectionHighlight(
+	lines: readonly string[],
+	selection: SelectionBounds,
+	columns: ColumnFn,
+): Map<number, HighlightAction> | undefined {
+	return buildPlan(lines, selection, columns, false)?.highlight;
 }
 
 export function resolveHighlightColumns(

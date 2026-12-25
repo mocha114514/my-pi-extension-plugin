@@ -53,6 +53,8 @@ export interface WrapMarker {
 
 export interface ParsedMarkers {
 	table?: TableMarker;
+	/** An occurrence boundary, also available without decoding clipboard content. */
+	tableStart?: boolean;
 	tableRows?: string[][];
 	/** The innermost frame wins on a line with nested frames. */
 	frame?: FrameMarker;
@@ -175,6 +177,7 @@ function applyPayload(parsed: ParsedMarkers, payload: string, origin: number): v
 			cells.push({ start, end });
 		}
 		parsed.table = { id, origin, logicalRow, cells };
+		parsed.tableStart = undefined;
 		parsed.tableRows = undefined;
 		return;
 	}
@@ -234,14 +237,24 @@ function applyPayload(parsed: ParsedMarkers, payload: string, origin: number): v
 	}
 }
 
-export function parseSelectionMarkers(line: string): ParsedMarkers {
+/** Geometry-only readers never decode table, code or prose payloads. */
+export function parseSelectionMarkers(line: string, includePayloads = true): ParsedMarkers {
 	const parsed: ParsedMarkers = {};
 	if (!line.includes(SELECTION_MARKER_PREFIX)) return parsed;
 	for (const match of line.matchAll(/\x1b\]777;mpep;([^\x07]*)\x07/g)) {
+		const payload = match[1] ?? "";
+		const kind = payload[0];
+		if (kind === "d" && parsed.table && payload.startsWith(`d|${parsed.table.id}|`)) {
+			parsed.tableStart = true;
+		}
+		if (kind === "d" || kind === "s" || kind === "p") {
+			if (includePayloads) applyPayload(parsed, payload, 0);
+			continue;
+		}
 		// A bubble's marker is followed by its border and padding before any child marker.
 		const markerAt = match.index ?? 0;
 		const origin = markerAt === 0 ? 0 : visibleWidth(line.slice(0, markerAt));
-		applyPayload(parsed, match[1] ?? "", origin);
+		applyPayload(parsed, payload, origin);
 	}
 	return parsed;
 }

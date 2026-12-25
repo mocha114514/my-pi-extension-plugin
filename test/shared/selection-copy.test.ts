@@ -10,15 +10,17 @@ import {
 	type Terminal,
 } from "@earendil-works/pi-tui";
 import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
+import { expandPathLinks } from "../../mpep/path-links/paths.ts";
 import { readFullscreenLines } from "../../mpep/shared/fullscreen-lines.ts";
 import { installSelectionCopy } from "../../mpep/shared/selection/copy.ts";
 import {
 	decorateFrame,
+	markTableLine,
 	markWrapLines,
 	parseSelectionMarkers,
 	SELECTION_MARKER_PREFIX,
 } from "../../mpep/shared/selection/markers.ts";
-import { planSelection } from "../../mpep/shared/selection/plan.ts";
+import { planSelection, planSelectionHighlight, setCopiedTextExpander } from "../../mpep/shared/selection/plan.ts";
 import { UserBubbleBox } from "../../mpep/user-bubble/bubble-component.ts";
 
 const RESET = "\x1b[0m\x1b]8;;\x07";
@@ -233,6 +235,42 @@ test("regular: composite overlay markers are stripped even with no room for a wr
 	assert.ok(terminal.take().includes("under"));
 });
 
+test("partial wraps: follow the selected occurrence and keep slices if a predecessor is missing", (t) => {
+	const selection = { start: { row: 2, col: 0 }, end: { row: 3, col: 3 } };
+	const copyTail = (lines: string[]) => planSelection(lines, selection, () => ({ start: 0, end: 4 }))?.lines;
+	const lines = markWrapLines(["aaaa", "bbbb", "aaaa", "bbbb"], "aaaa bbbb aaaabbbb");
+	assert.deepEqual(copyTail(lines), ["aaaabbbb"]);
+	lines[1] = "bbbb"; // Same visible text, but no longer a verified part of the group.
+	assert.deepEqual(copyTail(lines), ["aaaa", "bbbb"]);
+
+	setCopiedTextExpander(value => expandPathLinks(value, stripTerminalSequences));
+	t.after(() => setCopiedTextExpander(null));
+	const link = (target: string) => `\x1b]8;;https://example.org/${target}\x07link\x1b]8;;\x07`;
+	const links = markWrapLines([link("one"), "tail", link("two"), "tail"], `${link("one")} tail ${link("two")} tail`);
+	assert.deepEqual(copyTail(links), ["https://example.org/two tail"]);
+});
+
+test("drag and copy clip the same table and code spans without needing source payloads for drag", () => {
+	const table = [
+		markTableLine("──────", 1, -1, [], [["ab", "cd"]]),
+		markTableLine("│ab│cd", 1, 0, [{ start: 1, end: 3 }, { start: 4, end: 6 }]),
+	];
+	const body = { role: "body", left: 1, right: 1, src: 0, partCount: 2 } as const;
+	const code = decorateFrame([
+		{ ...body, line: "│abcd│", part: 0 },
+		{ ...body, line: "│efgh│", part: 1 },
+	], 6, ["abcdefgh"]);
+	const selection = { start: { row: 0, col: 0 }, end: { row: 1, col: 5 } };
+	const columns = () => ({ start: 0, end: 6 });
+	for (const lines of [table, code]) {
+		const plan = planSelection(lines, selection, columns);
+		assert.ok(plan?.highlight.size);
+		assert.deepEqual(planSelectionHighlight(lines, selection, columns), plan.highlight);
+	}
+	assert.equal(parseSelectionMarkers(table[0]!, false).tableRows, undefined);
+	assert.equal(parseSelectionMarkers(code[0]!, false).frameSource, undefined);
+});
+
 test("fullscreen: highlight before stripping, rejoin selected prose, and restore hooks on last release", async (t) => {
 	const hooks = () => [
 		Reflect.get(TuiMainScreen.prototype, "prepareFrame"),
@@ -254,6 +292,9 @@ test("fullscreen: highlight before stripping, rejoin selected prose, and restore
 		copySelection: async (text) => { copied.push(text); return true; },
 	});
 	const snapshots = t.mock.method(tui, "getScreenLines");
+	const expand = t.mock.fn(stripTerminalSequences);
+	setCopiedTextExpander(expand);
+	t.after(() => setCopiedTextExpander(null));
 	const lines = markWrapLines(["alpha", "beta"], "alpha beta");
 	tui.addChild({ render: () => lines, invalidate() {} });
 	tui.start();
@@ -262,10 +303,13 @@ test("fullscreen: highlight before stripping, rejoin selected prose, and restore
 		assert.ok(terminal.take().includes(`${CLEAR}\x1b[?7h${UP}\x1b[16G${RESET}  \r\x1b[?7lbeta`));
 		terminal.input!("\x1b[<0;1;1M");
 		terminal.input!("\x1b[<32;4;2M");
+		tui.renderNow();
+		assert.equal(expand.mock.callCount(), 0, "dragging must not build clipboard text");
 		terminal.input!("\x1b[<0;4;2m");
 		tui.renderNow();
 		assert.ok(terminal.take().includes("\x1b[7m"));
 		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.ok(expand.mock.callCount() > 0);
 		assert.deepEqual(copied, ["alpha beta"]);
 		assert.equal(snapshots.mock.callCount(), 0, "scroll selections use the document, not screen snapshots");
 	} finally {

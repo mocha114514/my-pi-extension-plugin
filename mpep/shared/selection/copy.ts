@@ -8,6 +8,7 @@ import { readFullscreenLines } from "../fullscreen-lines.ts";
 import { installNativeTerminalWrap } from "./native-terminal-wrap.ts";
 import {
 	planSelection,
+	planSelectionHighlight,
 	readStreamSelection,
 	resolveHighlightColumns,
 	type HighlightState,
@@ -149,10 +150,10 @@ function mount(): (() => void) | undefined {
 		const internals = this as SelectionInternals;
 		const selection = internals.getSelectionBounds?.();
 		const frame = selection ? highlightFrame(internals, selection, layout) : undefined;
-		const plan = frame && selection ? planSelection(frame.lines, selection, columnsOf.bind(this)) : null;
+		const highlight = frame && selection && planSelectionHighlight(frame.lines, selection, columnsOf.bind(this));
 		const carrier = this as Record<symbol, HighlightState | undefined>;
-		if (!plan || !frame) return originalApply.call(this, screen, layout);
-		carrier[planSlot] = { highlight: plan.highlight, rowOffset: frame.rowOffset, colOffset: frame.colOffset };
+		if (!highlight || !frame) return originalApply.call(this, screen, layout);
+		carrier[planSlot] = { highlight, rowOffset: frame.rowOffset, colOffset: frame.colOffset };
 		try {
 			return originalApply.call(this, screen, layout);
 		} finally {
