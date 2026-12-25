@@ -35,35 +35,64 @@ function textOf(messages: Message[]): string {
 // delayed wakeups, unread consumption and the foreground queue are all real.
 async function offlineWorker(fleet: FleetSession, name = "Offline") {
 	const { TREE_INSTANCE_PROTOCOL } = await import("../../mpep/christina-mode/roster/slots.ts");
+	const { ChristinaRpcClient } = await import("../../mpep/christina-mode/rpc-client.ts");
+	const { GUARD_NOTICE, WorkerGuardChannel } = await import("../../mpep/christina-mode/worker/guard-channel.ts");
+	const { isPluginEnabled } = await import("../../mpep/manager/preferences.ts");
 	const { binding } = fleet as unknown as { binding: Parameters<FleetSession["bind"]>[0] };
 	const approvals = new Set<string>();
 	const navigation = new Set<string>();
 	const cleanup = new Set<() => void>();
 	let hooks!: ChristinaWorkerHooks;
-	let live = true;
+	let beginBinding!: () => () => void;
 	let deliveryWrites = 0;
 	binding.make = (workerId, captured) => {
 		hooks = captured;
+		// Simulate only the worker's notifications. The real RPC parser and
+		// per-launch guard channel must verify each binding before admission.
+		const rpc = new ChristinaRpcClient(process.cwd(), []);
+		const channel = new WorkerGuardChannel();
+		rpc["guardChannel"] = channel;
+		let generation = 0;
+		beginBinding = () => {
+			const current = ++generation;
+			const notify = (phase: "loading" | "ready", guard?: "registered" | "disabled") => {
+				const message = GUARD_NOTICE + channel.token + ":" + JSON.stringify({ generation: current, phase, guard });
+				rpc["handleData"](JSON.stringify({
+					type: "extension_ui_request", method: "notify", id: `guard-${current}-${phase}`, message,
+				}) + "\n");
+			};
+			notify("loading");
+			return () => {
+				notify("ready", isPluginEnabled("delete-guard") ? "registered" : "disabled");
+				assert.ok(channel.ready);
+			};
+		};
 		return {
 			workerId, hooks, [TREE_INSTANCE_PROTOCOL]: true,
-			startReady: async () => {},
-			hasLiveProcess: () => live,
-			getSnapshot: () => ({ alive: live, status: "idle" }),
-			async releaseIdle() { live = false; },
+			setApprovalRequired(required: boolean) { rpc.setApprovalRequired(required); },
+			get guardAdmission() { return rpc.alive ? rpc.guardAdmission : undefined; },
+			async startReady() {
+				rpc.alive = true;
+				const ready = beginBinding();
+				ready();
+			},
+			hasLiveProcess: () => rpc.alive,
+			getSnapshot: () => ({ alive: rpc.alive, status: "idle" }),
+			async releaseIdle() { rpc.alive = false; },
 			readNavigationReceipt: (id: string) => navigation.has(id) ? { editorText: "offline draft" } : undefined,
 			readApprovalDetail: (id: string) => approvals.has(id)
 				? { recordDelivery: () => { deliveryWrites++; } } : undefined,
-			isCleanupCompleted: () => !live,
+			isCleanupCompleted: () => !rpc.alive,
 			onCleanupComplete: (done: () => void) => cleanup.add(done),
 			async disposeAsync() {
-				live = false;
+				rpc.alive = false;
 				for (const done of cleanup) done();
 			},
 		} as unknown as ChristinaWorkerManager;
 	};
 	const { workerId } = await fleet.roster.manage("create", undefined, undefined, undefined, name);
 	assert.ok(workerId && hooks.onRunCompletion);
-	return { workerId, hooks, approvals, navigation, deliveryWrites: () => deliveryWrites };
+	return { workerId, hooks, approvals, navigation, beginBinding, deliveryWrites: () => deliveryWrites };
 }
 
 test("real Pi applies Christina policy to an idle wakeup and keeps it when steering a live run", {
@@ -268,6 +297,16 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	const scenarioOptions = { timeout: 5_000 };
 	const worker = await offlineWorker(fleet);
 	const { workerId, hooks } = worker;
+	await t.test("a live offline worker cannot dispatch while its guard is rebinding", scenarioOptions, async () => {
+		const { DISPATCH_PROOF } = await import("../../mpep/christina-mode/roster/slots.ts");
+		let admitted = 0;
+		const probe = () => fleet.roster.useWorker(workerId, () => ++admitted, DISPATCH_PROOF);
+		const ready = worker.beginBinding();
+		await assert.rejects(probe(), /Deletion approval is being verified/);
+		assert.equal(admitted, 0);
+		ready();
+		assert.equal(await probe(), 1);
+	});
 	const reads = t.mock.method(fleet, "unreadIdsForRecovery");
 	const steers = t.mock.method(session.agent, "steer");
 	const finished = (summary: string) => ({
