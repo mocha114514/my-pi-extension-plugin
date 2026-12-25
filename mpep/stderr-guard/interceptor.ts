@@ -4,6 +4,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { StderrLogBuffer } from "./buffer.ts";
 import { isStderrModalActive, showStderrModal } from "./modal.ts";
+import { type OverlayOwner, standalone } from "./overlay.ts";
 import { dismissStderrToast, showStderrToast } from "./toast.ts";
 
 const patchSlot = Symbol.for("mpep.stderr-guard.interceptor");
@@ -25,15 +26,17 @@ export function installStderrInterceptor(
 	stderrBuffer: StderrLogBuffer,
 	getTheme: () => Theme,
 	stderr = process.stderr,
+	owner: OverlayOwner = standalone,
 ): () => void {
 	// Restore the previous guard before capturing the write method to avoid stacking.
 	patches[patchSlot]?.();
 	if (stderr.isTTY !== true) return () => {};
 
-	return patchWrite(stderr, { getTui, buffer: stderrBuffer, getTheme });
+	return patchWrite(stderr, { getTui, buffer: stderrBuffer, getTheme, owner });
 }
 
 interface Capture {
+	owner: OverlayOwner;
 	getTui: () => TUI | undefined;
 	buffer: StderrLogBuffer;
 	getTheme: () => Theme;
@@ -52,7 +55,11 @@ function patchWrite(stderr: typeof process.stderr, capture: Capture | undefined)
 		cb?: WriteCallback,
 	): boolean {
 		const active = capture;
-		if (!active || stderr.isTTY !== true || (typeof chunk !== "string" && !(chunk instanceof Uint8Array))) {
+		// Check the runner even for bypass writes (including a standalone BEL).
+		if (
+			!active || !active.owner.ensureCurrent() || stderr.isTTY !== true ||
+			(typeof chunk !== "string" && !(chunk instanceof Uint8Array))
+		) {
 			return Reflect.apply(originalWrite, this, arguments);
 		}
 
@@ -64,12 +71,20 @@ function patchWrite(stderr: typeof process.stderr, capture: Capture | undefined)
 		if (!tui || !isTuiRendering(tui)) return Reflect.apply(originalWrite, this, arguments);
 
 		const addedCount = active.buffer.append(chunk);
-		if (addedCount > 0 && !isStderrModalActive()) {
-			showStderrToast(tui, () => showStderrModal(tui, active.buffer, active.getTheme), addedCount);
-		}
-
 		const callback = typeof encodingOrCb === "function" ? encodingOrCb : cb;
 		if (typeof callback === "function") process.nextTick(callback, null);
+
+		// append has committed the write. UI failure must never replay it on the
+		// original stream or catch an exception from the caller's write callback.
+		if (addedCount > 0 && capture === active && !isStderrModalActive(active.owner)) {
+			try {
+				showStderrToast(tui, () => {
+					if (capture === active) showStderrModal(tui, active.buffer, active.getTheme, active.owner);
+				}, addedCount, active.owner);
+			} catch {
+				dismissStderrToast(active.owner);
+			}
+		}
 		return true;
 	};
 
@@ -77,6 +92,7 @@ function patchWrite(stderr: typeof process.stderr, capture: Capture | undefined)
 
 	const dispose = () => {
 		if (!capture) return;
+		const { owner } = capture;
 		capture.buffer.endStream();
 		capture = undefined;
 		// Do not overwrite a later wrapper. If it retained ours, it now only forwards writes.
@@ -85,7 +101,7 @@ function patchWrite(stderr: typeof process.stderr, capture: Capture | undefined)
 			else Reflect.deleteProperty(stderr, "write");
 		}
 		if (patches[patchSlot] === dispose) delete patches[patchSlot];
-		dismissStderrToast();
+		dismissStderrToast(owner);
 	};
 
 	patches[patchSlot] = dispose;

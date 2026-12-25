@@ -1,63 +1,103 @@
 // Stderr Guard: Intercepts raw stderr writes to prevent TUI tearing,
 // displays top-right transient toast alerts, and provides a scrollable log modal.
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { StderrLogBuffer } from "./buffer.ts";
 import { installStderrInterceptor } from "./interceptor.ts";
-import { dismissStderrModal, showStderrModal } from "./modal.ts";
+import { showStderrModal } from "./modal.ts";
+import type { OverlayOwner } from "./overlay.ts";
 
 const BRIDGE_WIDGET_KEY = "mpep.stderr-guard.tui-bridge";
+
+interface Binding {
+	ui: ExtensionContext["ui"];
+	buffer: StderrLogBuffer;
+	open?: () => void;
+	release?: () => void;
+}
+
+// Pi 1.11 creates fresh event contexts but one model registry per runner.
+// Direct AgentSession.dispose() invalidates this getter without sending shutdown.
+function runnerOf(ctx: ExtensionContext): object | undefined {
+	try {
+		return ctx.modelRegistry ?? ctx;
+	} catch {
+		return undefined;
+	}
+}
 
 export default function stderrGuard(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("stderr-guard")) return;
 
-	// Pi may reuse the module across same-cwd sessions. A new factory must
-	// never inherit the previous session's logs, even before session_start.
-	const stderrBuffer = new StderrLogBuffer();
-	let activeTui: TUI | undefined;
-	let releaseUi: (() => void) | undefined;
-
+	const bindings = new WeakMap<object, Binding>();
 	pi.on("session_start", (_event, ctx) => {
-		releaseUi?.();
-		stderrBuffer.clear();
+		const runner = runnerOf(ctx);
+		if (!runner) return;
+		const previous = bindings.get(runner);
+		const ui = ctx.ui;
+		const buffer = new StderrLogBuffer();
+		const binding: Binding = { ui, buffer };
+		bindings.set(runner, binding);
+		previous?.release?.();
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 
-		// Pi disposes widgets on UI reset. The empty widget adds no lines below the editor.
-		ctx.ui.setWidget(BRIDGE_WIDGET_KEY, (tui) => {
-			activeTui = tui;
-			const uninstall = installStderrInterceptor(() => activeTui, stderrBuffer, () => ctx.ui.theme);
-			const dispose = () => {
-				if (releaseUi !== dispose) return;
-				releaseUi = undefined;
-				activeTui = undefined;
-				uninstall();
-				dismissStderrModal();
-			};
-			releaseUi = dispose;
-			return { render: () => [], invalidate() {}, dispose };
+		let uninstall: (() => void) | undefined;
+		const owner: OverlayOwner = {
+			// A normal rebind can still hide its own handles; an invalid runner cannot.
+			isRunnerActive: () => runnerOf(ctx) === runner,
+			ensureCurrent() {
+				if (!binding.release) return false;
+				if (bindings.get(runner) === binding) {
+					if (owner.isRunnerActive() && ctx.ui === ui) return true;
+					bindings.delete(runner);
+				}
+				binding.release();
+				return false;
+			},
+		};
+		const release = () => {
+			if (!binding.release) return;
+			binding.release = undefined;
+			binding.open = undefined;
+			uninstall?.();
+			owner.modal?.dispose();
+		};
+		binding.release = release;
+
+		// Pi mounts widgets synchronously. A retained factory must never reclaim stderr.
+		let pending = true;
+		ui.setWidget(BRIDGE_WIDGET_KEY, (tui) => {
+			const empty = { render: () => [], invalidate() {} };
+			if (!pending || !owner.ensureCurrent()) return empty;
+			pending = false;
+			const getTheme = () => ui.theme;
+			binding.open = () => showStderrModal(tui, buffer, getTheme, owner);
+			uninstall = installStderrInterceptor(() => tui, buffer, getTheme, undefined, owner);
+			return { ...empty, dispose: release };
 		}, { placement: "belowEditor" });
+		pending = false;
 	});
 
-	pi.on("session_shutdown", () => releaseUi?.());
+	pi.on("session_shutdown", (_event, ctx) => {
+		const runner = runnerOf(ctx);
+		if (!runner) return;
+		const binding = bindings.get(runner);
+		if (!binding || binding.ui !== ctx.ui) return;
+		bindings.delete(runner);
+		binding.release?.();
+	});
 
-	// Register /m-stderr command so users can review captured logs at any time
 	pi.registerCommand("m-stderr", {
 		description: t("stderr.commandDesc"),
 		handler: async (_args, ctx) => {
-			if (!ctx.hasUI || !activeTui) {
-				const plain = stderrBuffer.toPlainText();
-				if (!plain) {
-					ctx.ui.notify(t("stderr.empty"), "info");
-				} else {
-					ctx.ui.notify(plain, "info");
-				}
-				return;
-			}
-
-			showStderrModal(activeTui, stderrBuffer, () => ctx.ui.theme);
+			const runner = runnerOf(ctx);
+			if (!runner) return;
+			const binding = bindings.get(runner);
+			if (binding && binding.ui !== ctx.ui) return;
+			if (ctx.hasUI && binding?.open) binding.open();
+			else ctx.ui.notify(binding?.buffer.toPlainText() || t("stderr.empty"), "info");
 		},
 	});
 }

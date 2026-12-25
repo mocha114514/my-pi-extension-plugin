@@ -1,37 +1,34 @@
 // Top-right transient interactive toast notification for intercepted stderr logs.
 
 import {
-	type Component,
-	type OverlayHandle,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { type OverlayOwner, standalone, StderrOverlay } from "./overlay.ts";
 
 export interface StderrToastOptions {
+	owner?: OverlayOwner;
 	tui: TUI;
 	onOpenModal: () => void;
 	onDispose?: () => void;
 	durationSec?: number;
 }
 
-export class StderrToastComponent implements Component {
-	private readonly tui: TUI;
+export class StderrToastComponent extends StderrOverlay {
 	private readonly onOpenModal: () => void;
 	private readonly onDispose?: () => void;
 	private readonly initialDurationSec: number;
 	private remainingSec: number;
 	private newCount: number;
 	private timer?: NodeJS.Timeout;
-	private handle?: OverlayHandle;
 	private isHovered = false;
-	private isDisposed = false;
 	private lastRenderedWidth = 0;
 
 	constructor(options: StderrToastOptions) {
-		this.tui = options.tui;
+		super(options.tui, options.owner);
 		this.onOpenModal = options.onOpenModal;
 		this.onDispose = options.onDispose;
 		this.initialDurationSec = options.durationSec ?? 10;
@@ -39,37 +36,30 @@ export class StderrToastComponent implements Component {
 		this.newCount = 0;
 	}
 
-	setHandle(handle: OverlayHandle): void {
-		this.handle = handle;
-	}
-
 	/**
 	 * Reset/extend the toast countdown and bump the counter when new logs arrive.
 	 */
 	bump(addedCount: number): void {
-		if (this.isDisposed) return;
+		if (!this.active) return;
 		this.newCount += addedCount;
 		this.remainingSec = this.initialDurationSec;
 		this.startTimer();
-		this.tui.requestRender();
+		this.requestRender();
 	}
 
 	private startTimer(): void {
 		if (this.timer) clearInterval(this.timer);
 		this.timer = setInterval(() => {
+			if (!this.active) return;
 			this.remainingSec--;
-			if (this.remainingSec <= 0) {
-				this.dispose();
-			}
-			this.tui.requestRender();
+			if (this.remainingSec <= 0) this.dispose();
+			else this.requestRender();
 		}, 1000);
 		this.timer.unref();
 	}
 
-	invalidate(): void {}
-
 	render(width: number): string[] {
-		if (this.isDisposed || this.remainingSec <= 0) return [];
+		if (!this.active || this.remainingSec <= 0) return [];
 
 		// Styled notification label:
 		// Hover: bright amber background + underlined text
@@ -90,21 +80,25 @@ export class StderrToastComponent implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
-		if (this.isDisposed) return { handled: false };
+		if (!this.active) return { handled: false };
 
 		// Check if mouse is hovering over this component row (row 0 in relative overlay coordinates)
 		if (event.y === 0 && event.x >= 0 && event.x < this.lastRenderedWidth) {
 			if (event.type === "move" || event.type === "press") {
 				if (!this.isHovered) {
 					this.isHovered = true;
-					this.tui.requestRender();
+					this.requestRender();
 				}
 			}
 
 			if (event.type === "click" || (event.type === "release" && event.button === "left")) {
 				// User clicked on the toast: open modal and dismiss toast
 				this.dispose();
-				this.onOpenModal();
+				try {
+					this.onOpenModal();
+				} catch {
+					// The host may have closed while dismissing the toast.
+				}
 				return { handled: true };
 			}
 			return { handled: true };
@@ -112,55 +106,49 @@ export class StderrToastComponent implements Component {
 
 		if (this.isHovered) {
 			this.isHovered = false;
-			this.tui.requestRender();
+			this.requestRender();
 		}
 
 		return { handled: false };
 	}
 
-	dispose(): void {
-		if (this.isDisposed) return;
-		this.isDisposed = true;
-		if (this.timer) {
-			clearInterval(this.timer);
-			this.timer = undefined;
-		}
+	protected detach(): void {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
 		this.onDispose?.();
-		this.handle?.hide();
-		this.handle = undefined;
-		this.tui.requestRender();
 	}
 }
 
-/**
- * Helper to show or update the active Stderr Toast overlay.
- */
-let activeToast: StderrToastComponent | undefined;
-
-export function showStderrToast(tui: TUI, onOpenModal: () => void, addedCount: number): void {
-	if (activeToast) {
-		activeToast.bump(addedCount);
+export function showStderrToast(
+	tui: TUI,
+	onOpenModal: () => void,
+	addedCount: number,
+	owner: OverlayOwner = standalone,
+): void {
+	if (!owner.ensureCurrent()) return;
+	if (owner.toast) {
+		owner.toast.bump(addedCount);
 		return;
 	}
 
 	const toast = new StderrToastComponent({
+		owner,
 		tui,
 		onOpenModal,
 		onDispose: () => {
-			if (activeToast === toast) activeToast = undefined;
+			if (owner.toast === toast) owner.toast = undefined;
 		},
 		durationSec: 10,
 	});
-	const handle = tui.showOverlay(toast, {
+	owner.toast = toast;
+	toast.mount({
 		anchor: "top-right",
 		margin: 1,
 		nonCapturing: true,
 	});
-	toast.setHandle(handle);
-	activeToast = toast;
 	toast.bump(addedCount);
 }
 
-export function dismissStderrToast(): void {
-	activeToast?.dispose();
+export function dismissStderrToast(owner: OverlayOwner = standalone): void {
+	owner.toast?.dispose();
 }

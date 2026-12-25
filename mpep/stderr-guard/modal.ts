@@ -2,8 +2,6 @@
 
 import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
 import {
-	type Component,
-	type OverlayHandle,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -14,45 +12,40 @@ import {
 import { getLocale } from "../shared/i18n/index.ts";
 import { panelFrame as box } from "../shared/panel-frame.ts";
 import type { StderrLogBuffer } from "./buffer.ts";
+import { type OverlayOwner, standalone, StderrOverlay } from "./overlay.ts";
 
 const CLOSE_LABEL = "[Esc/q] Close";
 
 export interface StderrModalOptions {
+	owner?: OverlayOwner;
 	buffer: StderrLogBuffer;
 	tui: TUI;
 	getTheme: () => Theme;
 	onClose: () => void;
 }
 
-export class StderrModalComponent implements Component {
+export class StderrModalComponent extends StderrOverlay {
 	private readonly buffer: StderrLogBuffer;
-	private readonly tui: TUI;
 	private readonly getTheme: () => Theme;
 	private readonly onClose: () => void;
-	private handle?: OverlayHandle;
 	private scrollOffset = 0;
 	private viewportHeight = 0;
 	private closeColumn: number | undefined;
-	private isDisposed = false;
 	private isCopying = false;
 	private copyStatus?: string;
 	private unsubscribeBuffer?: () => void;
 
 	constructor(options: StderrModalOptions) {
+		super(options.tui, options.owner);
 		this.buffer = options.buffer;
-		this.tui = options.tui;
 		this.getTheme = options.getTheme;
 		this.onClose = options.onClose;
 
 		// Update if new logs arrive while modal is open
 		this.unsubscribeBuffer = this.buffer.subscribe(() => {
 			this.scrollToBottom();
-			this.tui.requestRender();
+			this.requestRender();
 		});
-	}
-
-	setHandle(handle: OverlayHandle): void {
-		this.handle = handle;
 	}
 
 	private scrollToBottom(): void {
@@ -60,14 +53,20 @@ export class StderrModalComponent implements Component {
 		this.scrollOffset = Math.max(0, count - this.viewportHeight);
 	}
 
-	invalidate(): void {}
-
 	render(width: number): string[] {
-		if (this.isDisposed || width <= 0) return [];
+		if (!this.active || width <= 0) return [];
 
 		// Pi allocates the overlay width, including any clamping after a resize.
 		// Keep at least one log row even when the usual chrome cannot fit.
-		const rows = this.tui.terminal.rows;
+		let rows: number;
+		let theme: Theme;
+		try {
+			rows = this.tui.terminal.rows;
+			theme = this.getTheme();
+		} catch {
+			this.dispose();
+			return [];
+		}
 		const height = Math.min(rows, Math.max(12, Math.min(45, Math.floor(rows * 0.8))));
 		const header = height >= 2 && width >= 16;
 		const footer = height >= 3 && header;
@@ -79,7 +78,6 @@ export class StderrModalComponent implements Component {
 		this.scrollOffset = atTail ? maxOffset : Math.min(maxOffset, this.scrollOffset);
 
 		const lines: string[] = [];
-		const theme = this.getTheme();
 		const border = (text: string) => text ? theme.fg(box.color, text) : "";
 		const side = border(box.side);
 		const title = "\x1b[1;38;5;214m";
@@ -134,7 +132,7 @@ export class StderrModalComponent implements Component {
 	}
 
 	handleInput(data: string): boolean {
-		if (this.isDisposed) return false;
+		if (!this.active) return false;
 
 		// Close triggers
 		if (
@@ -158,7 +156,7 @@ export class StderrModalComponent implements Component {
 			this.buffer.clear();
 			this.copyStatus = undefined;
 			this.scrollOffset = 0;
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
@@ -168,42 +166,42 @@ export class StderrModalComponent implements Component {
 		// Up
 		if (matchesKey(data, "up") || data === "k") {
 			this.scrollOffset = Math.max(0, this.scrollOffset - 1);
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
 		// Down
 		if (matchesKey(data, "down") || data === "j") {
 			this.scrollOffset = Math.min(maxOffset, this.scrollOffset + 1);
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
 		// Page Up
 		if (matchesKey(data, "pageUp") || data === "\x1b[5~") {
 			this.scrollOffset = Math.max(0, this.scrollOffset - this.viewportHeight);
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
 		// Page Down
 		if (matchesKey(data, "pageDown") || data === "\x1b[6~") {
 			this.scrollOffset = Math.min(maxOffset, this.scrollOffset + this.viewportHeight);
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
 		// Home
 		if (matchesKey(data, "home") || data === "\x1b[H" || data === "\x1b[1~") {
 			this.scrollOffset = 0;
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
 		// End
 		if (matchesKey(data, "end") || data === "\x1b[F" || data === "\x1b[4~") {
 			this.scrollOffset = maxOffset;
-			this.tui.requestRender();
+			this.requestRender();
 			return true;
 		}
 
@@ -228,15 +226,15 @@ export class StderrModalComponent implements Component {
 		}
 
 		// The clipboard can finish after the user closes the overlay or the session ends.
-		if (this.isDisposed) return;
+		if (!this.active) return;
 		this.copyStatus = getLocale() === "zh-CN"
 			? (copied ? "已复制到剪贴板" : "复制到剪贴板失败")
 			: (copied ? "Copied to clipboard" : "Clipboard copy failed");
-		this.tui.requestRender();
+		this.requestRender();
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
-		if (this.isDisposed) return { handled: false };
+		if (!this.active) return { handled: false };
 
 		const entries = this.buffer.getEntries();
 		const maxOffset = Math.max(0, entries.length - this.viewportHeight);
@@ -246,7 +244,7 @@ export class StderrModalComponent implements Component {
 			const delta = event.wheelDelta ?? 0;
 			if (delta !== 0) {
 				this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset + delta));
-				this.tui.requestRender();
+				this.requestRender();
 				return { handled: true };
 			}
 		}
@@ -262,51 +260,43 @@ export class StderrModalComponent implements Component {
 		return { handled: true };
 	}
 
-	dispose(): void {
-		if (this.isDisposed) return;
-		this.isDisposed = true;
-		if (this.unsubscribeBuffer) {
-			this.unsubscribeBuffer();
-			this.unsubscribeBuffer = undefined;
-		}
-		this.handle?.hide();
-		this.handle = undefined;
+	protected detach(): void {
+		this.unsubscribeBuffer?.();
+		this.unsubscribeBuffer = undefined;
 		this.onClose();
-		this.tui.requestRender();
 	}
 }
 
-/**
- * Helper to show the central stderr Log Viewer modal.
- */
-let activeModal: StderrModalComponent | undefined;
-
-export function showStderrModal(tui: TUI, buffer: StderrLogBuffer, getTheme: () => Theme): void {
-	if (activeModal) return;
+export function showStderrModal(
+	tui: TUI,
+	buffer: StderrLogBuffer,
+	getTheme: () => Theme,
+	owner: OverlayOwner = standalone,
+): void {
+	if (!owner.ensureCurrent() || owner.modal) return;
 
 	const modal = new StderrModalComponent({
+		owner,
 		buffer,
 		tui,
 		getTheme,
 		onClose: () => {
-			activeModal = undefined;
+			if (owner.modal === modal) owner.modal = undefined;
 		},
 	});
-
-	const handle = tui.showOverlay(modal, {
+	owner.modal = modal;
+	modal.mount({
 		anchor: "center",
 		width: "85%",
 		minWidth: 40,
 		maxHeight: "100%",
 	});
-	modal.setHandle(handle);
-	activeModal = modal;
 }
 
 export function dismissStderrModal(): void {
-	activeModal?.dispose();
+	standalone.modal?.dispose();
 }
 
-export function isStderrModalActive(): boolean {
-	return activeModal !== undefined;
+export function isStderrModalActive(owner: OverlayOwner = standalone): boolean {
+	return owner.modal !== undefined;
 }
