@@ -287,7 +287,10 @@ class ViewportAttachment {
 			const width = Math.min(58, rect.x);
 			if (width < 12) return;
 			const maxHeight = Math.min(10, this.tui.terminal.rows);
-			const component = new PromptPreview(anchor, index, maxHeight, this.options.theme);
+			const component = new PromptPreview(anchor, index, maxHeight, this.options.theme, () => {
+				this.hidePreview();
+				this.tui.renderNow();
+			});
 			const height = component.render(width).length;
 			this.preview = this.tui.showOverlay(component, {
 				width,
@@ -328,6 +331,8 @@ class ViewportAttachment {
 			this.hidePreview();
 		}
 		if (!motion) {
+			// Leave the preview in place for Pi's press hit test, but pass wheels through as before.
+			if (insidePreview && mouse[4] === "M" && (button & 64) === 0) return;
 			this.hidePreview();
 			if (insidePreview) this.tui.renderNow();
 		}

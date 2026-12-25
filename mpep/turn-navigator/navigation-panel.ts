@@ -153,7 +153,13 @@ export class PromptPreview implements Component {
 	private readonly maxHeight: number;
 	private readonly theme: () => NavigatorTheme;
 
-	constructor(anchor: TurnAnchor, index: number, maxHeight: number, theme: () => NavigatorTheme) {
+	constructor(
+		anchor: TurnAnchor,
+		index: number,
+		maxHeight: number,
+		theme: () => NavigatorTheme,
+		private readonly dismiss: () => void,
+	) {
 		this.text = stripTerminalSequences(anchor.text)
 			.replace(/\r\n?/g, "\n")
 			.replace(/\t/g, "    ")
@@ -163,6 +169,13 @@ export class PromptPreview implements Component {
 		this.label = ` ${index + 1} `;
 		this.maxHeight = Math.max(3, maxHeight);
 		this.theme = theme;
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type !== "press") return;
+		// Pi retargets the rest of a handled gesture here even after the overlay closes.
+		this.dismiss();
+		return { handled: true, render: false };
 	}
 
 	invalidate(): void {}
