@@ -1,4 +1,9 @@
-import { getAgentDir, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getAgentDir,
+	SessionManager,
+	type ExtensionContext,
+	type TurnEndEvent,
+} from "@earendil-works/pi-coding-agent";
 import { open, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { bucketKey, dateFormatter, isLocalPricingApi, isObject, rowBucket } from "./data.ts";
@@ -98,9 +103,26 @@ export function sessionUsageSample(entry: unknown): SessionSample | undefined {
 	return row ? { key: entryKey(entry.id, entry.timestamp), row, standalone: entry.type === "usage" } : undefined;
 }
 
+type Entries = ReturnType<SessionReader["getEntries"]>;
+type Append = (row: UsageRow) => Promise<void>;
+type TurnEntries = Pick<TurnEndEvent, "messageEntryId" | "toolResultEntryIds">;
+
 interface RecordingState {
+	sessionId: string;
+	file: string | undefined;
 	seen: Set<string>;
+	// getEntries() returns the entire append-only log, not the path to the leaf.
+	// The tail guards the cursor; a branch change can move the leaf arbitrarily.
+	cursor?: { length: number; tail: Entries[number] | undefined };
+	lastLeaf?: Entries[number];
+	idleTicks: number;
+	// Keep uncommitted rows, not a full session snapshot per queued event.
+	buffer: Map<string, UsageRow>;
+	// Present only on the last drain, including an in-memory session's shutdown.
+	retirement?: Entries;
 	queue: Promise<void>;
+	scheduled?: Promise<void>;
+	writing: boolean;
 }
 
 const SAMPLE_STATE = Symbol.for("mpep.usage.recorded-entries");
@@ -117,13 +139,21 @@ const recordedByManager = state[SAMPLE_STATE] ??= new WeakMap();
 const forkUsage = state[FORK_USAGE] ??= new Map<string, Set<string>>();
 
 function recordingState(manager: SessionReader, fork = false): RecordingState {
-	const existing = recordedByManager.get(manager);
-	if (existing) return existing;
-	const seen = new Set<string>();
+	const existing: RecordingState | undefined = recordedByManager.get(manager);
+	const sessionId = manager.getSessionId();
+	const file = manager.getSessionFile();
+	if (existing && existing.sessionId === sessionId && existing.file === file) return existing;
+
+	// Pi forks an in-memory session in place, copying entries with their original
+	// identities. A fresh session on the same manager must not inherit that fence.
+	// Older installations sharing this symbol stored only seen and queue.
+	const legacy = existing && existing.sessionId === undefined;
+	const seen = existing && (legacy || (fork && !file && !existing.file))
+		? new Set(existing.seen)
+		: new Set<string>();
 	// The existing ledger has no per-entry IDs. Do not backfill old file-backed
 	// messages or summaries on resume/fork: some were already charged by older versions.
-	const file = manager.getSessionFile();
-	if (file) {
+	if (file && !legacy) {
 		const inherited = fork ? forkUsage.get(file) : undefined;
 		if (fork) forkUsage.delete(file);
 		for (const entry of manager.getEntries()) {
@@ -139,7 +169,15 @@ function recordingState(manager: SessionReader, fork = false): RecordingState {
 			seen.add(sample.key);
 		}
 	}
-	const initial = { seen, queue: Promise.resolve() };
+	const initial: RecordingState = {
+		sessionId,
+		file,
+		seen,
+		idleTicks: 0,
+		buffer: new Map(),
+		queue: existing?.queue ?? Promise.resolve(),
+		writing: false,
+	};
 	recordedByManager.set(manager, initial);
 	return initial;
 }
@@ -149,7 +187,7 @@ function recordingState(manager: SessionReader, fork = false): RecordingState {
  * so a reload or a normal sample must not move those charges to the ledger.
  * A missing file after a conversation is not evidence of a never-flushed session.
  */
-async function hasUnflushedUsage(file: string, entries: ReturnType<SessionReader["getEntries"]>): Promise<boolean> {
+async function hasUnflushedUsage(file: string, entries: Entries): Promise<boolean> {
 	if (!entries.some(entry => entry.type === "usage")) return false;
 	if (entries.some(entry => entry.type === "message" &&
 		(entry.message.role === "user" || entry.message.role === "assistant"))) return false;
@@ -160,6 +198,60 @@ async function hasUnflushedUsage(file: string, entries: ReturnType<SessionReader
 		if (errorCode(error) === "ENOENT") return true;
 		throw error;
 	}
+}
+
+function bufferEntry(state: RecordingState, entry: Entries[number]): void {
+	if (state.file && entry.type === "usage") return;
+	const sample = sessionUsageSample(entry);
+	if (sample && !state.seen.has(sample.key)) state.buffer.set(sample.key, sample.row);
+}
+
+async function drain(
+	state: RecordingState,
+	append: Append,
+	retirement: Entries | undefined,
+): Promise<void> {
+	// New arrivals belong to the next drain. Failed rows stay buffered even
+	// if the cursor has advanced or a reload replaces the writer.
+	for (const [key, row] of [...state.buffer]) {
+		await append(row);
+		state.seen.add(key);
+		state.buffer.delete(key);
+	}
+	// File-backed standalone charges normally belong to history. Revisit
+	// the entire retirement snapshot, including rows behind the cursor.
+	if (!retirement || !state.file || !(await hasUnflushedUsage(state.file, retirement))) return;
+	for (const entry of retirement) {
+		if (entry.type !== "usage") continue;
+		const sample = sessionUsageSample(entry);
+		if (!sample || state.seen.has(sample.key)) continue;
+		await append(sample.row);
+		state.seen.add(sample.key);
+	}
+}
+
+/** A burst can schedule at most one more drain behind the running one. */
+function scheduleWrite(state: RecordingState, append: Append): Promise<void> {
+	if (state.scheduled) return state.scheduled;
+	const operation = state.queue.then(async () => {
+		state.scheduled = undefined;
+		state.writing = true;
+		const retirement = state.retirement;
+		state.retirement = undefined;
+		try {
+			await drain(state, append, retirement);
+		} catch (error) {
+			if (!retirement) throw error;
+			// There is no next sample on shutdown. Retry once from the captured
+			// snapshot, never by rereading a manager that may have been reused.
+			await drain(state, append, retirement);
+		} finally {
+			state.writing = false;
+		}
+	});
+	state.scheduled = operation;
+	state.queue = operation.catch(() => {});
+	return operation;
 }
 
 /** Account from finalized session entries, never from an event's provisional payload. */
@@ -176,31 +268,47 @@ export class SessionUsageRecorder {
 	}
 
 	observe(manager: SessionReader, fork = false): void {
-		recordingState(manager, fork);
+		// A reload keeps committed identities and failed rows but rechecks the log.
+		recordingState(manager, fork).cursor = undefined;
 	}
 
-	record(
-		manager: SessionReader,
-		append: (row: UsageRow) => Promise<void>,
-		retiring = false,
-	): Promise<void> {
+	/** Only the idle timer may skip a snapshot. An append followed by navigation
+	 * can restore the same leaf, so periodically reconcile even when it is stable. */
+	shouldPoll(manager: SessionReader): boolean {
 		const state = recordingState(manager);
-		const { seen } = state;
-		const file = manager.getSessionFile();
-		// Snapshot synchronously; the extension context may be invalidated during asynchronous writes.
+		if (state.scheduled || state.writing) return false;
+		if (state.buffer.size || !state.cursor || manager.getLeafEntry() !== state.lastLeaf) return true;
+		return ++state.idleTicks >= 30;
+	}
+
+	/** Persist the known turn immediately without copying the log per tool step.
+	 * This must not advance the log cursor: unrelated and boundary-draft entries
+	 * are reconciled by settlement, navigation, reports and shutdown. */
+	recordTurn(manager: SessionReader, append: Append, turn: TurnEntries): Promise<void> {
+		const state = recordingState(manager);
+		for (const id of [turn.messageEntryId, ...turn.toolResultEntryIds]) {
+			const entry = manager.getEntry(id);
+			if (!entry) return this.record(manager, append);
+			bufferEntry(state, entry);
+		}
+		return scheduleWrite(state, append);
+	}
+
+	record(manager: SessionReader, append: Append, retiring = false): Promise<void> {
+		const state = recordingState(manager);
+		// Snapshot before yielding: Pi may invalidate the context or reuse the
+		// manager for an in-memory fork after shutdown. Never walk just the branch.
 		const entries = manager.getEntries();
-		const operation = state.queue.then(async () => {
-			const unflushed = retiring && file && await hasUnflushedUsage(file, entries);
-			for (const entry of entries) {
-				const sample = sessionUsageSample(entry);
-				if (!sample || seen.has(sample.key) || (file && sample.standalone && !unflushed)) continue;
-				await append(sample.row);
-				seen.add(sample.key);
-			}
-		});
-		// Only committed rows are marked, so a failed append remains eligible for retry.
-		state.queue = operation.catch(() => {});
-		return operation;
+		const cursor = state.cursor;
+		const continuous = cursor && entries.length >= cursor.length &&
+			entries[cursor.length - 1] === cursor.tail;
+		const from = continuous && !retiring ? cursor.length : 0;
+		for (let i = from; i < entries.length; i++) bufferEntry(state, entries[i]);
+		state.cursor = { length: entries.length, tail: entries.at(-1) };
+		state.lastLeaf = manager.getLeafEntry();
+		state.idleTicks = 0;
+		if (retiring) state.retirement = entries;
+		return scheduleWrite(state, append);
 	}
 }
 

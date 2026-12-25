@@ -265,9 +265,10 @@ export function buildReport(
 		scan: t("usage.phase.aggregate"),
 		clean: t("usage.phase.cleanup"),
 		sweep: t("usage.phase.audit"),
-		done: t("usage.phase.done"),
+		// The ledger finishes before standalone session usage has been merged.
+		done: t("usage.reading"),
 	};
-	const status = source.error
+	const status = source.error !== undefined
 		? t("usage.statusFailed", { error: source.error })
 		: source.complete
 			? t("usage.phase.done")
@@ -275,7 +276,9 @@ export function buildReport(
 	const body: string[] = [];
 	const models: ModelCell[] = [];
 	for (const [index, row] of rows.entries()) {
-		const target = row.target;
+		// A pending merge can turn a direct chat row into a mixed-source row.
+		// Do not publish clickable cells for provisional or failed results.
+		const target = source.complete && source.error === undefined ? row.target : undefined;
 		if (target) {
 			const names = wide
 				? [truncateToWidth(data[index][0], sizes[0], "\u2026")]
@@ -299,7 +302,7 @@ export function buildReport(
 	if (!rows.length)
 		body.push(t(source.complete ? "usage.empty" : "usage.reading"));
 	for (const warning of [
-		...(source.error ? [source.error] : []),
+		...(source.error !== undefined ? [source.error] : []),
 		...state.warnings,
 	]) {
 		body.push(...new Text(theme.fg("warning", warning), 0, 0).render(width));
@@ -310,7 +313,7 @@ export function buildReport(
 		total: rows.length ? renderRow(data[data.length - 1], true) : [],
 		cells,
 		models,
-		status: theme.fg(source.error ? "error" : "dim", status),
+		status: theme.fg(source.error !== undefined ? "error" : "dim", status),
 		footers: [
 			t("usage.scan", { scanned: state.scanned, removed: state.removed }) + (state.swept ? t("usage.fullAudit") : ""),
 		],

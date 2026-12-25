@@ -24,7 +24,7 @@ export class UsageJob {
 	private listeners = new Set<() => void>();
 
 	constructor(
-		store: UsageLedger,
+		store: Pick<UsageLedger, "run">,
 		before: Promise<void> = Promise.resolve(),
 		readSessionUsage?: (timeZone: string) => Promise<Bucket[]>,
 	) {
@@ -85,7 +85,7 @@ export class UsageUI {
 			if (this.disposed || this.foreground || !ctx.hasUI) return;
 			this.toast(
 				ctx,
-				job.error
+				job.error !== undefined
 					? t("usage.failed", { error: job.error })
 					: job.state.warnings.length
 						? t("usage.retryPending")

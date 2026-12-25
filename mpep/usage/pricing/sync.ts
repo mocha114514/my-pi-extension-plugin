@@ -238,11 +238,20 @@ export class PriceSync {
 		await this.queue;
 	}
 
+	/** Roll back just the listener on a failed startup. A retry still needs the refresh queue. */
+	async stopReceiver(): Promise<void> {
+		const server = this.server;
+		this.server = undefined;
+		this.endpoint = undefined;
+		for (const socket of this.sockets) socket.destroy();
+		if (server?.listening) {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	}
+
 	async close(): Promise<void> {
 		this.stopped = true;
-		for (const socket of this.sockets) socket.destroy();
-		if (this.server?.listening)
-			await new Promise<void>((resolve) => this.server?.close(() => resolve()));
+		await this.stopReceiver();
 		await this.flush();
 	}
 }

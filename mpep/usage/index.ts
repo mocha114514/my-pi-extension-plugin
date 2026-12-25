@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
+	type TurnEndEvent,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { parseDays } from "./data.ts";
@@ -14,7 +15,30 @@ import { loadPrices, refreshPrices, savePrices } from "./pricing/prices.ts";
 import { currentOwner } from "./process/index.ts";
 import { Recorder } from "./ledger/recorder.ts";
 import { SessionUsageHistory, SessionUsageRecorder } from "./session-usage.ts";
+import type { Owner, UsageRow } from "./types.ts";
 import { UsageJob, UsageUI } from "./ui/controller.ts";
+
+/** Publish a recorder only after its header is durable. A listener without a recorder has no owner. */
+export async function startUsageRecorder(
+	root: string,
+	owner: Owner,
+	sync: Pick<PriceSync, "start" | "stopReceiver">,
+	onReceiverFailure: () => void,
+): Promise<Recorder> {
+	const endpoint = await sync.start().catch(async () => {
+		await sync.stopReceiver();
+		onReceiverFailure();
+		return undefined;
+	});
+	try {
+		const recorder = new Recorder(root, owner, undefined, endpoint);
+		await recorder.start();
+		return recorder;
+	} catch (error) {
+		if (endpoint) await sync.stopReceiver();
+		throw error;
+	}
+}
 
 export default function usageExtension(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("usage")) return;
@@ -49,24 +73,29 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	const start = (ctx: ExtensionContext) => {
 		activeContext = ctx;
 		starting ??= (async () => {
-			const owner = await currentOwner();
-			const endpoint = await sync.start().catch(() => {
+			recorder = await startUsageRecorder(root, await currentOwner(), sync, () => {
 				ctx.ui.notify(t("usage.receiverFailed"), "warning");
-				return undefined;
 			});
-			recorder = new Recorder(root, owner, undefined, endpoint);
-			await recorder.start();
 		})().catch(error => { starting = undefined; throw error; });
 		return starting;
 	};
 
-	const sampleEntries = (ctx: ExtensionContext, retiring = false): Promise<void> => {
+	const sampleEntries = (
+		ctx: ExtensionContext,
+		boundary?: TurnEndEvent | "retire" | "report",
+	): Promise<void> => {
 		if (stopped) return sampledWrites;
-		sampledWrites = samples.record(ctx.sessionManager, async (row) => {
+		const append = async (row: UsageRow) => {
 			await start(ctx);
 			if (!recorder) throw new Error("Usage recorder did not start");
 			await recorder.append(row);
-		}, retiring).catch((error) => {
+		};
+		const write = typeof boundary === "object"
+			? samples.recordTurn(ctx.sessionManager, append, boundary)
+			: samples.record(ctx.sessionManager, append, boundary === "retire");
+		// A report must fail instead of authorizing edits against a partial ledger.
+		if (boundary === "report") return write;
+		sampledWrites = write.catch((error) => {
 			ctx.ui.notify(t("usage.recordFailed", { error: String(error) }), "error");
 		});
 		return sampledWrites;
@@ -81,7 +110,9 @@ export default function usageExtension(pi: ExtensionAPI): void {
 			await sampleEntries(ctx);
 			if (!ctx.sessionManager.getSessionFile()) {
 				// Standalone usage, such as cache warming, may be appended while the session is idle.
-				sampling = setInterval(() => { void sampleEntries(ctx); }, 1000);
+				sampling = setInterval(() => {
+					if (!stopped && samples.shouldPoll(ctx.sessionManager)) void sampleEntries(ctx);
+				}, 1000);
 				sampling.unref();
 			}
 		} catch (error) {
@@ -89,9 +120,8 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// At turn_end Pi has persisted all finalized messages. Compaction and tree
-	// events only trigger a scan, since their payload need not identify the new entry.
-	pi.on("turn_end", (_event, ctx) => sampleEntries(ctx));
+	// Only turn_end supplies the persisted IDs. Other boundaries reconcile the whole log.
+	pi.on("turn_end", (event, ctx) => sampleEntries(ctx, event));
 	pi.on("agent_settled", (_event, ctx) => sampleEntries(ctx));
 	pi.on("session_compact", (_event, ctx) => sampleEntries(ctx));
 	pi.on("session_tree", (_event, ctx) => sampleEntries(ctx));
@@ -108,7 +138,7 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		if (event.reason === "fork" && event.targetSessionFile && forkEntryId) {
 			samples.handoffFork(ctx.sessionManager, forkEntryId, event.targetSessionFile);
 		}
-		const finalWrite = sampleEntries(ctx, event.reason !== "reload");
+		const finalWrite = sampleEntries(ctx, event.reason === "reload" ? undefined : "retire");
 		stopped = true;
 		ui.dispose();
 		await starting?.catch(() => {});
@@ -138,7 +168,7 @@ export default function usageExtension(pi: ExtensionAPI): void {
 					job = new UsageJob(
 						new UsageLedger(root),
 						start(ctx).then(async () => {
-							await sampleEntries(ctx);
+							await sampleEntries(ctx, "report");
 							await recorder?.flush();
 						}),
 						(timeZone) => history.collect(ctx.sessionManager, timeZone),

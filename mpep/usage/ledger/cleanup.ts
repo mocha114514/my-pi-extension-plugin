@@ -20,6 +20,12 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 			}
 			const previous = await store.baseline(id);
 			if (!previous) continue;
+			// An invalid snapshot still carries the last trusted offset and totals.
+			// Keep both the source and that journal reference, even for a dead owner.
+			if (previous.invalid) {
+				store.warn(`${id}: ${previous.invalid}`);
+				continue;
+			}
 			const key = JSON.stringify(previous.owner);
 			let state = identities.get(key);
 			if (!state) {
@@ -36,16 +42,18 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 				pending.reason = "incomplete";
 				continue;
 			}
-			if (
-				current.endOffset !== previous.endOffset ||
-				current.invalid !== previous.invalid
-			) {
+			if (current.invalid) {
+				// Damage between scan and final inspection: commit the marker once.
 				changed.push(current);
-				if (!current.invalid)
-					delta = combine(
-						delta,
-						difference(current.totals, previous.totals) ?? [],
-					);
+				store.warn(`${id}: ${current.invalid}`);
+				continue;
+			}
+			if (current.endOffset !== previous.endOffset) {
+				changed.push(current);
+				delta = combine(
+					delta,
+					difference(current.totals, previous.totals) ?? [],
+				);
 			}
 			deletions.push(id);
 		} catch (error) {

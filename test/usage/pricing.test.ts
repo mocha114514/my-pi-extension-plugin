@@ -152,3 +152,57 @@ test("response aliases remain reportable but cannot authorize a price edit, even
 		assert.throws(() => priceDraft("{}", row.target!, registry), { message: translate("price.ambiguousTarget") });
 	}
 });
+
+test("price cells and completion wait for standalone usage, including failed merges", async t => {
+	const { translate, target } = await setup(t);
+	const { newLedger, emptyTotals } = await import("../../mpep/usage/data.ts");
+	const { UsageJob } = await import("../../mpep/usage/ui/controller.ts");
+	const { buildReport } = await import("../../mpep/usage/ui/table.ts");
+	type Theme = Parameters<typeof buildReport>[2];
+	type Progress = Parameters<typeof buildReport>[0]["state"];
+	type ReportView = ReturnType<typeof buildReport>;
+	const theme = {
+		fg: (_color: string, text: string) => text,
+		bold: (text: string) => text,
+	} as Theme;
+	const local = {
+		...emptyTotals(),
+		date: "2026-04-01",
+		kind: "assistant:chat:" + target.chatApi,
+		provider: target.provider,
+		model: target.model,
+		calls: 1,
+		cost: 1,
+	};
+	const ledger = newLedger("UTC");
+	ledger.daily = [local];
+	const store = {
+		async run(notify?: (progress: Progress) => void) {
+			notify?.({ phase: "done", ledger, warnings: [], scanned: 1, removed: 0, swept: false });
+			return ledger;
+		},
+	};
+
+	for (const result of ["mixed", "direct", "failure"]) {
+		let partial: ReportView | undefined;
+		const job = new UsageJob(store, Promise.resolve(), async () => {
+			// The ledger has reported done, but provenance is still provisional.
+			partial = buildReport(job, 0, theme, 160);
+			if (result === "failure") throw new Error("unavailable");
+			return result === "mixed" ? [{ ...local, kind: "session:cache_warm" }] : [];
+		});
+		await job.promise;
+		assert.equal(partial?.status, translate("usage.reading"));
+		assert.deepEqual(partial?.models, []);
+		const final = buildReport(job, 0, theme, 160);
+		if (result === "failure") {
+			assert.equal(final.status, translate("usage.statusFailed", { error: "unavailable" }));
+			assert.deepEqual(final.models, []);
+		} else {
+			assert.equal(final.status, translate("usage.phase.done"));
+			assert.equal(final.models[0]?.chatApi, result === "mixed" ? undefined : target.chatApi);
+			assert.equal(job.state.ledger?.daily.length, result === "mixed" ? 2 : 1);
+		}
+		assert.deepEqual(ledger.daily, [local]);
+	}
+});

@@ -20,6 +20,8 @@ async function setup(t: TestContext) {
 	const history = new SessionUsageHistory();
 	const entries: unknown[] = [];
 	const reader = (file?: string) => ({
+		getSessionId: () => "fixture",
+		getLeafEntry: () => entries.at(-1),
 		getSessionFile: () => file,
 		getSessionDir: () => join(root, "sessions", "fixture"),
 		getEntries: () => entries.slice(),
@@ -157,4 +159,126 @@ test("in-memory charges survive a recorder reload without duplicate rows; failed
 	await new SessionUsageRecorder().record(manager, append, true);
 	assert.deepEqual(saved.map(row => row.kind), ["session:cache_warm", "tool"]);
 	assert.deepEqual(await history.collect(manager, "UTC"), []);
+});
+
+test("turn IDs avoid history copies; settlement catches other branches even after restoring the leaf", async t => {
+	const { recorder, entries, reader, saved, append, warm, tool } = await setup(t);
+	const manager = reader();
+	const snapshots = t.mock.method(manager, "getEntries");
+	const reply = {
+		type: "message", id: "reply", timestamp: warm.timestamp,
+		message: { role: "assistant", provider: "p", model: "m", usage: warm.usage },
+	};
+	const byId = new Map([[reply.id, reply], [tool.id, tool]]);
+	manager.getEntry = id => byId.get(id);
+	manager.getLeafEntry = () => tool;
+	entries.push(reply, tool);
+	recorder.observe(manager);
+	const turn = { messageEntryId: reply.id, toolResultEntryIds: [tool.id] };
+	await recorder.recordTurn(manager, append, turn);
+	await recorder.recordTurn(manager, append, turn);
+	assert.equal(snapshots.mock.callCount(), 0);
+	assert.deepEqual(saved.map(row => row.kind), ["assistant", "tool"]);
+
+	// These do not belong to the turn payload and need not be on the current branch.
+	entries.push(warm, { type: "compaction", id: "summary", timestamp: warm.timestamp, usage: warm.usage });
+	await recorder.record(manager, append);
+	entries.push({ ...warm, id: "other", kind: "side" });
+	await recorder.record(manager, append);
+	assert.deepEqual(saved.map(row => row.kind), ["assistant", "tool", "session:cache_warm", "compaction", "session:side"]);
+
+	// A discontinuous log must fall back to identity deduplication, not an old length.
+	entries.splice(0, entries.length, reply, { ...warm, id: "replacement", kind: "new" });
+	await recorder.record(manager, append);
+	assert.equal(saved.length, 6);
+	assert.equal(saved.at(-1)?.kind, "session:new");
+});
+
+test("idle polls skip unchanged logs, periodically catch hidden appends and retry partial writes", async t => {
+	const { recorder, entries, reader, saved, append, warm } = await setup(t);
+	const manager = reader();
+	const snapshots = t.mock.method(manager, "getEntries");
+	manager.getLeafEntry = () => warm;
+	let reads = 0;
+	entries.push({ ...warm, get usage() { reads++; return warm.usage; } });
+	await recorder.record(manager, append);
+	const initialReads = reads;
+	assert.ok(initialReads > 0);
+	const tick = async () => {
+		if (recorder.shouldPoll(manager)) await recorder.record(manager, append);
+	};
+	for (let i = 0; i < 10; i++) await tick();
+	assert.equal(snapshots.mock.callCount(), 1);
+	entries.push({ ...warm, id: "hidden", kind: "hidden" });
+	for (let i = 0; i < 30; i++) await tick();
+	assert.equal(snapshots.mock.callCount(), 2);
+	assert.equal(reads, initialReads, "the unchanged prefix was not sampled again");
+	assert.equal(saved.at(-1)?.kind, "session:hidden");
+
+	entries.push({ ...warm, id: "ok", kind: "ok" }, { ...warm, id: "retry", kind: "retry" });
+	await assert.rejects(recorder.record(manager, async row => {
+		if (row.kind === "session:retry") throw new Error("offline");
+		await append(row);
+	}), /offline/);
+	await tick();
+	assert.deepEqual(saved.map(row => row.kind), ["session:cache_warm", "session:hidden", "session:ok", "session:retry"]);
+});
+
+test("a slow write coalesces a burst and preserves the retirement snapshot across manager reuse", async t => {
+	const { recorder, entries, reader, saved, append, root, warm, tool } = await setup(t);
+	const manager = reader(join(root, "not-flushed.jsonl"));
+	recorder.observe(manager);
+	entries.push(tool, warm);
+	let release!: () => void;
+	const paused = new Promise<void>(resolve => { release = resolve; });
+	const first = recorder.record(manager, async row => {
+		await paused;
+		await append(row);
+	});
+	await Promise.resolve();
+	assert.equal(recorder.shouldPoll(manager), false);
+	let attempts = 0;
+	const save = async (row: Parameters<typeof append>[0]) => {
+		if (row.kind === "session:late" && ++attempts === 1) throw new Error("temporary failure");
+		await append(row);
+	};
+	const pending = recorder.record(manager, save);
+	for (let i = 0; i < 20; i++) {
+		assert.equal(recorder.record(manager, save), pending);
+	}
+	entries.push({ ...warm, id: "late", kind: "late" });
+	const final = recorder.record(manager, save, true);
+	entries.length = 0;
+	manager.getSessionId = () => "next";
+	manager.getSessionFile = () => join(root, "next.jsonl");
+	recorder.observe(manager);
+	release();
+	await Promise.all([first, pending, final]);
+	assert.equal(attempts, 2);
+	assert.deepEqual(saved.map(row => row.kind), ["tool", "session:cache_warm", "session:late"]);
+});
+
+test("a manager reused for reload, an in-memory fork and a new session has distinct boundaries", async t => {
+	const { recorder, entries, reader, saved, append, warm } = await setup(t);
+	const { SessionUsageRecorder } = await import("../../mpep/usage/session-usage.ts");
+	const manager = reader();
+	entries.push(warm);
+	await recorder.record(manager, append);
+	entries.push({ ...warm, id: "retry", kind: "retry" });
+	await assert.rejects(recorder.record(manager, async () => { throw new Error("offline"); }), /offline/);
+	const next = new SessionUsageRecorder();
+	next.observe(manager);
+	await next.record(manager, append, true);
+	assert.equal(saved.length, 2);
+
+	manager.getSessionId = () => "fork";
+	entries.splice(0, entries.length, { ...warm }, { ...warm, id: "child", kind: "child" });
+	next.observe(manager, true);
+	await next.record(manager, append, true);
+	assert.equal(saved.length, 3);
+	manager.getSessionId = () => "new";
+	entries.splice(0, entries.length, { ...warm });
+	next.observe(manager);
+	await next.record(manager, append);
+	assert.deepEqual(saved.map(row => row.kind), ["session:cache_warm", "session:retry", "session:child", "session:cache_warm"]);
 });
