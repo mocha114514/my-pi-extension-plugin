@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { AgentSessionRuntime, type AgentSession, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { AgentSessionRuntime, type AgentSession, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { ManagedProof, registerManagedProof, runnerEntries } from "./managed-proof.ts";
 
 type Notify = (message: string) => void;
@@ -71,6 +71,14 @@ export function protectDispatch(session: AgentSession, check: () => number): voi
 	session.followUp = async (...args) => { check(); return followUp(...args); };
 }
 
+/** Pi wraps select but calls through to the original UI. Pin both ends so a
+ * replacement on either object cannot inherit an outstanding decision. */
+function pinChannel(ui: ExtensionUIContext): () => boolean {
+	const { select, notify } = ui;
+	if (typeof select !== "function" || typeof notify !== "function") throw new Error("Missing managed approval channel");
+	return () => ui.select === select && ui.notify === notify;
+}
+
 export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHooks) {
 	let current: AgentSession | undefined;
 	let generation = 0;
@@ -89,11 +97,17 @@ export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHoo
 	function attach(session: AgentSession) {
 		current = session;
 		let proof: ManagedProof;
-		let lastReady: object | undefined;
+		let sourceCurrent: () => boolean;
+		let channelCurrent: (() => boolean) | undefined;
 		const check = () => {
-			if (session !== current || loading || !lastReady) throw new Error("Managed RPC session is not ready");
-			try { proof.verify(); }
-			catch (error) { revoke(); throw error; }
+			if (session !== current || loading || !channelCurrent) throw new Error("Managed RPC session is not ready");
+			try {
+				proof.verify();
+				if (!channelCurrent()) throw new Error("The managed approval channel changed");
+			} catch (error) {
+				revoke();
+				throw error;
+			}
 			return generation;
 		};
 		const prepare = () => {
@@ -133,11 +147,19 @@ export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHoo
 			revoke();
 			hooks.begin?.(session, generation, notify);
 		};
-		const ready = (extra = hooks.verify?.(session)) => {
+		const ready = () => {
 			if (session !== current || !loading) throw new Error("Cannot bind a stale managed RPC session");
-			lastReady = { ...extra, guard: proof.verify() };
+			const extra = hooks.verify?.(session);
+			const guard = proof.verify();
+			const runner = session.extensionRunner;
+			const ui = runner.getUIContext();
+			const wrapperCurrent = pinChannel(ui);
+			channelCurrent = () => runner.getUIContext() === ui && wrapperCurrent() && sourceCurrent();
+			if (!runner.hasUI() || runner.createContext().mode !== "rpc" || !channelCurrent()) {
+				throw new Error("Cannot verify the managed RPC approval channel");
+			}
 			loading = false;
-			publish("ready", lastReady);
+			publish("ready", { ...extra, guard });
 		};
 
 		const bind = session.bindExtensions.bind(session);
@@ -146,8 +168,9 @@ export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHoo
 				throw new Error("Missing managed RPC bindings");
 			}
 			const ui = bindings.uiContext;
-			notify = message => ui.notify(message);
 			try {
+				sourceCurrent = pinChannel(ui);
+				notify = ui.notify.bind(ui);
 				prepare();
 				hooks.attach?.(session, message => { if (session === current) notify(message); });
 				protectDispatch(session, check);
@@ -160,6 +183,12 @@ export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHoo
 		const reload = session.reload.bind(session);
 		session.reload = async options => {
 			check();
+			// Mirror Pi 1.11's two synchronous preconditions before entering any
+			// lifecycle hook. Only this no-op path can preserve the current proof;
+			// neither error text nor seeing the same runner after a failure suffices.
+			if (session.isStreaming) throw new Error("Wait for the current response to finish before reloading.");
+			if (session.isCompacting) throw new Error("Wait for compaction to finish before reloading.");
+
 			const previous = session.extensionRunner;
 			begin();
 			try {
@@ -176,17 +205,13 @@ export function superviseManagedSession(initial: AgentSession, hooks: RuntimeHoo
 						await options?.beforeSessionStart?.();
 					},
 				});
+				if (session.extensionRunner === previous) throw new Error("Managed reload did not replace the runner");
+				ready();
 			} catch (error) {
-				// A busy-session refusal before invalidation may keep exactly the
-				// prior runner. Never recover a partially replaced registration.
-				try {
-					if (session.extensionRunner !== previous || !lastReady) throw error;
-					hooks.restore?.(session);
-					ready(lastReady);
-				} catch { retireChild(error); }
-				throw error;
+				// Publishing loading permanently retires the previous generation.
+				// A partial reload must never replay cached ready evidence.
+				retireChild(error);
 			}
-			try { ready(); } catch (error) { retireChild(error); }
 		};
 		const dispose = session.dispose.bind(session);
 		session.dispose = () => {
