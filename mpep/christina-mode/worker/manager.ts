@@ -161,7 +161,7 @@ export class ChristinaWorkerManager {
 	private approvals = new WorkerApprovalBroker();
 	private relays = new WorkerRelayApprovals();
 	private readonly compaction = new WorkerCompaction();
-	private readonly prompt = new WorkerPrompt();
+	private readonly prompt = new WorkerPrompt(() => this.generation);
 	private detachListeners: Array<() => void> = [];
 	private externalSessionWarnedFor: string | undefined;
 	private sessionIdentityConflict: string | undefined;
@@ -685,6 +685,20 @@ export class ChristinaWorkerManager {
 			nextActions: [{ tool: "christina_approval", args: { action: "list", workerId: this.workerId } }],
 		});
 		return true;
+	}
+
+	/** Called synchronously before normal foreground retirement detaches the
+	 * client. Crashes, disconnected pipes and guarded releases own other paths. */
+	shutdownConflict(): string | undefined {
+		const client = this.client;
+		if (this.disposed || !client?.alive || client.hasExited() || this.status === "crashed" ||
+			this.startingClient === client || this.idleRelease || this.idleShutdownUncertain) return;
+		const binding = client.abortQueue?.binding;
+		if (!binding || binding.sessionId !== this.meta.sessionId) return;
+		if (!this.prompt.shutdownConflict(client) || !this.dirLock.verifyCurrentOwnership().ok) return;
+		// Re-read, rather than publishing a sample taken before the lease check.
+		if (this.client !== client || client.abortQueue.binding !== binding || !client.alive || client.hasExited()) return;
+		return this.prompt.shutdownConflict(client);
 	}
 
 	private handleRpcExit(client: ChristinaRpcClient, code: number | null): void {

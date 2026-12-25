@@ -359,11 +359,15 @@ export function retireFleet(fleet: FleetSession, sync: boolean, keepArchive = fa
 	stopped: Promise<void>;
 } {
 	const state = getSharedLifecycle();
+	// Only the departing owner explicitly closes its own session. Do not
+	// classify a parked handoff, stale-fleet cleanup or sync kill as a quit.
+	const normalExit = !sync && !keepArchive && owner !== undefined && owner === state.owner &&
+		state.fleet === fleet && owner.storageKey === fleet.key;
 	if (state.fleet === fleet) {
 		owner ??= state.owner;
 		state.fleet = undefined;
 	}
-	const managers = fleet.retire();
+	const managers = fleet.retire(normalExit);
 	if (fleet.ephemeral) {
 		// Record the exact archive generation before giving up ownership.
 		if (!keepArchive) recordEphemeralRosterCleanupOnExit(fleet.key, LAUNCH_CWD);

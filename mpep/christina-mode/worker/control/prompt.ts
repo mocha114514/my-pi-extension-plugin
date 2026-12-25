@@ -30,6 +30,10 @@ interface PromptDispatchInput {
 class QueueObservation {
 	private readonly key = randomBytes(16);
 	warning = "";
+	queued?: { steer: number; followUp: number };
+	pending?: object;
+
+	constructor(readonly binding: ChristinaRpcClient["abortQueue"]["binding"], readonly generation: number) {}
 
 	hint(text: string): string {
 		return createHmac("sha256", this.key).update(text).digest("hex").slice(0, 10);
@@ -44,6 +48,7 @@ class QueueObservation {
 			const first = items.slice(0, 3).map(text => this.hint(text));
 			return items.length ? `${items.length} [${first.join(", ")}${items.length > first.length ? ", …" : ""}]` : "0";
 		};
+		this.queued = steering.length || followUp.length ? { steer: steering.length, followUp: followUp.length } : undefined;
 		this.warning = steering.length || followUp.length
 			? ` Last observed Pi queue: steer=${describe(steering)}, followUp=${describe(followUp)}.` +
 				" Delivery and execution are uncertain. Compare text hints with queued sends (Pi may transform text)," +
@@ -57,13 +62,24 @@ export class WorkerPrompt {
 	onError?: (event: RpcEvent, formatted: string) => boolean;
 	inflight?: { startedAt: number; abort: (reason: Error) => void };
 
-	private readonly queues = new WeakMap<object, QueueObservation>();
+	private readonly queues = new WeakMap<ChristinaRpcClient, QueueObservation>();
+
+	constructor(private readonly generation: () => number = () => 0) {}
+
+	private current(client: ChristinaRpcClient): QueueObservation | undefined {
+		// A session-start binding rotates even when the same RPC pipe reopens
+		// the same archive. Never carry queue evidence across that boundary.
+		const observation = this.queues.get(client);
+		if (observation && observation.binding === client.abortQueue?.binding && observation.generation === this.generation()) {
+			return observation;
+		}
+	}
 
 	private queue(client: ChristinaRpcClient): QueueObservation {
-		// The session-start binding also changes on a rebind of the same RPC pipe.
-		const connection = client.abortQueue?.binding ?? client;
-		let observation = this.queues.get(connection);
-		if (!observation) this.queues.set(connection, observation = new QueueObservation());
+		const current = this.current(client);
+		if (current) return current;
+		const observation = new QueueObservation(client.abortQueue?.binding, this.generation());
+		this.queues.set(client, observation);
 		return observation;
 	}
 
@@ -71,13 +87,31 @@ export class WorkerPrompt {
 		this.queue(client).observe(event);
 	}
 
+	/** Snapshot only positive evidence. A queued ACK is historical, and a
+	 * completed task (even one not yet notified) cannot clear a later send.
+	 * One instruction can be visible in both sources, so never add the counts. */
+	shutdownConflict(client: ChristinaRpcClient): string | undefined {
+		const observation = this.current(client);
+		if (!observation) return;
+		const { queued, pending } = observation;
+		const unconfirmed = pending && client.hasUnconfirmedPrompt("instruction");
+		if (!queued && !unconfirmed) return;
+		// Do not persist even the connection-local text hints in the journal.
+		return [
+			queued && `Last observed Pi queue: steer=${queued.steer}, followUp=${queued.followUp}. Delivery and execution are uncertain.`,
+			unconfirmed && "A prompt acknowledgement is missing; execution is unknown.",
+			"Check history before resending.",
+		].filter(Boolean).join(" ");
+	}
+
 	/** Consume once: restarting an already disconnected worker is not a second loss. */
 	takeQueueWarning(client?: ChristinaRpcClient): string {
 		if (!client) return "";
-		const observation = this.queues.get(client.abortQueue?.binding ?? client);
+		const observation = this.current(client);
 		if (!observation) return "";
 		const warning = observation.warning;
 		observation.warning = "";
+		observation.queued = undefined;
 		return warning;
 	}
 
@@ -116,20 +150,37 @@ export class WorkerPrompt {
 				dispatchController.abort();
 			},
 		};
+		// Only ordinary instructions reach this point. A local reservation, Ask
+		// answer or management RPC must not be mistaken for a submitted task.
+		// The RPC fence survives cancellation; this token ties it to this send.
+		const observation = this.queue(client);
+		const ticket = {};
+		observation.pending = ticket;
+		const replied = () => {
+			if (observation.pending === ticket) observation.pending = undefined;
+		};
 		this.inflight = dispatchMonitor;
 		this.onError = waiter;
 		try {
 			const data = await client.prompt(
 				trimmed, streamingBehavior, dispatchController.signal, PROMPT_ACK_TIMEOUT_MS,
-				error => { if (input.isCurrent()) input.lateRejection(error); },
+				error => {
+					replied();
+					if (input.isCurrent()) input.lateRejection(error);
+				},
 				data => {
+					replied();
 					// A detached slash command can still change the active session. Reconcile
 					// the observed identity, never resend the prompt or start another turn.
 					if (readDisposition(data) === "handled") void refreshSession();
 					if (readDisposition(data) === "started" && input.isCurrent()) input.onStarted?.();
 				},
-				data => { if (readDisposition(data) === "started" && input.isCurrent()) input.onStarted?.(); },
+				data => {
+					replied();
+					if (readDisposition(data) === "started" && input.isCurrent()) input.onStarted?.();
+				},
 			);
+			replied();
 			const acknowledged = readDisposition(data);
 			if (acknowledged === undefined) {
 				// A correlated reply ends the transport fence, but its payload cannot
@@ -151,6 +202,7 @@ export class WorkerPrompt {
 					{ cause: unknown },
 				);
 			}
+			replied();
 			throw error;
 		} finally {
 			signal.removeEventListener("abort", onOuterAbort);
@@ -181,7 +233,7 @@ export class WorkerPrompt {
 			return `Handled by a worker extension (check ${input.statusCall()} if it started a background turn).`;
 		}
 		if (disposition === "queued") {
-			return `Worker queued a ${streamingBehavior} message (submitted text hint: ${this.queue(client).hint(trimmed)}). Delivery is not yet confirmed.`;
+			return `Worker queued a ${streamingBehavior} message (submitted text hint: ${observation.hint(trimmed)}). Delivery is not yet confirmed.`;
 		}
 		return "Message dispatched to the worker. Check this worker's unread events with christina_status; a notification does not guarantee a new turn.";
 	}

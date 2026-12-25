@@ -298,11 +298,15 @@ export class FleetSession {
 	}
 
 	private saveWorkerUnread(id: string, payload: ChristinaWorkerEventPayload): void {
+		this.stageWorkerUnread(id, payload);
+		this.tryFlushUnread();
+	}
+
+	private stageWorkerUnread(id: string, payload: ChristinaWorkerEventPayload): void {
 		const message = serializeChristinaJson(attachWorkerId(id, payload, this.roster.nameOf(id)));
 		const eventId = randomUUID();
 		(this.noticeIds ??= new WeakMap()).set(payload, eventId);
 		this.enqueueUnread({ id: eventId, workerId: id, message, createdAt: Date.now() });
-		this.tryFlushUnread();
 	}
 
 	private linkNotice(source: ChristinaWorkerEventPayload, notice: ChristinaWorkerNoticeEvent): ChristinaWorkerNoticeEvent {
@@ -489,9 +493,21 @@ export class FleetSession {
 		for (const notice of this.takeNotices()) this.binding?.wake(notice);
 	}
 
-	retire(): ChristinaWorkerManager[] {
+	retire(normalExit = false): ChristinaWorkerManager[] {
 		if (this.retired) return this.roster.managers();
 		this.retired = true;
+		if (normalExit && this.bindingCommitted) {
+			// One synchronous cut before detaching. Stage directly in the original
+			// unread journal: no wake, replay or second ID on publication retry.
+			for (const manager of this.roster.managers()) {
+				const id = manager.workerId;
+				if (manager.storageKey !== this.key || !this.roster.owns(id, manager)) continue;
+				const summary = manager.shutdownConflict?.();
+				if (summary && this.roster.owns(id, manager)) {
+					this.stageWorkerUnread(id, { eventType: "worker_shutdown_conflict", summary });
+				}
+			}
+		}
 		if (!this.tryFlushUnread() && this.pendingUnread?.size &&
 			this.unreadEvents?.preserveUnjournaled(this.pendingUnread.values())) {
 			this.pendingUnread.clear();
