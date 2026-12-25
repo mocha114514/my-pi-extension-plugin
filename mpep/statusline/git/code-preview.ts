@@ -330,11 +330,13 @@ export function showGitCodePreview(options: {
 	source: GitFileSource;
 	onClose: () => void;
 }): () => void {
+	const controller = new AbortController();
 	let closed = false;
 	let handle: OverlayHandle | undefined;
 	const close = () => {
 		if (closed) return;
 		closed = true;
+		controller.abort();
 		handle?.hide();
 		options.onClose();
 	};
@@ -347,7 +349,7 @@ export function showGitCodePreview(options: {
 		source: options.source,
 	});
 	handle = options.tui.showOverlay(panel, { anchor: "center", width: "96%", maxHeight: "90%", margin: 1 });
-	void readGitFileDiff(options.root, options.source, options.file).then(data => {
+	void readGitFileDiff(options.root, options.source, options.file, controller.signal).then(data => {
 		if (closed) return;
 		panel.setData(data);
 		options.tui.requestRender();

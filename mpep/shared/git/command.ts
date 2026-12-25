@@ -1,14 +1,24 @@
-/** Bounded, read-only Git plumbing shared by the on-demand preview readers. */
-import { execFile } from "node:child_process";
+/** Bounded, non-interactive Git plumbing shared by the footer and preview readers. */
+import childProcess from "node:child_process";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export const GIT_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
 
+interface GitCommandOptions {
+	input?: Buffer;
+	differencesAllowed?: boolean;
+	signal?: AbortSignal;
+}
+
 /** Close stdin even when empty so Git never waits for interactive input. */
-export function runGit(root: string, args: string[], input?: Buffer, differencesAllowed = false): Promise<Buffer> {
+export function runGit(root: string, args: string[], options: GitCommandOptions = {}): Promise<Buffer> {
+	const { input, differencesAllowed, signal } = options;
 	return new Promise((resolveOutput, reject) => {
-		const child = execFile("git", ["--no-optional-locks", ...args], {
+		// Node can spawn even for a pre-aborted signal. Do not start a cancelled job.
+		signal?.throwIfAborted();
+		const child = childProcess.execFile("git", ["--no-optional-locks", ...args], {
 			cwd: root,
+			signal,
 			encoding: "buffer",
 			maxBuffer: GIT_PREVIEW_MAX_BYTES,
 			timeout: 15_000,

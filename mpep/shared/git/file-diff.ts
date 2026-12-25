@@ -15,7 +15,7 @@ import { generateUnifiedPatch } from "@earendil-works/pi-coding-agent";
 import { constants } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { runGit, resolveGitPath } from "./command.ts";
+import { GIT_PREVIEW_MAX_BYTES as MAX_BYTES, runGit, resolveGitPath } from "./command.ts";
 import type { GitChangeFile } from "./changes.ts";
 import type { GitCommit } from "./history.ts";
 
@@ -59,7 +59,12 @@ type LoadState =
 	| { state: "tooLarge" }
 	| { state: "unavailable" };
 
-const MAX_BYTES = 16 * 1024 * 1024;
+interface DiffRequest {
+	root: string;
+	signal?: AbortSignal;
+}
+
+const MAX_LINES = 100_000;
 const BINARY_PROBE_BYTES = 8000;
 const MAX_DIFF_CELLS = 4_000_000;
 const PATCH_PATH = "file";
@@ -68,6 +73,15 @@ class DiffLimitError extends Error {
 	constructor() {
 		super("Git diff input exceeds the read bound");
 		this.name = "DiffLimitError";
+	}
+}
+
+// A pure insertion/deletion has a zero-sized edit grid. Bound the number of
+// row objects separately, before either side allocates an array of lines.
+function checkLineCount(text: string): void {
+	let lines = text.length && !text.endsWith("\n") ? 1 : 0;
+	for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
+		if (++lines > MAX_LINES) throw new DiffLimitError();
 	}
 }
 
@@ -171,6 +185,8 @@ function rowsFromPatch(patch: string, oldCount: number, newCount: number): GitDi
 
 /** Pure full-file diff. Both sides are normalized the same way before the patch is parsed. */
 export function createFullFileDiff(before: string, after: string): GitTextDiff {
+	checkLineCount(before);
+	checkLineCount(after);
 	const oldText = normalizeNewlines(before);
 	const newText = normalizeNewlines(after);
 	const oldLines = splitLines(oldText);
@@ -265,12 +281,13 @@ function decodeText(buffer: Buffer): string | undefined {
 	}
 }
 
-async function gitOutput(root: string, args: string[], input?: Buffer, differencesAllowed = false): Promise<Buffer | undefined> {
+async function gitOutput(request: DiffRequest, args: string[], input?: Buffer): Promise<Buffer | undefined> {
 	try {
-		const output = await runGit(root, args, input, differencesAllowed);
-		if (!Buffer.isBuffer(output)) return undefined;
+		const output = await runGit(request.root, args, { input, signal: request.signal });
+		request.signal?.throwIfAborted();
 		return output;
 	} catch (error) {
+		request.signal?.throwIfAborted();
 		if (limitError(error)) throw new DiffLimitError();
 		return undefined;
 	}
@@ -282,8 +299,8 @@ interface ObjectInfo {
 }
 
 /** `missing` is a successful answer that the name is absent. A thrown Git command is not. */
-async function describeObject(root: string, object: string): Promise<ObjectInfo | "missing" | undefined> {
-	const output = await gitOutput(root, ["cat-file", "--batch-check", "-Z"], Buffer.from(`${object}\0`));
+async function describeObject(request: DiffRequest, object: string): Promise<ObjectInfo | "missing" | undefined> {
+	const output = await gitOutput(request, ["cat-file", "--batch-check", "-Z"], Buffer.from(`${object}\0`));
 	if (!output) return undefined;
 	const end = output.indexOf(0);
 	if (end < 0) return undefined;
@@ -294,14 +311,14 @@ async function describeObject(root: string, object: string): Promise<ObjectInfo 
 	return { type: match[1].toLowerCase(), size: Number(match[2]) };
 }
 
-async function readBlob(root: string, object: string, allowMissing = false): Promise<LoadState> {
-	const info = await describeObject(root, object);
+async function readBlob(request: DiffRequest, object: string, allowMissing = false): Promise<LoadState> {
+	const info = await describeObject(request, object);
 	if (info === undefined) return { state: "unavailable" };
 	if (info === "missing") return allowMissing ? { state: "text", text: "" } : { state: "unavailable" };
 	// A gitlink is a commit, and a directory is a tree. Neither has text lines.
 	if (info.type !== "blob") return { state: "unavailable" };
 	if (info.size > MAX_BYTES) return { state: "tooLarge" };
-	const output = await gitOutput(root, ["cat-file", "--batch", "-Z"], Buffer.from(`${object}\0`));
+	const output = await gitOutput(request, ["cat-file", "--batch", "-Z"], Buffer.from(`${object}\0`));
 	if (!output) return { state: "unavailable" };
 	const headerEnd = output.indexOf(0);
 	if (headerEnd < 0 || output.length < headerEnd + 1 + info.size + 1) return { state: "unavailable" };
@@ -311,10 +328,10 @@ async function readBlob(root: string, object: string, allowMissing = false): Pro
 	return { state: "text", text };
 }
 
-async function declaredBinary(root: string, path: string, source?: string): Promise<boolean | undefined> {
+async function declaredBinary(request: DiffRequest, path: string, source?: string): Promise<boolean | undefined> {
 	const args = ["check-attr", "-z", "--stdin", "diff"];
 	if (source) args.splice(1, 0, "--source", source);
-	const output = await gitOutput(root, args, Buffer.from(`${path}\0`));
+	const output = await gitOutput(request, args, Buffer.from(`${path}\0`));
 	if (!output) return undefined;
 	const fields = output.toString("utf8").split("\0");
 	// path, attribute, value, trailing empty field.
@@ -329,7 +346,8 @@ function relativeParts(path: string): string[] | undefined {
 	return parts;
 }
 
-async function readWorktreeFile(root: string, path: string): Promise<LoadState | "absent"> {
+async function readWorktreeFile({ root, signal }: DiffRequest, path: string): Promise<LoadState | "absent"> {
+	signal?.throwIfAborted();
 	if (!resolveGitPath(root, path)) return { state: "unavailable" };
 	const parts = relativeParts(path);
 	if (!parts) return { state: "unavailable" };
@@ -341,6 +359,7 @@ async function readWorktreeFile(root: string, path: string): Promise<LoadState |
 	}
 	let current = root;
 	for (let index = 0; index < parts.length; index++) {
+		signal?.throwIfAborted();
 		const next = join(current, parts[index]);
 		const last = index === parts.length - 1;
 		let stat: Awaited<ReturnType<typeof lstat>>;
@@ -350,6 +369,7 @@ async function readWorktreeFile(root: string, path: string): Promise<LoadState |
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
 			return { state: "unavailable" };
 		}
+		signal?.throwIfAborted();
 		if (stat.isSymbolicLink()) {
 			if (last) {
 				// The file *is* the symlink. Its preview is the link text, never the target bytes.
@@ -385,13 +405,14 @@ async function readWorktreeFile(root: string, path: string): Promise<LoadState |
 		}
 		if (!contained(rootReal, parentReal)) return { state: "unavailable" };
 		if (stat.size > MAX_BYTES) return { state: "tooLarge" };
-		return readRegularFile(next, stat.size);
+		signal?.throwIfAborted();
+		return readRegularFile(next, stat.size, signal);
 	}
 	return { state: "unavailable" };
 }
 
 /** `O_NOFOLLOW` closes the race where the path becomes a symlink after lstat. */
-async function readRegularFile(path: string, size: number): Promise<LoadState> {
+async function readRegularFile(path: string, size: number, signal?: AbortSignal): Promise<LoadState> {
 	const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 	let handle: Awaited<ReturnType<typeof open>>;
 	try {
@@ -400,7 +421,9 @@ async function readRegularFile(path: string, size: number): Promise<LoadState> {
 		return { state: "unavailable" };
 	}
 	try {
+		signal?.throwIfAborted();
 		const stat = await handle.stat();
+		signal?.throwIfAborted();
 		if (!stat.isFile()) return { state: "unavailable" };
 		if (stat.size > MAX_BYTES) return { state: "tooLarge" };
 		if (stat.size !== size) return { state: "unavailable" };
@@ -408,6 +431,7 @@ async function readRegularFile(path: string, size: number): Promise<LoadState> {
 		let offset = 0;
 		while (offset < data.length) {
 			const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+			signal?.throwIfAborted();
 			if (bytesRead === 0) return { state: "unavailable" };
 			offset += bytesRead;
 		}
@@ -415,6 +439,7 @@ async function readRegularFile(path: string, size: number): Promise<LoadState> {
 		if (text === undefined) return { state: "binary" };
 		return { state: "text", text };
 	} catch (error) {
+		signal?.throwIfAborted();
 		if (limitError(error)) return { state: "tooLarge" };
 		return { state: "unavailable" };
 	} finally {
@@ -422,12 +447,13 @@ async function readRegularFile(path: string, size: number): Promise<LoadState> {
 	}
 }
 
-async function readHead(root: string): Promise<string | null | undefined> {
+async function readHead({ root, signal }: DiffRequest): Promise<string | null | undefined> {
 	let output: Buffer | undefined;
 	try {
-		output = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], undefined, true);
+		output = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal });
 	} catch (error) {
 		if (limitError(error)) throw new DiffLimitError();
+		signal?.throwIfAborted();
 		// A quiet missing HEAD is exit 1. Any other failure is not an empty history.
 		if ((error as { code?: number | string }).code === 1) return null;
 		return undefined;
@@ -438,8 +464,8 @@ async function readHead(root: string): Promise<string | null | undefined> {
 	return isOid(hash) ? hash.toLowerCase() : undefined;
 }
 
-async function revisionReady(root: string, hash: string): Promise<boolean | undefined> {
-	const info = await describeObject(root, hash);
+async function revisionReady(request: DiffRequest, hash: string): Promise<boolean | undefined> {
+	const info = await describeObject(request, hash);
 	if (info === undefined) return undefined;
 	if (info === "missing") return false;
 	return info.type === "commit";
@@ -452,85 +478,93 @@ function combine(before: LoadState, after: LoadState): GitFileDiff {
 	return createFullFileDiff(before.text, after.text);
 }
 
-async function applyBinaryAttribute(root: string, path: string, loaded: LoadState, source?: string): Promise<LoadState> {
+async function applyBinaryAttribute(request: DiffRequest, path: string, loaded: LoadState, source?: string): Promise<LoadState> {
 	if (loaded.state === "tooLarge" || loaded.state === "unavailable" || (loaded.state === "text" && loaded.text === "")) return loaded;
-	const binary = await declaredBinary(root, path, source);
+	const binary = await declaredBinary(request, path, source);
 	// A failed attribute lookup must not hide text that we already decoded.
 	if (binary) return { state: "binary" };
 	return loaded;
 }
 
-async function readWorkspaceSide(root: string, file: GitChangeFile, head: string | null): Promise<{ before: LoadState; after: LoadState }> {
+async function readWorkspaceSide(request: DiffRequest, file: GitChangeFile, head: string | null): Promise<{ before: LoadState; after: LoadState }> {
 	const headBlob = recordedHeadBlob(file);
 	let before: LoadState;
 	if (headBlob) {
-		const info = await describeObject(root, headBlob);
-		if (info === undefined || info === "missing" || info.type !== "blob") before = { state: "unavailable" };
-		else if (info.size > MAX_BYTES) before = { state: "tooLarge" };
-		else before = await readBlob(root, headBlob);
-		// Status asserts this HEAD blob exists; missing local objects are not empty files.
-		if (info === "missing") before = { state: "unavailable" };
+		// readBlob already checks the recorded object type and size. Unlike a new
+		// path, a missing recorded blob cannot be treated as an empty file.
+		before = await readBlob(request, headBlob);
 	} else if (head) {
 		const beforePath = file.originalPath ?? file.path;
-		if (!resolveGitPath(root, beforePath)) before = { state: "unavailable" };
-		else before = await readBlob(root, `${head}:${beforePath}`, true);
+		if (!resolveGitPath(request.root, beforePath)) before = { state: "unavailable" };
+		else before = await readBlob(request, `${head}:${beforePath}`, true);
 	} else {
 		before = { state: "text", text: "" };
 	}
-	const disk = await readWorktreeFile(root, file.path);
+	const disk = await readWorktreeFile(request, file.path);
 	let after: LoadState;
 	if (disk === "absent") after = file.deleted ? { state: "text", text: "" } : { state: "unavailable" };
 	else after = disk;
 	const attributePath = file.path;
-	before = await applyBinaryAttribute(root, file.originalPath ?? attributePath, before, head ?? undefined);
-	after = await applyBinaryAttribute(root, attributePath, after);
+	before = await applyBinaryAttribute(request, file.originalPath ?? attributePath, before, head ?? undefined);
+	after = await applyBinaryAttribute(request, attributePath, after);
 	return { before, after };
 }
 
-async function readCommitSide(root: string, commit: GitCommit, file: GitChangeFile): Promise<{ before: LoadState; after: LoadState } | undefined> {
+async function readCommitSide(request: DiffRequest, commit: GitCommit, file: GitChangeFile): Promise<{ before: LoadState; after: LoadState } | undefined> {
 	if (!isOid(commit.hash)) return undefined;
 	const hash = commit.hash.toLowerCase();
-	const ready = await revisionReady(root, hash);
+	const ready = await revisionReady(request, hash);
 	if (ready !== true) return undefined;
 	const parents = Array.isArray(commit.parents) ? commit.parents : undefined;
 	if (!parents || parents.some(parent => !isOid(parent))) return undefined;
 	const parent = parents[0]?.toLowerCase();
 	if (parent) {
-		const parentReady = await revisionReady(root, parent);
+		const parentReady = await revisionReady(request, parent);
 		if (parentReady !== true) return undefined;
 	}
 	const beforePath = file.originalPath ?? file.path;
 	const afterPath = file.path;
-	if (!resolveGitPath(root, beforePath) || !resolveGitPath(root, afterPath)) return undefined;
+	if (!resolveGitPath(request.root, beforePath) || !resolveGitPath(request.root, afterPath)) return undefined;
 	const before = parent
-		? await readBlob(root, `${parent}:${beforePath}`, file.categories.includes("added"))
+		? await readBlob(request, `${parent}:${beforePath}`, file.categories.includes("added"))
 		: { state: "text", text: "" } satisfies LoadState;
-	const after = await readBlob(root, `${hash}:${afterPath}`, file.deleted);
+	const after = await readBlob(request, `${hash}:${afterPath}`, file.deleted);
 	return {
-		before: await applyBinaryAttribute(root, beforePath, before, parent),
-		after: await applyBinaryAttribute(root, afterPath, after, hash),
+		before: await applyBinaryAttribute(request, beforePath, before, parent),
+		after: await applyBinaryAttribute(request, afterPath, after, hash),
 	};
 }
 
-export async function readGitFileDiff(root: string, source: GitFileSource, file: GitChangeFile): Promise<GitFileDiff> {
+export async function readGitFileDiff(
+	root: string,
+	source: GitFileSource,
+	file: GitChangeFile,
+	signal?: AbortSignal,
+): Promise<GitFileDiff> {
+	const request = { root, signal };
 	try {
+		signal?.throwIfAborted();
 		if (!file?.path || !resolveGitPath(root, file.path)) return { kind: "unavailable" };
 		if (file.originalPath && !resolveGitPath(root, file.originalPath)) return { kind: "unavailable" };
 		// The change list already asked Git, which classified this path as binary.
 		if (file.kind === "binary") return { kind: "binary" };
 		if (source.kind === "workspace") {
-			const head = await readHead(root);
+			const head = await readHead(request);
+			signal?.throwIfAborted();
 			if (head === undefined) return { kind: "unavailable" };
-			const sides = await readWorkspaceSide(root, file, head);
+			const sides = await readWorkspaceSide(request, file, head);
+			signal?.throwIfAborted();
 			return combine(sides.before, sides.after);
 		}
 		if (source.kind === "commit") {
-			const sides = await readCommitSide(root, source.commit, file);
+			const sides = await readCommitSide(request, source.commit, file);
 			if (!sides) return { kind: "unavailable" };
+			signal?.throwIfAborted();
 			return combine(sides.before, sides.after);
 		}
 		return { kind: "unavailable" };
 	} catch (error) {
+		signal?.throwIfAborted();
 		if (limitError(error)) return { kind: "tooLarge" };
 		return { kind: "unavailable" };
 	}

@@ -6,10 +6,7 @@
  * that drawn". Keeping the two apart lets the parsing rules and the refresh schedule be unit
  * tested without a terminal, and lets the display be restyled without touching the grammar.
  */
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { runGit } from "./command.ts";
 
 /** Change counts by category, using the same letters as `git status --short`. */
 export interface GitChangeCounts {
@@ -166,37 +163,31 @@ export function formatGitStatus(snapshot: GitStatusSnapshot, detachedLabel: stri
  * `--no-optional-locks` keeps us from rewriting the index behind a concurrent git.
  */
 // Expand untracked directories so the footer and preview count the same actual files.
-const STATUS_ARGS = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=all"];
-/** A busy repository prints one line per changed path, so allow a generous pipe. */
-const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const STATUS_ARGS = ["status", "--porcelain=v2", "--branch", "--untracked-files=all"];
 
 /** Throws when git is missing or `cwd` is not inside a repository. */
-export async function readGitStatus(cwd: string): Promise<GitStatusSnapshot> {
-	const { stdout } = await execFileAsync("git", STATUS_ARGS, {
-		cwd,
-		maxBuffer: MAX_OUTPUT_BYTES,
-		windowsHide: true,
-	});
-	return parseGitStatus(stdout);
+export async function readGitStatus(cwd: string, signal?: AbortSignal): Promise<GitStatusSnapshot> {
+	const stdout = await runGit(cwd, STATUS_ARGS, { signal });
+	signal?.throwIfAborted();
+	return parseGitStatus(stdout.toString("utf8"));
 }
 
-/** Repository root for `cwd`, or null when there is none. */
-export async function resolveGitRoot(cwd: string): Promise<string | null> {
+/** Repository root for the working directory, or null when there is none. */
+export async function resolveGitRoot(cwd: string, signal?: AbortSignal): Promise<string | null> {
 	try {
-		const { stdout } = await execFileAsync("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], {
-			cwd,
-			windowsHide: true,
-		});
-		return stdout.trim() || null;
+		const stdout = await runGit(cwd, ["rev-parse", "--show-toplevel"], { signal });
+		// Spaces at the end of a directory name are significant.
+		return stdout.toString("utf8").replace(/\r?\n$/, "") || null;
 	} catch {
+		signal?.throwIfAborted();
 		return null;
 	}
 }
 
 /** Where a tracker gets its data. Swapped out in tests to avoid spawning git. */
 export interface GitStatusSource {
-	readStatus(cwd: string): Promise<GitStatusSnapshot>;
-	resolveRoot(cwd: string): Promise<string | null>;
+	readStatus(cwd: string, signal?: AbortSignal): Promise<GitStatusSnapshot>;
+	resolveRoot(cwd: string, signal?: AbortSignal): Promise<string | null>;
 }
 
 /** The production source: the local `git` binary. */
@@ -224,9 +215,8 @@ export class GitStatusTracker {
 	private projectRoot: string | null = null;
 	/** cwd the cached root was resolved for, so a session cwd change re-resolves it. */
 	private rootCwd: string | null = null;
-	private rootResolved = false;
 	private timer: ReturnType<typeof setInterval> | null = null;
-	private inFlight = false;
+	private inFlight?: AbortController;
 	private pending = false;
 	private manualQueued = false;
 	private refreshedAt = 0;
@@ -253,6 +243,8 @@ export class GitStatusTracker {
 	stop(): void {
 		if (this.timer !== null) clearInterval(this.timer);
 		this.timer = null;
+		this.inFlight?.abort();
+		this.inFlight = undefined;
 		this.pending = false;
 		this.manualQueued = false;
 	}
@@ -291,34 +283,49 @@ export class GitStatusTracker {
 	}
 
 	private async probe(): Promise<void> {
+		if (this.timer === null) return;
 		if (this.inFlight) {
 			this.pending = true;
 			return;
 		}
-		this.inFlight = true;
+		const controller = new AbortController();
+		const { signal } = controller;
+		this.inFlight = controller;
 		const manual = this.manualQueued;
 		this.manualQueued = false;
 		const cwd = this.options.getCwd();
 		try {
 			if (this.rootCwd !== cwd) {
 				this.rootCwd = cwd;
-				this.rootResolved = false;
 				this.projectRoot = null;
+				this.snapshot = null;
 			}
-			if (!this.rootResolved) {
-				this.projectRoot = await this.source.resolveRoot(cwd);
-				this.rootResolved = true;
-			}
-			this.snapshot = await this.source.readStatus(cwd);
-			if (manual) this.refreshedAt = Date.now();
+			// Only cache successful lookups. A manual refresh also discovers a new
+			// nested repo without waiting for the session's working directory to change.
+			const root = !manual && this.projectRoot
+				? this.projectRoot
+				: await this.source.resolveRoot(cwd, signal);
+			if (signal.aborted || cwd !== this.options.getCwd()) return;
+			// Never expose clickable root-relative paths against a fallback subdirectory.
+			const snapshot = root ? await this.source.readStatus(cwd, signal) : null;
+			if (signal.aborted || cwd !== this.options.getCwd()) return;
+			this.projectRoot = root;
+			this.snapshot = snapshot;
+			if (manual && snapshot) this.refreshedAt = Date.now();
 		} catch {
-			this.snapshot = null;
+			if (!signal.aborted && cwd === this.options.getCwd()) {
+				this.projectRoot = null;
+				this.snapshot = null;
+			}
 		} finally {
-			this.inFlight = false;
-			this.options.onUpdate?.();
-			if (this.pending) {
-				this.pending = false;
-				void this.probe();
+			// A stopped probe may settle after start() has already launched a new one.
+			if (this.inFlight === controller) {
+				this.inFlight = undefined;
+				if (cwd === this.options.getCwd()) this.options.onUpdate?.();
+				if (this.pending) {
+					this.pending = false;
+					void this.probe();
+				}
 			}
 		}
 	}

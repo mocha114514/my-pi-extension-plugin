@@ -135,11 +135,11 @@ export function parseGitNumstat(output: string): Map<string, LineCounts> {
 }
 
 /** Stream complete new files; large text files do not need to fit into a JavaScript string. */
-async function countNewFile(path: string, forceText: boolean): Promise<LineCounts> {
+async function countNewFile(path: string, forceText: boolean, signal?: AbortSignal): Promise<LineCounts> {
 	let lines = 0;
 	let last = -1;
 	let probed = 0;
-	for await (const chunk of createReadStream(path)) {
+	for await (const chunk of createReadStream(path, { signal })) {
 		const bytes = chunk as Buffer;
 		const probe = bytes.subarray(0, Math.max(0, BINARY_PROBE_BYTES - probed));
 		if (!forceText && probe.includes(0)) return { additions: null, deletions: null };
@@ -150,9 +150,10 @@ async function countNewFile(path: string, forceText: boolean): Promise<LineCount
 	return { additions: lines + (last !== -1 && last !== 10 ? 1 : 0), deletions: 0 };
 }
 
-async function isBinaryFile(path: string): Promise<boolean> {
+async function isBinaryFile(path: string, signal?: AbortSignal): Promise<boolean> {
 	const file = await open(path, "r");
 	try {
+		signal?.throwIfAborted();
 		const buffer = Buffer.alloc(BINARY_PROBE_BYTES);
 		const { bytesRead } = await file.read(buffer);
 		return buffer.subarray(0, bytesRead).includes(0);
@@ -168,11 +169,11 @@ function assignCounts(file: GitChangeFile, counts: LineCounts): void {
 }
 
 /** Compare a real worktree file to its HEAD blob when the index obscures their relationship. */
-async function compareHeadFile(root: string, file: StatusFile, target: string): Promise<LineCounts> {
-	const original = await git(root, ["cat-file", "blob", file.headObject!]);
+async function compareHeadFile(root: string, file: StatusFile, target: string, signal?: AbortSignal): Promise<LineCounts> {
+	const original = await git(root, ["cat-file", "blob", file.headObject!], { signal });
 	const output = await git(root, [
 		"diff", "--no-index", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--", "-", target,
-	], original, true);
+	], { input: original, differencesAllowed: true, signal });
 	return parseGitNumstat(output.toString("utf8")).values().next().value ?? { additions: 0, deletions: 0 };
 }
 
@@ -184,33 +185,40 @@ async function visitFiles(files: StatusFile[], visit: (file: StatusFile) => Prom
 	}));
 }
 
-export async function readGitChanges(root: string): Promise<GitChangeFile[]> {
+export async function readGitChanges(root: string, signal?: AbortSignal): Promise<GitChangeFile[]> {
 	const [status, head] = await Promise.all([
-		git(root, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
-		git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).then(value => value.toString("utf8").trim()).catch(error => {
+		git(root, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], { signal }),
+		git(root, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal }).then(value => value.toString("utf8").trim()).catch(error => {
 			if ((error as { code?: string | number }).code === 1) return null;
 			throw error;
 		}),
 	]);
+	signal?.throwIfAborted();
 	const files = parseGitChangeFiles(status.toString("utf8")).filter(file => localPath(root, file.path) !== undefined);
 	if (files.length === 0) return [];
 	const [diff, attributes] = await Promise.all([
 		head === null ? Promise.resolve(Buffer.alloc(0)) : git(root, [
 			"-c", "diff.relative=false", "diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--find-renames", head, "--",
-		]).catch(() => null),
-		git(root, ["check-attr", "-z", "--stdin", "diff"], Buffer.from(files.map(file => file.path + "\0").join(""))).catch(() => Buffer.alloc(0)),
+		], { signal }).catch(() => null),
+		git(root, ["check-attr", "-z", "--stdin", "diff"], {
+			signal,
+			input: Buffer.from(files.map(file => file.path + "\0").join("")),
+		}).catch(() => Buffer.alloc(0)),
 	]);
+	signal?.throwIfAborted();
 	const counts = diff === null ? undefined : parseGitNumstat(diff.toString("utf8"));
 	const diffAttributes = new Map<string, string>();
 	const values = attributes.toString("utf8").split("\0");
 	for (let index = 0; index + 2 < values.length; index += 3) diffAttributes.set(values[index], values[index + 2]);
 	await visitFiles(files, async file => {
+		signal?.throwIfAborted();
 		const target = localPath(root, file.path)!;
 		try {
 			const stat = await lstat(target).catch(error => {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 				throw error;
 			});
+			signal?.throwIfAborted();
 			file.deleted = stat === undefined;
 			if (file.categories.includes("conflicted")) return;
 			// RD keeps the destination in status, but HEAD records the final
@@ -236,11 +244,11 @@ export async function readGitChanges(root: string): Promise<GitChangeFile[]> {
 			}
 			if (file.categories.includes("untracked") || head === null) {
 				if (file.headObject && head !== null && !stat.isSymbolicLink()) {
-					assignCounts(file, await compareHeadFile(root, file, target));
+					assignCounts(file, await compareHeadFile(root, file, target, signal));
 				} else if (stat.isSymbolicLink()) {
 					const link = await readlink(target);
 					assignCounts(file, { additions: link.split("\n").length - (link.endsWith("\n") ? 1 : 0), deletions: 0 });
-				} else assignCounts(file, await countNewFile(target, attribute === "set"));
+				} else assignCounts(file, await countNewFile(target, attribute === "set", signal));
 			} else if (
 				file.categories.includes("renamed") &&
 				file.originalPath &&
@@ -250,19 +258,21 @@ export async function readGitChanges(root: string): Promise<GitChangeFile[]> {
 				// A rename staged before a large worktree edit can fall below Git's
 				// rename threshold in the HEAD diff. Compare the known original blob
 				// instead of losing its deletions in separate delete/add records.
-				if (!stat.isSymbolicLink()) assignCounts(file, await compareHeadFile(root, file, target));
+				if (!stat.isSymbolicLink()) assignCounts(file, await compareHeadFile(root, file, target, signal));
 			} else if (recorded) assignCounts(file, recorded);
 			else if (counts) {
 				// Absence from a successful HEAD diff means the staged edit was
 				// canceled in the worktree. Binary files still must not show fake lines.
-				const binary = !stat.isSymbolicLink() && attribute !== "set" && await isBinaryFile(target);
+				const binary = !stat.isSymbolicLink() && attribute !== "set" && await isBinaryFile(target, signal);
 				assignCounts(file, { additions: binary ? null : 0, deletions: binary ? null : 0 });
 			}
 		} catch {
+			signal?.throwIfAborted();
 			file.kind = "unavailable";
 			file.additions = null;
 			file.deletions = null;
 		}
 	});
+	signal?.throwIfAborted();
 	return files.sort(compareGitFiles);
 }

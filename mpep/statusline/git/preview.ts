@@ -485,6 +485,8 @@ export function showGitPreview(options: {
 	onClose: () => void;
 }): () => void {
 	const { tui, root } = options;
+	const controller = new AbortController();
+	const { signal } = controller;
 	let closed = false;
 	let handle: OverlayHandle | undefined;
 	let closeFile: (() => void) | undefined;
@@ -492,6 +494,7 @@ export function showGitPreview(options: {
 		if (closed) return;
 		closed = true;
 		panel.dispose();
+		controller.abort();
 		closeFile?.();
 		handle?.hide();
 		options.onClose();
@@ -501,8 +504,8 @@ export function showGitPreview(options: {
 		maxHeight: () => Math.max(1, Math.min(tui.terminal.rows - 2, Math.floor(tui.terminal.rows * 0.8))),
 		requestRender: () => { if (!closed) tui.requestRender(); },
 		onClose: close,
-		loadHistory: page => readGitHistory(root, page),
-		loadCommit: commit => readCommitChanges(root, commit),
+		loadHistory: page => readGitHistory(root, { ...page, signal }),
+		loadCommit: commit => readCommitChanges(root, commit, signal),
 		onOpen: async (file, source) => {
 			if (closed) return;
 			closeFile?.();
@@ -518,7 +521,7 @@ export function showGitPreview(options: {
 	});
 	handle = tui.showOverlay(panel, { anchor: "center", width: "90%", maxHeight: "80%", margin: 1 });
 	panel.start();
-	void readGitChanges(root).then(files => {
+	void readGitChanges(root, signal).then(files => {
 		if (closed) return;
 		panel.setFiles(files);
 		tui.requestRender();

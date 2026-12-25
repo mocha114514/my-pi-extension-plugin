@@ -24,14 +24,16 @@ export async function readGitHistory(root: string, options: {
 	anchor?: string;
 	skip?: number;
 	limit?: number;
+	signal?: AbortSignal;
 } = {}): Promise<GitHistoryPage> {
+	const { signal } = options;
 	const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 10)));
 	const skip = Math.max(0, Math.floor(options.skip ?? 0));
 	if (!Number.isFinite(limit) || !Number.isSafeInteger(skip)) throw new Error("Invalid history page");
 	let anchor = options.anchor;
 	if (anchor === undefined) {
 		try {
-			anchor = (await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"])).toString("utf8").trim();
+			anchor = (await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal })).toString("utf8").trim();
 		} catch (error) {
 			if ((error as { code?: number | string }).code === 1) return { commits: [], hasMore: false };
 			throw error;
@@ -41,7 +43,8 @@ export async function readGitHistory(root: string, options: {
 	const output = await runGit(root, [
 		"log", "-z", "--format=%H%x00%P%x00%cs%x00%s",
 		`--max-count=${limit + 1}`, `--skip=${skip}`, anchor, "--",
-	]);
+	], { signal });
+	signal?.throwIfAborted();
 	const fields = output.toString("utf8").split("\0");
 	if (fields.at(-1) === "") fields.pop();
 	if (fields.length % 4 !== 0) throw new Error("Malformed Git history output");
@@ -68,11 +71,11 @@ const categories: Record<string, GitChangeCategory> = {
 };
 
 /** Merge commits are compared with their first parent, like a linear mainline. */
-export async function readCommitChanges(root: string, commit: GitCommit): Promise<GitChangeFile[]> {
+export async function readCommitChanges(root: string, commit: GitCommit, signal?: AbortSignal): Promise<GitChangeFile[]> {
 	if (!objectId.test(commit.hash) || commit.parents.some(parent => !objectId.test(parent))) {
 		throw new Error("Invalid commit object ID");
 	}
-	const base = commit.parents[0] ?? (await runGit(root, ["hash-object", "-t", "tree", "--stdin"], Buffer.alloc(0)))
+	const base = commit.parents[0] ?? (await runGit(root, ["hash-object", "-t", "tree", "--stdin"], { signal }))
 		.toString("utf8").trim();
 	const args = [
 		// Historical classification must use that tree, not today's .gitattributes.
@@ -82,9 +85,10 @@ export async function readCommitChanges(root: string, commit: GitCommit): Promis
 	];
 	const revisions = [base, commit.hash, "--"];
 	const [names, numbers] = await Promise.all([
-		runGit(root, [...args, "--name-status", "-z", ...revisions]),
-		runGit(root, [...args, "--numstat", "-z", ...revisions]),
+		runGit(root, [...args, "--name-status", "-z", ...revisions], { signal }),
+		runGit(root, [...args, "--numstat", "-z", ...revisions], { signal }),
 	]);
+	signal?.throwIfAborted();
 	const counts = parseGitNumstat(numbers.toString("utf8"));
 	const records = names.toString("utf8").split("\0");
 	const files: GitChangeFile[] = [];
