@@ -7,20 +7,16 @@ import { LIST_STATE_ENTRY, ListStore } from "./store.ts";
 import { registerListTools } from "./tools.ts";
 import { installListWidget, type ListWidget } from "./widget.ts";
 
-const SLOT = Symbol.for("mpep.list.dispose.v1");
-const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-
 export default function listExtension(pi: ExtensionAPI): void {
-	installations[SLOT]?.();
 	if (!isPluginEnabled("list")) return;
-	let active = true;
-	let sessionId: string | undefined;
+	let phase: "active" | "detached" | "retired" = "active";
+	let binding: { manager: ExtensionContext["sessionManager"]; id: string; store: ListStore } | undefined;
 	let widget: ListWidget | undefined;
-	const store = new ListStore(
-		state => pi.appendEntry(LIST_STATE_ENTRY, state),
-		() => widget?.changed(),
-	);
 	const compaction = new ListCompaction(pi);
+
+	const boundStore = (ctx: ExtensionContext) =>
+		binding?.manager === ctx.sessionManager && binding.id === ctx.sessionManager.getSessionId()
+			? binding.store : undefined;
 
 	const report = (ctx: ExtensionContext, error: unknown) => {
 		// Never project the previous binding's list after a failed restore.
@@ -31,7 +27,7 @@ export default function listExtension(pi: ExtensionAPI): void {
 	};
 
 	const cursor = new CompactionCursor();
-	const restoreBranch = (ctx: ExtensionContext) => {
+	const restoreBranch = (ctx: ExtensionContext, store: ListStore) => {
 		cursor.bind(ctx);
 		try {
 			compaction.restore(ctx, store.read());
@@ -41,36 +37,37 @@ export default function listExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const bind = (ctx: ExtensionContext) => {
+	const bind = (ctx: ExtensionContext, reload = false): ListStore => {
 		widget?.dispose();
 		widget = undefined;
-		sessionId = ctx.sessionManager.getSessionId();
-		store.restore(ctx.sessionManager);
-		restoreBranch(ctx);
-		widget = installListWidget(ctx, listNumber => {
+		let store = reload ? undefined : boundStore(ctx);
+		if (!store) {
+			const manager = ctx.sessionManager;
+			store = new ListStore(
+				state => pi.appendEntry(LIST_STATE_ENTRY, state),
+				() => widget?.changed(),
+			);
+			binding = { manager, id: manager.getSessionId(), store };
+			store.restore(manager);
+			restoreBranch(ctx, store);
+		}
+		// Pi's ctx.ui is a live getter. Disposal must remove the widget from
+		// the UI that installed it, not from a newly bound SDK frontend.
+		const owner: ExtensionContext = Object.create(ctx, { ui: { value: ctx.ui } });
+		widget = installListWidget(owner, listNumber => {
 			try { return store.read(listNumber); }
 			catch { return undefined; }
 		}, () => {
 			try { return store.count; }
 			catch { return 0; }
 		});
-	};
-
-	const getStore = (ctx: ExtensionContext): ListStore => {
-		if (!active) throw new Error("The checklist extension is no longer active.");
-		if (sessionId !== ctx.sessionManager.getSessionId()) bind(ctx);
 		return store;
 	};
 
-	const dispose = () => {
-		if (!active) return;
-		active = false;
-		widget?.dispose();
-		widget = undefined;
-		compaction.reset();
-		if (installations[SLOT] === dispose) delete installations[SLOT];
+	const getStore = (ctx: ExtensionContext): ListStore => {
+		if (phase !== "active") throw new Error("The checklist extension is no longer active.");
+		return boundStore(ctx) ?? bind(ctx);
 	};
-	installations[SLOT] = dispose;
 
 	registerListTools(pi, getStore);
 	pi.registerCommand("m-list", {
@@ -85,13 +82,16 @@ export default function listExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", (_event, ctx) => {
-		if (active) bind(ctx);
+	pi.on("session_start", (event, ctx) => {
+		if (phase === "retired") return;
+		phase = "active";
+		bind(ctx, event.reason === "reload");
 	});
 	pi.on("session_tree", (_event, ctx) => {
-		if (!active) return;
-		if (sessionId !== ctx.sessionManager.getSessionId()) bind(ctx);
-		else restoreBranch(ctx);
+		if (phase !== "active") return;
+		const store = boundStore(ctx);
+		if (store) restoreBranch(ctx, store);
+		else bind(ctx);
 	});
 
 	// A boundary handoff can immediately continue OR go idle. Check both paths
@@ -108,24 +108,26 @@ export default function listExtension(pi: ExtensionAPI): void {
 		}
 	};
 	pi.on("session_compact", (_event, ctx) => {
-		if (active) observeCompaction(ctx);
+		if (phase === "active") observeCompaction(ctx);
 	});
 	pi.on("context", (event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		observeCompaction(ctx);
 		return { messages: compaction.project(event.messages) };
 	});
 	pi.on("agent_settled", (_event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		observeCompaction(ctx);
 		compaction.onSettled(ctx);
 	});
-	pi.on("session_shutdown", () => {
-		// A session switch can reuse this extension instance. Unmount the old UI
-		// without disabling the next session_start; reload's factory owns dispose.
+	pi.on("session_shutdown", ({ reason }) => {
+		if (phase === "retired") return;
+		// A replacement session can reuse the factory. A retired generation
+		// must not accept another session_start, even with the same manager.
+		phase = reason === "reload" || reason === "quit" ? "retired" : "detached";
+		binding = undefined;
+		compaction.reset();
 		widget?.dispose();
 		widget = undefined;
-		sessionId = undefined;
-		compaction.reset();
 	});
 }

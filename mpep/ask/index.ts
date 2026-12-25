@@ -3,16 +3,14 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { installAsk } from "./runtime.ts";
 import { installAskWidget } from "./widget.ts";
 
-const SLOT = Symbol.for("mpep.ask.dispose.v1");
-const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-
 export default function askExtension(pi: ExtensionAPI): void {
-	// Reload can disable Ask. Retire the previous generation even in that case.
-	const previous = installations[SLOT];
-	if (previous) {
-		installations[SLOT] = undefined;
-		previous();
-	}
 	if (!isPluginEnabled("ask")) return;
-	installations[SLOT] = installAsk(pi, installAskWidget, process.env);
+	const dispose = installAsk(pi, installAskWidget, process.env);
+	// The runtime already retires the session binding on every shutdown.
+	// Only a terminal shutdown retires the installation and its subscriptions.
+	const unsubscribe = pi.on("session_shutdown", ({ reason }) => {
+		if (reason !== "reload" && reason !== "quit") return;
+		unsubscribe();
+		dispose();
+	});
 }

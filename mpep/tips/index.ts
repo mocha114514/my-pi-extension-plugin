@@ -48,11 +48,6 @@ const REMINDER_FOOTER =
 	"Manage session-owned reminders with the `tips` tool (add / list / update / remove) only when the user asks. Template reminders are read-only and automatically matched by startup directory and provider/model ID. Use /m-tips to view them or edit session reminders.";
 const MILESTONES = [0.25, 0.5, 0.75] as const;
 
-// Reload-safe singleton: Pi re-evaluates extension factories on /reload, so
-// the previous installation must dispose itself before the new one binds.
-const SLOT = Symbol.for("mpep.tips.dispose.v1");
-const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-
 /** Render the canonical reminder list section shared between emission and branch comparison. */
 function renderTipsSection(state: TipsState): string {
 	const lines = state.tips.length > 0
@@ -119,10 +114,11 @@ type TipsArgs = Static<typeof TipsParams>;
 type TipsReminder = Extract<ContextEvent["messages"][number], { role: "custom" }>;
 
 export default function tipsExtension(pi: ExtensionAPI): void {
-	installations[SLOT]?.();
 	if (!isPluginEnabled("tips")) return;
-	let active = true;
-	let sessionId: string | undefined;
+	let phase: "active" | "detached" | "retired" = "active";
+	let binding: { manager: ExtensionContext["sessionManager"]; id: string } | undefined;
+	const matches = (ctx: ExtensionContext) =>
+		binding?.manager === ctx.sessionManager && binding.id === ctx.sessionManager.getSessionId();
 	let state: TipsState = emptyState();
 	let currentModel: string | undefined;
 	// Pending reminder reason for idle-time changes (session start, model switch, /m-tips);
@@ -183,7 +179,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 
 	/** Restore session-owned entries, then resolve sources against the current environment. */
 	const bind = (ctx: ExtensionContext, model = ctx.model): boolean => {
-		sessionId = ctx.sessionManager.getSessionId();
+		binding = { manager: ctx.sessionManager, id: ctx.sessionManager.getSessionId() };
 		currentModel = modelKey(model);
 		cursor.bind(ctx);
 		bridge = undefined;
@@ -212,8 +208,8 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	};
 
 	const ensureBound = (ctx: ExtensionContext) => {
-		if (!active) throw new Error("The tips extension is no longer active.");
-		if (sessionId !== ctx.sessionManager.getSessionId()) {
+		if (phase !== "active") throw new Error("The tips extension is no longer active.");
+		if (!matches(ctx)) {
 			pendingReason = null;
 			if (bind(ctx)) pendingReason = "Tips templates were automatically matched";
 		}
@@ -346,8 +342,8 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(t("tips.uiRequired"), "warning");
 				return;
 			}
-			const owner = sessionId;
-			const isCurrent = () => active && sessionId === owner && ctx.sessionManager.getSessionId() === owner;
+			const owner = binding;
+			const isCurrent = () => phase === "active" && binding === owner && matches(ctx);
 			const requireCurrent = () => {
 				if (!isCurrent()) throw new Error("This tips panel belongs to an inactive session");
 			};
@@ -374,17 +370,21 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", (_event, ctx) => {
-		if (!active) return;
+	pi.on("session_start", (event, ctx) => {
+		if (phase === "retired") return;
+		phase = "active";
+		// bindExtensions can re-emit startup for an existing UI. Its pending
+		// reminder, compaction bridge and fired milestones still belong here.
+		if (event.reason !== "reload" && matches(ctx)) return;
 		pendingReason = null;
 		if (bind(ctx)) {
 			pendingReason = "Session reminders were restored or updated for the current environment";
 		}
 	});
 	pi.on("model_select", (event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		// Use the event payload: during restore, ctx.model can still describe the old model.
-		if (sessionId !== ctx.sessionManager.getSessionId()) {
+		if (!matches(ctx)) {
 			pendingReason = null;
 			if (bind(ctx, event.model)) {
 				pendingReason = "Tips templates were automatically matched for the selected model";
@@ -400,7 +400,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		currentModel = selectedModel;
 	});
 	pi.on("input", (event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		// When idle, inject ahead of the upcoming user entry so /tree navigation
 		// never finds tips-reminder trailing the user message.
 		if (event.streamingBehavior || !ctx.isIdle()) return;
@@ -412,7 +412,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		injectReminder(reason, true);
 	});
 	pi.on("before_agent_start", (_event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		ensureBound(ctx);
 		if (!pendingReason) return;
 		const reason = pendingReason;
@@ -427,17 +427,17 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		};
 	});
 	pi.on("session_tree", (_event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		ensureBound(ctx);
 		cursor.bind(ctx);
 		bridge = undefined;
 		milestonePending = false;
 		pendingReason = needsReminder(ctx) ? "Session tips were restored for this branch" : null;
 	});
-	pi.on("session_shutdown", () => {
-		// A session switch can reuse this extension instance; drop the old binding
-		// without disabling the next session_start. Reload's factory owns dispose.
-		sessionId = undefined;
+	pi.on("session_shutdown", ({ reason }) => {
+		if (phase === "retired") return;
+		phase = reason === "reload" || reason === "quit" ? "retired" : "detached";
+		binding = undefined;
 		currentModel = undefined;
 		pendingReason = null;
 		bridge = undefined;
@@ -445,11 +445,12 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		milestonePending = false;
 		firedMilestones.clear();
 		notifyPanels();
+		listeners.clear();
 	});
 	pi.on("turn_end", (event, ctx) => {
 		// Pi commits every handler's drafts *after* turn_end. Only record the
 		// completed turn here; reading usage now would charge omitted messages.
-		if (!active) return;
+		if (phase !== "active") return;
 		ensureBound(ctx);
 		milestonePending = event.outcome === "completed" && event.message.role === "assistant";
 	});
@@ -465,10 +466,10 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		bridge = injectReminder("This is the post-compaction reminder: the context was just compacted", withdraw);
 	};
 	pi.on("session_compact", (_event, ctx) => {
-		if (active) observeCompaction(ctx);
+		if (phase === "active") observeCompaction(ctx);
 	});
 	pi.on("context", (event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		observeCompaction(ctx);
 		// During a run Pi defers passive delivery. Bridge the same notice into
 		// this request (and retries) until its durable copy reaches context.
@@ -483,19 +484,9 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		return { messages: [...event.messages, reminder] };
 	});
 	pi.on("agent_settled", (_event, ctx) => {
-		if (!active) return;
+		if (phase !== "active") return;
 		observeCompaction(ctx);
 		checkMilestones(ctx);
 		bridge = undefined;
 	});
-
-	const dispose = () => {
-		if (!active) return;
-		active = false;
-		pendingReason = null;
-		notifyPanels();
-		listeners.clear();
-		if (installations[SLOT] === dispose) delete installations[SLOT];
-	};
-	installations[SLOT] = dispose;
 }
