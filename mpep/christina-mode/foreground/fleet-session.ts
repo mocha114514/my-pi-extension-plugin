@@ -387,22 +387,26 @@ export class FleetSession {
 		}
 	}
 
-	listUnread(id: string) {
+	private completeUnread(id: string): ChristinaUnreadEvents {
 		this.roster.row(id); // Includes archived slots, not only resident managers.
-		this.tryFlushUnread();
-		return this.unreadStorage().list(id);
+		// A durable journal still isn't a published snapshot. Do not let a
+		// partial read or a no-op acknowledgment look like a successful one.
+		if (!this.tryFlushUnread()) {
+			throw new Error("Unread event snapshot is incomplete. Retry after storage recovers.");
+		}
+		return this.unreadStorage();
+	}
+
+	listUnread(id: string) {
+		return this.completeUnread(id).list(id);
 	}
 
 	listUnreadPage(id: string, options?: ChristinaUnreadPageOptions) {
-		this.roster.row(id);
-		this.tryFlushUnread();
-		return this.unreadStorage().listUnreadPage(id, options);
+		return this.completeUnread(id).listUnreadPage(id, options);
 	}
 
 	consumeUnread(id: string, ids: readonly string[]): void {
-		this.roster.row(id);
-		this.tryFlushUnread();
-		this.unreadStorage().consume(id, ids);
+		this.completeUnread(id).consume(id, ids);
 	}
 
 	detach(): void {

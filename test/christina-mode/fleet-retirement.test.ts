@@ -165,6 +165,10 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		const stagedId = pending()[0].id;
 		assert.equal(fleet["pendingUnread"]?.size, 0, "a journaled ID no longer needs an in-memory retry");
 		assert.equal(written().length, 2);
+		assert.throws(() => fleet.listUnread("w1"), /snapshot is incomplete.*Retry/);
+		assert.throws(() => fleet.listUnreadPage("w1"), /snapshot is incomplete.*Retry/);
+		assert.throws(() => fleet.consumeUnread("w1", [written()[0].id, stagedId]), /snapshot is incomplete.*Retry/);
+		assert.equal(written().length, 2, "a mixed acknowledgment cannot partially consume the old snapshot");
 		fleet.detach();
 		fleet.hold([displayOnly]);
 		FleetSession.adopt(fleet);
@@ -223,6 +227,9 @@ test("a failed first journal survives retirement only for the original leased ar
 		const expected = [...first["pendingUnread"]!.values()];
 		assert.equal(expected.length, 2);
 		assert.notEqual(expected[0]!.id, expected[1]!.id);
+		assert.throws(() => first.listUnread(id), /snapshot is incomplete.*Retry/);
+		assert.throws(() => first.listUnreadPage(id), /snapshot is incomplete.*Retry/);
+		assert.throws(() => first.consumeUnread(id, [expected[0]!.id]), /snapshot is incomplete.*Retry/);
 		// A failed lease close has already sealed the store. Force exactly one
 		// close retry and verify that it cannot run another persistence attempt.
 		const close = first.store.close.bind(first.store);
