@@ -47,7 +47,7 @@ export function createWsFetch(
 			// Preserve the finalized SDK request, including its body, for the original HTTP fetch.
 			const payload = await readCreatePayload(request.clone());
 			eligible = true;
-			lease = await pool.acquire(new URL(request.url), request.headers, { ...context, signal: stop });
+			lease = await pool.acquire(new URL(request.url), request.headers, context, stop);
 			if (stop?.aborted) throw abortedError(stop);
 
 			const idleMs = positive(context.timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
@@ -114,7 +114,7 @@ function streamWsResponse(
 				if (finished || !message) return;
 				// Once fetch returned a WS response, all failures stay on its body.
 				// Never start a second transport after exposing any WS output to Pi.
-				streamController.enqueue(encoder.encode(sseFrame(message)));
+				streamController.enqueue(encoder.encode(sseFrame(message, lease)));
 				if (TERMINAL_EVENTS.has(message.type)) {
 					finish(true, undefined, lease.interrupted.aborted);
 					streamController.close();
@@ -210,9 +210,8 @@ async function nextResponseMessage(
 		if (event.type === "error") {
 			// ResponsesWS emits both socket faults and API refusals here. Only
 			// the latter carry a server event, even if its message is empty.
-			const error = describeSdkError(event.error);
-			if (event.error.error?.type === "error") throw new WsProviderRejection(error.message);
-			throw error;
+			if (event.error.error?.type === "error") throw providerRejection(event.error.error);
+			throw describeSdkError(event.error);
 		}
 		if (event.type === "raw") {
 			throw new ResponsesWsError("Responses WebSocket received a non-JSON frame.");
@@ -229,8 +228,7 @@ async function nextResponseMessage(
 		}
 		if (event.type !== "message") continue;
 		if (event.message.type === "error") {
-			const rejection = describeSdkError(event.message);
-			throw new WsProviderRejection(rejection.message);
+			throw providerRejection(event.message);
 		}
 		return event.message;
 	}
@@ -295,6 +293,13 @@ async function nextEvent(
 	}
 }
 
+// SDK 6 wraps both flat streaming errors and nested protocol errors. Parse
+// the server event, not the wrapper's JSON message: Pi retries "WebSocket error".
+function providerRejection(event: unknown): WsProviderRejection {
+	const detail = structuredError(event) ?? "No error details.";
+	return new WsProviderRejection(`Responses WebSocket provider rejected the request: ${detail}`);
+}
+
 function describeSdkError(error: unknown): ResponsesWsError {
 	if (error instanceof ResponsesWsError) {
 		return error;
@@ -344,7 +349,25 @@ function payloadOf(
 	return undefined;
 }
 
-function sseFrame(message: { type: string }): string {
+// A failed response travels as data, not as an SDK exception. Pi can display
+// error.code/message or incomplete_details.reason. Scrub only diagnostics,
+// preserving the original event, response ID, output items and terminal type.
+function scrubDiagnostic(value: object | null | undefined, lease: WsLease) {
+	if (!value) return value;
+	return Object.fromEntries(Object.entries(value).map(([key, field]) => [
+		key, typeof field === "string" ? lease.redactErrorMessage(field) : field,
+	]));
+}
+
+function sseFrame(message: ResponseMessage, lease: WsLease): string {
+	if (message.type === "response.failed" && message.response) {
+		const response = {
+			...message.response,
+			error: scrubDiagnostic(message.response.error, lease),
+			incomplete_details: scrubDiagnostic(message.response.incomplete_details, lease),
+		};
+		return `data: ${JSON.stringify({ ...message, response })}\n\n`;
+	}
 	return `data: ${JSON.stringify(message)}\n\n`;
 }
 

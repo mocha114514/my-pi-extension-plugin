@@ -189,11 +189,14 @@ export class ResponsesWsPool {
 		url: URL,
 		headers: Headers,
 		context: WsRequestContext,
+		// The SDK aborts its own fetch on stream cleanup. Only the longer-lived
+		// caller signal in context may cancel recovery after lease release.
+		requestSignal = context.signal,
 	): Promise<WsLease> {
 		if (this.disposed) {
 			throw new ResponsesWsError("Responses WebSocket pool is disposed.");
 		}
-		if (context.signal?.aborted) {
+		if (requestSignal?.aborted) {
 			throw new ResponsesWsError("Request was aborted");
 		}
 
@@ -205,7 +208,7 @@ export class ResponsesWsPool {
 		if (this.disposed) {
 			throw new ResponsesWsError("Responses WebSocket pool is disposed.");
 		}
-		if (context.signal?.aborted) {
+		if (requestSignal?.aborted) {
 			throw new ResponsesWsError("Request was aborted");
 		}
 		const key = poolKey(context, wsUrl, handshakeHeaders, proxyUrl);
@@ -221,12 +224,12 @@ export class ResponsesWsPool {
 
 		const entry = this.openEntry(wsUrl, handshakeHeaders, proxyUrl, key, context);
 		try {
-			await this.waitUntilOpen(entry, context);
+			await this.waitUntilOpen(entry, { ...context, signal: requestSignal });
 		} catch (error) {
 			this.destroy(entry);
 			throw error;
 		}
-		if (context.signal?.aborted) {
+		if (requestSignal?.aborted) {
 			this.destroy(entry);
 			throw new ResponsesWsError("Request was aborted");
 		}
