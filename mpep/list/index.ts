@@ -45,7 +45,10 @@ export default function listExtension(pi: ExtensionAPI): void {
 			const manager = ctx.sessionManager;
 			store = new ListStore(
 				state => pi.appendEntry(LIST_STATE_ENTRY, state),
-				() => widget?.changed(),
+				state => {
+					compaction.onListChanged(state);
+					widget?.changed();
+				},
 			);
 			binding = { manager, id: manager.getSessionId(), store };
 			store.restore(manager);
@@ -107,6 +110,11 @@ export default function listExtension(pi: ExtensionAPI): void {
 			report(ctx, error);
 		}
 	};
+	pi.on("session_before_compact", ({ preparation }) => {
+		if (phase !== "active") return;
+		preparation.messagesToSummarize = preparation.messagesToSummarize.filter(message => !compaction.isStale(message));
+		preparation.turnPrefixMessages = preparation.turnPrefixMessages.filter(message => !compaction.isStale(message));
+	});
 	pi.on("session_compact", (_event, ctx) => {
 		if (phase === "active") observeCompaction(ctx);
 	});

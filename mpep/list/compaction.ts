@@ -1,6 +1,7 @@
-import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ContextEvent, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { formatList } from "./format.ts";
 import { parseListState, type ListState } from "./model.ts";
+import { LIST_STATE_ENTRY } from "./store.ts";
 
 export const LIST_SNAPSHOT_ENTRY = "mpep.list.compaction-snapshot.v1";
 export const LIST_SNAPSHOT_MESSAGE = "mpep-list-compaction-snapshot";
@@ -63,11 +64,16 @@ function snapshotMessage(record: SnapshotRecord): SnapshotMessage {
 	};
 }
 
+function matchesSnapshot(details: unknown, record: SnapshotRecord): boolean {
+	return isRecord(details) && details.compactionId === record.compactionId &&
+		details.listId === record.list.id && details.revision === record.list.revision;
+}
+
 /** One durable full-text message per successful compaction, without starting a turn. */
 export class ListCompaction {
 	private snapshot: SnapshotRecord | undefined;
 	private firstRequestPending = false;
-	private queued = new Set<string>();
+	private pendingDelivery = false;
 	private readonly pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">;
 
 	constructor(pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">) {
@@ -77,84 +83,103 @@ export class ListCompaction {
 	reset(): void {
 		this.snapshot = undefined;
 		this.firstRequestPending = false;
-		this.queued.clear();
+		this.pendingDelivery = false;
 	}
 
-	/** Recovery may redeliver a saved snapshot, never reconstruct one from the
-	 * session's current list: it may have been created later or on another branch. */
+	// A later revision of the same list still owns its point-in-time snapshot.
+	onListChanged(state: ListState | undefined): void {
+		if (this.snapshot && this.snapshot.list.id !== state?.id) this.reset();
+	}
+
+	/** Restore only existing records. Only a newly observed compaction may
+	 * create a snapshot from the list current at that boundary. */
 	restore(ctx: ExtensionContext, state: ListState | undefined): void {
-		const latest = state && ctx.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-		if (!latest) return this.reset();
-		this.install(latest.id, ctx);
+		this.install(ctx, state);
 	}
 
 	afterCompaction(id: string, state: ListState | undefined, ctx: ExtensionContext): void {
-		this.install(id, ctx, state);
+		this.install(ctx, state, id);
 	}
 
-	/** Only a newly observed commit supplies a list that may seed a missing record. */
-	private install(id: string, ctx: ExtensionContext, atCompaction?: ListState): void {
+	private install(ctx: ExtensionContext, state: ListState | undefined, newId?: string): void {
 		this.reset();
-		const saved = ctx.sessionManager.getBranch().findLast(entry =>
+		if (!state) return;
+		const branch = ctx.sessionManager.getBranch();
+		const id = newId ?? branch.findLast(entry => entry.type === "compaction")?.id;
+		if (!id) return;
+		const saved = branch.findLast(entry =>
 			entry.type === "custom" && entry.customType === LIST_SNAPSHOT_ENTRY &&
 			isRecord(entry.data) && entry.data.compactionId === id,
 		);
 		if (saved?.type === "custom") {
-			this.snapshot = parseSnapshot(saved.data);
+			// A fork may copy a sibling's snapshot without its formal list state.
+			// Neither replay that snapshot nor substitute the fork's current list.
+			const record = parseSnapshot(saved.data);
+			if (record.list.id !== state.id) return;
+			this.snapshot = record;
 		} else {
-			if (!atCompaction) return;
+			if (!newId) return;
+			// Boundary drafts have no session_compact event. A write between the
+			// cut and its observation makes the current state unsafe to backdate.
+			const latest = branch.findLast(entry =>
+				entry.type === "compaction" || (entry.type === "custom" && entry.customType === LIST_STATE_ENTRY),
+			);
+			if (latest?.id !== id) return;
 			const record: SnapshotRecord = {
 				schemaVersion: 1,
 				compactionId: id,
 				timestamp: Date.now(),
-				list: parseListState(atCompaction),
+				list: parseListState(state),
 			};
 			// Persist the immutable snapshot BEFORE queuing its message. A reload or
 			// process restart can recover delivery without losing the original text.
 			this.pi.appendEntry(LIST_SNAPSHOT_ENTRY, record);
 			this.snapshot = record;
 		}
-		this.firstRequestPending = !ctx.sessionManager.getBranch().some(entry =>
+		this.firstRequestPending = !branch.some(entry =>
 			entry.type === "custom" && entry.customType === LIST_SNAPSHOT_PRESENTED_ENTRY &&
 			isRecord(entry.data) && entry.data.compactionId === id,
 		);
-		this.ensureDelivery(ctx);
+		this.ensureDelivery(branch);
 	}
 
-	private delivered(ctx: ExtensionContext, id: string): boolean {
-		return ctx.sessionManager.getBranch().some(entry =>
-			entry.type === "custom_message" && entry.customType === LIST_SNAPSHOT_MESSAGE &&
-			isRecord(entry.details) && entry.details.compactionId === id,
-		);
-	}
-
-	private ensureDelivery(ctx: ExtensionContext): void {
+	private ensureDelivery(branch: readonly SessionEntry[]): void {
 		const record = this.snapshot;
-		if (!record || this.delivered(ctx, record.compactionId) || this.queued.has(record.compactionId)) return;
-		this.queued.add(record.compactionId);
+		if (!record) return;
+		this.pendingDelivery = !branch.some(entry =>
+			entry.type === "custom_message" && entry.customType === LIST_SNAPSHOT_MESSAGE &&
+			matchesSnapshot(entry.details, record),
+		);
+		if (!this.pendingDelivery) return;
 		// During a run Pi defers this until the tool-call/result boundary is safe.
 		// Never use steering/follow-up delivery here: it can trigger an extra turn.
 		this.pi.sendMessage(snapshotMessage(record), { triggerTurn: false });
 	}
 
 	onSettled(ctx: ExtensionContext): void {
-		if (!this.snapshot || this.delivered(ctx, this.snapshot.compactionId)) return;
-		// Pending custom messages are flushed before agent_settled. If delivery
-		// failed, retry now that immediate, non-turn-triggering insertion is safe.
-		this.queued.delete(this.snapshot.compactionId);
-		this.ensureDelivery(ctx);
+		// Pi flushes passive messages before settlement. Stop checking the path
+		// once delivery is proven, until navigation or another compaction.
+		if (this.pendingDelivery) this.ensureDelivery(ctx.sessionManager.getBranch());
+	}
+
+	/** Pi prepares summaries directly from the log, not from the context hook. */
+	isStale(message: Messages[number]): boolean {
+		return message.role === "custom" && message.customType === LIST_SNAPSHOT_MESSAGE &&
+			(!this.snapshot || !matchesSnapshot(message.details, this.snapshot));
 	}
 
 	project(messages: Messages): Messages {
 		const record = this.snapshot;
-		if (!record) return messages;
+		if (!record) return messages.some(message => this.isStale(message))
+			? messages.filter(message => !this.isStale(message))
+			: messages;
 		// A later compaction supersedes earlier plugin snapshots, not user/tool
 		// messages. Keep at most one full checklist snapshot in the model context.
 		let present = false;
 		const projected = messages
 			.filter(message => {
 				if (message.role !== "custom" || message.customType !== LIST_SNAPSHOT_MESSAGE) return true;
-				if (!isRecord(message.details) || message.details.compactionId !== record.compactionId || present) return false;
+				if (present || !matchesSnapshot(message.details, record)) return false;
 				present = true;
 				return true;
 			})

@@ -5,7 +5,20 @@ import { isComplete, parseListState, type ListState } from "./model.ts";
 // Keep the session entry tag stable so historical and modern payloads share
 // one authoritative stream. ListState.schemaVersion distinguishes their shape.
 export const LIST_STATE_ENTRY = "mpep.list.state.v1";
-type SessionReader = Pick<ExtensionContext["sessionManager"], "getEntries" | "getBranch" | "getSessionId">;
+type SessionReader = Pick<ExtensionContext["sessionManager"],
+	"getEntries" | "getBranch" | "getSessionId" | "getLeafId" | "getEntry"
+>;
+
+// A successful write certifies its ancestors. Ordinary edits only walk the
+// intervening transcript; a rewind or sibling branch needs a fresh path check.
+function extendsCheckedPath(session: SessionReader, checked: string | undefined): boolean {
+	if (!checked) return false;
+	let id = session.getLeafId();
+	while (id && id !== checked) {
+		id = session.getEntry(id)?.parentId ?? null;
+	}
+	return id === checked;
+}
 
 // Replaying a fork uses the same rule as replaying the whole session: the
 // first occurrence assigns the number, the last occurrence supplies the state.
@@ -27,14 +40,14 @@ function latestRecords(entries: readonly SessionEntry[]): Map<string, unknown> {
 
 /** The session log is authoritative; the UI is only a projection of this state. */
 export class ListStore {
-	private binding?: { session: SessionReader; id: string };
+	private binding?: { session: SessionReader; id: string; checkedLeaf?: string };
 	private lists: ListState[] = [];
 	private numbers = new Map<string, number>();
 	private problem: Error | undefined;
 	private readonly persist: (state: ListState) => void;
-	private readonly changed: () => void;
+	private readonly changed: (state: ListState | undefined) => void;
 
-	constructor(persist: (state: ListState) => void, changed: () => void) {
+	constructor(persist: (state: ListState) => void, changed: (state: ListState | undefined) => void) {
 		this.persist = persist;
 		this.changed = changed;
 	}
@@ -59,7 +72,7 @@ export class ListStore {
 		} catch (error) {
 			this.problem = new Error(`The saved checklist is invalid: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		this.changed();
+		this.changed(this.lists.at(-1));
 	}
 
 	read(listNumber?: number): ListState | undefined {
@@ -95,11 +108,13 @@ export class ListStore {
 			}
 		};
 		assertBound();
-		if (replacing) {
-			// /fork copies only the live path. Carry the immediate predecessor and
-			// repair stale lists already on that path, never unrelated sibling history.
+		if (replacing || (this.lists.length > 1 && !extendsCheckedPath(session, binding.checkedLeaf))) {
+			// /fork copies only the live path. Only creation carries a missing
+			// predecessor. An edit repairs visible archives, never the current list:
+			// the next write already provides its complete new state.
 			const path = latestRecords(session.getBranch());
 			for (const state of this.lists) {
+				if (state.id === next.id) continue;
 				if (state !== replacing && !path.has(state.id)) continue;
 				if (isDeepStrictEqual(path.get(state.id), state) || !isComplete(state)) continue;
 
@@ -122,6 +137,7 @@ export class ListStore {
 			throw error;
 		}
 		assertBound();
+		binding.checkedLeaf = session.getLeafId() ?? undefined;
 	}
 
 	commit(next: ListState): void {
@@ -153,6 +169,6 @@ export class ListStore {
 			this.lists.push(next);
 			this.numbers.set(next.id, this.lists.length);
 		}
-		this.changed();
+		this.changed(next);
 	}
 }

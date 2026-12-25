@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import list from "../../mpep/list/index.ts";
 import { LIST_SNAPSHOT_ENTRY, LIST_SNAPSHOT_MESSAGE } from "../../mpep/list/compaction.ts";
-import { createList } from "../../mpep/list/model.ts";
+import { completeItem, createList, updateItem } from "../../mpep/list/model.ts";
 import { LIST_STATE_ENTRY } from "../../mpep/list/store.ts";
 import { harness } from "./compaction-fixture.ts";
 
@@ -31,15 +31,127 @@ test("MPEP lifecycle: no retroactive list snapshot, but recover an actual saved 
 	assert.equal(h.queue.length, 1);
 });
 
-test("list: slim results retain selected text, old progress rendering and the full recovery record", async t => {
+for (const path of ["saved only", "delivered", "no formal list"] as const) {
+	test(`list: fork rejects another checklist's compaction snapshot (${path})`, async t => {
+		const { h, call } = withTools(t);
+		const a = createList("A", "Earlier", "Earlier goal", [{ id: "1", title: "First" }]);
+		const b = createList("B", "Current", "Sibling goal", [{ id: "1", title: "Next" }]);
+		const root = h.manager.appendCustomEntry("fixture.root");
+		const origin = h.manager.appendCustomEntry(LIST_STATE_ENTRY, a);
+		h.manager.appendCustomEntry(LIST_STATE_ENTRY, completeItem(a, "1"));
+		h.manager.appendCustomEntry(LIST_STATE_ENTRY, b);
+		h.emit("session_start");
+		h.manager.branch(path === "no formal list" ? root : origin);
+		h.emit("session_tree");
+		h.manager.appendCompaction("cut", null, 700);
+		h.emit("session_compact");
+		assert.equal(h.queue.length, 1);
+		assert.match(String(h.queue[0].content), /Sibling goal/);
+		if (path === "saved only") h.queue.length = 0;
+		else h.flush();
+
+		// Pi forks at the selected user's parent, not the session's latest state.
+		const user = h.manager.appendMessage({ role: "user", content: "Continue", timestamp: 1 });
+		h.manager.createBranchedSession(h.manager.getEntry(user)!.parentId!);
+		const archive = structuredClone(h.manager.getEntries());
+		assert.ok(archive.some(e => e.type === "custom" && e.customType === LIST_SNAPSHOT_ENTRY));
+		for (const reason of ["fork", "reload"]) {
+			h.emit("session_start", { reason });
+			const current = await call("list_read", {});
+			assert.match(JSON.stringify(current.content), path === "no formal list" ? /No checklist/ : /Earlier goal/);
+			assert.doesNotMatch(JSON.stringify(current.content), /Sibling goal/);
+			assert.equal(h.queue.length, 0);
+			assert.ok(!h.project().some(m => m.role === "custom" && m.customType === LIST_SNAPSHOT_MESSAGE));
+			h.emit("agent_settled");
+			assert.equal(h.queue.length, 0);
+			const raw = h.manager.buildSessionProjection().messages;
+			const preparation = { messagesToSummarize: raw, turnPrefixMessages: raw };
+			h.emit("session_before_compact", { preparation });
+			const expected = raw.filter(m => m.role !== "custom" || m.customType !== LIST_SNAPSHOT_MESSAGE);
+			assert.deepEqual(preparation.messagesToSummarize, expected);
+			assert.deepEqual(preparation.turnPrefixMessages, expected);
+			assert.deepEqual(h.manager.getEntries(), archive);
+		}
+	});
+}
+
+test("list: a foreign message cannot acknowledge a matching snapshot or suppress its retry", t => {
+	const h = harness(t, list);
+	const a = createList("A", "Plan", "Real goal", [{ id: "1", title: "Work" }]);
+	h.manager.appendCustomEntry(LIST_STATE_ENTRY, a);
+	h.emit("session_start");
+	const id = h.manager.appendCompaction("cut", null, 500);
+	h.emit("session_compact");
+	assert.equal(h.queue.length, 1);
+	h.queue.length = 0; // Simulate lost passive delivery before settlement.
+	h.manager.appendCustomMessageEntry(LIST_SNAPSHOT_MESSAGE, "Other goal", false, {
+		compactionId: id, listId: "B", revision: a.revision,
+	});
+	h.emit("agent_settled");
+	assert.equal(h.queue.length, 1);
+	h.flush();
+	h.emit("agent_settled");
+	const scan = t.mock.method(h.manager, "getBranch");
+	for (let turn = 0; turn < 2; turn++) {
+		const visible = h.project().filter(m => m.role === "custom" && m.customType === LIST_SNAPSHOT_MESSAGE);
+		assert.equal(visible.length, 1);
+		assert.match(JSON.stringify(visible), /Real goal/);
+		h.emit("agent_settled");
+	}
+	assert.equal(scan.mock.callCount(), 0);
+	assert.equal(h.queue.length, 0);
+});
+
+function withTools(t: TestContext) {
 	const tools = new Map<string, ToolDefinition>();
 	const h = harness(t, pi => {
 		Object.assign(pi, { registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); } });
 		list(pi);
 	});
-	h.emit("session_start");
 	const ctx = { sessionManager: h.manager } as unknown as ExtensionToolContext;
 	const call = (name: string, params: object) => tools.get(name)!.execute("call", params, undefined, undefined, ctx);
+	return { h, tools, call };
+}
+
+test("list: a late boundary observation cannot seed a snapshot from a later write", async t => {
+	const { h, call } = withTools(t);
+	h.emit("session_start");
+	h.manager.appendCompaction("boundary", null, 500);
+	await call("list_write", {
+		action: "create", title: "Plan", goal: "Later goal", items: [{ id: "1", title: "Work" }],
+	});
+	const before = h.manager.getEntryCount();
+	assert.doesNotMatch(JSON.stringify(h.project()), /Later goal/);
+	h.emit("agent_settled");
+	assert.equal(h.manager.getEntryCount(), before);
+	assert.equal(h.queue.length, 0);
+});
+
+test("list: keep the original revision but retire its snapshot when the live list changes", async t => {
+	const { h, call } = withTools(t);
+	const a = createList("A", "Plan", "Original goal", [{ id: "1", title: "Original title" }]);
+	h.manager.appendCustomEntry(LIST_STATE_ENTRY, a);
+	h.emit("session_start");
+	h.manager.appendCompaction("cut", null, 500);
+	h.emit("session_compact");
+	h.flush();
+	h.manager.appendCustomEntry(LIST_STATE_ENTRY, completeItem(updateItem(a, "1", { title: "Updated title" }), "1"));
+	h.emit("session_start", { reason: "reload" });
+	assert.match(JSON.stringify(h.project()), /Original title/);
+	assert.doesNotMatch(JSON.stringify(h.project()), /Updated title/);
+	await call("list_write", {
+		action: "create", title: "B", goal: "Later goal", items: [{ id: "1", title: "Work" }],
+	});
+	const before = h.manager.getEntryCount();
+	assert.doesNotMatch(JSON.stringify(h.project()), /Original goal|Later goal/);
+	h.emit("agent_settled");
+	assert.equal(h.manager.getEntryCount(), before);
+	assert.equal(h.queue.length, 0);
+});
+
+test("list: slim results retain selected text, old progress rendering and the full recovery record", async t => {
+	const { h, tools, call } = withTools(t);
+	h.emit("session_start");
 	const goal = "Original scope ".repeat(100);
 	const description = "Detailed acceptance criteria ".repeat(100);
 	await call("list_write", {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { LIST_SNAPSHOT_ENTRY } from "../../mpep/list/compaction.ts";
-import { completeItem, createList } from "../../mpep/list/model.ts";
+import { appendItems, completeItem, createList, updateItem } from "../../mpep/list/model.ts";
 import { LIST_STATE_ENTRY, ListStore } from "../../mpep/list/store.ts";
 
 function session() {
@@ -68,6 +68,76 @@ test("list: a sibling completion follows the replacement through fork, reload an
 	assert.deepEqual(reloaded.read(2), finished);
 	assert.equal(reloaded.read(3), c);
 });
+
+function siblingHistory() {
+	const manager = session();
+	const store = open(manager);
+	const a = plan("A");
+	const doneA = completeItem(a, "1");
+	const b = plan("B");
+	store.commit(a);
+	const origin = manager.getLeafId()!;
+	store.commit(doneA);
+	const sibling = plan("Sibling only");
+	store.commit(sibling);
+	store.commit(completeItem(sibling, "1"));
+	store.commit(b);
+	manager.branch(origin);
+	return { manager, store, a, doneA, b, origin };
+}
+
+for (const action of ["update", "append", "complete"] as const) {
+	test(`list: first ${action} on an older path repairs only visible history before fork`, t => {
+		const { manager, store, a, doneA, b, origin } = siblingHistory();
+		const next = action === "update" ? updateItem(b, "1", { title: "Updated" })
+			: action === "append" ? appendItems(b, [{ id: "2", title: "Extra" }])
+			: completeItem(b, "1");
+		store.commit(next);
+		assert.deepEqual(branchLists(manager), [a, doneA, next]);
+		assert.equal(store.count, 3);
+		assert.equal(store.read(3), next);
+
+		// Ordinary transcript appends must not force a full path scan on each edit.
+		const scan = t.mock.method(manager, "getBranch");
+		manager.appendCustomEntry("unrelated");
+		const later = updateItem(next, "1", { description: "More detail" });
+		store.commit(later);
+		assert.equal(scan.mock.callCount(), 0);
+		assert.deepEqual(branchLists(manager), [a, doneA, next, later]);
+
+		// Revisit the same stale ancestor: the first repair is on a sibling now.
+		manager.branch(origin);
+		const final = updateItem(later, "1", { description: "Final detail" });
+		store.commit(final);
+		assert.deepEqual(branchLists(manager), [a, doneA, final]);
+		const child = fork(manager);
+		assert.equal(child.count, 2);
+		assert.deepEqual(child.read(1), doneA);
+		assert.deepEqual(child.read(2), final);
+		assert.deepEqual(open(manager).read(1), doneA);
+	});
+}
+
+for (const failAt of [1, 2]) {
+	test(`list: ordinary write retries after failure at append ${failAt} without duplicate history`, t => {
+		const { manager, store, a, doneA, b } = siblingHistory();
+		const next = completeItem(b, "1");
+		let attempts = 0;
+		t.mock.method(manager, "_persist", () => {
+			if (++attempts === failAt) throw new Error("synthetic write failure");
+		});
+		assert.throws(() => store.commit(next), /write failure/);
+		assert.equal(store.read(), b);
+		assert.equal(store.count, 3);
+		assert.deepEqual(branchLists(manager), failAt === 1 ? [a] : [a, doneA]);
+		const retry = failAt === 1 ? store : open(manager);
+		retry.commit(next);
+		assert.equal(attempts, 3);
+		assert.equal(retry.count, 3);
+		assert.deepEqual(branchLists(manager), [a, doneA, next]);
+		assert.deepEqual(fork(manager).read(1), doneA);
+	});
+}
 
 test("list: the latest native snapshot must match the full final state, not just its ID and revision", () => {
 	const manager = session();
