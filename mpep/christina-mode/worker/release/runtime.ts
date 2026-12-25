@@ -9,6 +9,32 @@ export interface ReleaseRuntime {
 	ownsMcpChild: McpChildOwnership;
 }
 
+interface QueueSession {
+	sessionManager: ExtensionContext["sessionManager"];
+	_pendingNextTurnMessages?: unknown;
+	agent?: {
+		hasQueuedMessages?(): boolean;
+		steeringQueue?: { messages?: unknown };
+		followUpQueue?: { messages?: unknown };
+	};
+}
+
+function pendingMessages(session: QueueSession): boolean | undefined {
+	const next = session._pendingNextTurnMessages;
+	if (!Array.isArray(next)) return;
+	if (next.length) return true;
+
+	// Pi's user-text counters omit custom messages. Compaction can also
+	// temporarily hide queued follow-ups from hasItems() and peek().
+	const agent = session.agent;
+	const queued = agent?.hasQueuedMessages?.();
+	if (queued !== false) return queued;
+	const steer = agent?.steeringQueue?.messages;
+	const follow = agent?.followUpQueue?.messages;
+	if (!Array.isArray(steer) || !Array.isArray(follow)) return;
+	return steer.length > 0 || follow.length > 0;
+}
+
 interface IdleProbe {
 	manager: ExtensionContext["sessionManager"];
 	pending?: boolean;
@@ -19,8 +45,8 @@ interface IdleObserver {
 }
 
 // Pi can reload this module while retaining the patched AgentSession prototype.
-// The wrapper and every new runtime must consult the same process-local probe.
-const observerKey = Symbol.for("mpep.christina.release.idle-observer.v1");
+// Do not reuse the v1 observer: it can only attest the next-turn queue.
+const observerKey = Symbol.for("mpep.christina.release.idle-observer.v2");
 const carrier = process as NodeJS.Process & { [observerKey]?: IdleObserver };
 const observer = carrier[observerKey] ??= { patched: new WeakSet<object>() };
 
@@ -32,13 +58,12 @@ function installIdleProbe(proto: object | undefined): void {
 		if (!getIdle || !idle.configurable) return;
 		Object.defineProperty(proto, "isIdle", {
 			...idle,
-			get(this: { sessionManager: ExtensionContext["sessionManager"]; _pendingNextTurnMessages?: unknown }) {
+			get(this: QueueSession) {
 				// Observe only the queue length on the actual session behind this context.
 				// In particular, no extension registration order or message contents matter.
 				const activeProbe = observer.probe;
 				if (activeProbe && this.sessionManager === activeProbe.manager) {
-					const queue = this._pendingNextTurnMessages;
-					if (Array.isArray(queue)) activeProbe.pending = activeProbe.pending === true || queue.length !== 0;
+					activeProbe.pending = activeProbe.pending === true || pendingMessages(this);
 				}
 				return getIdle.call(this);
 			},

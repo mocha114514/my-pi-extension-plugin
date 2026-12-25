@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
@@ -19,10 +19,46 @@ import {
 	finishReleaseArchive, isReservedReleaseCommand, registerWorkerReleaseGuard, releaseCommand, RELEASE_CAPABILITY, RELEASE_COMMAND,
 	RELEASE_IDENTITY_FENCE, releaseIdentityUnresolved, setReleaseIdentityUnresolved,
 } from "../../mpep/christina-mode/worker/release/guard.ts";
+import { workerReleaseRuntime } from "../../mpep/christina-mode/worker/release/runtime.ts";
 import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "../../mpep/christina-mode/worker/release/authority.ts";
 import type { WorkerActivity } from "../../mpep/christina-mode/worker/control/activity.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { META_FILE, WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
+
+test("release observes custom messages even when the user count and queue previews are empty", () => {
+	const runtime = workerReleaseRuntime();
+	const manager = {} as ExtensionContext["sessionManager"];
+	const custom = { role: "custom", customType: "fixture" };
+	const steer: unknown[] = [];
+	const follow: unknown[] = [];
+	const next: unknown[] = [];
+	let hidden = false;
+	const agent = {
+		steeringQueue: { messages: steer },
+		followUpQueue: { messages: follow },
+		hasQueuedMessages: () => steer.length > 0 || (!hidden && follow.length > 0),
+	};
+	// Exercise the live getter without starting a Pi session or a worker.
+	const session = Object.assign(Object.create(AgentSession.prototype), {
+		sessionManager: manager, agent, _pendingNextTurnMessages: next,
+	});
+	const ctx = { sessionManager: manager, isIdle: () => session.isIdle, hasPendingMessages: () => false } as ExtensionContext;
+	const pending = () => runtime.pendingNextTurn(ctx);
+	assert.equal(pending(), false);
+	for (const queue of [next, steer, follow]) {
+		queue.push(custom);
+		assert.equal(pending(), true);
+		assert.equal(queue.pop(), custom, "probing does not consume a notification");
+	}
+	hidden = true;
+	follow.push(custom);
+	assert.equal(agent.hasQueuedMessages(), false);
+	assert.equal(pending(), true);
+	follow.pop();
+	assert.equal(pending(), false);
+	Reflect.deleteProperty(agent, "followUpQueue");
+	assert.equal(pending(), undefined, "missing queue evidence must not certify an idle release");
+});
 
 test("legacy v1 release requests are handled with a matching refusal only", async t => {
 	const inheritedKey = process.env[RELEASE_PUBLIC_KEY_ENV];
