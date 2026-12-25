@@ -1,10 +1,19 @@
-// Path / URL detection, markdown rewriting, and OSC 8 copy expansion.
-// Tokens are split on whitespace and backticks.
-// Let Pi tokenize expanded URLs, including Unicode and CJK punctuation.
-
+// Keep Markdown context, presentation, and OSC 8 transport separate from path recognition.
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+	classifyToken,
+	GIT_BASH_DRIVE,
+	isCompletePath,
+	LINE_SUFFIX,
+	scanText,
+	WIN_DRIVE,
+	type CollapseMode,
+	type CollapsibleToken,
+} from "./recognition.ts";
+
+export { isAbsoluteImagePath, isCompletePath, looksLikePathToken, type CollapseMode, type CollapsibleToken } from "./recognition.ts";
 
 export const PATH_HREF_PREFIX = "mpep-path:";
 
@@ -16,20 +25,10 @@ const INLINE_MARKER = /`+|\$\$|\\(?:\(|\[)|\$/g;
 const PENDING_MATH = /\\[A-Za-z]+|[_^=+*/<>()[\]|±≤≥≠≈∈→⇒∞∫∑√-]/;
 const MD_LINK = /!?\[(?:[^\[\]\\]|\\.)*\]\((?:<[^>]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g;
 const ANGLE_AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*>/g;
+const REFERENCE_LINK = /!?\[[^\[\]]*\]\[[^\[\]]*\]/g;
 const OSC8 = /\x1b\]8;([^;]*);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
-const DATE_TOKEN = /^\d{1,4}(\/\d{1,2}){1,2}$/;
 
-export type CollapseMode = "all" | "absolute-images";
 export type PathMarkdownMode = "regular" | "fullscreen";
-
-export interface CollapsibleToken {
-	start: number;
-	end: number;
-	text: string;
-	kind: "file" | "url";
-}
-
-const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|tif|tiff)$/i;
 
 export function resolveOpenTarget(path: string): string {
 	if (path.startsWith("~/") || path.startsWith("~\\")) return `${homedir()}${path.slice(1)}`;
@@ -57,19 +56,6 @@ export function decodePathHref(href: string | undefined): string | undefined {
 		}
 	}
 	return undefined;
-}
-
-export function isCompletePath(path: string): boolean {
-	return (
-		/^[A-Za-z]:[\\/]/.test(path) ||
-		path.startsWith("\\\\") ||
-		path.startsWith("~/") ||
-		path.startsWith("~\\") ||
-		// Unix-root paths are complete only on POSIX. On Windows `/d/...` is a
-		// Git Bash spelling: pathToFileURL would resolve it against the current
-		// drive (`D:\d\...`), inventing a path that does not exist.
-		(!IS_WINDOWS && path.startsWith("/") && !path.startsWith("//"))
-	);
 }
 
 export function isWebHref(href: string | undefined): boolean {
@@ -134,96 +120,17 @@ export function toWebMarkdownLink(url: string): string {
 	return `[${name || href}](<${href}>)`;
 }
 
-function allMatches(text: string, regex: RegExp): RegExpMatchArray[] {
-	return [...text.matchAll(new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`))];
-}
-
-function overlaps(start: number, end: number, ranges: Array<{ start: number; end: number }>): boolean {
-	return ranges.some((range) => start < range.end && end > range.start);
-}
-
 function existingLinkRanges(line: string): Array<{ start: number; end: number }> {
-	return [...allMatches(line, MD_LINK), ...allMatches(line, ANGLE_AUTOLINK)].map((match) => ({
-		start: match.index ?? 0,
-		end: (match.index ?? 0) + match[0].length,
-	}));
-}
-
-function isDelimiter(char: string | undefined): boolean {
-	return char === undefined || isNeighborDelimiter(char);
-}
-
-/** Space or backtick. Line edges are not delimiters unless `allowEdge` is set. */
-function isNeighborDelimiter(char: string | undefined): boolean {
-	return char !== undefined && (/\s/.test(char) || char === "`");
-}
-
-function isTokenBoundary(char: string | undefined, allowEdge: boolean): boolean {
-	return isNeighborDelimiter(char) || (allowEdge && char === undefined);
-}
-
-function lastPathSegment(token: string): string {
-	const trimmed = token.replace(/[\\/]+$/, "");
-	return trimmed.split(/[\\/]/).at(-1) ?? "";
-}
-
-/** Drive / UNC / home, or a unix root path with at least two separators, ending in an image extension. */
-export function isAbsoluteImagePath(token: string): boolean {
-	if (!isCompletePath(token)) return false;
-	if (!IMAGE_EXT.test(lastPathSegment(token))) return false;
-	// `/logo.png` is technically absolute; two separators are required so line-edge
-	// chips stay filesystem paths (`/tmp/x.png`) instead of root-relative names.
-	if (token.startsWith("/") && !token.startsWith("//")) return pathSeparatorCount(token) >= 2;
-	return true;
-}
-
-/** `/` and `\\` both count; a token needs at least two before it is collapsed. */
-function pathSeparatorCount(token: string): number {
-	return (token.match(/[\\/]/g) ?? []).length;
-}
-
-/**
- * English-only collapse rule, judged on the literal token text only:
- * every character must be printable ASCII (A-Z, a-z, digits, English
- * symbols). Any CJK ideograph or full-width punctuation (，、（）～「」 etc.)
- * — as well as any non-Latin script — keeps the token expanded as plain
- * text. Decoded content is irrelevant: a percent-encoded URL stays
- * collapsible even if its short label renders as CJK.
- */
-/** Printable ASCII: A-Z, a-z, digits, English symbols, spaces. */
-function isPrintableAscii(char: string): boolean {
-	const code = char.charCodeAt(0);
-	return code >= 0x20 && code <= 0x7e;
-}
-
-function isEnglishText(text: string): boolean {
-	for (const char of text) {
-		if (!isPrintableAscii(char)) return false;
+	const ranges: Array<{ start: number; end: number }> = [];
+	function collect(pattern: RegExp): void {
+		for (const match of line.matchAll(pattern)) {
+			ranges.push({ start: match.index, end: match.index + match[0].length });
+		}
 	}
-	return true;
-}
-
-export function looksLikePathToken(token: string): boolean {
-	if (token.length < 3) return false;
-	// Hard gate before anything else: mixed chains like `项目/src/文件` no
-	// longer collapse, even though they carry English letters.
-	if (!isEnglishText(token)) return false;
-	if (DATE_TOKEN.test(token)) return false;
-	if (/^(?:https?:|mailto:|file:|ftp:)/i.test(token) || /^www\./i.test(token)) return true;
-	const shaped =
-		/^[A-Za-z]:[\\/]/.test(token) ||
-		token.startsWith("\\\\") ||
-		token.startsWith("~/") ||
-		token.startsWith("~\\") ||
-		/[\\/]/.test(token);
-	if (!shaped) return false;
-	// One `/` or `\` is not a path: `/reload`, `foo/bar.ts`, `C:\a` stay plain text.
-	if (pathSeparatorCount(token) < 2) return false;
-	return true;
-}
-
-function tokenKind(token: string): "file" | "url" {
-	return /^(?:https?:|mailto:|file:|ftp:)/i.test(token) || /^www\./i.test(token) ? "url" : "file";
+	if (line.includes("](")) collect(MD_LINK);
+	if (line.includes("][")) collect(REFERENCE_LINK);
+	if (line.includes("<")) collect(ANGLE_AUTOLINK);
+	return ranges.sort((a, b) => a.start - b.start);
 }
 
 function displayForToken(token: CollapsibleToken): string {
@@ -231,49 +138,52 @@ function displayForToken(token: CollapsibleToken): string {
 	return name.replace(/[\[\]]/g, "") || token.text;
 }
 
+/** Walk each inline span once. Editor coordinates always address the original
+ * token; only a successful Markdown rewrite consumes the enclosing backticks.
+ */
+function visitTokens(
+	line: string,
+	mode: CollapseMode,
+	visit: (token: CollapsibleToken, start: number, end: number) => void,
+): void {
+	// A reference definition owns its destination even if it resembles a bare path.
+	if (/^ {0,3}\[[^\[\]]+\]:[ \t]/.test(line)) return;
+	const links = existingLinkRanges(line);
+	let link = 0;
+	function emit(token: CollapsibleToken, start: number, end: number): void {
+		while (link < links.length && links[link]!.end <= start) link++;
+		if (link < links.length && links[link]!.start < end) return;
+		if (displayForToken(token) !== token.text) visit(token, start, end);
+	}
+
+	for (const segment of splitInline(line)) {
+		const { raw, start } = segment;
+		if (segment.kind === "math") continue;
+		if (segment.kind === "code") {
+			const ticks = raw.match(/^`+/)![0].length;
+			const text = raw.slice(ticks, -ticks);
+			const kind = classifyToken(text, mode, "code");
+			if (!kind) continue;
+			const token = { text, kind, start: start + ticks, end: start + raw.length - ticks };
+			emit(token, start, start + raw.length);
+			continue;
+		}
+		for (const token of scanText(raw, mode, raw.length === line.length)) {
+			token.start += start;
+			token.end += start;
+			emit(token, token.start, token.end);
+		}
+	}
+}
+
 export function findCollapsibleTokens(
 	line: string,
 	mode: CollapseMode = "all",
-	allowEdges?: boolean,
+	// Retained for existing callers. Line edges are now ordinary boundaries.
+	_allowEdges?: boolean,
 ): CollapsibleToken[] {
-	if (!line) return [];
-	// Codespan inners pass true so a lone path inside backticks still matches.
-	// Absolute image paths also treat line edges as delimiters: Pi trims submitted
-	// editor text, so a leading space added only to chip a clipboard image is gone
-	// in the transcript. Other paths still need a real space or backtick on both sides.
-	const edges = allowEdges === true;
-	const blocked = existingLinkRanges(line);
-	for (const segment of splitInline(line)) {
-		if (segment.kind === "math") blocked.push({ start: segment.start, end: segment.start + segment.raw.length });
-	}
 	const tokens: CollapsibleToken[] = [];
-	let index = 0;
-	while (index < line.length) {
-		const char = line[index] ?? "";
-		if (isDelimiter(char)) {
-			index++;
-			continue;
-		}
-		let end = index;
-		while (end < line.length && !isDelimiter(line[end])) end++;
-		const text = line.slice(index, end);
-		const kind = tokenKind(text);
-		const token = { start: index, end, text, kind };
-		const image = kind === "file" && isAbsoluteImagePath(text);
-		const display = displayForToken(token);
-		// Literal-only rule: the gate is the token text, never the decoded display
-		// name. Percent-encoded URLs are ASCII on their face, so they still
-		// collapse even though the short label renders as CJK. `all` mode already
-		// enforces this inside looksLikePathToken; image chips need it explicitly.
-		const allowed =
-			mode === "absolute-images" ? image && isEnglishText(text) : looksLikePathToken(text);
-		const bounded =
-			edges || (isTokenBoundary(line[index - 1], image) && isTokenBoundary(line[end], image));
-		if (allowed && bounded && display !== text && !overlaps(index, end, blocked)) {
-			tokens.push(token);
-		}
-		index = end;
-	}
+	visitTokens(line, mode, (token) => tokens.push(token));
 	return tokens;
 }
 
@@ -405,10 +315,6 @@ function applyLineEdits(line: string, edits: Array<{ start: number; end: number;
 /** Explicit markdown links, capturing image bang, label, destination, title. */
 const EXPLICIT_LINK = /(!?)\[((?:[^\[\]\\]|\\.)*)\]\((<[^>]+>|[^)\s]+)((?:\s+"[^"]*")?)\)/g;
 const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
-const WIN_DRIVE = /^[A-Za-z]:[\\/]/;
-const GIT_BASH_DRIVE = /^\/[A-Za-z]:[\\/]/;
-const LINE_SUFFIX = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/;
-
 // Private links are strictly local paths, not arbitrary schemes or network
 // shares. Keep this check at both the renderer and the actual activation sink.
 function isLocalSource(source: string): boolean {
@@ -482,41 +388,19 @@ export function normalizeExplicitLinks(line: string): string {
 }
 
 function transformLine(line: string, mode: PathMarkdownMode): string {
-	if (!line) return line;
-	const links = existingLinkRanges(line);
+	if (!line || !/[\\/]|(?:mailto:|file:|www\.)/i.test(line)) return line;
+	// Repair an existing www destination before adding our own Markdown. Do not
+	// re-lex generated links or scan each inline segment as a new document.
+	if (line.includes("](") && /www\./i.test(line)) line = normalizeExplicitLinks(line);
 	let out = "";
-	for (const segment of splitInline(line)) {
-		if (segment.kind === "math" || (segment.kind === "code" && overlaps(segment.start, segment.start + segment.raw.length, links))) {
-			out += segment.raw;
-			continue;
-		}
-		if (segment.kind === "code") {
-			const fence = /^(`+)([\s\S]*)\1$/.exec(segment.raw);
-			const inner = fence?.[2] ?? "";
-			const innerTokens = findCollapsibleTokens(inner, "all", true);
-			const token = innerTokens[0];
-			const replacement =
-				innerTokens.length === 1 && token.start === 0 && token.end === inner.length
-					? replacementFor(token, mode)
-					: inner;
-			out += replacement === inner ? segment.raw : replacement;
-			continue;
-		}
-		const tokens = findCollapsibleTokens(segment.raw);
-		if (tokens.length === 0) {
-			out += segment.raw;
-			continue;
-		}
-		let cursor = 0;
-		for (const token of tokens) {
-			if (overlaps(segment.start + token.start, segment.start + token.end, links)) continue;
-			out += segment.raw.slice(cursor, token.start);
-			out += replacementFor(token, mode);
-			cursor = token.end;
-		}
-		out += segment.raw.slice(cursor);
-	}
-	return out;
+	let cursor = 0;
+	visitTokens(line, "all", (token, start, end) => {
+		const replacement = replacementFor(token, mode);
+		if (replacement === token.text) return;
+		out += line.slice(cursor, start) + replacement;
+		cursor = end;
+	});
+	return cursor ? out + line.slice(cursor) : line;
 }
 
 interface CodeFence {
@@ -597,7 +481,7 @@ export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode =
 				return line;
 			}
 		}
-		return normalizeExplicitLinks(transformLine(line, mode));
+		return transformLine(line, mode);
 	}).join("\n");
 }
 
