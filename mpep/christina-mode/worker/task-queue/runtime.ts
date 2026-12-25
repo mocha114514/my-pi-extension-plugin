@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
-import { AgentSession, type ExtensionContext, type PromptOptions } from "@earendil-works/pi-coding-agent";
+import { AgentSession, VERSION, type ExtensionContext, type PromptOptions } from "@earendil-works/pi-coding-agent";
 import { readAskChannel } from "../../../shared/ask.ts";
 import { wrapMethod } from "../../../shared/method-wrappers.ts";
 import { bindAskHandoff } from "./ask-handoff.ts";
 import { bindSettledPrompts } from "./settled-prompts.ts";
 import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
 import { inspectPiRuntime } from "../launch/pi-runtime.ts";
+import type { ReportFrame, ReportTransport } from "../reports/emission.ts";
 
 type Delivery = "steer" | "followUp";
 type QueueMethod = (message: object, ...args: unknown[]) => unknown;
@@ -16,6 +17,7 @@ type LiveSession = {
 	agent?: WorkerAgent;
 	clearQueue(): unknown;
 	readonly pendingMessageCount: number;
+	readonly isStreaming?: boolean;
 };
 type Probe = { manager: LiveSession["sessionManager"]; agent?: WorkerAgent; session?: LiveSession };
 
@@ -29,6 +31,8 @@ const carrier = process as NodeJS.Process & {
 	[key]?: {
 		probe?: Probe;
 		prototypes: WeakSet<object>;
+		reportPrototypes?: WeakSet<object>;
+		reportTransports?: WeakMap<object, ReportTransport>;
 		agents: WeakSet<object>;
 		deliveries: WeakMap<object, Delivery>;
 		ordering?: { sequence: number; position: WeakMap<object, number> };
@@ -59,6 +63,42 @@ function observeSession(proto: object | undefined): void {
 		},
 	});
 	shared.prototypes.add(proto);
+}
+
+// Pi subscribes before session_start. Match only its pinned 1.11 RPC callback
+// (dist and bundled CLI), never the listener's position. This is an adapter
+// compatibility check, not permission to dispatch or proof of task identity.
+const rpcEncoders = new Set([
+	'event=>{output(toJsonEvent(event));if(event.type==="agent_settled"){checkShutdownRequested();}}',
+	'event=>{output(toJsonEvent(event)),event.type==="agent_settled"&&checkShutdownRequested()}',
+]);
+
+type Subscriber = (event: ReportFrame) => void;
+
+function observeReportTransport(proto: object | undefined): void {
+	const installed = shared.reportPrototypes ??= new WeakSet();
+	if (!proto || installed.has(proto) || typeof Reflect.get(proto, "subscribe") !== "function") return;
+	const transports = shared.reportTransports ??= new WeakMap();
+	wrapMethod<LiveSession, [Subscriber], () => void>(proto, "subscribe", function (next, listener) {
+		const source = Function.prototype.toString.call(listener).replace(/\s/g, "").replace(/^\(event\)=>/, "event=>");
+		if (!rpcEncoders.has(source)) return next(listener);
+		const transport: ReportTransport = transports.get(this) ?? { subscribers: 0 };
+		transports.set(this, transport);
+		const detach = next(event => {
+			const delivery = transport.delivery;
+			if (delivery?.original === event) delivery.send(listener);
+			else listener(event);
+		});
+		transport.subscribers++;
+		let attached = true;
+		return () => {
+			if (!attached) return;
+			attached = false;
+			transport.subscribers--;
+			detach();
+		};
+	});
+	installed.add(proto);
 }
 
 function configureAgent(agent: WorkerAgent): boolean {
@@ -351,17 +391,27 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 	return { hold, dispose };
 }
 
-export function installWorkerTaskQueue() {
-	observeSession(AgentSession?.prototype);
+export function installWorkerTaskQueue(observeReports = false) {
+	const observe = (proto: object | undefined) => {
+		observeSession(proto);
+		if (observeReports && VERSION === "1.11.0") observeReportTransport(proto);
+	};
+	observe(AgentSession?.prototype);
 	const { activeCli, root } = inspectPiRuntime();
 	if (root && activeCli?.bundle && (activeCli.kind === "node-dist" || activeCli.kind === "bun-dist")) {
 		try {
 			const host = createRequire(activeCli.file);
-			observeSession(host("./index.js").AgentSession?.prototype);
+			observe(host("./index.js").AgentSession?.prototype);
 		} catch { /* A foreign prototype cannot witness the live context. */ }
 	}
 	return {
 		bindCompactionQueue,
+		reportSession(ctx: ExtensionContext) {
+			if (ctx.mode !== "rpc" || !observeReports) return;
+			const session = probeSession(ctx).session;
+			const transport = session && shared.reportTransports?.get(session);
+			if (session?.agent && transport?.subscribers === 1) return { session, agent: session.agent, transport };
+		},
 		configure(ctx: ExtensionContext): boolean {
 			const { agent } = probeSession(ctx);
 			return !!agent && configureAgent(agent);

@@ -3,6 +3,7 @@ import {
 	COMPACTION_REQUEST, compactionIdentity, matchesCompaction,
 	type CompactionClaim, type CompactionRequest, type CompactionSignal,
 } from "../../../shared/compaction-request.ts";
+import { bindReportEmission, readReportSignal, type ReportEmissionPort, type ReportSignal } from "../reports/emission.ts";
 import { registerQueueWithdrawal } from "./withdrawal.ts";
 import { installWorkerTaskQueue } from "./runtime.ts";
 
@@ -10,15 +11,19 @@ export const TASK_BOUNDARY_PREFIX = "MPEP_CHRISTINA_TASK_BOUNDARY:";
 
 type Phase = "accepted" | "resume" | "continued" | "aborted" | "failed";
 export type WorkerTaskBoundary = { sessionId: string } & (
-	| { kind: "start" | "followUp" }
+	| { kind: "start" | "followUp"; report?: ReportSignal }
 	| { kind: "compaction"; requestId: number; phase: Phase }
 );
 
 export function decodeWorkerTaskBoundary(message: string): WorkerTaskBoundary | undefined {
 	if (!message.startsWith(TASK_BOUNDARY_PREFIX) || message.length > TASK_BOUNDARY_PREFIX.length + 1024) return;
 	try {
-		const { kind, sessionId, requestId, phase } = JSON.parse(message.slice(TASK_BOUNDARY_PREFIX.length));
+		const { kind, sessionId, requestId, phase, report } = JSON.parse(message.slice(TASK_BOUNDARY_PREFIX.length));
 		if (typeof sessionId !== "string" || !sessionId.length || sessionId.length > 256 || /[\s\x00-\x1f\x7f]/u.test(sessionId)) return;
+		if (kind === "followUp" && report !== undefined) {
+			const signal = readReportSignal(report);
+			return signal ? { kind, sessionId, report: signal } : undefined;
+		}
 		if (kind === "start" || kind === "followUp") return { kind, sessionId };
 		if (kind === "compaction" && Number.isSafeInteger(requestId) && requestId > 0 &&
 			(phase === "accepted" || phase === "resume" || phase === "continued" || phase === "aborted" || phase === "failed")) {
@@ -96,8 +101,12 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
 
 /** RPC message bodies do not identify the source queue. Tag the original objects
  * in the worker, before their identity disappears at the JSON transport. */
-export function registerWorkerTaskBoundaries(pi: ExtensionAPI): void {
-	const queue = installWorkerTaskQueue();
+export function registerWorkerTaskBoundaries(
+	pi: ExtensionAPI,
+	reportPort?: (ctx: ExtensionContext) => ReportEmissionPort | undefined,
+): void {
+	const queue = installWorkerTaskQueue(typeof reportPort === "function");
+	let reports: ReturnType<typeof bindReportEmission> | undefined;
 	let requests: ReturnType<typeof bindRequests> | undefined;
 	pi.on("session_start", (_event, ctx) => {
 		// Rebinding the UI does not replace a live reservation. Pi resolves
@@ -106,9 +115,21 @@ export function registerWorkerTaskBoundaries(pi: ExtensionAPI): void {
 		requests?.dispose();
 		const binding = queue.configure(ctx) && pi.events && queue.bindCompactionQueue(ctx);
 		requests = binding ? bindRequests(pi, ctx, binding) : undefined;
+		// No negotiation means no interception. Never advertise on a partial
+		// queue binding or before the real RPC emitter is protected.
+		reports?.dispose();
+		reports = undefined;
+		const target = binding && typeof reportPort === "function" && ctx.isIdle() && queue.reportSession(ctx);
+		const port = target && reportPort?.(ctx);
+		if (target && port) {
+			reports = bindReportEmission(target, port);
+			port.ready();
+		}
 	});
 	pi.on("session_tree", () => requests?.cancel());
 	pi.on("session_shutdown", () => {
+		reports?.dispose();
+		reports = undefined;
 		requests?.dispose();
 		requests = undefined;
 	});
@@ -120,12 +141,22 @@ export function registerWorkerTaskBoundaries(pi: ExtensionAPI): void {
 	pi.on("input", (_event, ctx) => { queue.configure(ctx); });
 	pi.on("before_agent_start", (_event, ctx) => { queue.configure(ctx); });
 	pi.on("message_start", (event, ctx) => {
-		if (event.message.role !== "user" || !queue.configure(ctx)) return;
+		if (event.message.role !== "user") return;
+		if (!queue.configure(ctx)) {
+			reports?.unidentifiedDelivery();
+			return;
+		}
 		const delivery = queue.delivery(event.message);
-		if (delivery === "steer") return;
+		if (delivery === "steer") {
+			reports?.continueTask();
+			return;
+		}
+		const kind = delivery ?? "start";
+		const report = reports?.deliver(event.message, kind);
 		const boundary: WorkerTaskBoundary = {
-			kind: delivery ?? "start",
+			kind,
 			sessionId: ctx.sessionManager.getSessionId(),
+			...(report ? { report } : {}),
 		};
 		notify(ctx, boundary);
 	});
