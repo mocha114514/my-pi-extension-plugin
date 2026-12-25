@@ -74,8 +74,10 @@ export interface ChildAsk {
 	/** Host-owned child label and original task identity, never supplied by the model. */
 	readonly source: string;
 	readonly taskId: string;
-	/** Recheck the captured task and child generation before sending. Reject on failed or unknown delivery. */
-	deliver(answer: string): Promise<AskReceipt>;
+	/** Recheck the captured task and child generation before sending. The optional
+	 * signal belongs to this call only; it cannot revoke an existing write.
+	 * Reject on failed or unknown delivery. */
+	deliver(answer: string, signal?: AbortSignal): Promise<AskReceipt>;
 }
 
 export interface AskBridge {

@@ -143,7 +143,7 @@ export class AskInbox {
 		};
 	}
 
-	async reply(questionId: string, answer: string) {
+	async reply(questionId: string, answer: string, signal?: AbortSignal) {
 		const entry = this.children.get(questionId);
 		if (!entry) throw new Error("No pending direct-child question with this questionId.");
 		if (!answer.trim()) throw new Error("An answer must contain option text or a written response.");
@@ -154,7 +154,7 @@ export class AskInbox {
 		entry.sending = true;
 		try {
 			const { request } = entry;
-			const receipt = await request.deliver(answer);
+			const receipt = await request.deliver(answer, signal);
 			if (this.children.get(questionId) !== entry) {
 				throw new Error("The original child question expired during delivery.");
 			}

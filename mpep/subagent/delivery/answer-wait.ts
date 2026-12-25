@@ -95,7 +95,7 @@ export class AnswerWait {
 			this.scope.interrupted("Parent Ask provider closed with unanswered questions.");
 			this.remove(id, true);
 		};
-		const deliver = async (answer: string): Promise<AskReceipt> => {
+		const deliver = async (answer: string, callSignal?: AbortSignal): Promise<AskReceipt> => {
 			if (!live() || sending) throw new Error("The subagent question is no longer available for a reply.");
 			const verifyOwnership = () => {
 				if (!this.canSend()) throw new Error("Cannot verify ownership of the original subagent question. No answer was sent.");
@@ -104,6 +104,7 @@ export class AnswerWait {
 			if (attempt?.state.outcome === "rejected") attempt = undefined;
 			if (attempt && attempt.answer !== answer) throw new Error("A different answer already owns this question.");
 			if (attempt && !attempt.state.outcome) throw new Error("The original Ask reply is still awaiting confirmation.");
+			if (!attempt) callSignal?.throwIfAborted();
 			sending = true;
 			try {
 				// The process may have been idle indefinitely. Verify its bound session
@@ -121,6 +122,9 @@ export class AnswerWait {
 					if (outcome !== "queued" && outcome !== "started") throw new Error("Ask reply not confirmed.");
 					receipt = outcome;
 				} else {
+					// Cancellation during getState must not reserve an answer. Once
+					// written, only the original RPC receipt can settle this attempt.
+					callSignal?.throwIfAborted();
 					attempt = { answer, turn: this.scope.turn(), state: {} };
 					receipt = await client.replyToAsk(promptId, card, answer, attempt.state);
 				}

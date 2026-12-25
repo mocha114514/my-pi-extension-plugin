@@ -162,7 +162,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		async execute(_callId, params, signal, _update, ctx) {
 			const session = requireSession(ctx);
 			signal?.throwIfAborted();
-			const details = await session.inbox.reply(params.questionId, params.answer);
+			const details = await session.inbox.reply(params.questionId, params.answer, signal);
 			return {
 				content: [{ type: "text", text: `Answer accepted by ${details.source} (${details.receipt}): ${details.questionId}` }],
 				details,

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import {
-	askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel,
+	askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel, getAskBridge,
 	type AskBridge, type AskCard, type ChildAsk,
 } from "../../mpep/shared/ask.ts";
 import { RpcFrameTooLargeError, RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
@@ -14,6 +14,7 @@ import { terminalResultMeta } from "../../mpep/subagent/mailbox/result.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
 import { planChildAsk } from "../../mpep/subagent/startup/spawn-policy.ts";
+import { setup as setupAsk } from "../ask/fixture.ts";
 
 test("Ask defaults follow the preset file, not an editable role name, and require a live parent", () => {
 	const enabled = () => true;
@@ -39,7 +40,7 @@ interface Command {
 
 /** Real JSONL matching and dispatcher. Replace only the child's stdio, lease and
  * publication boundary; no test sessions or real plugin preferences are needed. */
-function fixture(t: TestContext, structured = false) {
+function fixture(t: TestContext, structured = false, parent?: AskBridge) {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const sessionId = randomUUID();
 	const dispatchId = randomUUID();
@@ -105,7 +106,7 @@ function fixture(t: TestContext, structured = false) {
 	const generations = new WeakMap<Instance, number>();
 	const approvals = { hasPending: () => false, close() {} };
 	const dispatch = createRunDispatcher({
-		activePool: () => pool, generations, askBridge: () => bridge,
+		activePool: () => pool, generations, askBridge: () => parent ?? bridge,
 		deleteApprovals: { openRun: () => approvals } as unknown as DeleteApprovalBroker,
 		needsReap: new WeakSet(), pendingPrompts: new WeakSet(), queueNotice: message => notices.push(message),
 	});
@@ -288,6 +289,111 @@ test("natural idle parks without probes or sealing; each answer wakes only its o
 	assert.equal(run.notices.length, 1);
 	assert.equal(run.counts().seals, 1);
 });
+
+/** Exercise the real ask_reply tool and inbox against the fake child wire. */
+async function parentQuestion(t: TestContext) {
+	const parent = setupAsk(t, "rpc");
+	const bridge = getAskBridge(parent.pi);
+	assert.ok(bridge);
+	const run = fixture(t, false, bridge);
+	const card = createAskCard("Which path?");
+	run.ask(card);
+	run.end("waiting");
+	await run.tick();
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	const reply = (answer: string, signal?: AbortSignal) =>
+		parent.call("ask_reply", { questionId: card.questionId, answer }, signal, randomUUID());
+	return { run, reply };
+}
+
+test("ask_reply cancellation before a write leaves the question open for a fresh decision", async t => {
+	const { run, reply } = await parentQuestion(t);
+	const before = run.counts().probes;
+	await assert.rejects(reply("not started", AbortSignal.abort()), { name: "AbortError" });
+	assert.equal(run.counts().probes, before);
+
+	// The fake get_state response is synchronous, but its await has not resumed.
+	const call = new AbortController();
+	const cancelled = assert.rejects(reply("withdrawn", call.signal), { name: "AbortError" });
+	assert.equal(run.counts().probes, before + 1);
+	call.abort();
+	await flush();
+	assert.equal(run.prompts.length, 1, "only the original task was written");
+	await cancelled;
+	assert.equal(run.client.hasPendingAskReply, false);
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	assert.equal(run.instance.delivery?.cancel.signal.aborted, false);
+
+	const retry = reply("fresh choice");
+	await flush();
+	assert.equal(run.prompts.length, 2);
+	assert.match(run.prompts[1]!.message, /fresh choice/);
+	assert.doesNotMatch(run.prompts[1]!.message, /withdrawn/);
+	run.respond(run.prompts[1]!, { disposition: "started" });
+	await retry;
+	await assert.rejects(reply("fresh choice"), /No pending/);
+	run.start();
+	run.end("final");
+	await run.tick();
+	assert.equal(run.instance.finalOutput, "final");
+});
+
+test("ask_reply cancellation after writing cannot revoke the child's positive receipt", async t => {
+	const { run, reply } = await parentQuestion(t);
+	const call = new AbortController();
+	const sent = reply("original", call.signal);
+	await flush();
+	assert.equal(run.prompts.length, 2);
+	call.abort();
+	assert.equal(run.client.hasPendingAskReply, true);
+	await assert.rejects(reply("replacement"), /already being sent/);
+	run.respond(run.prompts[1]!, { disposition: "queued" });
+	const result = await sent;
+	assert.equal((result.details as { receipt: string }).receipt, "queued");
+	await assert.rejects(reply("original"), /No pending/);
+	assert.equal(run.prompts.length, 2);
+	run.start();
+	run.end("accepted");
+	await run.tick();
+	assert.equal(run.instance.finalOutput, "accepted");
+});
+
+for (const disposition of ["started", "queued"] as const) {
+	test(`cancelled ask_reply keeps unknown delivery until the original late ${disposition} receipt`, async t => {
+		const { run, reply } = await parentQuestion(t);
+		const call = new AbortController();
+		const timeout = assert.rejects(reply("original", call.signal), /awaiting confirmation/);
+		await flush();
+		assert.equal(run.prompts.length, 2);
+		const command = run.prompts[1]!;
+		call.abort();
+		t.mock.timers.tick(120_001);
+		await timeout;
+		run.respond({ ...command, id: "unrelated" }, { disposition });
+		assert.equal(run.client.hasPendingAskReply, true);
+		await assert.rejects(reply("original"), /awaiting confirmation/);
+		await assert.rejects(reply("different"), /different answer/);
+
+		run.start();
+		run.end("already completed");
+		await run.tick();
+		run.respond(command, { disposition });
+		const parked = run.counts();
+		await run.tick(10);
+		assert.deepEqual(run.counts(), parked);
+		assert.equal(run.instance.delivery?.waitingAnswer, true);
+		assert.deepEqual(run.notices, []);
+
+		// This retry only consumes a confirmed receipt; it has no write to cancel.
+		const retry = new AbortController();
+		const receipt = reply("original", retry.signal);
+		retry.abort();
+		assert.equal(((await receipt).details as { receipt: string }).receipt, disposition);
+		await run.tick();
+		assert.equal(run.prompts.length, 2);
+		assert.equal(run.instance.finalOutput, "already completed");
+	});
+}
 
 /** Expire only the caller. The underlying RPC may still report preflight
  * after a complete turn, or explicitly decline it much later. */
