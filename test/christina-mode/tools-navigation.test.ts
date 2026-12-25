@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { SessionManager, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { NavigationReceiptStore } from "../../mpep/christina-mode/worker/navigation/receipts.ts";
 import type { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
@@ -126,7 +129,7 @@ test("dispatch pins the expected session and instance without changing the comma
 	assert.deepEqual(await pending, result);
 });
 
-test("worker refuses legacy, missing, and stale provenance before reading or moving the target", async (t) => {
+function navigationFixture(t: TestContext) {
 	let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 	type FixtureEvent = (event: unknown, ctx?: ExtensionCommandContext) => void | Promise<void>;
 	const events = new Map<string, FixtureEvent>();
@@ -139,6 +142,22 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 	registerWorkerNavigation(pi);
 	assert.ok(handler);
 	const notices: string[] = [];
+	const shutdown = () => { events.get("session_shutdown")!(undefined); };
+	t.after(shutdown);
+	const start = async (ctx: ExtensionCommandContext) => {
+		await events.get("session_start")!(undefined, ctx);
+		const capability = parseTreeChannel(notices.pop()!);
+		assert.ok(capability);
+		const tree = await readTreeChannel(capability);
+		assert.ok(tree.instanceId);
+		assert.notEqual(tree.instanceId, capability.token);
+		return tree.instanceId;
+	};
+	return { handler, events, notices, start, shutdown };
+}
+
+test("worker refuses legacy, missing, and stale provenance before reading or moving the target", async (t) => {
+	const { handler, events, notices, start, shutdown } = navigationFixture(t);
 	let entryReads = 0;
 	let moves = 0;
 	let leaf: string | null = "other-leaf";
@@ -167,22 +186,11 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 			return { cancelled: false };
 		},
 	} as unknown as ExtensionCommandContext;
-	const shutdown = () => { events.get("session_shutdown")!(undefined); };
-	t.after(shutdown);
-	const start = async () => {
-		await events.get("session_start")!(undefined, ctx);
-		const capability = parseTreeChannel(notices.pop()!);
-		assert.ok(capability);
-		const tree = await readTreeChannel(capability);
-		assert.ok(tree.instanceId);
-		assert.notEqual(tree.instanceId, capability.token);
-		return tree.instanceId;
-	};
 	const run = async (sessionId: string, provenance: string) => {
-		await handler!(encodeNavigationCommand("nonce", { targetId }, sessionId, provenance).split(" ")[1]!, ctx);
+		await handler(encodeNavigationCommand("nonce", { targetId }, sessionId, provenance).split(" ")[1]!, ctx);
 		return decodeNavigationReceipt(notices.pop()!)?.result;
 	};
-	const first = await start();
+	const first = await start(ctx);
 	for (const version of [1, 2]) {
 		const unbound = Buffer.from(JSON.stringify({ version, expectedSessionId: newSession, request: { targetId } })).toString("base64url");
 		await handler(`nonce:${unbound}`, ctx);
@@ -196,7 +204,7 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 	assert.match(staleSession.message ?? "", /session identity changed/);
 	shutdown();
 	assert.match((await run(newSession, first))?.message ?? "", /tree instance changed/);
-	const current = await start();
+	const current = await start(ctx);
 	assert.notEqual(current, first);
 	const staleInstance = await run(newSession, first);
 	assert.equal(staleInstance?.outcome, "error");
@@ -211,6 +219,7 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 	await t.test("selected assistant leaf is a genuine no-op", async () => {
 		const receipt = await run(newSession, current);
 		assert.equal(receipt?.outcome, "noop");
+		assert.equal(receipt.warnings, undefined);
 		assert.equal(receipt.newLeafId, targetId);
 		assert.equal(receipt.editorText, undefined);
 		assert.equal(moves, 1);
@@ -234,6 +243,70 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 		assert.equal(receipt.editorText, "custom draft");
 		assert.equal(moves, 3);
 	});
+});
+
+test("navigation warns about restart only when the final landing cannot be verified on disk", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "christina-navigation-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const session = SessionManager.create(dir, dir);
+	const draft = session.appendMessage({
+		role: "user", timestamp: 1,
+		content: [{ type: "text", text: "draft" }, { type: "image", mimeType: "image/png", data: "AA==" }],
+	});
+	const earlier = session.appendCustomEntry("fixture", "earlier");
+	const tip = session.appendCustomEntry("fixture", "tip");
+	const file = session.getSessionFile()!;
+	const original = readFileSync(file);
+	const { handler, events, notices, start } = navigationFixture(t);
+	// Use Pi's actual persistence behavior but no agent, provider or summarizer.
+	const ctx = {
+		ui: { notify: (message: string) => notices.push(message) },
+		sessionManager: session, model: {}, isIdle: () => true, hasPendingMessages: () => false,
+		async navigateTree(id: string, options: { summarize?: boolean }) {
+			const oldLeafId = session.getLeafId();
+			const base = id === draft ? null : id;
+			await events.get("session_before_tree")!({ preparation: { targetId: id, oldLeafId } }, ctx);
+			let summaryEntry;
+			if (options.summarize) summaryEntry = session.getEntry(session.branchWithSummary(base, "fixture summary"));
+			else if (base === null) session.resetLeaf();
+			else session.branch(base);
+			await events.get("session_tree")!({ oldLeafId, newLeafId: session.getLeafId(), summaryEntry }, ctx);
+			return { cancelled: false };
+		},
+	} as unknown as ExtensionCommandContext;
+	const instance = await start(ctx);
+	const navigate = async (id: string, summarize = false) => {
+		const command = encodeNavigationCommand("nonce", { targetId: id, summarize }, session.getSessionId(), instance);
+		await handler(command.split(" ")[1]!, ctx);
+		const receipt = decodeNavigationReceipt(notices.pop()!)?.result;
+		assert.equal(receipt?.outcome, "navigated");
+		assert.equal(receipt.newLeafId, session.getLeafId());
+		return receipt;
+	};
+	const risk = /Restarting now may reopen a previous branch/;
+	assert.match((await navigate(earlier)).warnings?.join(" ") ?? "", risk);
+	assert.equal(SessionManager.open(file, dir).getLeafId(), tip);
+	assert.equal((await navigate(tip)).warnings, undefined, "the original tip is already restorable without a summary");
+
+	const root = await navigate(draft);
+	assert.equal(root.newLeafId, null);
+	assert.equal(root.editorText, "draft");
+	assert.equal(root.warnings?.[0], "Non-text attachments were omitted from the returned editor text.");
+	assert.match(root.warnings?.[1] ?? "", risk);
+	assert.deepEqual(readFileSync(file), original, "the warning must not checkpoint a navigation");
+
+	const saved = await navigate(earlier, true);
+	assert.equal(saved.summary?.text, "fixture summary");
+	assert.equal(saved.newLeafId, saved.summary?.id);
+	assert.equal(SessionManager.open(file, dir).getLeafId(), saved.newLeafId);
+	assert.equal(saved.warnings, undefined);
+
+	// The summary event alone is not proof. A read failure is advisory, not
+	// a navigation failure or a claim that the branch was definitely lost.
+	t.mock.method(session, "getSessionFile", () => { throw new Error("fixture read error"); }, { times: 1 });
+	const uncertain = await navigate(tip, true);
+	assert.equal(uncertain.summary?.text, "fixture summary");
+	assert.match(uncertain.warnings?.join(" ") ?? "", /Could not confirm.*Restarting now may reopen/);
 });
 
 test("an abort acknowledgement or timeout during navigation does not prove cancellation", async () => {

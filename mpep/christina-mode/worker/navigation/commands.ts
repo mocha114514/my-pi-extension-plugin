@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { workerArchiveMatchesActiveBranch } from "../session/files.ts";
 import { registerWorkerTreeChannel } from "./tree-channel.ts";
 
 export const NAVIGATION_COMMAND = "mpep-christina-navigate-idle";
@@ -275,6 +276,18 @@ function observedLeaf(ctx: ExtensionCommandContext, capture: TreeCapture): LeafI
 	}
 }
 
+/** Check the final leaf, not the requested target or the presence of a summary.
+ * Unlike release, navigation must never checkpoint an unflushed session. */
+function hasSavedLanding(session: SessionReader, sessionId: string, leaf: LeafId): boolean {
+	try {
+		const file = session.getSessionFile();
+		return !!file && workerArchiveMatchesActiveBranch(file, sessionId, session.getEntries(), leaf);
+	} catch {
+		// Missing evidence must not turn an already completed navigation into a failure.
+		return false;
+	}
+}
+
 function countUnpairedCalls(session: SessionReader): number {
 	const pending = new Map<string, number>();
 	let unpaired = 0;
@@ -487,6 +500,9 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 				} catch {
 					warnings.push("Could not inspect the selected path for unpaired tool calls.");
 				}
+			}
+			if (newLeafId !== undefined && !hasSavedLanding(session, sessionId, newLeafId)) {
+				warnings.push("Could not confirm this navigation point was saved. Restarting now may reopen a previous branch.");
 			}
 			reply({
 				outcome: newLeafId === undefined ? "unknown" : "navigated",
