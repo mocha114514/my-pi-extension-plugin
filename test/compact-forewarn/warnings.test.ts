@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import forewarn from "../../mpep/compact-forewarn/index.ts";
 import { WARNING_HEADER, WARNING_TYPE } from "../../mpep/compact-forewarn/warnings.ts";
 import { assistant, harness } from "../shared/compaction-fixture.ts";
@@ -65,3 +66,85 @@ for (const reason of ["manual", "threshold", "overflow", "boundary"] as const) {
 		assert.equal(h.project().length, 1, "the original branch has no superseding compaction");
 	});
 }
+
+// Keep the window constant across model switches. Only Pi's real resolution
+// of the synthetic per-model reserve changes the available token budget.
+function thresholds(t: TestContext) {
+	const model = { provider: "offline", id: "small" };
+	const compaction = {
+		enabled: true,
+		reserveTokens: 4_000,
+		modelOverrides: { "offline/small": { reserveTokens: 12_000 } },
+	};
+	let commandContext!: ExtensionCommandContext;
+	let setMargin!: (tokens: number) => Promise<void>;
+	const h = harness(t, pi => {
+		pi.getSettings = () => ({ compaction });
+		pi.on("session_start", (_event, ctx) => {
+			Object.assign(ctx, { model });
+			ctx.ui.notify = () => {};
+			commandContext = ctx as ExtensionCommandContext;
+		});
+		pi.registerCommand = (name, { handler }) => {
+			if (name === "m-ask") {
+				setMargin = tokens => handler(String(tokens), commandContext);
+			}
+		};
+		forewarn(pi);
+	});
+	h.usage.contextWindow = 32_000;
+	h.emit("session_start");
+	function check(tokens: number | null) {
+		h.usage.tokens = tokens;
+		h.emit("turn_end", { message: assistant(), toolResults: [] });
+		h.emit("agent_end");
+		assert.deepEqual(h.prompts, []);
+		return h.queue.length;
+	}
+	return { ...h, check, model, compaction, setMargin };
+}
+
+test("C13: a 30k margin on a 20k budget warns only inside the last 5k", t => {
+	const h = thresholds(t);
+	assert.equal(h.check(15_000), 0);
+	assert.equal(h.check(15_001), 1);
+	assert.match(String(h.queue[0].content), /approximately 5,000 tokens remaining/);
+	assert.equal(h.check(20_000), 1, "no second warning in the same cycle");
+});
+
+test("C13: a zero warning point falls back too, including the exact auto threshold", t => {
+	const h = thresholds(t);
+	h.usage.contextWindow = 42_000;
+	assert.equal(h.check(22_500), 0);
+	assert.equal(h.check(30_000), 1);
+	assert.match(String(h.queue[0].content), /approximately 7,500 tokens remaining/);
+});
+
+test("C13: switching back restores an explicit, usable margin even above one quarter", async t => {
+	const h = thresholds(t);
+	await h.setMargin(23_000);
+	assert.equal(h.check(15_001), 1);
+	assert.match(String(h.queue[0].content), /approximately 5,000 tokens remaining/);
+	h.flush();
+	h.manager.appendCompaction("cut", null, 15_001);
+	h.project();
+	h.model.id = "regular";
+	// T = 28,000. A usable 23,000-token margin is not capped at 7,000.
+	assert.equal(h.check(5_000), 0);
+	assert.equal(h.check(5_001), 1);
+	assert.match(String(h.queue[0].content), /approximately 23,000 tokens remaining/);
+});
+
+test("C13: disabled, unknown, invalid, sub-token and over-limit cases stay silent", t => {
+	const h = thresholds(t);
+	h.compaction.enabled = false;
+	assert.equal(h.check(18_000), 0);
+	h.compaction.enabled = true;
+	assert.equal(h.check(null), 0);
+	assert.equal(h.check(Number.NaN), 0);
+	assert.equal(h.check(20_001), 0);
+	for (const budget of [-1, 0, 1, 2, 3, Number.NaN]) {
+		h.usage.contextWindow = 12_000 + budget;
+		assert.equal(h.check(budget > 0 ? budget : 0), 0);
+	}
+});

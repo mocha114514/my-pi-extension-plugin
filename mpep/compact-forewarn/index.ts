@@ -444,13 +444,19 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		const settings = SettingsManager.inMemory(pi.getSettings()).getCompactionSettings(ctx.model);
 		if (!settings.enabled) return;
 		const autoThreshold = usage.contextWindow - settings.reserveTokens;
-		const warningThreshold = autoThreshold - marginTokens;
-		if (warningThreshold <= 0 || usage.tokens <= warningThreshold || usage.tokens > autoThreshold) return;
+		if (!Number.isSafeInteger(autoThreshold) || autoThreshold <= 0) return;
+
+		// Only replace an unreachable warning point. Keep the configured margin
+		// for other models, even when it exceeds a quarter of their budget.
+		const effectiveMargin = marginTokens >= autoThreshold ? Math.floor(autoThreshold / 4) : marginTokens;
+		const warningThreshold = autoThreshold - effectiveMargin;
+		// A sub-token fallback leaves an empty interval, not an early warning.
+		if (!(usage.tokens > warningThreshold && usage.tokens <= autoThreshold)) return;
 
 		const notice = {
 			customType: WARNING_TYPE,
 			details: warnings.details(),
-			content: buildReminder(marginTokens, new Date().toISOString()),
+			content: buildReminder(effectiveMargin, new Date().toISOString()),
 			display: false,
 		};
 		pi.appendEntry(ENTRY_TYPE, { tokens: usage.tokens, contextWindow: usage.contextWindow });
