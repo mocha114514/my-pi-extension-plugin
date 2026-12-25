@@ -187,7 +187,13 @@ export function createMediaTool(deps: MediaToolDeps): ToolDefinition<typeof medi
 				if (interval) clip = await reader.readAudio(file, interval, signal);
 			}
 			signal?.throwIfAborted();
-			const result = resultFor(source, frames, interval);
+			// Only the text label describes the delivered PCM. Keep the original
+			// selection intact and cap a partial final sample at the requested cut.
+			const reported = interval && clip?.pcmDurationSeconds !== undefined ? {
+				startSeconds: interval.startSeconds,
+				endSeconds: Math.min(interval.endSeconds, interval.startSeconds + clip.pcmDurationSeconds),
+			} : interval;
+			const result = resultFor(source, frames, reported);
 			if (interval) {
 				if (!clip || clip.mimeType !== "audio/wav" || !Buffer.isBuffer(clip.data) || !clip.data.length
 					|| clip.startSeconds !== interval.startSeconds) {

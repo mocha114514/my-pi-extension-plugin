@@ -44,6 +44,8 @@ export interface MediaFrame {
 export interface MediaAudio {
 	/** The requested start on the playback timeline, even for a delayed audio track. */
 	startSeconds: number;
+	/** Measured output duration, including leading silence. Older injected readers may omit it. */
+	pcmDurationSeconds?: number;
 	mimeType: string;
 	data: Buffer;
 }

@@ -4,6 +4,7 @@ import test from "node:test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Compile } from "typebox/compile";
 import type { MediaMode } from "../../mpep/shared/media/access.ts";
+import { decodeAudio } from "../../mpep/shared/media/audio/read.ts";
 import type {
 	MediaAudio, MediaFrame, MediaReader, ReadAudioOptions, ReadFramesOptions, VideoReader,
 } from "../../mpep/shared/media/types.ts";
@@ -203,6 +204,64 @@ test("read_media: frame and WAV reads share the interval; images keep their orig
 	assert.deepEqual(result.structuredContent, {
 		...source, frames: [{ type: "image", mimeType: "image/jpeg", data: "/9j/", timestampSeconds: 3.125 }],
 	});
+});
+
+test("read_media: a short WAV reports its PCM end without changing the request or video metadata", async t => {
+	const mediaProcess = await import("../../mpep/shared/media/ffmpeg/process.ts");
+	// One second after downmix and resampling. The first quarter is the
+	// delayed track's leading silence, already included in the decoded PCM.
+	const pcm = Buffer.alloc(8000 * 2 * 2);
+	pcm.fill(0x18, pcm.length / 4);
+	t.mock.method(mediaProcess, "runMediaProcess", async (_binary: string, args: string[]) => {
+		assert.equal(args[args.indexOf("-ar") + 1], "8000");
+		assert.equal(args[args.indexOf("-ac") + 1], "2");
+		assert.match(args[args.indexOf("-af") + 1], /aresample=8000:first_pts=0/);
+		return { data: pcm, stats: Buffer.alloc(0) };
+	});
+	const interval = { startSeconds: 2, endSeconds: 8 };
+	for (const endSeconds of [3, 2.5, 7, undefined]) {
+		const { execute, reads, audioReads, staged } = fixture({
+			readAudio: (_path, request) => decodeAudio("unused", "synthetic", {
+				probe: source, audio: { index: 1, channels: 6, sampleRate: 48000, endSeconds },
+			}, { ...request, sampleRate: 8000 }),
+		});
+		const result = await execute({ audio: true, count: 1, ...interval });
+		assert.equal(result.content[0].type, "text");
+		assert.equal(result.content[0].text.split("\n").at(-1), "Audio track: WAV for [2, 3) s");
+		assert.deepEqual(audioReads, [interval]);
+		assert.deepEqual(reads, [{ count: 1, ...interval }]);
+		assert.deepEqual(result.details, { ...source, timestamps: [3.125], mpepAudio: [audioRef] });
+		assert.deepEqual(result.structuredContent, {
+			...source, frames: [{ type: "image", mimeType: "image/jpeg", data: "/9j/", timestampSeconds: 3.125 }],
+		});
+		assert.equal(staged[0].audio.startSeconds, 2);
+		assert.equal(staged[0].audio.pcmDurationSeconds, 1);
+		assert.deepEqual(staged[0].audio.data.subarray(44), pcm);
+	}
+});
+
+test("read_media: mono WAV duration includes only returned frames and never exceeds the requested end", async t => {
+	const mediaProcess = await import("../../mpep/shared/media/ffmpeg/process.ts");
+	let frames = 0;
+	t.mock.method(mediaProcess, "runMediaProcess", async () => ({ data: Buffer.alloc(frames * 2), stats: Buffer.alloc(0) }));
+	const { execute, staged } = fixture({
+		readAudio: (_path, request) => decodeAudio("unused", "synthetic", {
+			probe: source, audio: { index: 1, channels: 1, sampleRate: 8000, endSeconds: 3 },
+		}, request),
+	});
+	for (const [samples, startSeconds, endSeconds, expected] of [
+		[2000, 1.25, 8, 1.5],
+		[1600, 0.1, 0.3, 0.3], // 0.1 + 0.2 rounds above the requested end.
+		[801, 2, 2.10001, 2.10001], // The last sample straddles the cut.
+	]) {
+		frames = samples;
+		const { content } = await execute({ audio: true, startSeconds, endSeconds });
+		assert.equal(content[0].type, "text");
+		assert.equal(content[0].text.split("\n").at(-1), `Audio track: WAV for [${startSeconds}, ${expected}) s`);
+	}
+	frames = 0;
+	await assert.rejects(execute({ audio: true, startSeconds: 4, endSeconds: 8 }), /Incomplete PCM audio/);
+	assert.equal(staged.length, 3);
 });
 
 test("read_media: exact frame selections do not implicitly trim the audio", async () => {

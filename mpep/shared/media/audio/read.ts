@@ -86,5 +86,9 @@ export async function decodeAudio(
 		"-ar", String(rate), "-ac", String(channels),
 		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
 	], Math.min(samples, maxSamples) * blockAlign, signal);
-	return { startSeconds, mimeType: "audio/wav", data: wavFromPcm(data, rate, channels) };
+	const wav = wavFromPcm(data, rate, channels);
+	// Count complete output frames, including any leading silence inserted by
+	// first_pts. Neither the probe nor the requested cut proves how much arrived.
+	const frames = data.byteLength / blockAlign;
+	return { startSeconds, pcmDurationSeconds: frames / rate, mimeType: "audio/wav", data: wav };
 }
