@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import type { BtwRequest, BtwResult, BtwSnapshot } from "../../../mpep/btw/core/contracts.ts";
+import type { BtwCapture, BtwRequest, BtwResult, BtwSnapshot } from "../../../mpep/btw/core/contracts.ts";
 import { BtwSession } from "../../../mpep/btw/core/session.ts";
 
 /** The fake deliberately ignores abort. Late events must be harmless even if
@@ -225,6 +225,95 @@ test("BTW1: blank refresh is direct; draft, history and active answer each requi
 	chat.dispose();
 	assert.deepEqual(fresh.counts(), [4, 4]);
 });
+
+// Wait for the actual confirmation callback, not merely the start of capture.
+async function pendingRefresh(chat: BtwSession, capture: BtwCapture) {
+	const asked = Promise.withResolvers<AbortSignal>();
+	const decision = Promise.withResolvers<boolean>();
+	const refresh = chat.refresh(capture, signal => {
+		asked.resolve(signal);
+		return decision.promise;
+	});
+	return { signal: await asked.promise, decide: decision.resolve, refresh };
+}
+
+for (const count of [0, 1, 4]) {
+	for (const approve of [true, false]) {
+		test(`BTW1: refresh during the same answer (deltas=${count}, approve=${approve})`, async () => {
+			const old = adapter();
+			const next = adapter();
+			let renders = 0;
+			const chat = new BtwSession(() => renders++);
+			await chat.toggle(old.capture);
+			chat.setDraft("question");
+			chat.send();
+			const first = old.calls[0];
+			first.request.onDelta("visible");
+			chat.setDraft("next draft");
+			const prompt = await pendingRefresh(chat, next.capture);
+			const before = renders;
+			for (let i = 1; i <= count; i++) {
+				first.request.onDelta("+");
+				await tick();
+				assert.equal(chat.state.generating?.answer, "visible" + "+".repeat(i));
+				assert.equal(renders, before + i);
+			}
+			assert.equal(prompt.signal.aborted, false);
+			assert.equal(first.request.signal.aborted, false);
+			assert.deepEqual(next.counts(), [1, 0]);
+			prompt.decide(approve);
+			assert.equal(await prompt.refresh, approve ? "updated" : "declined");
+			assert.equal(first.request.signal.aborted, approve);
+			assert.deepEqual(old.counts(), [1, Number(approve)]);
+			assert.deepEqual(next.counts(), [1, Number(!approve)]);
+			if (approve) {
+				assert.equal(chat.state.generating, undefined);
+				assert.equal(chat.state.draft, "");
+				assert.deepEqual(chat.state.turns, []);
+			} else {
+				first.request.onDelta("!");
+				assert.equal(chat.state.generating?.answer, "visible" + "+".repeat(count) + "!");
+				assert.equal(chat.state.draft, "next draft");
+			}
+			chat.dispose();
+		});
+	}
+}
+
+for (const change of ["stop", "send", "collapse", "refresh"] as const) {
+	test(`BTW1: a late approval cannot cross ${change} into a new decision or answer`, async () => {
+		const fake = adapter();
+		const chat = new BtwSession();
+		await chat.toggle(fake.capture);
+		chat.setDraft("same");
+		if (change !== "send") chat.send();
+		const old = await pendingRefresh(chat, fake.capture);
+		if (change === "stop") chat.escape();
+		if (change === "send") chat.send();
+		if (change === "collapse") chat.collapse();
+		if (change !== "refresh") assert.ok(old.signal.aborted);
+
+		// Restore the same appearance without restoring the old authority.
+		if (change === "stop") {
+			chat.setDraft("same");
+			chat.send();
+		}
+		if (change === "collapse") await chat.toggle(fake.capture);
+		const current = await pendingRefresh(chat, fake.capture);
+		assert.ok(old.signal.aborted);
+		fake.calls.at(-1)!.request.onDelta("live");
+		const view = chat.state;
+		old.decide(true);
+		assert.equal(await old.refresh, "stale");
+		assert.equal(chat.state, view);
+		assert.equal(current.signal.aborted, false);
+		assert.equal(fake.calls.at(-1)!.request.signal.aborted, false);
+		current.decide(false);
+		assert.equal(await current.refresh, "declined");
+		chat.dispose();
+		assert.deepEqual(fake.counts(), [3, 3]);
+	});
+}
 
 test("BTW1: success replaces the entire generation; stale text and failure cannot affect its successor", async () => {
 	const old = adapter();

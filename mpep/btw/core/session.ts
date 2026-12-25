@@ -54,11 +54,11 @@ export class BtwSession {
 
 	get state(): BtwState { return this.#state; }
 
-	#update(patch: Partial<BtwState>): void {
+	#update(patch: Partial<BtwState>, source: "change" | "delta" = "change"): void {
 		this.#state = Object.freeze({ ...this.#state, ...patch });
-		// Consent belongs to the exact content the user was asked to discard.
-		// Release immediately even if the host never resolves its dialog.
-		if (this.#sampling?.candidate) this.#discardSampling();
+		// Only a delta from the same live answer can extend the preview under
+		// an existing confirmation. Starting or finishing a turn still revokes it.
+		if (source !== "delta" && this.#sampling?.candidate) this.#discardSampling();
 		this.#changed?.();
 	}
 
@@ -187,7 +187,7 @@ export class BtwSession {
 			onDelta: (text: string) => {
 				const current = this.#state.generating;
 				if (this.#answer !== answer || !current || typeof text !== "string" || !text) return;
-				this.#update({ generating: Object.freeze({ question: draft, answer: current.answer + text }) });
+				this.#update({ generating: Object.freeze({ question: draft, answer: current.answer + text }) }, "delta");
 			},
 		});
 		const fail = () => this.#finish(answer, { kind: "failed" });
