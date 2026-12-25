@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { FetchFunction, TranscriptContext } from "@earendil-works/pi-ai";
 import { verifyCreate } from "../request/evidence.ts";
-import type { Snapshot } from "../request/snapshot.ts";
+import { cacheDisabled, matchesSnapshotModel, verifiedCacheKey, type Snapshot } from "../request/snapshot.ts";
 import { requireEvidence } from "../request/transcript.ts";
 import { physical, type Access, type authenticate } from "./access.ts";
 
@@ -16,7 +17,7 @@ export interface CheckedPost extends RequestInit {
  * freshly constructed headers may reach direct HTTP or the private WS adapter.
  * The one-shot gate covers even a retry within the native client. */
 export function checkedFetch(
-    access: Access, route: Snapshot["model"], auth: Awaited<ReturnType<typeof authenticate>>,
+    access: Access, snapshot: Snapshot, auth: Awaited<ReturnType<typeof authenticate>>,
     context: TranscriptContext, sessionId: string, signal: AbortSignal,
     send: (endpoint: string, post: CheckedPost) => Promise<Response>,
 ) {
@@ -27,16 +28,18 @@ export function checkedFetch(
         requireEvidence(!attempted);
         attempted = true;
         signal.throwIfAborted();
+        requireEvidence(matchesSnapshotModel(snapshot.model, model));
         const endpoint = model.baseUrl.replace(/\/$/, "") + "/responses";
         requireEvidence(String(input) === endpoint && init?.method === "POST" && typeof init.body === "string");
-        const serialized = init.body;
+        let serialized = init.body;
         const body = JSON.parse(serialized);
         requireEvidence(body.tool_choice === "none" && body.include === undefined);
-        requireEvidence(body.prompt_cache_key === undefined || body.prompt_cache_key === sessionId);
+        const disabled = cacheDisabled(snapshot);
+        requireEvidence(body.prompt_cache_key === undefined || (!disabled && body.prompt_cache_key === sessionId));
+        requireEvidence(body.prompt_cache_retention === undefined);
+        requireEvidence(body.prompt_cache_options === undefined ||
+            (disabled && isDeepStrictEqual(body.prompt_cache_options, { mode: "explicit" })));
         requireEvidence(body.tools === undefined || body.tools.every((tool: { type: string }) => tool.type === "function"));
-        verifyCreate(model, { messages: context.messages, reasoning: [] }, serialized, {
-            decorated: false, hosted: false, native: false,
-        });
 
         // Do not forward SDK ambient headers or an inherited session. Only
         // approved auth and this lease's own identifiers cross the wire.
@@ -51,7 +54,20 @@ export function checkedFetch(
         headers.set("accept", "text/event-stream");
         headers.set("session-id", sessionId);
         headers.set("x-client-request-id", requestId);
-        physical(access, route);
+
+        // Pi has already built its client and encoded an independent request.
+        // Replace only an existing native key, never the session ID or headers.
+        if (body.prompt_cache_key === sessionId) {
+            const key = verifiedCacheKey(snapshot, access.registry, headers);
+            if (key) {
+                body.prompt_cache_key = key;
+                serialized = JSON.stringify(body);
+            }
+        }
+        verifyCreate(model, { messages: context.messages, reasoning: [] }, serialized, {
+            decorated: false, hosted: false, native: false,
+        });
+        physical(access, snapshot.model);
         signal.throwIfAborted();
         return send(endpoint, {
             method: "POST", headers, body: serialized,

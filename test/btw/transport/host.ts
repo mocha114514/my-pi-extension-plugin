@@ -16,9 +16,16 @@ interface WebSocketFixture {
     connect(url: URL, headers: Headers, retries: number, followRedirects: boolean): Socket;
 }
 
+interface CacheFixture {
+    sessionId?: string;
+    retention?: StreamOptions["cacheRetention"];
+    compat?: { supportsExplicitPromptCacheMode?: boolean; promptCacheKeyMode?: "disabled" };
+    changeAfterHook?: (body: Record<string, unknown>) => void;
+}
+
 /** This observer exists only in the test worker. Neither wire oracle
  * supplies evidence to the observer. */
-export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFixture) {
+export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFixture, cache?: CacheFixture) {
     const { root, dir, state } = isolate(t);
     t.mock.method(globalThis, "fetch", http);
     if (ws) {
@@ -45,9 +52,10 @@ export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFi
     const settings = sdk.SettingsManager.inMemory({
         compaction: { enabled: false }, cacheWarming: "off", retry: { enabled: false, provider: { maxRetries: 0 } },
     });
-    const manager = sdk.SessionManager.inMemory(dir);
+    const manager = sdk.SessionManager.inMemory(dir, { id: cache?.sessionId });
     // Both the Pi catalog and the hosted layer read the synthetic in-memory file.
-    state.models = JSON.stringify({ providers: { openai: { baseUrl: endpoint } } });
+    const modelOverrides = cache?.compat ? { [modelId]: { compat: cache.compat } } : undefined;
+    state.models = JSON.stringify({ providers: { openai: { baseUrl: endpoint, modelOverrides } } });
     const runtime = await sdk.ModelRuntime.create({
         credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
         modelsPath: join(dir, "models.json"), refreshOnCreate: false, allowModelNetwork: false,
@@ -56,7 +64,7 @@ export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFi
     await runtime.setRuntimeApiKey("openai", "sk-synthetic");
     const model = runtime.getModel("openai", modelId);
     assert.ok(model && model.baseUrl === endpoint && model.api === "openai-responses");
-    state.models = JSON.stringify({ providers: { openai: { baseUrl: endpoint, models: [{
+    state.models = JSON.stringify({ providers: { openai: { baseUrl: endpoint, modelOverrides, models: [{
         id: modelId, ws: !!ws, "openai-hosted-tools": { web_search: true, image_generation: true },
     }] } } });
     state.tips = true;
@@ -85,6 +93,7 @@ export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFi
         api.on("before_provider_request", event => {
             counts.payloads++;
             if (active?.ticket) source.beforeProvider(active.ticket, event.payload);
+            cache?.changeAfterHook?.(event.payload as Record<string, unknown>);
         });
         api.on("session_start", (_, ctx) => {
             detach = installRequestOverlay(ctx.modelRegistry, {
@@ -110,7 +119,8 @@ export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFi
                         source.providerEvent(ticket, physical, data);
                         return options.onProviderStreamEvent?.(data, physical);
                     };
-                    return { context, options: { ...options, fetch, onProviderStreamEvent } };
+                    const policy = cache?.retention ? { cacheRetention: cache.retention } : {};
+                    return { context, options: { ...options, ...policy, fetch, onProviderStreamEvent } };
                 },
             });
         });

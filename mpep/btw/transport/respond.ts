@@ -1,7 +1,7 @@
 import { isContextOverflow } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-responses";
 import type { BtwRequest, BtwResult } from "../core/contracts.ts";
-import type { Snapshot } from "../request/snapshot.ts";
+import { cacheDisabled, type Snapshot } from "../request/snapshot.ts";
 import { requireEvidence } from "../request/transcript.ts";
 import { authenticate, physical, type Access } from "./access.ts";
 import { sideContext } from "./context.ts";
@@ -58,12 +58,13 @@ export async function respond(
         ? { send: globalThis.fetch, dispose: undefined }
         : privateWebSocket(access, snapshot.model, sessionId, signal);
     try {
-        const fetch = checkedFetch(access, snapshot.model, auth, context, sessionId, signal, channel.send);
+        const fetch = checkedFetch(access, snapshot, auth, context, sessionId, signal, channel.send);
         let final: string | undefined;
         let overflow = false;
         const stream = streamSimple(auth.model, context, {
             apiKey: auth.apiKey, headers: auth.headers, signal, sessionId,
-            cacheRetention: "short", transport: "sse", disableContinuation: true,
+            cacheRetention: cacheDisabled(snapshot) ? "none" : "short",
+            transport: "sse", disableContinuation: true,
             toolChoice: "none", maxRetries: 0,
             fetch,
             onResponse: response => { overflow = response.status === 413; },

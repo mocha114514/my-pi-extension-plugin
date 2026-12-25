@@ -181,7 +181,10 @@ test("BTW WS: simultaneous Pi and side streams, stable side identity and a fresh
         assert.equal(body.store, false);
         assert.equal(body.tool_choice, "none");
         assert.deepEqual(body.tools, ordinary);
-        assert.equal(body.prompt_cache_key, row.session);
+        assert.equal(body.prompt_cache_key, row.rotated ? row.session : original.prompt_cache_key);
+        assert.notEqual(row.request, before.session);
+        const { prompt_cache_key, ...other } = body;
+        assert.ok(!JSON.stringify(other).includes(before.session));
         assert.ok(!("stream" in body) && !("background" in body) && !("previous_response_id" in body));
         assert.deepEqual(body.input.slice(0, original.input.length), original.input);
         assert.match(JSON.stringify(body.input), /Synthetic tip only/);
@@ -302,6 +305,7 @@ test("BTW WS: failed handshake, revoked authority and altered creates cannot sen
     const parse = Request.prototype.json;
     for (const change of [
         (body: Body) => { body.tool_choice = "auto"; },
+        (body: Body) => { body.prompt_cache_key = "unverified"; },
         (body: Body) => { body.tools.reverse(); },
         (body: Body) => { body.tools.push({ type: "web_search" }); },
         (body: Body) => { body.input = main.frames[0].input; },
@@ -457,7 +461,9 @@ test("BTW WS: a proven main HTTP fallback selects direct side HTTP despite enabl
     assert.equal(handshakes, 3);
     assert.equal(frames.length, 2);
     assert.equal(posts.length, 3);
-    assert.notEqual(frames[1].prompt_cache_key, side.body.prompt_cache_key);
+    assert.equal(side.body.prompt_cache_key, before.session);
+    assert.equal(frames[0].prompt_cache_key, before.session);
+    assert.equal(frames[1].prompt_cache_key, frames[0].prompt_cache_key);
     assert.match(JSON.stringify(frames[1].input.at(-2)), /main_ws/);
     assert.doesNotMatch(JSON.stringify(frames[1].input), /HTTP first|HTTP remains|side_http/);
 });

@@ -15,8 +15,8 @@ class Lease implements BtwSnapshot {
     #pending?: AbortController;
 
     constructor(access: Access, snapshot: Snapshot) {
-        // The request snapshot carries no attested cache key. Give this lease
-        // its own stable cache route, never a guessed main session identifier.
+        // The transport identity is always private. Cache routing, if attested,
+        // is a body-only decision made after fresh authentication.
         this.#binding = { access, snapshot, sessionId: randomUUID() };
     }
 

@@ -1,6 +1,7 @@
 import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { expectResponsesAttempt, type ResponsesReceipt } from "../../shared/responses-observation.ts";
+import { authIdentity, cacheHint, cacheProof, type CacheHint, type CacheProof } from "./cache.ts";
 import { identify, matchesSnapshotModel, verifyCreate, type SnapshotModel } from "./evidence.ts";
 import { inspectBranch, type SnapshotScope } from "./origin.ts";
 import { finalReply, matchesOutput, observeReply, sameReply, type Reply } from "./reply.ts";
@@ -33,6 +34,20 @@ export interface Snapshot {
     readonly model: SnapshotModel;
     readonly messages: readonly Message[];
     readonly hasPublicTail: boolean;
+}
+
+// The main key must not become transferable snapshot data. Serialization,
+// cloning or attaching a lookalike field cannot confer a routing proof.
+const routes = new WeakMap<Snapshot, CacheProof>();
+
+export function cacheDisabled(snapshot: Snapshot): boolean {
+    return routes.get(snapshot) === "off";
+}
+
+export function verifiedCacheKey(snapshot: Snapshot, registry: SnapshotScope["registry"], headers: Headers) {
+    const proof = routes.get(snapshot);
+    if (!proof || proof === "off" || proof.registry.deref() !== registry) return;
+    return proof.identity === authIdentity(headers) ? proof.key : undefined;
 }
 
 export interface SnapshotAccess {
@@ -74,6 +89,8 @@ interface Candidate extends Reply {
     hosted: boolean;
     native: boolean;
     beforeTools?: string;
+    cacheHint?: CacheHint;
+    cacheProof?: CacheProof;
     messages?: Message[];
     delegated?: { receipt: Readonly<ResponsesReceipt>; expected: string };
     transport?: Snapshot["transport"];
@@ -197,6 +214,7 @@ export class ResponsesSnapshots {
             const tools = (payload as { tools?: unknown }).tools;
             requireEvidence(tools === undefined || Array.isArray(tools));
             candidate.beforeTools = fingerprint(copyData(tools ?? []));
+            if (candidate.header?.id === candidate.id) candidate.cacheHint = cacheHint(payload, candidate.id);
         });
     }
 
@@ -213,11 +231,13 @@ export class ResponsesSnapshots {
             verifyCreate(sent.model, actual, sent.body, {
                 beforeTools: candidate.beforeTools, decorated: sent.decorated, hosted: candidate.hosted, native: candidate.native,
             });
+            const body = JSON.parse(sent.body);
+            candidate.cacheProof = cacheProof(candidate.cacheHint, candidate.id, candidate.registry, sent, body);
             if (sent.fetch !== globalThis.fetch) {
                 requireEvidence(candidate.header && candidate.beforeTools && sent.init?.method === sent.method && sent.init.body === sent.body);
                 // This is only the expected transformation. It is NOT a send
                 // proof. Compare it with the digest taken at physical handoff.
-                const { stream, background, ...post } = JSON.parse(sent.body);
+                const { stream, background, ...post } = body;
                 const expected = fingerprint({ ...post, type: "response.create" });
                 const receipt = expectResponsesAttempt({
                     registry: candidate.registry, manager: candidate.owner, header: candidate.header,
@@ -292,6 +312,7 @@ export class ResponsesSnapshots {
                 return { ok: false, reason: "denied" };
             }
             requireEvidence(this.#candidate === candidate && current(candidate, scope) && scope.manager.getLeafId() === leaf);
+            if (candidate.cacheProof) routes.set(snapshot, candidate.cacheProof);
             return { ok: true, snapshot };
         } catch {
             if (this.#candidate === candidate) this.invalidate();
