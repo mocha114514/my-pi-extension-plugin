@@ -1,5 +1,6 @@
 /** Terminal-safe path rendering shared by the Git browser and code preview. */
 import { visibleWidth } from "@earendil-works/pi-tui";
+import type { GitCommit } from "../../shared/git/history.ts";
 
 /** Keep unusual Git names readable without allowing embedded terminal commands. */
 export function displayPath(path: string): string {
@@ -9,6 +10,15 @@ export function displayPath(path: string): string {
 		if (char === "\t") return "\\t";
 		return `\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`;
 	});
+}
+
+/** Keep the regular header intact. For single-line matches, give the subject priority. */
+export function commitLabel(commit: GitCommit, width = Infinity): string {
+	const subject = displayPath(commit.subject);
+	const hash = commit.hash.slice(0, 8);
+	if (width < 18) return subject || hash;
+	if (width < 36) return `${hash} · ${subject}`;
+	return `${hash} · ${commit.date} · ${subject}`;
 }
 
 const pathSegments = new Intl.Segmenter(undefined, { granularity: "grapheme" });

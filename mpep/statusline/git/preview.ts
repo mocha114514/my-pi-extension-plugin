@@ -22,7 +22,8 @@ import { type GitFileSource, readGitFileDiff } from "../../shared/git/file-diff.
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../../shared/git/history.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import { showGitCodePreview } from "./code-preview.ts";
-import { displayPath, wrapPath } from "./preview-format.ts";
+import { HistorySearch } from "./history-search.ts";
+import { commitLabel, wrapPath } from "./preview-format.ts";
 
 type PreviewTheme = Pick<Theme, "fg">;
 
@@ -45,6 +46,17 @@ interface PreviewSection {
 	files?: GitChangeFile[];
 	loading?: boolean;
 	failed?: boolean;
+}
+
+const HISTORY_PAGE_SIZE = 10;
+
+interface History {
+	/** Oldest first on screen; Git's pagination remains newest first. */
+	commits: PreviewSection[];
+	anchor?: string;
+	hasMore: boolean;
+	failed: boolean;
+	pending?: AbortController;
 }
 
 interface PreviewRow {
@@ -74,7 +86,12 @@ export interface GitPreviewPanelOptions {
 	requestRender: () => void;
 	onClose: () => void;
 	onOpen: (file: GitChangeFile, source: GitFileSource, review: ReviewGroup) => Promise<void>;
-	loadHistory: (options: { anchor?: string; skip: number; limit: number }) => Promise<GitHistoryPage>;
+	loadHistory: (options: {
+		anchor?: string;
+		skip: number;
+		limit: number;
+		signal: AbortSignal;
+	}) => Promise<GitHistoryPage>;
 	loadCommit: (commit: GitCommit) => Promise<GitChangeFile[]>;
 }
 
@@ -87,13 +104,9 @@ export class GitPreviewPanel implements Component {
 		expanded: true,
 		categories: new Set(),
 	};
-	/** Oldest first on screen; Git's pagination remains newest first. */
-	private readonly commits: PreviewSection[] = [];
-	private historyLoading = false;
-	private historyFailed = false;
-	private hasMore = true;
-	private anchor: string | undefined;
-	private loaded = 0;
+	focused = false;
+	private history: History = { commits: [], hasMore: true, failed: false };
+	private search?: { view: HistorySearch<PreviewSection>; pages?: History };
 	private disposed = false;
 	private initialPosition = true;
 	private scrollAnchor: { key: string; offset: number } | undefined;
@@ -118,6 +131,8 @@ export class GitPreviewPanel implements Component {
 
 	dispose(): void {
 		this.disposed = true;
+		this.history.pending?.abort();
+		this.search?.pages?.pending?.abort();
 	}
 
 	setFiles(files: GitChangeFile[]): void {
@@ -140,11 +155,18 @@ export class GitPreviewPanel implements Component {
 		if (this.width === 0) return [];
 		if (this.width < 4) {
 			this.viewport = 0;
-			return [truncateToWidth(t("gitPreview.title"), this.width, "")];
+			return [truncateToWidth(this.search ? "/" : t("gitPreview.title"), this.width, "")];
 		}
-		const rows = this.body();
 		// A fixed viewport prevents the centered modal from moving as pages arrive.
 		const height = Math.max(1, Math.floor(this.options.maxHeight()));
+		if (this.search) {
+			const { view, pages = this.history } = this.search;
+			const top = this.top();
+			if (height === 1) return [top];
+			const lines = view.rows(this.width - 4, height - 2, this.options.theme(), pages, HISTORY_PAGE_SIZE);
+			return [top, ...lines.map(line => this.frameRow(line)), this.bottom()];
+		}
+		const rows = this.body();
 		const previousViewport = this.viewport;
 		this.viewport = Math.max(0, height - 2);
 		if (this.viewport !== previousViewport) {
@@ -156,7 +178,7 @@ export class GitPreviewPanel implements Component {
 			const workspace = rows.findIndex(row => row.key === "workspace:header:0");
 			this.scrollOffset = Math.max(0, Math.min(workspace, rows.length - this.viewport));
 			this.trailingPadding = 0;
-			if (!this.historyLoading && (this.workspace.files || this.workspace.failed)) this.initialPosition = false;
+			if (!this.history.pending && (this.workspace.files || this.workspace.failed)) this.initialPosition = false;
 		}
 		this.clampScroll(rows.length);
 		this.revealReviewedFile(rows);
@@ -168,6 +190,20 @@ export class GitPreviewPanel implements Component {
 	}
 
 	handleInput(data: string): void {
+		if (this.search) {
+			if (matchesKey(data, "escape")) this.finishSearch(false);
+			else if (matchesKey(data, "enter") || data === "\n") this.finishSearch(true);
+			else if (matchesKey(data, "pageUp")) void this.loadMore();
+			else if (this.search.view.edit(data)) this.cancelSearchPage();
+			this.options.requestRender();
+			return;
+		}
+		if (matchesKey(data, "/")) {
+			this.rememberPosition();
+			this.search = { view: new HistorySearch(this.history.commits) };
+			this.options.requestRender();
+			return;
+		}
 		if (matchesKey(data, "escape")) {
 			this.options.onClose();
 			return;
@@ -186,6 +222,11 @@ export class GitPreviewPanel implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		const closeButton = event.y === 0 && event.x >= this.closeStart && event.x < this.width - 1;
+		if (this.search && (!closeButton || event.type === "wheel")) {
+			if (this.search.view.mouse(event)) void this.loadMore();
+			return { handled: true, render: event.type !== "move" };
+		}
 		if (event.type === "wheel") {
 			this.scroll(Math.trunc(event.wheelDelta ?? 0));
 			return { handled: true, render: true };
@@ -196,7 +237,7 @@ export class GitPreviewPanel implements Component {
 		if (event.type !== "click") return undefined;
 		if (event.shift || event.alt || event.ctrl) return { handled: true };
 		const clicks = event.clickCount ?? 1;
-		if (event.y === 0 && event.x >= this.closeStart && event.x < this.width - 1) {
+		if (closeButton) {
 			if (clicks === 1) this.options.onClose();
 			return { handled: true };
 		}
@@ -247,34 +288,72 @@ export class GitPreviewPanel implements Component {
 		if (delta < 0 && this.scrollOffset === 0) void this.loadMore();
 	}
 
-	private async loadMore(): Promise<void> {
-		if (this.disposed || this.historyLoading || !this.hasMore) return;
-		this.historyLoading = true;
-		this.historyFailed = false;
+	private cancelSearchPage(): void {
+		const pages = this.search?.pages;
+		if (!pages?.pending) return;
+		pages.pending.abort();
+		pages.pending = undefined;
+	}
+
+	private finishSearch(accept: boolean): void {
+		const search = this.search;
+		if (!search) return;
+		const target = search.view.selected;
+		if (accept && !target) return;
+		this.cancelSearchPage();
+		this.search = undefined;
+		if (!accept || !target) return;
+
+		// Only Enter publishes the extra pages. Keep all existing section objects,
+		// including their expanded categories and any file reads still in flight.
+		this.history = search.pages ?? this.history;
+		this.reviewTarget = undefined;
+		this.initialPosition = false;
+		this.notice = undefined;
+		this.scrollAnchor = { key: `${target.id}:header:0`, offset: 0 };
 		this.invalidate();
+		if (!target.expanded) this.toggle(target);
+	}
+
+	private async loadMore(): Promise<void> {
+		let history = this.search?.pages ?? this.history;
+		if (this.disposed || history.pending || !history.hasMore) return;
+		// Fork lazily, never while the initial list page is still arriving.
+		// Esc can discard a search without reconstructing scroll or expansion state.
+		if (this.search && !this.search.pages) {
+			history = { ...history, commits: history.commits.slice() };
+			this.search.pages = history;
+		}
+		const request = new AbortController();
+		history.pending = request;
+		history.failed = false;
+		if (history === this.history) this.invalidate();
 		this.options.requestRender();
 		try {
-			const page = await this.options.loadHistory({ anchor: this.anchor, skip: this.loaded, limit: 10 });
-			if (this.disposed) return;
-			// Capture at completion, not request time: the user may scroll while
-			// Git runs. Stable row keys keep that exact viewport after prepending.
-			this.rememberPosition();
-			this.anchor = page.anchor;
-			this.loaded += page.commits.length;
-			this.hasMore = page.hasMore;
-			this.commits.unshift(...page.commits.toReversed().map((commit): PreviewSection => ({
+			const page = await this.options.loadHistory({
+				anchor: history.anchor,
+				skip: history.commits.length,
+				limit: HISTORY_PAGE_SIZE,
+				signal: request.signal,
+			});
+			if (request.signal.aborted) return;
+			// Capture at completion: the user may have scrolled during the read.
+			if (history === this.history) this.rememberPosition();
+			history.anchor ??= page.anchor;
+			history.hasMore = page.hasMore;
+			history.commits.unshift(...page.commits.toReversed().map((commit): PreviewSection => ({
 				id: commit.hash,
 				source: { kind: "commit", commit },
 				expanded: false,
 				categories: new Set(),
 			})));
+			this.search?.view.refresh(history.commits);
 		} catch {
-			if (this.disposed) return;
-			this.historyFailed = true;
+			if (!request.signal.aborted) history.failed = true;
 		} finally {
-			if (!this.disposed) {
-				this.historyLoading = false;
-				this.invalidate();
+			if (!request.signal.aborted) {
+				history.pending = undefined;
+				if (history === this.history) this.invalidate();
 				this.options.requestRender();
 			}
 		}
@@ -378,16 +457,16 @@ export class GitPreviewPanel implements Component {
 		if (this.bodyCache?.width === width && this.bodyCache.theme === theme && this.bodyCache.locale === locale) {
 			return this.bodyCache.rows;
 		}
-		const key = this.historyLoading
+		const key = this.history.pending
 			? "gitPreview.historyLoading"
-			: this.historyFailed ? "gitPreview.historyFailed"
-				: this.hasMore ? "gitPreview.historyMore" : "gitPreview.historyEnd";
+			: this.history.failed ? "gitPreview.historyFailed"
+				: this.history.hasMore ? "gitPreview.historyMore" : "gitPreview.historyEnd";
 		const rows = wrapTextWithAnsi(t(key), width).map((line, index): PreviewRow => ({
 			key: `history:${index}`,
-			text: theme.fg(this.historyFailed ? "warning" : "muted", line),
+			text: theme.fg(this.history.failed ? "warning" : "muted", line),
 			history: true,
 		}));
-		for (const section of [...this.commits, this.workspace]) this.sectionRows(section, width, rows);
+		for (const section of [...this.history.commits, this.workspace]) this.sectionRows(section, width, rows);
 		this.bodyCache = { width, theme, locale, rows };
 		return rows;
 	}
@@ -396,7 +475,7 @@ export class GitPreviewPanel implements Component {
 		const theme = this.options.theme();
 		const label = section.source.kind === "workspace"
 			? t("gitPreview.workspace")
-			: `${section.source.commit.hash.slice(0, 8)} · ${section.source.commit.date} · ${displayPath(section.source.commit.subject)}`;
+			: commitLabel(section.source.commit);
 		const count = section.files ? ` (${section.files.length})` : "";
 		const header = `${section.expanded ? "▼" : "▶"} ${label}${count}`;
 		wrapTextWithAnsi(header, width).forEach((line, index) => {
@@ -505,21 +584,26 @@ export class GitPreviewPanel implements Component {
 		const inner = Math.max(0, this.width - 2);
 		const close = this.width >= 10 ? " × " : "";
 		this.closeStart = close ? this.width - close.length - 1 : Number.POSITIVE_INFINITY;
-		const title = truncateToWidth(` ${t("gitPreview.title")} `, Math.max(0, inner - close.length), "");
+		const available = Math.max(0, inner - close.length);
+		const title = this.search
+			? this.search.view.title(available, this.focused)
+			: truncateToWidth(` ${t("gitPreview.title")} `, available, "");
 		return theme.fg(box.color, box.topLeft) + theme.fg("accent", title) +
 			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(title) - close.length))) +
 			theme.fg("muted", close) + theme.fg(box.color, box.topRight);
 	}
 
-	private bottom(total: number): string {
+	private bottom(total?: number): string {
 		const theme = this.options.theme();
-		const position = total > this.viewport || this.scrollOffset > 0
+		const position = total !== undefined && (total > this.viewport || this.scrollOffset > 0)
 			? ` ${this.scrollOffset + 1}–${Math.min(total, this.scrollOffset + this.viewport)}/${total}`
 			: "";
-		const hint = ` ${this.notice ?? t("gitPreview.hint")}${position} `;
+		const hint = this.search
+			? ` ${this.search.view.footer()} `
+			: ` ${this.notice ?? t("gitPreview.hint")}${position} `;
 		const inner = Math.max(0, this.width - 2);
 		const fitted = truncateToWidth(hint, inner, "");
-		return theme.fg(box.color, box.bottomLeft) + theme.fg(this.notice ? "warning" : "muted", fitted) +
+		return theme.fg(box.color, box.bottomLeft) + theme.fg(!this.search && this.notice ? "warning" : "muted", fitted) +
 			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(fitted))) + box.bottomRight);
 	}
 }
@@ -558,7 +642,7 @@ export function showGitPreview(options: {
 		maxHeight: () => Math.max(1, Math.min(tui.terminal.rows - 2, Math.floor(tui.terminal.rows * 0.8))),
 		requestRender: () => { if (!closed) tui.requestRender(); },
 		onClose: close,
-		loadHistory: page => readers.history(root, { ...page, signal }),
+		loadHistory: page => readers.history(root, page),
 		loadCommit: commit => readers.commit(root, commit, signal),
 		onOpen: async (file, source, review) => {
 			if (closed) return;
