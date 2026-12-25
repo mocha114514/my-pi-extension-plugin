@@ -42,7 +42,18 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		};
 		// The store owns normal session changes. SDK disposal can skip shutdown.
 		const unregister = registerSessionResourceCleanup(id => {
-			if (active?.dispose !== dispose || (id !== undefined && id !== owner.id)) return;
+			if (active?.dispose !== dispose) return;
+			if (id !== undefined) {
+				if (id !== owner.id) return;
+				// Pi 1.11 invalidates the disposing runner before broadcasting its ID.
+				// A live namesake still has a readable registry. Global cleanup has no ID.
+				try {
+					void ctx.modelRegistry;
+					return;
+				} catch {
+					// This runner is stale. Release only its local state below.
+				}
+			}
 			audio.clear();
 			dispose();
 		});
