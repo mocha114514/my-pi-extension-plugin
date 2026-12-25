@@ -11,7 +11,6 @@ interface Chain {
     id: string;
     file: string | undefined;
     reportedPaths: Set<string>;
-    requestedContinuation: boolean;
     pending: Map<AbortSignal | undefined, { key: string; paths: readonly string[] }>;
 }
 
@@ -40,7 +39,6 @@ export class ImageFeedback {
                 id: owner.getSessionId(),
                 file: owner.getSessionFile(),
                 reportedPaths: new Set(),
-                requestedContinuation: false,
                 pending: new Map(),
             };
             this.chains.set(owner, chain);
@@ -68,10 +66,12 @@ export class ImageFeedback {
         // neither proves a new write nor grants a new continuation budget.
         const paths = [...new Set(batch.paths)].filter(path => !chain.reportedPaths.has(path));
         if (!paths.length) return;
+        // Pi alone decides whether a tool batch continues or terminates. Even
+        // when the first receipt rides a natural turn, later ones must not wake
+        // the model again. Omit the flag rather than vetoing another extension.
+        const requestContinuation = chain.reportedPaths.size === 0 && event.toolResults.length === 0;
         for (const path of paths) chain.reportedPaths.add(path);
 
-        const requestContinuation = !chain.requestedContinuation;
-        chain.requestedContinuation = true;
         return {
             entries: [
                 ...event.entries,
@@ -82,8 +82,6 @@ export class ImageFeedback {
                     content: ["Image generation succeeded. Saved locally:", ...paths].join("\n"),
                 },
             ],
-            // Pi coalesces the first request with any natural next turn. Later
-            // receipts must leave other extensions' continuation decisions intact.
             ...(requestContinuation ? { continue: true } : {}),
         };
     }
