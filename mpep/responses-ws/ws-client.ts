@@ -20,6 +20,8 @@ import { resolve as resolveModule } from "import-meta-resolve";
 import OpenAI from "openai";
 import type WebSocket from "ws";
 
+import { wrapMethod } from "../shared/method-wrappers.ts";
+import { wireDigest } from "../shared/responses-observation.ts";
 import { WsHeartbeat, type HeartbeatOptions } from "./heartbeat.ts";
 import type { ResponsesStreamMessage } from "openai/resources/responses/internal-base";
 import {
@@ -101,6 +103,12 @@ export interface ResponsesWsPoolOptions {
 	reconnect?: Partial<typeof DEFAULT_RECONNECT_OPTIONS>;
 }
 
+/** A weak event marker excludes traffic already queued before this write. */
+export interface WsWrite {
+	readonly received: WeakSet<object>;
+	digest?: string;
+}
+
 export interface WsLease {
 	/**
 	 * SDK iterator for this lease only. It is detached on release; detaching
@@ -110,7 +118,7 @@ export interface WsLease {
 	events: AsyncIterableIterator<ResponsesStreamMessage>;
 	/** Fails this lease on physical connection loss, including an unread body. */
 	readonly interrupted: AbortSignal;
-	send(payload: Record<string, unknown>): void;
+	send(payload: Record<string, unknown>, write?: WsWrite): void;
 	/** Scrub transport error text, including immutable nested SDK errors. */
 	redactErrorMessage(message: string): string;
 	/**
@@ -156,7 +164,8 @@ interface PoolEntry {
 	onError: (error: unknown) => void;
 	onClose: () => void;
 	onReconnected: () => void;
-	onTraffic: () => void;
+	onTraffic: (event: unknown) => void;
+	awaitingCreate?: WeakSet<object>;
 }
 
 interface ConnectWaiter {
@@ -360,7 +369,11 @@ export class ResponsesWsPool {
 			owned.failed = false;
 			if (owned.state === "recovering") this.park(owned);
 		};
-		owned.onTraffic = () => {
+		owned.onTraffic = event => {
+			if (owned.awaitingCreate && (event as { type?: string } | null)?.type === "response.created") {
+				owned.awaitingCreate.add(event as object);
+				owned.awaitingCreate = undefined;
+			}
 			// Neither an idle nor a recovering socket owns a business response.
 			// Protocol ping/pong never enters the SDK event/raw message parser.
 			// After recovery, a paused old reader may still be draining its
@@ -562,12 +575,13 @@ export class ResponsesWsPool {
 			events,
 			interrupted: interruption.signal,
 			redactErrorMessage: (message) => redact(message, entry.secrets),
-			send: (payload) => this.sendOnLease(entry, generation, payload),
+			send: (payload, write) => this.sendOnLease(entry, generation, payload, write),
 			release: (reusable, recoverConnection = false) => {
 				if (released) return;
 				released = true;
 				if (entry.generation !== generation || entry.state === "closed") return;
 				entry.interruption = undefined;
+				entry.awaitingCreate = undefined;
 				this.finishLease(entry, reusable, recoverConnection, signal);
 			},
 		};
@@ -577,6 +591,7 @@ export class ResponsesWsPool {
 		entry: PoolEntry,
 		generation: number,
 		payload: Record<string, unknown>,
+		write?: WsWrite,
 	): void {
 		if (entry.generation !== generation || entry.state !== "leased") {
 			throw new WsNotSentError("Responses WebSocket lease is not active.");
@@ -587,7 +602,36 @@ export class ResponsesWsPool {
 			entry.failed = true;
 			throw new WsNotSentError("Responses WebSocket is not open.");
 		}
-		entry.socket.send(payload as unknown as Parameters<ResponsesWS["send"]>[0]);
+		const event = payload as unknown as Parameters<ResponsesWS["send"]>[0];
+		if (!write) return entry.socket.send(event);
+
+		// SDK 6 can queue a create or swallow a send error. Only a single
+		// successful synchronous handoff of the actual serialized frame counts.
+		// Never replace the serializer, the SDK method or any prototype.
+		const raw = entry.physical;
+		let detach: (() => void) | undefined;
+		let writes = 0;
+		let frame: string | undefined;
+		try {
+			if (raw && raw === platformSocket(entry.socket)) {
+				detach = wrapMethod<PlatformSocket, unknown[], unknown>(raw, "send", function (next, ...args) {
+					writes++;
+					entry.awaitingCreate = write.received;
+					const result = next(...args);
+					if (this === raw && typeof args[0] === "string") frame = args[0];
+					return result;
+				});
+			}
+		} catch { /* An unobservable socket is still usable by the SDK. */ }
+		try {
+			entry.socket.send(event);
+		} finally {
+			try { detach?.(); } catch { /* Do not mask the SDK result. */ }
+		}
+		try {
+			if (writes === 1 && frame && entry.generation === generation && entry.physical === raw &&
+				!entry.interruption?.signal.aborted) write.digest = wireDigest(frame);
+		} catch { /* Evidence failure must never change the retry boundary. */ }
 	}
 
 	private finishLease(

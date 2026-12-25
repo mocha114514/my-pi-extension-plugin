@@ -101,11 +101,15 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
     const modes = [
         "ordinary", "tool", "thinking", "hosted", "video", "ws", "tips", "custom", "projected", "ask",
         "changed", "wrong-media", "wrong-origin", "late", "used", "denied",
+        "ws-fallback", "ws-twin", "ws-wrong-id", "ws-hosted", "ws-denied", "ws-tool", "ws-thinking",
+        "ws-different", "ws-early", "ws-no-write", "ws-disconnect", "ws-locked",
     ];
     for (const mode of modes) {
         await t.test(mode, async sub => {
-            const hosted = mode === "hosted" || mode === "used";
-            state.tips = mode === "tips";
+            const ws = mode === "ws" || mode.startsWith("ws-");
+            const scenario = ws ? mode.slice(3) : mode;
+            const hosted = scenario === "hosted" || mode === "used";
+            state.tips = mode === "tips" || mode === "ws";
             const listeners = new Set(process.listeners("exit"));
             sub.after(() => {
                 for (const fn of process.listeners("exit")) if (!listeners.has(fn)) process.off("exit", fn);
@@ -120,7 +124,7 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
             const model = { ...descriptor, baseUrl: "https://fixture.invalid/v1" };
             await runtime.setRuntimeApiKey(model.provider, "sk-synthetic");
             state.models = JSON.stringify({ providers: { openai: { models: [{
-                id: model.id, ws: mode === "ws",
+                id: model.id, ws,
                 "openai-hosted-tools": { web_search: hosted, image_generation: hosted, video_read: mode === "video" },
             }] } } });
             const manager = sdk.SessionManager.inMemory(dir);
@@ -154,10 +158,44 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
             const wire: { via: string; body: string }[] = [];
             const respond = (via: string, body: string) => {
                 wire.push({ via, body });
-                return frames(mode, wire.length);
+                const events = frames(scenario, wire.length);
+                return mode === "ws-early" ? events.slice(1) : events;
             };
             const prototype = ResponsesWS.prototype as unknown as { _createSocket(): Socket };
-            sub.mock.method(prototype, "_createSocket", () => new Socket(body => respond("ws", body)));
+            const sockets: Socket[] = [];
+            sub.mock.method(prototype, "_createSocket", () => {
+                if (mode === "ws-fallback") throw new Error("Synthetic handshake failure");
+                const socket = new Socket(body => {
+                    const events = respond("ws", body);
+                    if (mode !== "ws-disconnect") return events;
+                    socket.close(1000);
+                    return [];
+                });
+                if (mode === "ws-locked") {
+                    // Unsupported instrumentation may cost a snapshot, never
+                    // the main answer or a second send over either transport.
+                    Object.defineProperty(socket, "send", { value: socket.send, configurable: false, writable: false });
+                }
+                sockets.push(socket);
+                return socket;
+            });
+            // Faults strictly below the Pi POST. An equal, prequeued event or
+            // a successful SDK return must not stand in for a physical write.
+            if (["ws-different", "ws-early", "ws-no-write"].includes(mode)) {
+                const send = ResponsesWS.prototype.send;
+                sub.mock.method(ResponsesWS.prototype, "send", function (
+                    this: InstanceType<typeof ResponsesWS>, event: Parameters<typeof send>[0],
+                ) {
+                    const socket = sockets[0];
+                    if (mode === "ws-no-write") {
+                        for (const frame of frames("ordinary", 1)) socket.emit("message", JSON.stringify(frame), false);
+                        return;
+                    }
+                    if (mode === "ws-early") socket.emit("message", JSON.stringify(frames("ordinary", 1)[0]), false);
+                    if (mode === "ws-different") Object.assign(event, { input: [] });
+                    return send.call(this, event);
+                });
+            }
             sub.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
                 const request = new Request(input, init);
                 assert.equal(request.url, "https://fixture.invalid/v1/responses");
@@ -234,6 +272,7 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
                                 if (a.ticket && a.post && init?.method) {
                                     a.posted = source.observePost(a.ticket, {
                                         model: physical, context, body: a.post, signal, fetch: call,
+                                        init: mode === "ws-twin" ? { ...init } : init,
                                         url: String(input), method: init.method, decorated: options.onPayload !== original.onPayload,
                                     });
                                 }
@@ -241,7 +280,11 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
                             };
                             const onProviderStreamEvent: StreamOptions["onProviderStreamEvent"] = async (event, route) => {
                                 if (a.ticket) {
-                                    const ok = source.providerEvent(a.ticket, route, event);
+                                    // Negative control: an unrelated provider event cannot
+                                    // acknowledge the adapter's actual physical response.
+                                    const seen = mode === "ws-wrong-id" && (event as Frame).type === "response.created"
+                                        ? { type: "response.created", response: { id: "unrelated" } } : event;
+                                    const ok = source.providerEvent(a.ticket, route, seen);
                                     if ((event as Frame).type === "response.created") a.created = ok;
                                 }
                                 return options.onProviderStreamEvent?.(event, route);
@@ -284,34 +327,51 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
                 onError: e => errors.push(e.event),
             });
             await session.prompt("Synthetic question");
-            if (mode === "thinking") await session.prompt("Synthetic follow-up");
-            if (mode === "denied") settingsManager.setProjectTrusted(false);
+            if (scenario === "thinking") await session.prompt("Synthetic follow-up");
+            if (scenario === "denied") settingsManager.setProjectTrusted(false);
             inspect("idle");
             assert.deepEqual(errors, []);
             assert.equal(state.network, 0);
-            assert.equal(executions, mode === "tool" ? 1 : 0);
-            assert.equal(wire.length, ["tool", "thinking", "ask"].includes(mode) ? 2 : 1);
+            assert.equal(executions, scenario === "tool" ? 1 : 0);
+            if (mode === "ws-no-write" || mode === "ws-disconnect") {
+                assert.equal(wire.length, mode === "ws-no-write" ? 0 : 1);
+                assert.equal(attempts.length, 1);
+                assert.ok(attempts[0].posted && !attempts[0].created && !attempts[0].live?.ok && !attempts[0].idle?.ok);
+                return;
+            }
+            assert.equal(wire.length, ["tool", "thinking", "ask"].includes(scenario) ? 2 : 1);
+            assert.equal(sockets.length, ws && mode !== "ws-fallback" ? 1 : 0);
+            assert.ok(sockets.every(socket => Object.hasOwn(socket, "send") === (mode === "ws-locked")));
+            if (mode === "ws-locked") {
+                const last = manager.getLeafEntry();
+                assert.ok(last?.type === "message" && last.message.role === "assistant" && last.message.stopReason === "stop");
+            }
             assert.equal(attempts.length, wire.length);
             for (const [index, a] of attempts.entries()) {
                 const sent = JSON.parse(wire[index].body);
                 assert.ok(a.post);
                 const post = JSON.parse(a.post);
-                if (mode === "ws") {
+                if (ws && mode !== "ws-fallback") {
                     assert.equal(wire[index].via, "ws");
                     delete post.stream;
                     delete post.background;
                     post.type = "response.create";
+                    assert.ok(sent.prompt_cache_key && sent.prompt_cache_key === manager.getSessionId());
+                } else {
+                    assert.equal(wire[index].via, "http");
                 }
-                assert.deepEqual(sent, post);
+                if (mode === "ws-different") assert.deepEqual(sent, { ...post, input: [] });
+                else assert.deepEqual(sent, post);
                 assert.ok(a.early);
                 if (["changed", "wrong-media", "wrong-origin"].includes(mode)) {
                     assert.equal(a.ticket, undefined);
                     continue;
                 }
                 assert.ok(a.ticket);
-                if (mode === "ws" || mode === "late") {
-                    assert.equal(a.delegated, mode === "ws");
-                    assert.equal(a.posted, false);
+                assert.equal(a.delegated, ws);
+                if (["late", "ws-twin", "ws-wrong-id", "ws-different", "ws-early", "ws-locked"].includes(mode)) {
+                    assert.equal(a.posted, ws);
+                    assert.equal(a.created, false);
                     assert.ok(!a.live?.ok && !a.idle?.ok);
                     continue;
                 }
@@ -333,40 +393,44 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
                 const live = a.tool ?? a.live;
                 assert.ok(live?.ok);
                 const { snapshot } = live;
+                const transport = wire[index].via === "ws" ? "websocket" : "http";
+                assert.equal(snapshot.transport, transport);
                 await checkPrefix(model, snapshot, sent);
                 const json = JSON.stringify(snapshot.messages);
-                if (mode === "tool" && index === 0) {
+                if (scenario === "tool" && index === 0) {
                     assert.ok(a.tool?.ok);
                     assert.deepEqual(snapshot.messages.map(m => m.role), ["system", "user"]);
                 }
-                if (mode === "tool" && index === 1) {
+                if (scenario === "tool" && index === 1) {
                     assert.deepEqual(snapshot.messages.map(m => m.role), ["system", "user", "assistant", "toolResult"]);
                     assert.match(json, /Synthetic result/);
                 }
-                if (mode === "tips") assert.match(json, /Synthetic tip only/);
+                if (state.tips) assert.match(json, /Synthetic tip only/);
                 if (mode === "custom") assert.match(json, /Synthetic reminder/);
                 if (mode === "projected") {
                     assert.match(json, /Effective notice/);
                     assert.doesNotMatch(json, /Synthetic reminder/);
                 }
                 if (mode === "ask") assert.equal(json.split("Committed fixture choice").length, 2);
-                if (mode === "thinking" && index === 1) {
+                if (scenario === "thinking" && index === 1) {
                     assert.equal((sent as Wire).input.filter(item => item.type === "reasoning").length, 1);
                     assert.match(json, /Public answer 1/);
                 }
                 if (index !== attempts.length - 1) continue;
                 assert.ok(a.finished);
-                if (mode === "denied") {
+                if (scenario === "denied") {
                     assert.deepEqual(a.idle, { ok: false, reason: "denied" });
                     continue;
                 }
                 assert.ok(a.idle?.ok && a.idle.snapshot.hasPublicTail);
+                assert.equal(a.idle.snapshot.transport, transport);
                 const completed = a.idle.snapshot.messages;
                 assert.deepEqual(completed.slice(0, -1), snapshot.messages);
                 assert.deepEqual(completed.at(-1)?.content, [{ type: "text", text: "Public answer " + (index + 1) }]);
                 assert.doesNotMatch(JSON.stringify(completed), /PRIVATE_|OPAQUE_SYNTHETIC|resp_\d/);
                 const refresh = source.open(a.ticket, a.scope, sessionAccess(a.scope, a.ctx));
                 assert.deepEqual(refresh, a.idle);
+                if (ws) assert.ok(!JSON.stringify(refresh).includes(manager.getSessionId()));
             }
         });
     }

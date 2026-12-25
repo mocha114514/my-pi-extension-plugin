@@ -1,3 +1,4 @@
+import { recordCreated, type ResponsesReceipt } from "../shared/responses-observation.ts";
 import { ResponsesWsError } from "./ws-client.ts";
 
 export const TERMINAL_EVENTS = new Set(["response.completed", "response.incomplete", "response.failed"]);
@@ -21,6 +22,8 @@ export function acceptedInterruption(): ResponsesWsError {
  * Keep at most the unfinished record, not a second copy of the response stream.
  */
 class FallbackProgress {
+	constructor(private readonly receipt?: ResponsesReceipt) {}
+
 	accepted = false;
 	terminal = false;
 	private readonly decoder = new TextDecoder();
@@ -48,6 +51,9 @@ class FallbackProgress {
 			if (explicitError || event?.type === "error" || event?.error) {
 				this.terminal = true;
 			} else if (isResponseEvent(event?.type)) {
+				if (this.receipt && !this.accepted && event.type === "response.created") {
+					recordCreated(this.receipt, event.response?.id, { transport: "http" });
+				}
 				this.accepted = true;
 				this.terminal = TERMINAL_EVENTS.has(event.type);
 			}
@@ -94,10 +100,11 @@ export function guardFallback(
 	response: Response,
 	signal: AbortSignal | undefined,
 	onAccepted: () => void,
+	receipt?: ResponsesReceipt,
 ): Response {
 	if (!response.ok || !response.body) return response;
 	const reader = response.body.getReader();
-	const progress = new FallbackProgress();
+	const progress = new FallbackProgress(receipt);
 	const body = new ReadableStream<Uint8Array>({
 		async pull(controller) {
 			let chunk: Awaited<ReturnType<typeof reader.read>>;

@@ -64,6 +64,9 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
         }
         if (!active) return;
         const matches = (model: Model<Api>) => shouldUseWs(model, rules);
+        // This predicate outlives the turn, but not the actual WS installation.
+        // A UI rebind of the same live runner retains the existing installation.
+        const current = () => active && sameSession?.(ctx) === true;
         const withTransport = <Options extends StreamOptions>(model: Model<Api>, options: Options | undefined) => {
             if (!active || options?.transport === "sse" || !matches(model)) return options;
 
@@ -72,6 +75,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                 ? AbortSignal.any([options.signal, hookAbort.signal])
                 : hookAbort.signal;
             const onResponse = options?.onResponse;
+            const run = options?.onPayload && !options.disableContinuation ? options.signal : undefined;
             return {
                 ...options,
                 // Release an unread lease on hook failure without treating it as a caller abort.
@@ -91,7 +95,10 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                     signal: transportSignal,
                     timeoutMs: options?.timeoutMs,
                     websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,
-                }, options?.fetch),
+                }, options?.fetch, () => {
+                    if (!header || !run || run !== ctx.signal) return;
+                    return { registry, manager, header, model, signal: run, current };
+                }),
             } as Options;
         };
 

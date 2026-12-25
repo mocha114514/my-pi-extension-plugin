@@ -4,6 +4,7 @@
  */
 
 import type { FetchFunction } from "@earendil-works/pi-ai";
+import { claimResponsesAttempt, recordCreated, type ResponsesOrigin, type ResponsesReceipt } from "../shared/responses-observation.ts";
 import { acceptedInterruption, guardFallback, isResponseEvent, TERMINAL_EVENTS } from "./response-lifecycle.ts";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
@@ -12,6 +13,7 @@ import {
 	type ResponsesWsPool,
 	type ResponsesStreamMessage,
 	type WsLease,
+	type WsWrite,
 	type WsRequestContext,
 } from "./ws-client.ts";
 
@@ -26,20 +28,22 @@ export function createWsFetch(
 	pool: Pick<ResponsesWsPool, "acquire">,
 	context: WsRequestContext,
 	httpFetch: FetchFunction = globalThis.fetch,
+	owner?: () => (ResponsesOrigin & { current: () => boolean }) | undefined,
 ): FetchFunction {
 	let httpRoute: FetchFunction | undefined;
 	let accepted = false;
-	const fallback: FetchFunction = async (input, init) => {
+	const fallback = async (input: Parameters<FetchFunction>[0], init?: RequestInit, receipt?: ResponsesReceipt) => {
 		const response = await httpFetch(input, init);
 		const signal = linkSignals([context.signal, init?.signal ?? (input instanceof Request ? input.signal : undefined)]);
-		return guardFallback(response, signal, () => { accepted = true; });
+		return guardFallback(response, signal, () => { accepted = true; }, receipt);
 	};
-	return async (input, init) => {
+	const adapter: FetchFunction = async (input, init) => {
 		// Acknowledgement on either transport commits this logical create. HTTP
 		// errors before that point retain Pi's native status and retry policy.
 		if (accepted) return failedResponse(acceptedInterruption());
 		if (httpRoute) return httpRoute(input, init);
 		const request = new Request(input, init);
+		const receipt = claimResponsesAttempt(adapter, init, request, owner);
 		const stop = linkSignals([request.signal, context.signal]);
 		let lease: WsLease | undefined;
 		let eligible = false;
@@ -52,7 +56,9 @@ export function createWsFetch(
 			if (stop?.aborted) throw abortedError(stop);
 
 			const idleMs = positive(context.timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
-			lease.send(payload);
+			const write: WsWrite | undefined = receipt ? { received: new WeakSet() } : undefined;
+			if (write) lease.send(payload, write);
+			else lease.send(payload);
 			// An upgrade/open alone says nothing about this create. The first
 			// response event (even created, queued or in_progress) commits it.
 			// Return immediately so Pi's SDK leaves its HTTP retry boundary and
@@ -64,6 +70,9 @@ export function createWsFetch(
 			} while (!isResponseEvent(first.type));
 			accepted = true;
 			if (stop?.aborted) throw abortedError(stop);
+			if (receipt && write?.digest && first.type === "response.created" && write.received.has(first)) {
+				recordCreated(receipt, first.response?.id, { transport: "websocket", written: write.digest });
+			}
 			return streamWsResponse(lease, stop, idleMs, first);
 		} catch (error) {
 			const rejection = error instanceof WsProviderRejection && lease ? redactLeaseError(lease, error) : undefined;
@@ -78,9 +87,15 @@ export function createWsFetch(
 			// Unsupported requests were never WS creates. Do not observe their
 			// HTTP bodies. A real fallback keeps its guard across SDK retries.
 			httpRoute = eligible ? fallback : httpFetch;
+			// Only the first proven pre-send fallback forwards this exact Request.
+			// A retry, an arbitrary delegate or an unsupported create has no witness.
+			if (eligible && receipt && httpFetch === globalThis.fetch) {
+				return fallback(request, { signal: stop }, receipt);
+			}
 			return httpRoute(request, { signal: stop });
 		}
 	};
+	return adapter;
 }
 
 function streamWsResponse(

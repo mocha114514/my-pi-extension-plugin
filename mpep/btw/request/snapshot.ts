@@ -1,5 +1,6 @@
 import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { expectResponsesAttempt, type ResponsesReceipt } from "../../shared/responses-observation.ts";
 import { identify, matchesSnapshotModel, verifyCreate, type SnapshotModel } from "./evidence.ts";
 import { inspectBranch, type SnapshotScope } from "./origin.ts";
 import { finalReply, matchesOutput, observeReply, sameReply, type Reply } from "./reply.ts";
@@ -16,6 +17,9 @@ export interface SentRequest {
     readonly signal: AbortSignal;
     /** The actual callee before observation, not a transport response header. */
     readonly fetch: FetchFunction;
+    /** For the WS adapter only: pass the exact SDK init to the observer and
+     * then to fetch unchanged. Never clone it or retain it in a snapshot. */
+    readonly init?: RequestInit;
     readonly url: string;
     readonly method: string;
     readonly body: string;
@@ -24,6 +28,8 @@ export interface SentRequest {
 }
 
 export interface Snapshot {
+    /** The confirmed attempt, never the configured preference or a connection handle. */
+    readonly transport: "http" | "websocket";
     readonly model: SnapshotModel;
     readonly messages: readonly Message[];
     readonly hasPublicTail: boolean;
@@ -69,6 +75,8 @@ interface Candidate extends Reply {
     native: boolean;
     beforeTools?: string;
     messages?: Message[];
+    delegated?: { receipt: Readonly<ResponsesReceipt>; expected: string };
+    transport?: Snapshot["transport"];
     final?: { entry: string; digest: string };
 }
 
@@ -82,7 +90,8 @@ function freeze<T>(value: T): T {
 
 function current(candidate: Candidate, scope: SnapshotScope): boolean {
     const { manager, model } = scope;
-    return candidate.owner === manager && manager.getHeader() === candidate.header &&
+    return (!candidate.delegated || candidate.delegated.receipt.current?.() === true) &&
+        candidate.owner === manager && manager.getHeader() === candidate.header &&
         candidate.signal === scope.signal && !scope.signal.aborted && candidate.api === scope.api &&
         candidate.registry === scope.registry &&
         manager.getSessionId() === candidate.id && manager.getSessionFile() === candidate.file &&
@@ -191,19 +200,31 @@ export class ResponsesSnapshots {
         });
     }
 
-    /** Consume bytes synchronously at the fetch boundary. A delegated fetch
-     * (including WS and its fallbacks) cannot prove the final serialized create. */
+    /** Consume the POST synchronously. A delegated request is only pending:
+     * opening still requires an independent write and creation witness. */
     observePost(ticket: symbol, sent: SentRequest): boolean {
         return this.#check(ticket, candidate => {
             requireEvidence(!candidate.messages && candidate.owner.getLeafId() === candidate.leaf);
             requireEvidence(sent.signal === candidate.signal && matchesSnapshotModel(candidate.model, sent.model));
-            requireEvidence(sent.fetch === globalThis.fetch && sent.method === "POST");
+            requireEvidence(sent.method === "POST");
             requireEvidence(sent.url === sent.model.baseUrl.replace(/\/$/, "") + "/responses");
             const actual = project(sent.context.messages, sent.model);
             requireEvidence(fingerprint(actual) === candidate.physical);
             verifyCreate(sent.model, actual, sent.body, {
                 beforeTools: candidate.beforeTools, decorated: sent.decorated, hosted: candidate.hosted, native: candidate.native,
             });
+            if (sent.fetch !== globalThis.fetch) {
+                requireEvidence(candidate.header && candidate.beforeTools && sent.init?.method === sent.method && sent.init.body === sent.body);
+                // This is only the expected transformation. It is NOT a send
+                // proof. Compare it with the digest taken at physical handoff.
+                const { stream, background, ...post } = JSON.parse(sent.body);
+                const expected = fingerprint({ ...post, type: "response.create" });
+                const receipt = expectResponsesAttempt({
+                    registry: candidate.registry, manager: candidate.owner, header: candidate.header,
+                    signal: candidate.signal, model: sent.model,
+                }, sent.fetch, sent.init, sent.url, sent.body);
+                candidate.delegated = { receipt, expected };
+            }
             candidate.messages = actual.messages;
         });
     }
@@ -212,7 +233,19 @@ export class ResponsesSnapshots {
     providerEvent(ticket: symbol, route: Model<Api>, data: unknown): boolean {
         return this.#check(ticket, candidate => {
             requireEvidence(candidate.messages && matchesSnapshotModel(candidate.model, route));
+            if (candidate.delegated) {
+                const { receipt, expected } = candidate.delegated;
+                requireEvidence(receipt.current?.());
+                if (!candidate.responseId) {
+                    const event = data as { type: string; response?: { id?: string } };
+                    const proof = receipt.confirmed;
+                    requireEvidence(event.type === "response.created" && proof && proof.id === event.response?.id);
+                    requireEvidence(proof.transport === "http" || proof.written === expected);
+                    candidate.transport = proof.transport;
+                }
+            }
             observeReply(candidate, data);
+            if (!candidate.delegated) candidate.transport = "http";
         });
     }
 
@@ -233,7 +266,9 @@ export class ResponsesSnapshots {
     /** Open or explicit refresh only. Never fall back to the persisted template. */
     open(ticket: symbol, scope: SnapshotScope, access: SnapshotAccess): SnapshotResult {
         const candidate = this.#candidate;
-        if (!candidate || candidate.ticket !== ticket || !candidate.responseId) return { ok: false, reason: "unavailable" };
+        if (!candidate || candidate.ticket !== ticket || !candidate.responseId || !candidate.transport) {
+            return { ok: false, reason: "unavailable" };
+        }
         try {
             requireEvidence(current(candidate, scope));
             const leaf = scope.manager.getLeafId();
@@ -249,7 +284,9 @@ export class ResponsesSnapshots {
                 // Once Pi persisted the issuer its final text supersedes any stale UI delta.
                 messages.push(publicTail(issuer ?? message, text));
             }
-            const snapshot = freeze({ model: { ...candidate.model }, messages, hasPublicTail: !!(final || published) });
+            const snapshot = freeze({
+                model: { ...candidate.model }, transport: candidate.transport, messages, hasPublicTail: !!(final || published),
+            });
             if (access.authorize?.(snapshot) !== true) {
                 if (this.#candidate === candidate) this.invalidate();
                 return { ok: false, reason: "denied" };

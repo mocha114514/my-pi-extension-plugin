@@ -14,6 +14,7 @@ class Socket extends EventEmitter {
     readonly platformSocket = this;
     readyState = 0;
     sends = 0;
+    observed = false;
 
     open() {
         if (this.readyState !== 0) return;
@@ -23,6 +24,7 @@ class Socket extends EventEmitter {
 
     send(data: string) {
         assert.equal(JSON.parse(data).type, "response.create");
+        this.observed = Object.hasOwn(this, "send");
         this.sends++;
         this.emit("message", JSON.stringify({ type: "response.created", response: { id: "resp" } }), false);
     }
@@ -105,12 +107,14 @@ async function fixture(t: TestContext) {
     // provider is simulated; Pi prepares the request and dispatches all events.
     let next: ((options: StreamOptions) => Promise<void>) | undefined;
     let last: StreamOptions;
+    const routes = new WeakMap<StreamOptions, object>();
     const respond: typeof provider.streamSimple = (physical, _context, options) => {
         const stream = ai.createAssistantMessageEventStream();
         const message = {
             ...ai.fauxAssistantMessage("done"), api: physical.api, provider: physical.provider, model: physical.id,
         };
         last = options ?? {};
+        routes.set(last, physical);
         const pending = next;
         next = undefined;
         const finish = () => {
@@ -191,7 +195,7 @@ async function fixture(t: TestContext) {
         session.dispose();
     };
     const detached = () => Reflect.get(runtime, "prepareRequest") === original;
-    return { host, bind, turn, route, prepare, rules, dispose, detached, sockets, transport };
+    return { host, bind, turn, route, prepare, rules, dispose, detached, sockets, transport, routes };
 }
 
 test("WS rebind: an acknowledged request finishes once across same-runner UI changes", async t => {
@@ -210,11 +214,60 @@ test("WS rebind: an acknowledged request finishes once across same-runner UI cha
         assert.match(text, /response\.completed/);
         await assert.rejects((await request(options)).text(), /resubmission was suppressed/);
         assert.equal(socket.sends, 1);
+        assert.equal(socket.observed, false, "an unobserved send must not be wrapped");
         assert.equal(h.sockets.length, 1);
     });
     h.dispose(session);
     assert.equal(h.sockets[0].readyState, 3);
     assert.ok(h.detached());
+});
+
+test("WS receipt: equal requests in same-name sessions cannot cross owners or survive a runner replacement", async t => {
+    const h = await fixture(t);
+    const { expectResponsesAttempt, wireDigest } = await import("../../mpep/shared/responses-observation.ts");
+    const a = (await h.host()).session;
+    const b = (await h.host()).session;
+    const url = "https://fixture.invalid/v1/responses";
+    const body = JSON.stringify({ stream: true, input: "fixture" });
+    async function observe(owner: AgentSession, options: StreamOptions) {
+        const { modelRegistry: registry, sessionManager: manager } = owner.extensionRunner.createContext();
+        const header = manager.getHeader();
+        const model = h.routes.get(options);
+        const { signal, fetch } = options;
+        assert.ok(model && signal && fetch && header);
+        const init = { method: "POST", body };
+        const receipt = expectResponsesAttempt({ registry, manager, header, model, signal }, fetch, init, url, body);
+        const response = await fetch(url, init);
+        const socket = h.sockets.at(-1)!;
+        socket.complete();
+        assert.match(await response.text(), /response\.completed/);
+        return receipt;
+    }
+    await h.turn(a, async options => {
+        const foreign = await observe(b, options);
+        assert.equal(foreign.confirmed, undefined);
+        assert.equal(h.sockets[0].observed, false);
+    });
+    let current: (() => boolean) | undefined;
+    await h.turn(a, async options => {
+        await h.bind(a);
+        const own = await observe(a, options);
+        assert.deepEqual(own.confirmed, {
+            id: "resp", transport: "websocket",
+            written: wireDigest(JSON.stringify({ input: "fixture", type: "response.create" })),
+        });
+        current = own.current;
+    });
+    assert.ok(current?.());
+    assert.equal(h.sockets.length, 1);
+    assert.equal(h.sockets[0].sends, 2);
+    assert.equal(h.sockets[0].observed, true);
+    assert.equal(Object.hasOwn(h.sockets[0], "send"), false);
+    h.dispose(b);
+    assert.ok(current?.());
+    await a.reload();
+    assert.equal(current?.(), false);
+    assert.equal(h.sockets[0].readyState, 3);
 });
 
 test("WS rebind: a pending handshake is not converted into an HTTP retry", async t => {
