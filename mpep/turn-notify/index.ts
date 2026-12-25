@@ -9,7 +9,7 @@ import { ensureBubbleSound } from "./sound.ts";
 const PLUGIN_ID = "turn-notify";
 const CHRISTINA_WORKER_ENV = "MPEP_CHRISTINA_WORKER";
 
-type Outcome = "completed" | "failed" | "truncated" | "aborted";
+type Outcome = "completed" | "toolStep" | "failed" | "truncated" | "aborted";
 type Notifier = (title: string, body: string) => void;
 
 /** One clock per logical reply. Pi retries inside the run, whereas forewarn
@@ -58,7 +58,7 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 			startMs ??= now();
 			outcome = undefined;
 		},
-		messageEnd({ message }: MessageEndEvent) {
+		messageEnd({ message }: Pick<MessageEndEvent, "message">) {
 			if (message.role !== "assistant") return;
 			switch (message.stopReason) {
 				case "error": outcome = "failed"; break;
@@ -66,11 +66,18 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 				case "aborted": outcome = "aborted"; break;
 				case "pending":
 				case "deferred": outcome = undefined; break;
-				default: outcome = "completed";
+				case "toolUse": outcome = "toolStep"; break;
+				case "stop":
+					outcome = message.content?.some(block => block.type === "toolCall") ? "toolStep" : "completed";
+					break;
 			}
 		},
 		compactionFailed(event: SessionCompactFailedEvent) {
-			if (startMs === undefined) return;
+			if (startMs === undefined || outcome === "aborted") return;
+			// Pi can compact after a successful stop, even for overflow. Cancelling
+			// that maintenance is not a run abort (agent_settled.aborted still wins).
+			// A failed recovery may also report willRetry=false, so inspect the reply.
+			if (outcome === "completed" && !event.willRetry) return;
 			if (event.aborted) outcome = "aborted";
 			else if (event.reason === "overflow" && event.errorMessage && outcome !== "truncated") outcome = "failed";
 		},
@@ -121,7 +128,10 @@ export function registerTurnNotifications(pi: ExtensionAPI, notify: Notifier, no
 	pi.on("input", event => handler.input(event.source, event.text));
 	pi.on("before_agent_start", event => handler.beforeAgentStart(event.messageType === "user" ? event.prompt : undefined));
 	pi.on("agent_start", handler.agentStart);
+	// Keep a fallback for runs without a turn boundary. Other message_end
+	// handlers can still replace the reply; turn_end sees the persisted result.
 	pi.on("message_end", handler.messageEnd);
+	pi.on("turn_end", handler.messageEnd);
 	pi.on("session_compact_failed", handler.compactionFailed);
 	pi.on("agent_settled", event => handler.agentSettled(event.aborted));
 }

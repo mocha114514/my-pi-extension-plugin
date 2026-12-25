@@ -7,7 +7,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import { t as translate } from "../../mpep/shared/i18n/index.ts";
-import { createTurnNotify } from "../../mpep/turn-notify/index.ts";
+import { createTurnNotify, registerTurnNotifications } from "../../mpep/turn-notify/index.ts";
+import { assistant, harness } from "./compaction-fixture.ts";
 import { buildNotificationCommands, dispatchNotification } from "../../mpep/turn-notify/notify.ts";
 
 function setup(t: TestContext) {
@@ -95,6 +96,66 @@ test("MPEP notify: aborted recovery stays silent; native continuation releases t
 	end("error");
 	handler.agentSettled();
 	assert.deepEqual(bodies, [translate("turnNotify.failedWithSeconds", { elapsed: "0s" })]);
+});
+
+test("MPEP notify: persisted turn replaces provisional messages, retries settle only once", t => {
+	const bodies: string[] = [];
+	let now = 0;
+	const h = harness(t, pi => registerTurnNotifications(pi, (_title, body) => bodies.push(body), () => now));
+	h.emit("session_start");
+	const reply = (provisional: ReturnType<typeof assistant>, final: ReturnType<typeof assistant>) => {
+		h.emit("agent_start");
+		now += 1000;
+		h.emit("message_end", { message: provisional });
+		h.emit("turn_end", { message: final });
+		h.emit("agent_end");
+	};
+	reply(assistant(), assistant("error"));
+	h.emit("agent_settled");
+	reply(assistant(), assistant("error"));
+	reply(assistant("error"), assistant());
+	assert.equal(bodies.length, 1);
+	h.emit("agent_settled");
+	h.emit("agent_settled");
+	reply(assistant(), assistant("aborted"));
+	h.emit("agent_settled");
+	assert.deepEqual(bodies, [
+		translate("turnNotify.failedWithSeconds", { elapsed: "1s" }),
+		translate("turnNotify.bodyWithSeconds", { elapsed: "2s" }),
+	]);
+});
+
+test("MPEP notify: maintenance is not recovery; explicit run cancellation still wins", t => {
+	const bodies: string[] = [];
+	const h = harness(t, pi => registerTurnNotifications(pi, (_title, body) => bodies.push(body), () => 1000));
+	h.emit("session_start");
+	const completed = { ...assistant(), content: [{ type: "text", text: "done" }] };
+	const settle = (message: object, reason: string, aborted: boolean, runAborted = false) => {
+		h.emit("agent_start");
+		h.emit("turn_end", { message });
+		h.emit("agent_end");
+		// Pi's failed recovery can report willRetry=false too.
+		h.emit("session_compact_failed", {
+			reason, aborted, willRetry: false, fromExtension: false,
+			errorMessage: aborted ? undefined : "summary failed",
+		});
+		h.emit("agent_settled", { aborted: runAborted });
+	};
+	settle(completed, "threshold", true);
+	settle(completed, "overflow", false);
+	settle(completed, "overflow", true, true);
+	settle(assistant("error"), "overflow", false);
+	settle(assistant("length"), "overflow", false);
+	settle(assistant("length"), "overflow", true);
+	settle(assistant("aborted"), "overflow", false);
+	settle({ ...completed, content: [{ type: "toolCall" }] }, "overflow", false);
+	assert.deepEqual(bodies, [
+		translate("turnNotify.bodyWithSeconds", { elapsed: "0s" }),
+		translate("turnNotify.bodyWithSeconds", { elapsed: "0s" }),
+		translate("turnNotify.failedWithSeconds", { elapsed: "0s" }),
+		translate("turnNotify.truncatedWithSeconds", { elapsed: "0s" }),
+		translate("turnNotify.failedWithSeconds", { elapsed: "0s" }),
+	]);
 });
 
 test("MPEP notify: nonzero helpers and duplicate failure events fall back at most once", () => {
