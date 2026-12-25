@@ -5,6 +5,8 @@ type Protocol = "responses" | "chat";
 
 interface Batch {
 	calls: readonly unknown[];
+	/** Candidate Responses text blocks, indexed by the preceding ordinary call. */
+	textAfter: readonly string[][];
 	/** Client video calls share the wire batch but have no slots in Pi's audio plan. */
 	videoCalls: readonly Item[];
 	/** Contiguous tool results in the original request, exclusive of end. */
@@ -60,7 +62,11 @@ function matchesResponsesCall(call: Item, slot: ToolAudioSlot): boolean {
 		return call.call_id === callId || call.call_id === responsesId(callId)
 			|| call.call_id === responsesId(slot.toolCallId);
 	}
-	if (!itemId) return false;
+	// Pi drops the item ID when replay switches between function and grammar
+	// tools. A retained ID must agree with the call kind, even if a result
+	// has also been relabeled to match that call.
+	const prefix = call.type === "function_call" ? "fc_" : "ctc_";
+	if (!itemId || typeof call.id !== "string" || !call.id.startsWith(prefix)) return false;
 	if (call.call_id === callId && call.id === itemId) return true;
 	return call.type === "function_call" && call.call_id === responsesId(callId)
 		&& call.id === `fc_${shortHash(itemId)}`;
@@ -104,7 +110,7 @@ function isResult(item: Item, protocol: Protocol): boolean {
 }
 
 // The video bridge replays raw hosted items between client calls. Only known
-// server outputs are slot-free; a message or unknown item ends the call span.
+// server outputs are slot-free; assistant text requires separate evidence.
 function isSlotFreeOutput(item: Item): boolean {
 	if (item.role !== undefined || item.call_id !== undefined ||
 		(item.execution !== undefined && item.execution !== "server")) return false;
@@ -113,11 +119,25 @@ function isSlotFreeOutput(item: Item): boolean {
 	return item.type === "web_search_call" || item.type === "image_generation_call";
 }
 
+// Pi 1.11 emits one completed output_text item per assistant text block.
+// Shape alone never authorizes a crossing: matchBatch checks the original gap.
+function assistantText(item: Item): string | undefined {
+	if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed"
+		|| typeof item.id !== "string" || !item.id || item.id.length > 64
+		|| (item.phase !== undefined && item.phase !== "commentary" && item.phase !== "final_answer")
+		|| !isItemList(item.content) || item.content.length !== 1) return;
+	if (Object.keys(item).some(key => !["type", "role", "status", "id", "phase", "content"].includes(key))) return;
+	const [block] = item.content;
+	if (block.type === "output_text" && typeof block.text === "string" && Array.isArray(block.annotations)
+		&& !block.annotations.length && Object.keys(block).length === 3) return block.text;
+}
+
 function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 	const batches: Batch[] = [];
 	for (let i = 0; i < items.length; i++) {
 		const item = items[i];
 		const calls: unknown[] = [];
+		const textAfter: string[][] = [];
 		const videoCalls: Item[] = [];
 		let start = i + 1;
 		if (protocol === "chat") {
@@ -130,12 +150,16 @@ function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 				const next = items[start];
 				if (isResponsesCall(next)) calls.push(next);
 				else if (isVideoCall(next)) videoCalls.push(next);
-				else if (!isSlotFreeOutput(next)) break;
+				else if (!isSlotFreeOutput(next)) {
+					const text = assistantText(next);
+					if (!calls.length || text === undefined) break;
+					(textAfter[calls.length - 1] ??= []).push(text);
+				}
 			}
 		}
 		let end = start;
 		while (end < items.length && isResult(items[end], protocol)) end++;
-		if (calls.length) batches.push({ calls, videoCalls, start, end });
+		if (calls.length) batches.push({ calls, textAfter, videoCalls, start, end });
 		i = end - 1;
 	}
 	return batches;
@@ -177,8 +201,13 @@ function matchBatch(items: Item[], batch: Batch, slots: ToolAudioPlan[number], p
 		if (result.name !== undefined && result.name !== slot.toolName) return [];
 		if (protocol === "chat") {
 			if (!matchesChatCall(call, slot)) return [];
-		} else if (!matchesResponsesCall(call, slot) || result.type !== `${call.type}_output`) {
-			return [];
+		} else {
+			if (!matchesResponsesCall(call, slot) || result.type !== `${call.type}_output`) return [];
+			const expected = slot.assistantTextAfter ?? [];
+			const actual = batch.textAfter[index] ?? [];
+			// Like Pi's sanitizeSurrogates, remove only unpaired UTF-16 surrogates.
+			if (actual.length !== expected.length || expected.some((text, i) =>
+				text.replace(/[\uD800-\uDFFF]/gu, "") !== actual[i])) return [];
 		}
 		const content = protocol === "chat" ? result.content : result.output;
 		if (typeof content !== "string" && !isItemList(content)) return [];
@@ -208,15 +237,40 @@ function appendAudio(output: unknown, slot: ToolAudioSlot): Item[] | undefined {
 	return extra.length ? [...parts, ...extra] : undefined;
 }
 
+/** A hard boundary can split a call span. Never join across it, but keep later
+ * turns if the complete ordered call sequence proves where they start. Never
+ * search forward by ID: IDs may repeat in unrelated historical turns. */
+function alignResponses(batches: Batch[], plan: ToolAudioPlan): (Batch | undefined)[] | undefined {
+	if (batches.length === plan.length) return batches;
+	if (batches.length < plan.length) return;
+	const aligned: (Batch | undefined)[] = [];
+	let offset = 0;
+	for (const batch of batches) {
+		const slots = plan[aligned.length];
+		if (!slots || offset + batch.calls.length > slots.length) return;
+		for (const call of batch.calls) {
+			if (!isItem(call) || !matchesResponsesCall(call, slots[offset++])) return;
+		}
+		if (offset === slots.length) {
+			aligned.push(batch.calls.length === slots.length ? batch : undefined);
+			offset = 0;
+		} else if (batch.start !== batch.end) {
+			// A completed result run is not a fragment of another assistant.
+			return;
+		}
+	}
+	if (aligned.length === plan.length && !offset) return aligned;
+}
+
 export const applyResponsesAudio: ApplyToolAudio = (payload, plan) => {
 	if (!plan.length || !isItem(payload) || !isItemList(payload.input)) return payload;
 	const { input } = payload;
-	const batches = collectBatches(input, "responses");
-	// Never slide a plan over missing history: different turns can reuse the same ID.
-	if (batches.length !== plan.length) return payload;
+	const batches = alignResponses(collectBatches(input, "responses"), plan);
+	if (!batches) return payload;
 
 	let copy: Item[] | undefined;
 	for (const [i, batch] of batches.entries()) {
+		if (!batch) continue;
 		for (const { slot, resultIndex } of matchBatch(input, batch, plan[i], "responses")) {
 			const result = input[resultIndex];
 			const output = appendAudio(result.output, slot);

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { validateToolArguments, type ToolCall, type ToolResultMessage, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+	validateToolArguments, type AssistantMessage, type ToolCall, type ToolResultMessage, type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionProjection } from "@earendil-works/pi-coding-agent";
 import type { MediaAccess } from "./media/access.ts";
 import type { MediaAudio } from "./media/index.ts";
@@ -31,6 +33,8 @@ export interface ToolAudioSlot {
 	clips: readonly MediaAudio[];
 	/** Present only for a unique result at this call's original batch position. */
 	positionalResult?: "success" | "error";
+	/** Text blocks after this call, up to the next call in the same assistant message. */
+	assistantTextAfter?: string[];
 	/** When present, one originating call ID per clip, in the same order. */
 	sourceToolCallIds?: readonly string[];
 }
@@ -126,8 +130,13 @@ function successfulChildren(result: ToolResultMessage): Set<string> {
  */
 function visitBatches(
 	messages: SessionProjection["messages"] | TranscriptContext["messages"],
-	visit: (calls: ToolCall[], results: ReadonlyMap<string, ToolResultMessage | undefined>) => void,
+	visit: (
+		calls: ToolCall[],
+		results: ReadonlyMap<string, ToolResultMessage | undefined>,
+		content: AssistantMessage["content"],
+	) => void,
 ): void {
+	let content: AssistantMessage["content"] = [];
 	let calls: ToolCall[] = [];
 	const results = new Map<string, ToolResultMessage | undefined>();
 
@@ -140,7 +149,7 @@ function visitBatches(
 			seen.add(call.id);
 		}
 
-		visit(calls, results);
+		visit(calls, results, content);
 		calls = [];
 		results.clear();
 	}
@@ -156,7 +165,8 @@ function visitBatches(
 
 		closeBatch();
 		if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
-			calls = (message.content ?? []).filter(block => block.type === "toolCall");
+			content = message.content ?? [];
+			calls = content.filter(block => block.type === "toolCall");
 		}
 	}
 	closeBatch();
@@ -360,11 +370,11 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 		plan(context, access) {
 			const batches: ToolAudioSlot[][] = [];
 			const replay = clips.size > 0 && (access.mode === "full" || access.mode === "audio-only");
-			visitBatches(context.messages, (calls, results) => {
+			visitBatches(context.messages, (calls, results, content) => {
 				// Map iteration preserves the real result order before Pi fills gaps.
 				// Keep this evidence separate from ID lookup, which allows reordering.
 				const ordered = results.size === calls.length ? results.values() : undefined;
-				batches.push(calls.map(call => {
+				const batch = calls.map(call => {
 					const slot: ToolAudioSlot = { toolCallId: call.id ?? "", toolName: call.name, clips: [] };
 					if (!replay) return slot;
 					const atPosition = ordered?.next().value;
@@ -383,7 +393,19 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 						slot.sourceToolCallIds = allowed.map(clip => clip.toolCallId);
 					}
 					return slot;
-				}));
+				});
+				// Responses splits a single assistant turn into separate wire items.
+				// Preserve the exact gaps, not a blanket permission to cross messages.
+				if (replay && access.model.api === "openai-responses" && content.length > calls.length) {
+					let index = -1;
+					for (const block of content) {
+						if (block.type === "toolCall") index++;
+						else if (block.type === "text" && index >= 0) {
+							(batch[index].assistantTextAfter ??= []).push(block.text);
+						}
+					}
+				}
+				batches.push(batch);
 			});
 			return batches;
 		},

@@ -11,8 +11,10 @@ import {
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { convertMessages } from "@earendil-works/pi-ai/api/google-shared";
+import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { captureGenerateContentAudio } from "../../mpep/media-reader/adapters/google.ts";
+import { applyResponsesAudio } from "../../mpep/media-reader/adapters/openai.ts";
 import { getMediaDeclaration } from "../../mpep/media-reader/tool/definition.ts";
 import type { MediaAccess } from "../../mpep/shared/media/access.ts";
 import type { MediaAudio } from "../../mpep/shared/media/index.ts";
@@ -74,7 +76,7 @@ function call(id: string, name = "read_media"): ToolCall {
 	return { type: "toolCall", id, name, arguments: { audio: true } };
 }
 
-function assistant(...content: ToolCall[]): AssistantMessage {
+function assistant(...content: AssistantMessage["content"]): AssistantMessage {
 	return {
 		role: "assistant", api: model.api, provider: model.provider, model: model.id,
 		content, stopReason: "toolUse", timestamp: 1,
@@ -196,6 +198,99 @@ test("tool audio: preserve entire batches and original IDs regardless of complet
 	assert.deepEqual(plan[1].map(slot => slot.clips), [[audio], [], [], [soundtrack]]);
 	assert.deepEqual(plan[1][3].sourceToolCallIds, [last]);
 	assert.deepEqual(context.messages, messages);
+});
+
+function responsesBatch(grammar = true) {
+	const { store, observe, finish, bind } = fixture();
+	const target = { ...model, input: ["text", "image"] } as Model<"openai-responses">;
+	const a = "a|fc_a";
+	const b = "b|fc_b";
+	const parent = "code|ctc_code";
+	const child = `${parent}/1`;
+	observe(result(child, store.register(child, audio, "audio")), parent);
+	const context = normalizeContext({ messages: [
+		assistant(call(a)), result(a), // Earlier silent use of the same ID.
+		assistant(
+			call(a),
+			{ type: "text", text: "Compare the second track." },
+			call(b),
+			{ type: "text", text: "Check the result.", textSignature: '{"v":1,"id":"msg_check","phase":"commentary"}' },
+			script(parent),
+		),
+		// Identical text, different audio, results in reverse order.
+		finish(scriptResult(parent, child)), bind(b, soundtrack), bind(a),
+		{ role: "user", content: "Continue", timestamp: 3 },
+		assistant(call("tail")), bind("tail", soundtrack),
+	] });
+	const plan = store.plan(context, full);
+	const input = convertResponsesMessages(target, context, new Set([model.provider]), {
+		grammarToolInputProperties: grammar ? new Map([["codemode", "code"]]) : undefined,
+	}) as unknown as Record<string, unknown>[];
+	const apply = (items: typeof input) => applyResponsesAudio({ input: items }, plan) as { input: typeof input };
+	function attachments(items: typeof input) {
+		return items.flatMap(({ call_id, output }) => Array.isArray(output)
+			? output.filter(part => part.type === "input_audio").map(part => [call_id, part.audio_url])
+			: []);
+	}
+	return { input, apply, attachments };
+}
+
+test("tool audio: Pi Responses preserves interleaved assistant text and binds each real result by ID", () => {
+	const { input, apply, attachments } = responsesBatch();
+	assert.deepEqual(input.slice(2, 10).map(item => item.type), [
+		"function_call", "message", "function_call", "message", "custom_tool_call",
+		"custom_tool_call_output", "function_call_output", "function_call_output",
+	]);
+	const original = structuredClone(input);
+	const updated = apply(input);
+	assert.deepEqual(attachments(updated.input), [
+		["code", "data:audio/wav;base64,AQI="], ["b", "data:audio/wav;base64,AwQ="],
+		["a", "data:audio/wav;base64,AQI="], ["tail", "data:audio/wav;base64,AwQ="],
+	]);
+	assert.deepEqual(input, original);
+	assert.deepEqual(updated.input.slice(0, 7), original.slice(0, 7));
+	assert.equal(apply(updated.input).input, updated.input);
+
+	// Replaying the same Codemode history without grammar support drops
+	// the ctc_ ID and changes both call and result to the function protocol.
+	const replay = responsesBatch(false);
+	assert.equal(replay.input[6].type, "function_call");
+	assert.equal(replay.input[6].id, undefined);
+	assert.deepEqual(attachments(replay.apply(replay.input).input), attachments(updated.input));
+});
+
+test("tool audio: Responses never bridges an unverified gap or a mismatched pair; the next turn survives", () => {
+	const { input, apply, attachments } = responsesBatch();
+	const message = input[3];
+	const tail = [["tail", "data:audio/wav;base64,AwQ="]];
+	const expectTailOnly = (items: typeof input) => assert.deepEqual(attachments(apply(items).input), tail);
+	for (const boundary of [
+		input[10], { ...message, role: "user" }, { ...message, role: "developer" },
+		{ ...message, type: "unknown" }, { type: "configuration_update" },
+		{ ...message, status: "incomplete" }, { ...message, call_id: "a" },
+		{ ...message, content: [{ type: "input_text", text: "Compare the second track.", annotations: [] }] },
+		{ ...message, content: input[5].content },
+	]) expectTailOnly(input.with(3, boundary));
+
+	// Moving, dropping or duplicating a genuine message also loses the proof.
+	expectTailOnly(input.with(3, input[5]).with(5, message));
+	expectTailOnly(input.toSpliced(3, 1));
+	expectTailOnly(input.toSpliced(3, 0, message));
+	expectTailOnly(input.toSpliced(8, 0, message));
+	expectTailOnly(input.with(2, input[4]).with(4, input[2]));
+	expectTailOnly(input.with(4, { ...input[4], id: "fc_different" }));
+	expectTailOnly(input.with(7, { ...input[7], type: "function_call_output" }));
+	// Changing both types still conflicts with the original fc_ item identity.
+	expectTailOnly(input
+		.with(4, { ...input[4], type: "custom_tool_call", input: "other" })
+		.with(8, { ...input[8], type: "custom_tool_call_output" }));
+	expectTailOnly(input.with(8, { ...input[8], call_id: "a" }));
+	expectTailOnly(input.with(8, { ...input[8], name: "other" }));
+	expectTailOnly(input.toSpliced(8, 1));
+
+	// Omitted history cannot be repaired by searching ahead for a reused ID.
+	const incomplete = input.slice(2);
+	assert.equal(apply(incomplete).input, incomplete);
 });
 
 // Exercise the actual Pi projection: missing results become trailing errors,
