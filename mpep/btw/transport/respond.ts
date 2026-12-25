@@ -5,7 +5,8 @@ import type { Snapshot } from "../request/snapshot.ts";
 import { requireEvidence } from "../request/transcript.ts";
 import { authenticate, physical, type Access } from "./access.ts";
 import { sideContext } from "./context.ts";
-import { directHttp } from "./http.ts";
+import { checkedFetch } from "./http.ts";
+import { privateWebSocket } from "./websocket.ts";
 
 interface Item {
     type: string;
@@ -43,44 +44,56 @@ function completedText(output: Item[]): string {
 }
 
 /** Deliberately call the stateless Pi adapter, never an AgentSession,
- * ModelRuntime stream, extension dispatcher, tool executor or WS overlay. */
+ * ModelRuntime stream, extension dispatcher, tool executor or main WS overlay.
+ * Both paths feed SSE into Pi; the private WS adapter provides that conversion. */
 export async function respond(
     access: Access, snapshot: Snapshot, sessionId: string, request: BtwRequest, signal: AbortSignal,
 ): Promise<BtwResult> {
+    const { transport } = snapshot;
+    requireEvidence(transport === "http" || transport === "websocket");
     const context = sideContext(snapshot, request);
     const auth = await authenticate(access, snapshot.model, signal);
     signal.throwIfAborted();
-    let final: string | undefined;
-    let overflow = false;
-    const stream = streamSimple(auth.model, context, {
-        apiKey: auth.apiKey, headers: auth.headers, signal, sessionId,
-        cacheRetention: "short", transport: "sse", disableContinuation: true,
-        toolChoice: "none", maxRetries: 0,
-        fetch: directHttp(access, snapshot.model, auth, context, sessionId, signal),
-        onResponse: response => { overflow = response.status === 413; },
-        onProviderStreamEvent(data) {
+    const channel = transport === "http"
+        ? { send: globalThis.fetch, dispose: undefined }
+        : privateWebSocket(access, snapshot.model, sessionId, signal);
+    try {
+        const fetch = checkedFetch(access, snapshot.model, auth, context, sessionId, signal, channel.send);
+        let final: string | undefined;
+        let overflow = false;
+        const stream = streamSimple(auth.model, context, {
+            apiKey: auth.apiKey, headers: auth.headers, signal, sessionId,
+            cacheRetention: "short", transport: "sse", disableContinuation: true,
+            toolChoice: "none", maxRetries: 0,
+            fetch,
+            onResponse: response => { overflow = response.status === 413; },
+            onProviderStreamEvent(data) {
+                signal.throwIfAborted();
+                const event = data as { type: string; item: Item; response: { status: string; output: Item[] } };
+                if (event.type === "response.output_item.added" || event.type === "response.output_item.done") {
+                    checkItem(event.item);
+                }
+                if (event.type === "response.completed") {
+                    requireEvidence(final === undefined && event.response.status === "completed");
+                    final = completedText(event.response.output);
+                }
+            },
+        });
+        for await (const event of stream) {
             signal.throwIfAborted();
-            const event = data as { type: string; item: Item; response: { status: string; output: Item[] } };
-            if (event.type === "response.output_item.added" || event.type === "response.output_item.done") {
-                checkItem(event.item);
-            }
-            if (event.type === "response.completed") {
-                requireEvidence(final === undefined && event.response.status === "completed");
-                final = completedText(event.response.output);
-            }
-        },
-    });
-    for await (const event of stream) {
+            if (event.type !== "text_delta" || !event.delta) continue;
+            requireEvidence(access.isProjectTrusted() === true && access.registry.hasConfiguredAuth(auth.model));
+            displayable(event.delta);
+            request.onDelta(event.delta);
+        }
+        const message = await stream.result();
         signal.throwIfAborted();
-        if (event.type !== "text_delta" || !event.delta) continue;
-        requireEvidence(access.isProjectTrusted() === true && access.registry.hasConfiguredAuth(auth.model));
-        displayable(event.delta);
-        request.onDelta(event.delta);
+        physical(access, snapshot.model);
+        if (overflow || isContextOverflow(message, auth.model.contextWindow)) return { kind: "too-long" };
+        if (message.stopReason !== "stop" || !final) return { kind: "failed" };
+        return { kind: "done", text: final };
+    } finally {
+        // Receiving the headers does not finish a streaming answer.
+        channel.dispose?.();
     }
-    const message = await stream.result();
-    signal.throwIfAborted();
-    physical(access, snapshot.model);
-    if (overflow || isContextOverflow(message, auth.model.contextWindow)) return { kind: "too-long" };
-    if (message.stopReason !== "stop" || !final) return { kind: "failed" };
-    return { kind: "done", text: final };
 }

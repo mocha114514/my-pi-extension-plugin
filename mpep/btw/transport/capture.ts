@@ -66,6 +66,8 @@ export function createResponsesCapture(host: ResponsesHost): BtwCapture {
             if (signal.aborted || revoked.aborted || !isProjectTrusted()) return;
             const result = host.open();
             if (!result.ok || !Object.isFrozen(result.snapshot) || !Object.isFrozen(result.snapshot.messages)) return;
+            const { transport } = result.snapshot;
+            if (transport !== "http" && transport !== "websocket") return;
             physical(access, result.snapshot.model);
             if (!signal.aborted) return new Lease(access, result.snapshot);
         } catch {
