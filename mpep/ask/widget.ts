@@ -10,8 +10,10 @@ import {
 	type OverlayHandle,
 	type OverlayOptions,
 	type TUI,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { AskCard } from "../shared/ask.ts";
+import { watchList } from "../shared/editor/ask-list.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import { AskPanel } from "./panel.ts";
@@ -40,6 +42,26 @@ function pendingLabel(theme: Theme, count: number, elapsed: number): string {
 	return theme.style(text, { fg: mixColors(dark, light, amount, "srgb") });
 }
 
+// Pi sends a captured click back to the original component, even if the
+// overlay was removed and remounted between press and release. The draft
+// belongs to the card, but the press belongs to a single mount.
+class WidgetPanel extends AskPanel {
+	private pressedHere = false;
+
+	detach(): void {
+		this.pressedHere = false;
+		this.invalidate();
+	}
+
+	override handleMouse(event: TuiMouseEvent) {
+		if (event.type === "click" && !this.pressedHere) return;
+		const result = super.handleMouse(event);
+		if (event.type === "press") this.pressedHere = !!result?.handled;
+		if (event.type === "click") this.pressedHere = false;
+		return result;
+	}
+}
+
 export function installAskWidget(
 	ctx: ExtensionContext,
 	readPending: () => readonly AskCard[],
@@ -54,6 +76,8 @@ export function installAskWidget(
 	let overlay: OverlayHandle | undefined;
 	let placement: OverlayOptions | undefined;
 	let unsubscribe: (() => void) | undefined;
+	let unwatchList: (() => void) | undefined;
+	let closeList: (() => void) | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let started = 0;
 	let count = 0;
@@ -61,14 +85,18 @@ export function installAskWidget(
 	let scheduled = false;
 	let disposed = false;
 
-	const panel = new AskPanel({
+	// Temporary suspension must not overwrite the user's expansion choice or
+	// freeze the queue: changed() still handles arrivals and withdrawals.
+	const shouldShow = () => expanded && !closeList;
+
+	const panel = new WidgetPanel({
 		theme: () => ui.theme,
 		key: key?.toUpperCase(),
 		close: collapse,
 		confirm(id, answer) {
 			// A click may have been dispatched from the previous frame. Do not
 			// answer a replacement card, or call the core after teardown.
-			if (disposed || !expanded || readPending()[0]?.questionId !== id) return false;
+			if (disposed || !shouldShow() || readPending()[0]?.questionId !== id) return false;
 			try {
 				confirm(id, answer);
 				return true;
@@ -86,7 +114,7 @@ export function installAskWidget(
 		else if (panel.focused && tui) tui.setFocus(border?.getEditor() ?? null);
 		overlay = undefined;
 		placement = undefined;
-		panel.invalidate();
+		panel.detach();
 	}
 
 	function collapse(): void {
@@ -96,7 +124,7 @@ export function installAskWidget(
 	}
 
 	function position(click?: EditorAnchor): void {
-		if (disposed || !expanded || !tui || tui.mode !== "fullscreen") return;
+		if (disposed || !shouldShow() || !tui || tui.mode !== "fullscreen") return;
 		const anchor = border?.getAnchor() ?? click;
 		const { columns, rows } = tui.terminal;
 		if (!anchor || Math.min(anchor.width, columns) < 10 || Math.min(anchor.row, rows) < 3) {
@@ -129,7 +157,8 @@ export function installAskWidget(
 
 	function toggle(click: EditorAnchor): void {
 		if (disposed) return;
-		if (expanded) return collapse();
+		if (shouldShow()) return collapse();
+		closeList?.();
 		expanded = true;
 		position(click);
 		tui?.requestRender();
@@ -144,6 +173,7 @@ export function installAskWidget(
 		}
 		// Do not steal focus from a selector, an approval dialog or another overlay.
 		if (!border?.getEditor()?.focused) return;
+		closeList?.();
 		expanded = true;
 		if (tui.mode === "fullscreen") {
 			position();
@@ -183,6 +213,7 @@ export function installAskWidget(
 		disposed = true;
 		clearInterval(timer);
 		unsubscribe?.();
+		unwatchList?.();
 		releasePanel();
 		panel.update(undefined, 0);
 		border?.dispose();
@@ -196,7 +227,7 @@ export function installAskWidget(
 			order: -1, // Immediately before List's default-order label, regardless of load order.
 			label() {
 				const label = count ? pendingLabel(ui.theme, count, Date.now() - started)
-					: ui.theme.fg(expanded ? "accent" : "muted", "ask");
+					: ui.theme.fg(shouldShow() ? "accent" : "muted", "ask");
 				return host.mode === "regular" && key ? `${label} ${key.toUpperCase()}` : label;
 			},
 			onClick(event) {
@@ -204,11 +235,18 @@ export function installAskWidget(
 			},
 		});
 		border.sync();
+		unwatchList = watchList(host, close => {
+			closeList = close;
+			// Removing our own handle lets Pi restore the editor or keep a dialog
+			// focused. Remounting is non-capturing; only an explicit key takes focus.
+			if (close) releasePanel();
+			else position();
+		});
 		return {
 			render(width) {
 				if (disposed) return [];
 				border?.sync();
-				if (!expanded) return [];
+				if (!shouldShow()) return [];
 				// Regular terminals have no mouse viewport. Render directly above
 				// the editor so even a short transcript leaves the prompt visible.
 				if (host.mode === "regular") {
@@ -221,7 +259,7 @@ export function installAskWidget(
 					// after it settles, including editor growth and renderer changes.
 					queueMicrotask(() => {
 						scheduled = false;
-						if (disposed || !expanded) return;
+						if (disposed || !shouldShow()) return;
 						if (host.mode === "fullscreen") position();
 						else if (panel.focused) releasePanel();
 					});

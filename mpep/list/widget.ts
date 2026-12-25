@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import { listOpened } from "../shared/editor/ask-list.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import type { ListState } from "./model.ts";
@@ -26,6 +27,7 @@ export function installListWidget(
 	let border: EditorBorderHandle | undefined;
 	let panel: ListPanel | undefined;
 	let overlay: OverlayHandle | undefined;
+	let releaseList: (() => void) | undefined;
 	let options: OverlayOptions | undefined;
 	let clickAnchor: EditorAnchor | undefined;
 	let disposed = false;
@@ -35,6 +37,8 @@ export function installListWidget(
 		overlay?.hide();
 		overlay = undefined;
 		options = undefined;
+		releaseList?.();
+		releaseList = undefined;
 	};
 
 	const position = (): boolean => {
@@ -76,6 +80,7 @@ export function installListWidget(
 			return;
 		}
 		overlay = tui.showOverlay(panel, options);
+		releaseList = listOpened(tui, close);
 	};
 
 	const onResize = () => {
@@ -85,6 +90,16 @@ export function installListWidget(
 		if (overlay && !border?.getAnchor()) close();
 	};
 	process.stdout.on("resize", onResize);
+
+	// Pi can replace the named widget directly, before the old owner disposes it.
+	function cleanup(): void {
+		if (disposed) return;
+		disposed = true;
+		process.stdout.off("resize", onResize);
+		close();
+		border?.dispose();
+		tui = undefined;
+	}
 
 	ctx.ui.setWidget(WIDGET_KEY, (host) => {
 		tui = host;
@@ -112,6 +127,7 @@ export function installListWidget(
 				return [];
 			},
 			invalidate() { panel?.invalidate(); },
+			dispose: cleanup,
 		};
 	});
 
@@ -124,12 +140,8 @@ export function installListWidget(
 		toggle,
 		dispose() {
 			if (disposed) return;
-			disposed = true;
-			process.stdout.off("resize", onResize);
-			close();
-			border?.dispose();
+			cleanup();
 			ctx.ui.setWidget(WIDGET_KEY, undefined);
-			tui = undefined;
 		},
 	};
 }

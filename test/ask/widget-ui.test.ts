@@ -33,6 +33,8 @@ const { CustomEditor } = await import("@earendil-works/pi-coding-agent");
 const { createEditorBorder } = await import("../../mpep/shared/editor/border.ts");
 const { AskPanel } = await import("../../mpep/ask/panel.ts");
 const { installAskWidget } = await import("../../mpep/ask/widget.ts");
+const { installListWidget } = await import("../../mpep/list/widget.ts");
+const { createList } = await import("../../mpep/list/model.ts");
 
 const theme = {
 	fg: (_color: string, text: string) => text,
@@ -76,6 +78,7 @@ function fixture(t: TestContext, regular = false) {
 		},
 	}, { matches: () => false } as unknown as AppKeys, { embedWorkingStatus: true });
 	const widgets = new Container();
+	const mounted = new Map<string, Component & { dispose?(): void }>();
 	// Pi's dock lays out the whole editor container as a single leaf, not the editor itself.
 	const editorSlot = new Container();
 	editorSlot.addChild({ render: () => ["prefix"], invalidate() {} });
@@ -92,9 +95,13 @@ function fixture(t: TestContext, regular = false) {
 	const errors: string[] = [];
 	const ctx = { mode: "tui", hasUI: true, ui: {
 		theme,
-		setWidget(_key: string, factory?: (host: TUI) => Component) {
+		setWidget(key: string, factory?: (host: TUI) => Component) {
+			// Like Pi, replace only the named widget and dispose it before remounting.
+			mounted.get(key)?.dispose?.();
+			mounted.delete(key);
+			if (factory) mounted.set(key, factory(tui));
 			widgets.clear();
-			if (factory) widgets.addChild(factory(tui));
+			for (const component of mounted.values()) widgets.addChild(component);
 		},
 		onTerminalInput(listener: TuiInputListener) {
 			listenerCount++;
@@ -115,9 +122,18 @@ function fixture(t: TestContext, regular = false) {
 		});
 		return widget;
 	};
+	let list: ReturnType<typeof installListWidget> | undefined;
+	function mountList() {
+		const state = createList("L", "Checklist", "Plan", Array.from({ length: 12 }, (_, i) => ({
+			id: String(i + 1), title: "Step " + (i + 1),
+		})));
+		list = installListWidget(ctx, () => state);
+		return list;
+	}
 	tui.start();
 	t.after(() => {
 		widget?.dispose();
+		list?.dispose();
 		tui.stop();
 	});
 	function frame() {
@@ -125,18 +141,57 @@ function fixture(t: TestContext, regular = false) {
 		const lines = tui instanceof TuiAltScreen ? tui.getScreenLines() : root.render(terminal.columns);
 		return lines.map(stripTerminalSequences);
 	}
-	function click(text: string, dx = 0) {
+	function press(text: string, dx = 0) {
 		const lines = frame();
 		const y = lines.findIndex(line => line.includes(text));
 		assert.ok(y >= 0, `Missing ${text}:\n${lines.join("\n")}`);
 		const x = visibleWidth(lines[y].slice(0, lines[y].indexOf(text))) + dx;
-		terminal.send(`\x1b[<0;${x + 1};${y + 1}M`);
-		terminal.send(`\x1b[<0;${x + 1};${y + 1}m`);
+		const point = `\x1b[<0;${x + 1};${y + 1}`;
+		terminal.send(point + "M");
+		return () => terminal.send(point + "m");
 	}
-	return { tui, terminal, editor, pending, answers, mount, frame, click, errors, listeners: () => listenerCount };
+	function click(text: string, dx = 0) {
+		const release = press(text, dx);
+		release();
+	}
+	return {
+		tui, terminal, editor, pending, answers, mount, mountList, frame, press, click, errors,
+		listeners: () => listenerCount,
+	};
 }
 
 for (const listFirst of [false, true]) {
+	test(`C01: a narrow List cannot submit a covered choice (List mounted ${listFirst ? "first" : "last"})`, t => {
+		const f = fixture(t);
+		f.terminal.columns = 42;
+		if (listFirst) f.mountList();
+		const ask = f.mount();
+		if (!listFirst) f.mountList();
+		f.frame();
+		f.pending.push(first);
+		ask.changed();
+		f.click("B. South");
+		assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+		assert.match(f.frame().join("\n"), /● B\. South/);
+
+		f.click("── list ──", 3);
+		const covered = f.frame().join("\n");
+		assert.match(covered, /Checklist/);
+		assert.doesNotMatch(covered, /Choose a path|South|Confirm/);
+		f.terminal.send("\r");
+		assert.deepEqual(f.answers, [], "Enter while viewing List must not submit the hidden answer");
+		assert.ok(f.editor.focused);
+
+		f.click("── list ──", 3);
+		assert.match(f.frame().join("\n"), /● B\. South/);
+		assert.ok(f.editor.focused);
+		f.terminal.send("\r");
+		assert.deepEqual(f.answers, []);
+		f.terminal.send(F6);
+		f.terminal.send("\r");
+		assert.deepEqual(f.answers, [["one", "South"]]);
+	});
+
 	test(`Ask and List have disjoint border hits with List mounted ${listFirst ? "first" : "last"}`, t => {
 		const f = fixture(t);
 		let clicks = 0;
@@ -172,6 +227,166 @@ for (const listFirst of [false, true]) {
 		assert.doesNotMatch(f.frame().join("\n"), /ask/);
 	});
 }
+
+test("C01: a Confirm press cannot cross List suspension and finish on the restored card", t => {
+	const f = fixture(t);
+	const ask = f.mount();
+	const list = f.mountList();
+	f.frame();
+	f.pending.push(first);
+	ask.changed();
+	f.click("B. South");
+	const release = f.press("[ Confirm ]");
+	list.toggle();
+	assert.match(f.frame().join("\n"), /Checklist/);
+	list.toggle();
+	assert.match(f.frame().join("\n"), /● B\. South/);
+	release();
+	assert.deepEqual(f.answers, []);
+	assert.ok(f.editor.focused);
+	f.click("[ Confirm ]", 2);
+	assert.deepEqual(f.answers, [["one", "South"]]);
+});
+
+test("C01: List suspends a draft and its caret; only explicit Ask input takes focus", async t => {
+	const f = fixture(t);
+	const ask = f.mount();
+	const list = f.mountList();
+	f.frame();
+	f.pending.push(second);
+	ask.changed();
+	f.terminal.send(F6);
+	f.terminal.send("east");
+	f.terminal.send("\x1b[D");
+	f.frame();
+	list.toggle();
+	f.pending.push(first);
+	ask.changed();
+	await Promise.resolve(); // A reposition queued before the toggle must not remount Ask.
+	assert.match(f.frame().join("\n"), /Checklist/);
+	assert.doesNotMatch(f.frame().join("\n"), /What else|east|Confirm/);
+	f.terminal.send("x");
+	assert.equal(f.editor.getText(), "x");
+	list.toggle();
+	assert.ok(f.editor.focused);
+	assert.match(f.frame().join("\n"), /east/);
+
+	list.toggle();
+	f.terminal.send(F6);
+	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+	assert.doesNotMatch(f.frame().join("\n"), /Checklist/);
+	assert.deepEqual(f.answers, []);
+	f.terminal.send("!");
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["two", "eas!t"]]);
+});
+
+test("C01: List respects manual collapse, withdrawals and a new batch arriving while open", t => {
+	const f = fixture(t);
+	const ask = f.mount();
+	const list = f.mountList();
+	f.frame();
+	f.pending.push(first);
+	ask.changed();
+	f.terminal.send(F6);
+	f.terminal.send("b");
+	f.terminal.send("\x1b");
+	list.toggle();
+	f.pending.push(second);
+	ask.changed();
+	list.toggle();
+	assert.equal(f.tui.hasOverlay(), false);
+	assert.ok(f.editor.focused);
+
+	list.toggle();
+	f.click("─ ask 2 ──", 2);
+	assert.match(f.frame().join("\n"), /● B\. South/);
+	assert.ok(f.editor.focused);
+	list.toggle();
+	f.pending.length = 0;
+	ask.changed();
+	list.toggle();
+	assert.equal(f.tui.hasOverlay(), false);
+
+	list.toggle();
+	f.pending.push(second);
+	ask.changed();
+	assert.match(f.frame().join("\n"), /Checklist/);
+	list.toggle();
+	const restored = f.frame().join("\n");
+	assert.match(restored, /What else/);
+	assert.doesNotMatch(restored, /South/);
+	assert.ok(f.editor.focused);
+	assert.deepEqual(f.answers, []);
+});
+
+test("C01: an unrelated dialog keeps focus through List open, Ask shortcut and List close", async t => {
+	const f = fixture(t);
+	const ask = f.mount();
+	const list = f.mountList();
+	f.frame();
+	f.pending.push(first);
+	ask.changed();
+	f.click("A. North");
+	const input: string[] = [];
+	const dialog = { render: () => ["Dialog"], invalidate() {}, handleInput(key: string) { input.push(key); } };
+	const handle = f.tui.showOverlay(dialog);
+	list.toggle();
+	f.terminal.send(F6);
+	assert.equal(f.tui.getFocusedComponent(), dialog);
+	assert.match(f.frame().join("\n"), /Checklist/);
+	list.toggle();
+	f.terminal.send("\r");
+	assert.deepEqual(input, [F6, "\r"]);
+	assert.equal(f.tui.getFocusedComponent(), dialog);
+	assert.doesNotMatch(f.frame().join("\n"), /Choose a path/);
+	handle.hide();
+	f.frame();
+	await Promise.resolve();
+	assert.match(f.frame().join("\n"), /● A\. North/);
+	assert.ok(f.editor.focused);
+	assert.deepEqual(f.answers, []);
+});
+
+test("C01: independent TUIs, late mount, widget replacement and teardown release only their own bindings", t => {
+	const f = fixture(t);
+	const oldList = f.mountList();
+	f.frame();
+	oldList.toggle();
+	assert.match(f.frame().join("\n"), /Checklist/);
+	const other = fixture(t);
+	const independent = other.mount();
+	other.frame();
+	other.pending.push(first);
+	independent.changed();
+	other.click("A. North");
+
+	f.pending.push(second);
+	const oldAsk = f.mount();
+	const ask = f.mount();
+	oldAsk.dispose();
+	assert.equal(f.listeners(), 1);
+	assert.doesNotMatch(f.frame().join("\n"), /What else/);
+	const list = f.mountList();
+	oldList.dispose();
+	oldList.toggle();
+	assert.match(f.frame().join("\n"), /What else/);
+	assert.ok(f.editor.focused);
+	list.toggle();
+	assert.match(f.frame().join("\n"), /Checklist/);
+	list.dispose();
+	assert.match(f.frame().join("\n"), /What else/);
+	const next = f.mountList();
+	f.frame();
+	next.toggle();
+	ask.dispose();
+	next.toggle();
+	assert.equal(f.tui.hasOverlay(), false);
+	assert.equal(f.listeners(), 0);
+	assert.deepEqual(f.answers, []);
+	other.terminal.send("\r");
+	assert.deepEqual(other.answers, [["one", "North"]]);
+});
 
 test("auto-open leaves the prompt alone; clicks select, confirm advances, zero rearms the next batch", t => {
 	const f = fixture(t);
