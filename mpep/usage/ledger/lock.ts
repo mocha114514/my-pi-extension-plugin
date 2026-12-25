@@ -23,6 +23,25 @@ function readOwner(name: string): Owner | undefined {
 	}
 }
 
+async function publishClaim(directory: string, local: Owner): Promise<string> {
+	const id = randomUUID();
+	const publish = async (owner: Owner) => {
+		const name = `${id}.${Buffer.from(JSON.stringify(owner)).toString("base64url")}`;
+		await mkdir(join(directory, name));
+		return name;
+	};
+
+	try {
+		return await publish(local);
+	} catch (error) {
+		if (local.platform !== "linux" || local.start === null || errorCode(error) !== "ENAMETOOLONG") throw error;
+		// Linux boot ID + ticks can exceed the component limit. Only after mkdir
+		// rejects the full claim, publish the existing unknown-start representation.
+		// Both readers wait for PID absence; a truncated start would imply PID reuse.
+		return publish({ ...local, start: null });
+	}
+}
+
 async function retryDirectoryRace<T>(operation: () => Promise<T>): Promise<T> {
 	for (let attempt = 0; ; attempt++) {
 		try {
@@ -90,9 +109,8 @@ export async function withLedgerLock<T>(root: string, work: () => Promise<T>): P
 	const local = await currentOwner();
 	const directory = join(root, "ledger-lock");
 	await mkdir(directory, { recursive: true });
-	const name = `${randomUUID()}.${Buffer.from(JSON.stringify(local)).toString("base64url")}`;
+	const name = await publishClaim(directory, local);
 	const claim = join(directory, name);
-	await mkdir(claim);
 	try {
 		let highest = 0;
 		for (const contender of await readdir(directory)) {
