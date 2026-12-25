@@ -22,6 +22,7 @@ import { type GitFileSource, readGitFileDiff } from "../../shared/git/file-diff.
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../../shared/git/history.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import { showGitCodePreview } from "./code-preview.ts";
+import { captureDraft } from "./draft.ts";
 import { HistorySearch } from "./history-search.ts";
 import { commitLabel, wrapPath } from "./preview-format.ts";
 
@@ -623,6 +624,7 @@ export function showGitPreview(options: {
 	readers?: typeof defaultReaders;
 }): () => void {
 	const { tui, root, readers = defaultReaders } = options;
+	const append = captureDraft(tui);
 	const controller = new AbortController();
 	const { signal } = controller;
 	let closed = false;
@@ -655,6 +657,9 @@ export function showGitPreview(options: {
 				source,
 				group: review.files,
 				readDiff: readers.diff,
+				onReference: reference => {
+					if (!closed && append?.(reference)) close();
+				},
 				onClose: current => {
 					closeFile = undefined;
 					if (!closed) review.reveal(current);
