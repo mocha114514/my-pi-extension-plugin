@@ -4,6 +4,7 @@ import { askResultDetails, createAskCard, provideAskBridge, readAskChannel } fro
 import { COMPACTION_HANDOFF, type CompactionHandoff } from "../shared/compaction-request.ts";
 import { AskInbox } from "./core.ts";
 import { AskDelivery } from "./delivery.ts";
+import { AskHistory } from "./history.ts";
 import type { installAskWidget } from "./widget.ts";
 
 interface Binding {
@@ -36,15 +37,17 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		previous.widget?.dispose();
 	}
 
-	function start(ctx: ExtensionContext): void {
+	function start(ctx: ExtensionContext, navigated = false): void {
 		if (!current || !matches(current, ctx)) {
 			retire();
 			const manager = ctx.sessionManager;
 			const sessionId = manager.getSessionId();
+			const history = new AskHistory(pi, manager);
 			const delivery: AskDelivery = new AskDelivery(pi, ctx, () =>
 				current?.inbox.delivery === delivery && manager.getSessionId() === sessionId,
+				history,
 			);
-			const inbox = new AskInbox(delivery);
+			const inbox = new AskInbox(delivery, history);
 			// Serving children does not require an upward channel of our own.
 			const unpublish = provideAskBridge(pi, request => {
 				if (current?.inbox !== inbox || manager.getSessionId() !== sessionId) return;
@@ -59,7 +62,9 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		const oldWidget = session.widget;
 		session.widget = undefined;
 		oldWidget?.dispose();
-		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		const local = ctx.mode === "tui" && ctx.hasUI;
+		session.inbox.bindLocal(local, navigated);
+		if (!local) return;
 		const widget: ReturnType<typeof installAskWidget> = mount(ctx, () => session.inbox.pending(), (id, answer) => {
 			if (current !== session || session.widget !== widget || !matches(session, ctx)) return;
 			if (session.inbox.confirm(id, answer)) widget.changed();
@@ -83,7 +88,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 				description: "Suggested answers. Omit or pass [] for free text. A written answer is always allowed.",
 			})),
 		}, { additionalProperties: false }),
-		async execute(_callId, params, signal, _update, ctx) {
+		async execute(callId, params, signal, _update, ctx) {
 			const session = requireSession(ctx);
 			signal?.throwIfAborted();
 			if (!params.question.trim() || params.options?.some(option => !option.trim())) {
@@ -92,7 +97,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			const card = createAskCard(params.question, params.options);
 			const channel = ctx.mode === "rpc" ? readAskChannel(env) : undefined;
 			if (ctx.mode === "tui" && ctx.hasUI && session.widget) {
-				session.inbox.add(card);
+				session.inbox.add(callId, card, signal);
 				session.widget.changed();
 			} else if (!channel) {
 				throw new Error("Ask requires the local interactive UI or an explicit direct-parent RPC channel.");
@@ -140,7 +145,16 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			current.inbox.delivery.observeHandoff(signal);
 		}),
 		pi.on("session_before_tree", (_event, ctx) => delivery(ctx)?.beforeTree()),
-		pi.on("session_tree", (_event, ctx) => delivery(ctx)?.treeReady()),
+		pi.on("session_tree", (_event, ctx) => {
+			if (!current || !matches(current, ctx)) return;
+			// Rebuild before releasing held mail. Remount even for a shared
+			// ancestor so callbacks dispatched by the old frame cannot answer it.
+			if (current.inbox.history.active) start(ctx, true);
+			current.inbox.delivery.treeReady();
+		}),
+		pi.on("tool_execution_end", (event, ctx) => {
+			if (current && matches(current, ctx) && current.inbox.toolEnded(event)) current.widget?.changed();
+		}),
 		pi.on("session_before_compact", (_event, ctx) => delivery(ctx)?.beforeCompact()),
 		pi.on("session_compact", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, event.willRetry)),
 		pi.on("session_compact_failed", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, false)),
@@ -155,13 +169,29 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			const outbox = delivery(ctx);
 			if (event.message?.role === "assistant") outbox?.observeReply(event.message.stopReason, event.messageEntryId);
 			outbox?.steers.observeQueue(event.context.pendingMessages);
+			// The queue preview predates a steer sent by an early confirmation.
+			if (!outbox || !current) return;
+			try {
+				if (current.inbox.finishTurn(event.toolResultEntryIds)) current.widget?.changed();
+			} catch (error) {
+				// An early click hid the provisional card. If its confirmation
+				// could not be saved, the proven question must be actionable again.
+				current.widget?.changed();
+				throw error;
+			}
 		}),
 		pi.on("agent_before_settle", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
 		pi.on("context", ({ messages }, ctx) => delivery(ctx)?.project(messages)),
 		pi.on("message_end", ({ message }, ctx) => {
 			if (message.role === "assistant") delivery(ctx)?.observeReply(message.stopReason);
+			if (message.role === "custom") return delivery(ctx)?.guardAnswer(message);
 		}),
-		pi.on("agent_settled", (_event, ctx) => delivery(ctx)?.agentSettled()),
+		pi.on("agent_settled", (event, ctx) => {
+			if (!current || !matches(current, ctx)) return;
+			// An aborted run may leave no turn_end for an in-flight call.
+			if (current.inbox.discardUnresolved()) current.widget?.changed();
+			current.inbox.delivery.agentSettled(event.aborted);
+		}),
 	];
 	return () => {
 		for (const unsubscribe of subscriptions) unsubscribe();

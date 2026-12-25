@@ -2,10 +2,24 @@ import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import type { ChildAsk } from "../shared/ask.ts";
 import type { CompactionHandoff, CompactionRequest } from "../shared/compaction-request.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
+import { ANSWERS, confirmationId, type AnswerBatch, type AskHistory } from "./history.ts";
 
 export const CHILD_NOTICE = "mpep-ask-child";
 type Notice = Parameters<ExtensionAPI["sendMessage"]>[0] & { details: object };
 type Message = ContextEvent["messages"][number];
+
+const DISCARDED = "mpep.ask.discarded";
+
+function answerNotice({ confirmationId, answers }: AnswerBatch): Notice {
+	const payload = { source: "user", answers };
+	return {
+		customType: ANSWERS,
+		content: `Answers from the local user to your Ask questions:\n${JSON.stringify(payload)}`,
+		display: false,
+		// Private Pi metadata only. The model and the public tools keep their existing payloads.
+		details: { ...payload, confirmationId },
+	};
+}
 
 function childId(message: Message): string | undefined {
 	if (message.role !== "custom" || message.customType !== CHILD_NOTICE || message.display !== false) return;
@@ -19,6 +33,8 @@ function childId(message: Message): string | undefined {
 export class AskDelivery {
 	readonly steers = new SteerReceipts<Notice>();
 	private readonly held = new Map<string | symbol, Notice>();
+	private readonly live = new Map<string, symbol>();
+	private readonly projected = new Set<string>();
 	private readonly awaitingStart = new Map<string, object>();
 	private readonly withdrawn = new Map<string, Pick<ChildAsk, "source" | "taskId">>();
 	private probe?: ReturnType<typeof setTimeout>;
@@ -32,16 +48,66 @@ export class AskDelivery {
 		private readonly pi: Pick<ExtensionAPI, "sendMessage">,
 		private readonly ctx: Pick<ExtensionContext, "isIdle" | "signal" | "sessionManager">,
 		private readonly isCurrent: () => boolean,
+		private readonly history: AskHistory,
 	) {}
 
-	send(notice: Notice, id?: string): void {
+	sendBatch(batch: AnswerBatch): void {
+		const key = Symbol();
+		this.live.set(batch.confirmationId, key);
+		try {
+			this.send(answerNotice(batch), key);
+		} catch {
+			// The confirmation is already durable. Do not ask again or schedule
+			// another wake: the next regular request can carry this batch.
+			this.live.delete(batch.confirmationId);
+		}
+	}
+
+	private forget(id: string): void {
+		const key = this.live.get(id);
+		if (!key) return;
+		this.live.delete(id);
+		this.held.delete(key);
+		this.steers.delete(key);
+	}
+
+	resetLocal(): void {
+		for (const id of this.live.keys()) this.forget(id);
+		this.projected.clear();
+		if (!this.held.size) this.stopProbe();
+	}
+
+	/** A stale steer cannot be removed individually from Pi's FIFO. Redact
+	 * before Pi persists it on the wrong branch, and omit the empty marker. */
+	guardAnswer(message: Message) {
+		if (message.role !== "custom" || message.customType !== ANSWERS) return;
+		const id = confirmationId(message.details);
+		if (!id) return;
+		this.syncLocal();
+		if (this.history.undelivered.has(id)) {
+			// Until message_end the FIFO still owns this delivery. The next
+			// context will see the formal record or recover a failed append.
+			this.live.delete(id);
+			return;
+		}
+		return { message: { ...message, customType: DISCARDED, content: [], details: undefined } };
+	}
+
+	private syncLocal(): void {
+		if (this.history.sync()) this.resetLocal();
+		for (const id of this.live.keys()) {
+			if (!this.history.undelivered.has(id)) this.forget(id);
+		}
+	}
+
+	send(notice: Notice, id?: string | symbol): void {
 		if (!this.isCurrent()) throw new Error("Ask is not active for this session.");
 		const key = id ?? Symbol();
 		this.held.set(key, notice);
 		try {
 			this.flush();
 		} catch (error) {
-			// The caller rolls back a synchronous failure for this card or batch.
+			// The owner decides whether this is a live route or a durable batch.
 			this.held.delete(key);
 			throw error;
 		}
@@ -84,6 +150,7 @@ export class AskDelivery {
 	compactEnded(reason: string, willRetry: boolean): void {
 		if (willRetry && this.projectedStop?.reason === "length") {
 			this.projectedStop = undefined;
+			this.projected.clear();
 			this.steers.deferProjection();
 		}
 		this.compacting = false;
@@ -130,6 +197,9 @@ export class AskDelivery {
 		// sendMessage(triggerTurn) would start a new run there. A cancelled tree
 		// has no terminal hook, so recheck actual state only while mail is held.
 		if (this.ctx.isIdle()) {
+			// A navigation may already have moved the leaf while Pi is still
+			// running earlier extensions' session_tree listeners.
+			if (this.navigating) this.syncLocal();
 			this.navigating = false;
 			this.waitingFor = undefined;
 		} else if (this.navigating || this.waitingFor === "controller" || !this.ctx.signal || this.ctx.signal.aborted) {
@@ -146,6 +216,10 @@ export class AskDelivery {
 			this.held.delete(key);
 			if (typeof key === "string") this.awaitingStart.set(key, notice.details);
 			if (busy) this.steers.track(notice.details, notice, key);
+			else {
+				const id = confirmationId(notice.details);
+				if (id) this.live.delete(id);
+			}
 		}
 	}
 
@@ -169,13 +243,15 @@ export class AskDelivery {
 	observeReply(reason: string, entryId?: string): void {
 		// message_end is provisional. turn_end supplies the persisted stop reason
 		// and the exact source ID even if another handler replaced the message.
-		if (this.steers.size) this.projectedStop = { reason, entryId };
+		if (this.steers.size || this.projected.size) this.projectedStop = { reason, entryId };
 	}
 
 	private settleProjection(): void {
 		const stop = this.projectedStop;
 		if (!stop) return;
 		this.projectedStop = undefined;
+		const projected = new Set(this.projected);
+		this.projected.clear();
 		if (stop.reason === "length" && stop.entryId) {
 			// Pi 1.11 omits the attempt BEFORE preparing recovery. Cancellation,
 			// failure, or no available cut may produce no willRetry=true event.
@@ -190,10 +266,23 @@ export class AskDelivery {
 				entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined;
 			}
 		}
+		if (projected.size && stop.reason !== "error" && stop.reason !== "aborted") {
+			// Only turn_end identifies the actual persisted reply. A provisional
+			// message_end, a failed attempt or an omitted response is not proof.
+			if (!stop.entryId) return this.steers.deferProjection();
+			this.syncLocal();
+			this.history.acknowledge(stop.entryId, projected);
+			for (const id of projected) this.forget(id);
+		}
 		this.steers.finishProjection(stop.reason);
 	}
 
-	agentSettled(): void {
+	agentSettled(aborted: boolean): void {
+		if (aborted && this.projected.size) {
+			this.projectedStop = undefined;
+			this.projected.clear();
+			this.steers.deferProjection();
+		}
 		this.settleProjection();
 		// Preparation can abort before context. Do not strand that batch, or
 		// release a separate resume reservation at the old run's settlement.
@@ -219,12 +308,36 @@ export class AskDelivery {
 	}
 
 	project(messages: Message[]) {
+		this.syncLocal();
 		this.settleProjection();
-		const visible = this.withdrawn.size ? messages.filter(message => !this.isWithdrawn(message)) : messages;
+		const present = new Set<string>();
+		const visible = messages.filter(message => {
+			if (message.role !== "custom") return true;
+			if (message.customType === DISCARDED || this.isWithdrawn(message)) return false;
+			if (message.customType !== ANSWERS || !this.history.active) return true;
+			const id = confirmationId(message.details);
+			if (!id) return true; // Legacy formal messages have no private routing metadata.
+			if (!this.history.owns(id) || present.has(id)) return false;
+			present.add(id);
+			return true;
+		});
 		const missing = this.steers.projectMissing();
 		const bridged = this.bridgeCompaction();
-		if (!missing.length && !bridged.length && visible.length === messages.length) return;
-		const recovered = [...missing, ...bridged].map(notice => {
+		// Recovered batches bypass sendMessage entirely. Live batches still
+		// belong to the FIFO or compaction bridge until proven lost.
+		for (const [id, batch] of this.history.undelivered) {
+			if (!this.live.has(id) && !present.has(id)) missing.push(answerNotice(batch));
+		}
+		this.projected.clear();
+		const notices = [...missing, ...bridged].filter(notice => {
+			const id = confirmationId(notice.details);
+			if (!id) return true;
+			if (!this.history.undelivered.has(id) || present.has(id)) return false;
+			this.projected.add(id);
+			return true;
+		});
+		if (!notices.length && visible.length === messages.length) return;
+		const recovered = notices.map(notice => {
 			const message = { ...notice, role: "custom" as const, timestamp: Date.now() };
 			const id = childId(message);
 			if (id) this.awaitingStart.delete(id);
@@ -235,6 +348,8 @@ export class AskDelivery {
 
 	clear(): void {
 		this.stopProbe();
+		this.live.clear();
+		this.projected.clear();
 		this.held.clear();
 		this.awaitingStart.clear();
 		this.withdrawn.clear();

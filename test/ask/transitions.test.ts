@@ -6,15 +6,20 @@ import test, { type TestContext } from "node:test";
 import { Type } from "typebox";
 import { createAssistantMessageEventStream, getModel } from "@earendil-works/pi-ai/compat";
 import {
-	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI,
+	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { installAsk } from "../../mpep/ask/runtime.ts";
-import { createAskCard, getAskBridge } from "../../mpep/shared/ask.ts";
+import { createAskCard, getAskBridge, type AskCard } from "../../mpep/shared/ask.ts";
 import { COMPACTION_HANDOFF } from "../../mpep/shared/compaction-request.ts";
 import { assistant } from "../shared/compaction-fixture.ts";
 
 // Real Pi run controller, queues, compaction and request transforms; no network or child process.
-async function host(t: TestContext, configure: (pi: ExtensionAPI) => void, auto = true) {
+async function host(
+	t: TestContext,
+	configure: (pi: ExtensionAPI) => void,
+	auto = true,
+	mount?: Parameters<typeof installAsk>[1],
+) {
 	const cwd = mkdtempSync(join(tmpdir(), "ask-transition-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = cwd;
@@ -42,7 +47,7 @@ async function host(t: TestContext, configure: (pi: ExtensionAPI) => void, auto 
 		noSkills: true, noPromptTemplates: true, noThemes: true,
 		extensionFactories: [pi => {
 			api = pi;
-			disposeAsk = installAsk(pi, () => assert.fail("unexpected UI"), {});
+			disposeAsk = installAsk(pi, mount ?? (() => assert.fail("unexpected UI")), {});
 			configure(pi);
 		}],
 	});
@@ -60,7 +65,11 @@ async function host(t: TestContext, configure: (pi: ExtensionAPI) => void, auto 
 	});
 	cleanup = async () => { session.dispose(); await modelRuntime.dispose(); };
 	const errors: string[] = [];
-	await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
+	await session.bindExtensions({
+		mode: mount ? "tui" : "rpc",
+		uiContext: mount ? {} as ExtensionUIContext : undefined,
+		onError: error => errors.push(error.error),
+	});
 	const bridge = getAskBridge(api);
 	assert.ok(bridge);
 	const settled = Promise.withResolvers<void>();
@@ -86,6 +95,55 @@ async function host(t: TestContext, configure: (pi: ExtensionAPI) => void, auto 
 	};
 
 	return { session, manager, api, target, bridge, settled, starts, requests, replies, errors };
+}
+
+for (const when of ["before receipt", "during threshold compaction"] as const) {
+	test(`Ask: a real local confirmation reaches the first continuation once (${when})`, async t => {
+		let view!: { read: () => readonly AskCard[]; confirm: (id: string, answer: string) => void };
+		const answer = "fixture-answer-613";
+		const submit = () => view.confirm(view.read()[0].questionId, answer);
+		const h = await host(t, pi => {
+			pi.on("tool_execution_end", (event, ctx) => {
+				if (event.toolName !== "ask" || when !== "before receipt") return;
+				const leaf = ctx.sessionManager.getLeafId();
+				submit();
+				assert.equal(ctx.sessionManager.getLeafId(), leaf);
+			});
+			pi.on("session_before_compact", ({ preparation }) => {
+				assert.equal(when, "during threshold compaction");
+				submit();
+				const { firstKeptEntryId, tokensBefore } = preparation;
+				return { compaction: { firstKeptEntryId, tokensBefore, summary: "offline" } };
+			});
+		}, true, (_ctx, read, confirm) => {
+			view = { read, confirm };
+			return { changed() {}, dispose() {} };
+		});
+		const call = assistant("toolUse");
+		call.content = [{ type: "toolCall", id: "local", name: "ask", arguments: { question: "Which?" } }];
+		if (when === "during threshold compaction") {
+			call.usage.input = h.session.model!.contextWindow - 32;
+			call.usage.totalTokens = call.usage.input + call.usage.output;
+		}
+		h.replies.push(call);
+		await h.session.prompt("ask a local question");
+		assert.deepEqual(h.errors, []);
+		assert.deepEqual(h.starts, [false]);
+		assert.equal(h.requests.length, 2);
+		assert.equal(h.requests[1].split(answer).length - 1, 1);
+		const path = h.manager.getBranch();
+		const receipt = path.find(e => e.type === "message" && e.message.role === "toolResult");
+		assert.ok(receipt);
+		assert.equal(path.filter(e => e.type === "custom_message" && e.customType === "mpep-ask-answers").length, 1);
+		assert.deepEqual(view.read(), []);
+		await h.session.navigateTree(receipt.id);
+		assert.equal(view.read()[0].question, "Which?");
+		await h.session.navigateTree(path.at(-1)!.id);
+		assert.deepEqual(view.read(), []);
+		assert.equal(h.manager.getEntries().length, path.length);
+		assert.deepEqual(h.starts, [false]);
+		assert.deepEqual(h.errors, []);
+	});
 }
 
 for (const phase of ["manual", "navigation", "cancelled navigation"] as const) {

@@ -1,9 +1,15 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ToolExecutionEndEvent } from "@earendil-works/pi-coding-agent";
 import type { AskCard, ChildAsk } from "../shared/ask.ts";
 import { CHILD_NOTICE, type AskDelivery } from "./delivery.ts";
+import { localCard, type AskHistory } from "./history.ts";
 
-interface LocalQuestion {
+interface PendingResult {
 	card: AskCard;
-	answer?: string;
+	callId: string;
+	signal?: AbortSignal;
+	parentCallId?: string;
+	intent?: string;
 }
 
 interface ChildQuestion {
@@ -13,53 +19,103 @@ interface ChildQuestion {
 
 /** One inbox per live session. The widget and ask_reply never share a routing table. */
 export class AskInbox {
-	private readonly local = new Map<string, LocalQuestion>();
+	private readonly live = new Map<string, PendingResult>();
 	// Retain only the ID after cancellation or success. Replayed events must not
 	// reopen a question or bind an old ID to a different worker or task.
 	private readonly children = new Map<string, ChildQuestion | null>();
 
-	constructor(readonly delivery: AskDelivery) {}
+	constructor(readonly delivery: AskDelivery, readonly history: AskHistory) {}
 
 	pending(): readonly AskCard[] {
-		return Array.from(this.local.values())
-			.filter(item => item.answer === undefined)
-			.map(item => item.card);
+		const pending: AskCard[] = [];
+		for (const { card, answer } of this.history.waiting.values()) {
+			if (answer === undefined && !this.live.has(card.questionId)) pending.push(card);
+		}
+		for (const { card, intent } of this.live.values()) {
+			if (intent === undefined) pending.push(card);
+		}
+		return pending;
 	}
 
-	add(card: AskCard): void {
-		this.local.set(card.questionId, { card });
+	add(callId: string, card: AskCard, signal?: AbortSignal): void {
+		this.live.set(card.questionId, { callId, card, signal });
 	}
 
-	/** Confirm one card, not a snapshot of the list the user originally opened.
-	 * New arrivals extend the same wait. Publish in question order at zero pending. */
-	confirm(questionId: string, answer: string): boolean {
-		const item = this.local.get(questionId);
-		if (!item || item.answer !== undefined || !answer.trim()) return false;
-		item.answer = answer;
+	/** An execution event can disqualify a card, but cannot prove persistence. */
+	toolEnded(event: ToolExecutionEndEvent): boolean {
+		if (event.toolName !== "ask") return false;
+		for (const [id, item] of this.live) {
+			if (item.callId !== event.toolCallId) continue;
+			if (event.isError !== false || !isDeepStrictEqual(localCard(event.result?.details), item.card)) {
+				this.live.delete(id);
+				return true;
+			}
+			item.parentCallId = event.parentToolCallId;
+		}
+		return false;
+	}
 
-		const answers = [];
-		for (const entry of this.local.values()) {
-			if (entry.answer === undefined) return true;
-			answers.push({ questionId: entry.card.questionId, question: entry.card.question, answer: entry.answer });
+	/** Pi persists the tool messages after message_end. Resolve the whole turn
+	 * before committing any early clicks: parallel calls share one batch. */
+	finishTurn(resultIds: readonly string[]): boolean {
+		if (!this.live.size) return false;
+		this.history.sync();
+		const before = this.pending();
+		const pending = [...this.live.values()].filter(item => !item.signal?.aborted);
+		this.live.clear();
+		for (const { card, callId, parentCallId } of pending) {
+			if (!parentCallId) continue;
+			for (const parentId of resultIds) this.history.saveNested(parentId, parentCallId, callId, card);
 		}
-		try {
-			this.send("mpep-ask-answers", "Answers from the local user to your Ask questions:", {
-				source: "user", answers,
-			});
-		} catch (error) {
-			// A synchronous rejection leaves the last card actionable.
-			item.answer = undefined;
-			throw error;
+		for (const { card, callId, parentCallId, intent } of pending) {
+			if (!intent) continue;
+			const saved = this.history.waiting.get(card.questionId);
+			if (!saved || saved.callId !== callId || !isDeepStrictEqual(saved.card, card)) continue;
+			if (parentCallId || resultIds.includes(saved.sourceId)) this.save(card.questionId, intent);
 		}
-		this.local.clear();
+		return !isDeepStrictEqual(before, this.pending());
+	}
+
+	discardUnresolved(): boolean {
+		if (!this.live.size) return false;
+		this.live.clear();
+		this.history.sync();
 		return true;
+	}
+
+	confirm(questionId: string, answer: string): boolean {
+		if (!answer.trim()) return false;
+		const item = this.live.get(questionId);
+		if (item) {
+			if (item.intent !== undefined) return false;
+			item.intent = answer;
+			return true;
+		}
+		if (this.history.sync()) return false;
+		const saved = this.history.waiting.get(questionId);
+		if (!saved || saved.answer !== undefined) return false;
+		this.save(questionId, answer);
+		return true;
+	}
+
+	private save(questionId: string, answer: string): void {
+		const batch = this.history.confirm(questionId, answer, this.live.keys());
+		if (batch) this.delivery.sendBatch(batch);
+	}
+
+	bindLocal(active: boolean, navigated = false): void {
+		if (!active) this.history.clear();
+		else if (navigated || !this.history.active) this.history.restore();
+		else if (!this.history.sync()) return; // Same-session UI rebind, including live work.
+		this.live.clear();
+		this.delivery.resetLocal();
 	}
 
 	register(request: ChildAsk): (() => void) | undefined {
 		const { card, source, taskId } = request;
 		const { questionId, question, options } = card;
 		if (!source.trim() || !taskId.trim() || !questionId.trim() || !question.trim() ||
-			this.children.has(questionId) || this.local.has(questionId)) return;
+			this.children.has(questionId) || this.live.has(questionId) || this.history.waiting.has(questionId)) return;
 
 		const entry = { request, sending: false };
 		this.children.set(questionId, entry);
@@ -108,7 +164,8 @@ export class AskInbox {
 	}
 
 	clear(): void {
-		this.local.clear();
+		this.live.clear();
+		this.history.clear();
 		this.children.clear();
 		this.delivery.clear();
 	}

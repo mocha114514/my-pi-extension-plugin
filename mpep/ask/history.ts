@@ -1,0 +1,271 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AskCard } from "../shared/ask.ts";
+
+export const ANSWERS = "mpep-ask-answers";
+const NESTED = "mpep.ask.local-source.v1";
+const CONFIRM = "mpep.ask.local-confirmation.v1";
+const PROJECTED = "mpep.ask.local-projection.v1";
+
+type Manager = ExtensionContext["sessionManager"];
+type Answer = { questionId: string; question: string; answer: string };
+export interface AnswerBatch {
+	// The final confirmation entry closes this batch. Forks retain its ID;
+	// two branches answering the same ancestor have distinct confirmations.
+	confirmationId: string;
+	answers: Answer[];
+}
+
+interface Question {
+	card: AskCard;
+	sourceId: string;
+	callId: string;
+	position: number;
+	answer?: string;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown): value is string {
+	return typeof value === "string" && !!value.trim();
+}
+
+function readCard(value: unknown): AskCard | undefined {
+	if (!record(value)) return;
+	const { questionId, question, options } = value;
+	if (!text(questionId) || !text(question) || !Array.isArray(options) || !options.every(text)) return;
+	return { questionId, question, options: [...options] };
+}
+
+export function localCard(details: unknown): AskCard | undefined {
+	if (record(details) && !("channel" in details)) return readCard(details.card);
+}
+
+export function confirmationId(details: unknown): string | undefined {
+	if (record(details) && text(details.confirmationId)) return details.confirmationId;
+}
+
+/** A nested result is not a transcript message. Require the saved parent's
+ * actual call record, not a script, an argument preview or a printed UUID. */
+function successfulChild(entry: SessionEntry | undefined, childId: string): boolean {
+	if (entry?.type !== "message" || entry.message.role !== "toolResult") return false;
+	const parent = entry.message;
+	if (parent.isError !== false || !childId.startsWith(`${parent.toolCallId}/`)) return false;
+	const calls = parent.nestedCalls?.calls;
+	if (!Array.isArray(calls)) return false;
+	const matches = calls.filter(call => call?.id === childId);
+	if (matches.length !== 1 || matches[0].name !== "ask" || matches[0].status !== "ok") return false;
+	// Codemode can cancel a still-running row as the script ends.
+	if (parent.toolName === "codemode" && record(parent.details) && Array.isArray(parent.details.calls)) {
+		const rows = parent.details.calls.filter(row => record(row) && row.id === childId);
+		if (rows.length !== 1 || rows[0].name !== "ask" || rows[0].status !== "ok") return false;
+	}
+	return true;
+}
+
+/** Local questions only. Replay never appends, queues mail or touches child routes. */
+export class AskHistory {
+	readonly waiting = new Map<string, Question>();
+	readonly undelivered = new Map<string, AnswerBatch>();
+	private readonly questions = new Set<string>();
+	// Positions in the raw path, not timestamps: parallel results and forked
+	// entries can share timestamps. An earlier reply cannot acknowledge a later batch.
+	private readonly batches = new Map<string, number>();
+	private readonly messages = new Map<string, number>();
+	private leaf: string | null | undefined;
+	private joining?: { confirmationId: string; expected: string[]; earlier: Question[] };
+
+	constructor(
+		private readonly pi: Pick<ExtensionAPI, "appendEntry">,
+		private readonly manager: Manager,
+	) {}
+
+	get active(): boolean { return this.leaf !== undefined; }
+
+	clear(): void {
+		this.leaf = undefined;
+		this.joining = undefined;
+		this.waiting.clear();
+		this.undelivered.clear();
+		this.questions.clear();
+		this.batches.clear();
+		this.messages.clear();
+	}
+
+	restore(): void {
+		this.clear();
+		this.applyPath(this.manager.getBranch());
+		this.leaf = this.manager.getLeafId();
+	}
+
+	private applyPath(path: SessionEntry[]): void {
+		// A recovery omission often follows its attempt in the same delta.
+		// Only edits reaching behind the cursor require replaying older entries.
+		const edits = new Map<string, boolean>();
+		for (const entry of path) {
+			if (entry.type === "context_edit") edits.set(entry.targetId, entry.replacement === null);
+		}
+		if (edits.size && this.active) {
+			const fresh = new Set(path.map(entry => entry.id));
+			for (const target of edits.keys()) {
+				if (!fresh.has(target)) return this.restore();
+			}
+		}
+		for (const entry of path) {
+			if (!edits.get(entry.id)) this.apply(entry);
+		}
+	}
+
+	/** Normally only a few new entries. Rebuild if an edit changes earlier
+	 * evidence or a host moved the leaf without the usual session_tree event. */
+	sync(): boolean {
+		if (this.leaf === undefined) return false;
+		const leaf = this.manager.getLeafId();
+		if (leaf === this.leaf) return false;
+		const delta: SessionEntry[] = [];
+		let id = leaf;
+		while (id !== this.leaf) {
+			const entry = id && this.manager.getEntry(id);
+			if (!entry) {
+				this.restore();
+				return true;
+			}
+			delta.push(entry);
+			id = entry.parentId;
+		}
+		this.applyPath(delta.reverse());
+		this.leaf = leaf;
+		return false;
+	}
+
+	private add(card: AskCard, sourceId: string, callId: string, receiptId = sourceId): void {
+		if (this.questions.has(card.questionId)) return;
+		// The user can confirm the last proven card while another one is on
+		// screen but not yet persisted. Only that specific successful arrival
+		// extends the batch. A failed call or a fork before it does not.
+		const joining = this.joining;
+		if (joining?.expected.includes(card.questionId) && this.undelivered.delete(joining.confirmationId)) {
+			this.batches.delete(joining.confirmationId);
+			const later = [...this.waiting.values()];
+			this.waiting.clear();
+			for (const item of [...joining.earlier, ...later]) this.waiting.set(item.card.questionId, item);
+			this.joining = undefined;
+		}
+		this.questions.add(card.questionId);
+		const position = this.messages.get(receiptId)!;
+		this.waiting.set(card.questionId, { card, sourceId, callId, position });
+		if (receiptId !== sourceId) {
+			// A nested proof is appended after the whole tool batch, but the
+			// question belongs at the parent's original result position.
+			const ordered = [...this.waiting.values()].sort((a, b) => a.position - b.position);
+			this.waiting.clear();
+			for (const item of ordered) this.waiting.set(item.card.questionId, item);
+		}
+	}
+
+	private apply(entry: SessionEntry): void {
+		if (entry.type === "message") {
+			this.messages.set(entry.id, this.messages.size + 1);
+			const message = entry.message;
+			if (message.role !== "toolResult" || message.toolName !== "ask" ||
+				message.isError !== false || !text(message.toolCallId)) return;
+			const card = localCard(message.details);
+			if (card) this.add(card, entry.id, message.toolCallId);
+			return;
+		}
+		if (entry.type === "custom_message" && entry.customType === ANSWERS && entry.display === false) {
+			this.readAnswers(entry.details);
+			return;
+		}
+		if (entry.type !== "custom" || !record(entry.data)) return;
+		const data = entry.data;
+		if (entry.customType === NESTED) {
+			const { parentEntryId, callId } = data;
+			const card = localCard(data);
+			if (card && text(parentEntryId) && text(callId) && this.messages.has(parentEntryId) &&
+				successfulChild(this.manager.getEntry(parentEntryId), callId)) {
+				this.add(card, entry.id, callId, parentEntryId);
+			}
+		} else if (entry.customType === CONFIRM) {
+			if (!text(data.questionId) || !text(data.answer)) return;
+			const question = this.waiting.get(data.questionId);
+			if (!question || question.sourceId !== data.sourceId || question.answer !== undefined) return;
+			question.answer = data.answer;
+			const answers: Answer[] = [];
+			for (const { card, answer } of this.waiting.values()) {
+				if (answer === undefined) return;
+				answers.push({ questionId: card.questionId, question: card.question, answer });
+			}
+			if (Array.isArray(data.awaiting) && data.awaiting.every(text)) {
+				this.joining = { confirmationId: entry.id, expected: data.awaiting, earlier: [...this.waiting.values()] };
+			}
+			this.waiting.clear();
+			this.batches.set(entry.id, this.messages.size);
+			this.undelivered.set(entry.id, { confirmationId: entry.id, answers });
+		} else if (entry.customType === PROJECTED && text(data.assistantId) && Array.isArray(data.confirmations)) {
+			for (const id of data.confirmations) {
+				if (this.successfulReply(data.assistantId, id)) this.undelivered.delete(id);
+			}
+		}
+	}
+
+	private readAnswers(details: unknown): void {
+		if (!record(details) || details.source !== "user" || !Array.isArray(details.answers)) return;
+		if ("confirmationId" in details) {
+			const id = confirmationId(details);
+			const batch = id && this.undelivered.get(id);
+			if (batch && isDeepStrictEqual(batch.answers, details.answers)) this.undelivered.delete(batch.confirmationId);
+			return;
+		}
+		// Before private confirmations, only the actual structured answer
+		// message proved submission. Never parse text or infer a nested card.
+		for (const row of details.answers) {
+			if (!record(row) || !text(row.questionId) || !text(row.answer)) continue;
+			const item = this.waiting.get(row.questionId);
+			if (item && item.card.question === row.question && item.answer === undefined) this.waiting.delete(row.questionId);
+		}
+	}
+
+	owns(id: string): boolean { return this.batches.has(id); }
+
+	saveNested(parentEntryId: string, parentCallId: string, callId: string, card: AskCard): void {
+		if (!this.messages.has(parentEntryId) || this.questions.has(card.questionId)) return;
+		const parent = this.manager.getEntry(parentEntryId);
+		if (parent?.type !== "message" || parent.message.role !== "toolResult" ||
+			parent.message.toolCallId !== parentCallId || !successfulChild(parent, callId)) return;
+		this.pi.appendEntry(NESTED, { parentEntryId, callId, card });
+		this.sync();
+	}
+
+	confirm(questionId: string, answer: string, inFlight: Iterable<string>): AnswerBatch | undefined {
+		const item = this.waiting.get(questionId);
+		if (!item || item.answer !== undefined || !text(answer)) return;
+		const awaiting = [...inFlight].filter(id => !this.questions.has(id));
+		this.pi.appendEntry(CONFIRM, {
+			sourceId: item.sourceId, questionId, answer,
+			...(awaiting.length ? { awaiting } : {}),
+		});
+		this.sync();
+		if (!awaiting.length && this.leaf) return this.undelivered.get(this.leaf);
+	}
+
+	private successfulReply(id: string, batchId: string): boolean {
+		const position = this.messages.get(id);
+		const confirmed = this.batches.get(batchId);
+		if (position === undefined || confirmed === undefined || position <= confirmed) return false;
+		const entry = this.manager.getEntry(id);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return false;
+		return ["stop", "toolUse", "length"].includes(entry.message.stopReason);
+	}
+
+	acknowledge(assistantId: string, projected: Set<string>): void {
+		const confirmations = [...projected].filter(id =>
+			this.undelivered.has(id) && this.successfulReply(assistantId, id),
+		);
+		if (!confirmations.length) return;
+		this.pi.appendEntry(PROJECTED, { assistantId, confirmations });
+		this.sync();
+	}
+}
