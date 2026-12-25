@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { workerOrdinal } from "../paths.ts";
 import { fsyncDirectoryBestEffort, linkPrivateArchive, sameFsIdentity } from "./fs.ts";
+import { commitReportFile, syncReportDirectory } from "./report-files.ts";
 
 export interface WorkerCompletionOutput {
 	text: string;
@@ -107,16 +108,43 @@ export class ChristinaOutputStore {
 		return { header, bodyStart: newline + 1 };
 	}
 
+	private nextId(dir: string, suffix?: string): string {
+		const latest = this.latestId(dir);
+		// This order survives reopen, ties in completedAt, and system clock changes.
+		const sequence = latest ? BigInt(`0x${latest.slice(0, 16)}`) + 1n : 1n;
+		const outputId = `${sequence.toString(16).padStart(16, "0")}-${suffix ?? randomUUID()}`;
+		if (!OUTPUT_ID.test(outputId)) throw new Error("Christina output sequence exhausted.");
+		return outputId;
+	}
+
+	/** The lease holder journals this exact destination before publishing. The
+	 * sequence is for display order only; recovery never selects the latest file. */
+	planReport(workerId: string, reportId: string): string {
+		const archive = this.open(workerId, true);
+		if (!archive) throw new Error("Missing christina output storage.");
+		return this.nextId(archive.dir, reportId);
+	}
+
 	persist(workerId: string, completion: WorkerCompletionOutput): WorkerOutputSummary {
+		return this.save(workerId, completion);
+	}
+
+	persistReport(workerId: string, completion: WorkerCompletionOutput, outputId: string, assertOwner: () => void): WorkerOutputSummary {
+		if (!OUTPUT_ID.test(outputId)) throw new Error("Invalid reserved report ID.");
+		assertOwner();
+		return this.save(workerId, completion, { outputId, assertOwner });
+	}
+
+	private save(
+		workerId: string,
+		completion: WorkerCompletionOutput,
+		reservation?: { outputId: string; assertOwner(): void },
+	): WorkerOutputSummary {
 		validateCompletion(completion);
 		const archive = this.open(workerId, true);
 		if (!archive) throw new Error("Could not open christina output storage.");
 		const { dir, verify } = archive;
-		const latest = this.latestId(dir);
-		// This order survives reopen, ties in completedAt, and system clock changes.
-		const sequence = latest ? BigInt(`0x${latest.slice(0, 16)}`) + 1n : 1n;
-		const outputId = `${sequence.toString(16).padStart(16, "0")}-${randomUUID()}`;
-		if (!OUTPUT_ID.test(outputId)) throw new Error("Christina output sequence exhausted.");
+		const outputId = reservation?.outputId ?? this.nextId(dir);
 		const { text, completedAt, sessionId, modelTruncated } = completion;
 		const summary: WorkerOutputSummary = {
 			outputId, completedAt, totalLength: text.length,
@@ -128,7 +156,23 @@ export class ChristinaOutputStore {
 		verify();
 		// Publish the small metadata header and exact text together. Summary reads
 		// only the header and does not parse or allocate the full report body.
-		const rollback = linkPrivateArchive(file, `${header}\n${JSON.stringify(text)}`, ".output-");
+		const content = `${header}\n${JSON.stringify(text)}`;
+		if (reservation) {
+			const check = () => {
+				reservation.assertOwner();
+				verify();
+			};
+			check();
+			const existing = this.read(archive, outputId, "output", fd => fs.readFileSync(fd));
+			if (existing === undefined) commitReportFile(file, content, check);
+			else {
+				if (!existing.equals(Buffer.from(content))) throw new Error("Conflicting reserved report output.");
+				syncReportDirectory(dir);
+				check();
+			}
+			return summary;
+		}
+		const rollback = linkPrivateArchive(file, content, ".output-");
 		try {
 			verify();
 			const written = stat(file);

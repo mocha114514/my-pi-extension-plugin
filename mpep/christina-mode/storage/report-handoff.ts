@@ -1,0 +1,247 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { attachWorkerId, serializeChristinaJson, type ChristinaWorkerEventPayload } from "../protocol.ts";
+import type { ChristinaRosterStore } from "../roster/store.ts";
+import { ChristinaOutputStore, type WorkerOutputSummary } from "./output-store.ts";
+import {
+	commitReportFile, decodeReport, reportBytes, reportPin, statReportPath, syncReportDirectory, withReportFile,
+} from "./report-files.ts";
+import {
+	collectReport, mailboxFile, reportIdentity, reportSlotPin,
+	type ReportGrant, type ReportIdentity, type TerminalReport,
+} from "./report-mailbox.ts";
+import { pinReportTranscript } from "./report-source.ts";
+import { ChristinaUnreadEvents, type ChristinaUnreadEvent } from "./unread-events.ts";
+
+type Owner = Pick<ReportIdentity, "storageKey" | "mainSessionId">;
+type Binding = Pick<ReportIdentity, "workerId" | "sessionId" | "instanceId">;
+type Notice = Extract<ChristinaWorkerEventPayload, {
+	eventType: "worker_finished" | "worker_stopped_with_error" | "worker_aborted";
+}>;
+
+/** Only trusted foreground code supplies this pure formatter. The mailbox
+ * cannot provide event names, actions, worker names or output identifiers. */
+export type FormatReport = (terminal: TerminalReport, output?: WorkerOutputSummary) => Notice;
+
+type Ticket = Omit<ReportGrant, "key" | "transcript">;
+type Registration =
+	| { state: "waiting"; grant: ReportGrant }
+	| { state: "receiving"; grant: ReportGrant; seal: string; outputId?: string }
+	| { state: "received" | "cancelled"; grant: Ticket };
+
+type RecordFile = { file: string; pin: string; record: Registration };
+
+function hash(text: string): string {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+/** Use the unread store's existing import receipts. They survive consumption
+ * even if the owner dies before recording the final 'received' transition. */
+function eventId(identity: ReportIdentity): string {
+	return `handoff-${hash(JSON.stringify(["report-v1", reportIdentity(identity)]))}`;
+}
+
+function ticket({ version, identity, slotPin, filePin }: ReportGrant): Ticket {
+	return { version, identity, slotPin, filePin };
+}
+
+/** Foreground only. All state is inside the original roster archive, including
+ * for --no-session. A new lease can reopen it, but cannot adopt a different
+ * physical slot, a new ephemeral key or another foreground's registration. */
+export class ReportInbox {
+	private readonly root: string;
+	private readonly rootPin: string;
+	private readonly outputs: ChristinaOutputStore;
+	private readonly unread: ChristinaUnreadEvents;
+
+	constructor(private readonly roster: ChristinaRosterStore, private readonly owner: Owner) {
+		this.root = roster.archiveDirectory;
+		this.rootPin = reportPin(statReportPath(this.root), true);
+		this.owner = { storageKey: owner.storageKey, mainSessionId: owner.mainSessionId };
+		this.assertOwner();
+		this.outputs = new ChristinaOutputStore(this.root);
+		this.unread = ChristinaUnreadEvents.open(roster);
+	}
+
+	private assertOwner(): void {
+		this.roster.assertOpen();
+		if (this.roster.archiveDirectory !== this.root || path.basename(this.root) !== this.owner.storageKey ||
+			reportPin(statReportPath(this.root), true) !== this.rootPin) throw new Error("Report archive changed.");
+	}
+
+	private slot(identity: ReportIdentity): string {
+		this.assertOwner();
+		const id = reportIdentity(identity);
+		if (id.storageKey !== this.owner.storageKey || id.mainSessionId !== this.owner.mainSessionId) {
+			throw new Error("Wrong foreground report owner.");
+		}
+		return path.join(this.root, "workers", id.workerId);
+	}
+
+	private verify(grant: Ticket): string {
+		const slot = this.slot(grant.identity);
+		if (grant.version !== 1 || grant.slotPin !== reportSlotPin(slot, grant.identity)) {
+			throw new Error("Unsupported or replaced report binding.");
+		}
+		return slot;
+	}
+
+	private save(record: Registration, previous?: RecordFile): RecordFile {
+		const file = path.join(this.root, `.report-${record.grant.identity.reportId}.json`);
+		const json = JSON.stringify(record);
+		if (Buffer.byteLength(json) > 16_000) throw new Error("Report registration too large.");
+		commitReportFile(file, `${hash(json)}\n${json}`, () => this.verify(record.grant), previous?.pin);
+		return { file, record, pin: reportPin(statReportPath(file)) };
+	}
+
+	private load(reportId: string, expected?: ReportIdentity): RecordFile | undefined {
+		this.assertOwner();
+		if (typeof reportId !== "string" || !/^[a-f0-9-]{36}$/.test(reportId)) throw new Error("Invalid report ID.");
+		const file = path.join(this.root, `.report-${reportId}.json`);
+		const info = statReportPath(file);
+		if (!info) return;
+		const pin = reportPin(info);
+		const record = withReportFile(file, pin, false, (fd, size) => {
+			if (size > 16_065) throw new Error("Invalid report registration size.");
+			const raw = decodeReport(reportBytes(fd, 0, size));
+			if (raw[64] !== "\n" || hash(raw.slice(65)) !== raw.slice(0, 64)) throw new Error("Damaged report registration.");
+			return JSON.parse(raw.slice(65)) as Registration;
+		});
+		const actual = reportIdentity(record.grant.identity);
+		if (actual.reportId !== reportId || (expected && JSON.stringify(actual) !== JSON.stringify(reportIdentity(expected))) ||
+			!["waiting", "receiving", "received", "cancelled"].includes(record.state)) {
+			throw new Error("Report does not match its registration.");
+		}
+		this.verify(record.grant);
+		return { file, record, pin };
+	}
+
+	/** Commit the registration before handing the grant to this one task. */
+	register(binding: Binding, appendOnlySessionFile?: string): ReportGrant {
+		const identity = reportIdentity({ ...binding, ...this.owner, reportId: randomUUID() });
+		const slot = this.slot(identity);
+		if (!this.roster.ids().includes(identity.workerId)) throw new Error("Unallocated report slot.");
+		const slotPin = reportSlotPin(slot, identity);
+		const transcript = appendOnlySessionFile && pinReportTranscript(slot, identity.sessionId, appendOnlySessionFile);
+		const file = mailboxFile(slot, identity);
+		const fd = fs.openSync(file, "wx", 0o600);
+		let filePin: string;
+		try {
+			filePin = reportPin(fs.fstatSync(fd, { bigint: true }));
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		syncReportDirectory(slot);
+		const grant: ReportGrant = {
+			version: 1, identity, filePin, slotPin, key: randomBytes(32).toString("hex"),
+			...(transcript ? { transcript } : {}),
+		};
+		this.save({ state: "waiting", grant });
+		return grant;
+	}
+
+	/** Discover only owner registrations, never arbitrary files from a worker.
+	 * Load each separately so a bad record cannot hide other deliveries. */
+	registeredIds(): string[] {
+		this.assertOwner();
+		return fs.readdirSync(this.root).flatMap(name => {
+			const id = /^\.report-([a-f0-9-]{36})\.json$/.exec(name)?.[1];
+			return id ? [id] : [];
+		});
+	}
+
+	identity(reportId: string): ReportIdentity | undefined {
+		return this.load(reportId)?.record.grant.identity;
+	}
+
+	private removeMailbox(grant: Ticket): void {
+		const slot = this.verify(grant);
+		const file = mailboxFile(slot, grant.identity);
+		const info = statReportPath(file);
+		if (info) {
+			if (reportPin(info) !== grant.filePin) throw new Error("Cannot remove a replaced report mailbox.");
+			fs.unlinkSync(file);
+		}
+		syncReportDirectory(slot);
+	}
+
+	/** All crash cuts replay the same destination and unread ID. A lost pipe
+	 * and a live notification therefore take exactly the same receive path. */
+	receive(identity: ReportIdentity, format: FormatReport): ChristinaUnreadEvent | undefined {
+		let saved = this.load(identity.reportId, identity);
+		if (!saved) return;
+		const { record } = saved;
+		if (record.state === "cancelled") {
+			this.acknowledge(identity);
+			return;
+		}
+		const id = eventId(identity);
+		const { workerId, sessionId } = identity;
+		if (record.state === "waiting" || record.state === "receiving") {
+			const { grant } = record;
+			const result = collectReport(this.verify(grant), grant);
+			if (!result) {
+				if (record.state === "receiving") throw new Error("Claimed report disappeared.");
+				return;
+			}
+			const { terminal, seal } = result;
+			const text = "text" in terminal && terminal.text.trim() ? terminal.text : undefined;
+			const outputId = record.state === "receiving" ? record.outputId
+				: text ? this.outputs.planReport(workerId, identity.reportId) : undefined;
+			if (record.state === "waiting") {
+				saved = this.save({ state: "receiving", grant, seal, outputId }, saved);
+			} else if (record.seal !== seal || !!text !== !!outputId || (outputId && !outputId.endsWith(`-${identity.reportId}`))) {
+				throw new Error("Conflicting report claim.");
+			}
+			const output = outputId && text ? this.outputs.persistReport(workerId, {
+				text, sessionId, completedAt: terminal.completedAt,
+				...(terminal.kind === "length" ? { modelTruncated: true } : {}),
+			}, outputId, () => this.verify(grant)) : undefined;
+			const notice = format(terminal, output);
+			const type = terminal.kind === "failed" ? "worker_stopped_with_error"
+				: terminal.kind === "aborted" ? "worker_aborted" : "worker_finished";
+			if (notice.eventType !== type || (notice.eventType === "worker_finished" &&
+				(notice.outputId !== outputId || notice.hasTextOutput !== !!output || !!notice.modelTruncated !== (terminal.kind === "length")))) {
+				throw new Error("Report notice disagrees with the committed outcome.");
+			}
+			this.verify(grant);
+			const message = serializeChristinaJson(attachWorkerId(workerId, notice, this.roster.nameOf(workerId)));
+			this.unread.persist([{ id, workerId, message, createdAt: terminal.completedAt }]);
+			this.save({ state: "received", grant: ticket(grant) }, saved);
+		}
+		this.removeMailbox(record.grant);
+		const unread = this.unread.list(workerId).find(event => event.id === id);
+		if (!unread) this.acknowledge(identity); // Already consumed; never enqueue it again.
+		return unread;
+	}
+
+	/** Only for a proven pre-dispatch cancellation, not an ACK timeout, a retry,
+	 * an ambiguous withdrawal or a worker exit. A running abort has its own result. */
+	cancelUndispatched(identity: ReportIdentity): void {
+		const saved = this.load(identity.reportId, identity);
+		if (!saved) return;
+		const { record } = saved;
+		if (record.state !== "waiting") throw new Error("Cannot cancel a claimed report.");
+		const file = mailboxFile(this.verify(record.grant), identity);
+		withReportFile(file, record.grant.filePin, false, (_fd, size) => {
+			if (size) throw new Error("Cannot cancel a published report.");
+		});
+		this.save({ state: "cancelled", grant: ticket(record.grant) }, saved);
+		this.acknowledge(identity);
+	}
+
+	/** Called after confirmed notification or consumption, never after merely
+	 * attempting to send. The durable output and unread record are independent. */
+	acknowledge(identity: ReportIdentity): void {
+		const saved = this.load(identity.reportId, identity);
+		if (!saved) return;
+		if (saved.record.state !== "received" && saved.record.state !== "cancelled") throw new Error("Unreceived report.");
+		this.removeMailbox(saved.record.grant);
+		this.verify(saved.record.grant);
+		if (reportPin(statReportPath(saved.file)) !== saved.pin) throw new Error("Report receipt replaced.");
+		fs.unlinkSync(saved.file);
+		syncReportDirectory(this.root);
+	}
+}
