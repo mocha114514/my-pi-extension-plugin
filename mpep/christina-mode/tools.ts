@@ -34,7 +34,7 @@ import {
 	type ChristinaToolHint,
 	type ChristinaToolName,
 } from "./protocol.ts";
-import { ChristinaWorkerStartError } from "./roster/slots.ts";
+import { ChristinaWorkerStartError, DISPATCH_PROOF } from "./roster/slots.ts";
 import type { ChristinaRosterRow } from "./roster/types.ts";
 import { isUtf16Offset, pageHistoryText, pageUtf16Text } from "./tool-pages/history-text.ts";
 import { buildNodePageData, formatTreeToolPage } from "./tool-pages/tree.ts";
@@ -917,7 +917,7 @@ export function registerChristinaTools(
 					},
 					{ mode, status },
 				);
-			}, "deletion approval relay and queue-safe dispatch");
+			}, DISPATCH_PROOF);
 		},
 	});
 

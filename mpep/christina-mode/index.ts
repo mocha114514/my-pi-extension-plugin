@@ -362,6 +362,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		return;
 	}
 
+	const approvalRequired = isPluginEnabled("delete-guard");
 	let activeInSession = false;
 	let currentCtx: ExtensionContext | undefined;
 	let deferredStart: { ctx: ExtensionContext; key: string; reload: boolean } | undefined;
@@ -746,6 +747,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			const verifyApiKeyForProvider = (provider: string, apiKey: string) =>
 				verifyForegroundApiKey(liveContext().modelRegistry, provider, apiKey);
 			const binding = {
+				approvalRequired,
 				make: (id: string, hooks: ChristinaWorkerHooks, launchOverrides?: WorkerLaunchOverrides) => {
 					const live = liveContext();
 					const launch = sampleForegroundLaunch(live, pi);

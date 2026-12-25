@@ -1,5 +1,6 @@
 import { DEFAULT_MAX_LIVE_WORKERS } from "../config.ts";
 import type { ChristinaRosterRow } from "./types.ts";
+import { requireGuardAdmission } from "../worker/guard-channel.ts";
 import type { WorkerLaunchOverrides } from "../worker/launch/settings.ts";
 import type { ChristinaWorkerManager } from "../worker/manager.ts";
 import type { WorkerSnapshot } from "../worker/types.ts";
@@ -12,6 +13,8 @@ const TREE_V1 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v1");
 const TREE_V2 = Symbol.for("mpep.christina-mode.tree-instance-protocol.v2");
 // v3 requires live, per-launch approval-chain verification before dispatch.
 export const TREE_INSTANCE_PROTOCOL = Symbol.for("mpep.christina-mode.tree-instance-protocol.v3");
+
+export const DISPATCH_PROOF = "deletion approval relay and queue-safe dispatch";
 
 function hasProtocol(manager: ChristinaWorkerManager, key: symbol): boolean {
 	return Object.getOwnPropertyDescriptor(manager, key)?.value === true;
@@ -83,6 +86,7 @@ export class ChristinaRoster {
 	private factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => ChristinaWorkerManager;
 	private readonly changed: () => void;
 	private verifyManagerProtocol: boolean;
+	private approvalRequired = false;
 
 	constructor(
 		store: SlotStorage,
@@ -116,6 +120,22 @@ export class ChristinaRoster {
 
 	private checkManagerProtocol(entry: WorkerEntry): void {
 		entry.predecessor = entry.manager && !hasProtocol(entry.manager, TREE_INSTANCE_PROTOCOL) ? true : undefined;
+	}
+
+	setApprovalRequired(required: boolean): void {
+		this.approvalRequired = required;
+		for (const manager of this.managers()) manager.setApprovalRequired?.(required);
+	}
+
+	// The v3 stamp proves the management protocol, not that this particular
+	// runner actually registered a guard. Older v3 managers report no proof.
+	assertDispatchAllowed(manager: ChristinaWorkerManager): void {
+		if (this.approvalRequired) requireGuardAdmission(manager.workerId, manager.guardAdmission);
+	}
+
+	private needsSafeRecovery(manager: ChristinaWorkerManager): boolean {
+		const admission = manager.guardAdmission;
+		return admission === "invalid" || (this.approvalRequired && admission !== "registered");
 	}
 
 	/** A lower cap affects new admissions only; retained workers keep their processes and leases. */
@@ -212,6 +232,7 @@ export class ChristinaRoster {
 		if (entry.predecessor && requireCurrentFor && !supportsRetainedProof(entry.manager, requireCurrentFor)) {
 			throw new Error(`Previous christina runtime for '${id}' cannot verify ${requireCurrentFor}; explicitly restart this worker with christina_control first.`);
 		}
+		if (requireCurrentFor === DISPATCH_PROOF) this.assertDispatchAllowed(entry.manager);
 		entry.leases++;
 		try {
 			const result = await operation(entry.manager);
@@ -239,6 +260,19 @@ export class ChristinaRoster {
 		this.notify();
 		try {
 			this.assertActive();
+			const guarded = this.needsSafeRecovery(entry.manager);
+			if (guarded) {
+				const snapshot = this.checkRelease(id, entry, true);
+				if (entry.manager.hasLiveProcess() && (entry.predecessor || entry.manager.guardAdmission === "invalid")) {
+					throw new Error(`Safe restart blocked for '${id}': the original process is still live and cannot prove managed release. ` +
+						"Keep it isolated until its exit is confirmed.");
+				}
+				if (snapshot.status === "waiting_answer") {
+					throw new Error(`Safe restart blocked: '${id}' is waiting for an answer that cannot be delivered. ` +
+						`Only if explicitly authorized to interrupt, use christina_control({ action: "abort", workerId: ${JSON.stringify(id)} }) ` +
+						"and confirm queue withdrawal before retrying.");
+				}
+			}
 			if (entry.predecessor) {
 				// Reload leaves the old writer and its RPC protocol alone. Explicit
 				// recovery must use a new manager, not restart through the old client.
@@ -250,6 +284,17 @@ export class ChristinaRoster {
 				if (!previous.isCleanupCompleted() || previous.hasLiveProcess()) {
 					throw new Error(`Previous writer for '${id}' has not confirmed exit and lease release. No replacement was started.`);
 				}
+			} else if (guarded) {
+				// Keep this exact slot reserved. Only the old manager owns its signing
+				// authority, archive lease and in-flight work. Never force-stop it.
+				try {
+					await entry.manager.releaseIdle(signal);
+					this.checkReleased(id, entry.manager);
+				} catch (error) {
+					throw new Error(`Safe restart blocked for '${id}': ${errorMessage(error)} No replacement was started.`, { cause: error });
+				}
+			}
+			if (entry.predecessor || guarded) {
 				// No yield between removing the confirmed-dead writer and reserving
 				// its exact existing slot. Cancellation after teardown is not rollback.
 				this.entries.delete(id);
@@ -258,6 +303,7 @@ export class ChristinaRoster {
 			const result = await entry.manager.control(action, signal);
 			this.assertActive();
 			this.assertReady(id, entry.manager);
+			this.assertDispatchAllowed(entry.manager);
 			return result;
 		} finally {
 			entry.transition = undefined;
@@ -400,15 +446,16 @@ export class ChristinaRoster {
 		this.assertCapacity();
 		const entry: WorkerEntry = { transition: "starting", leases: 0 };
 		this.entries.set(id, entry);
+		let result: T;
 		try {
 			entry.manager = this.factory(id, launchOverrides);
+			entry.manager.setApprovalRequired?.(this.approvalRequired);
 			if (this.verifyManagerProtocol) this.checkManagerProtocol(entry);
 			this.notify();
 			this.assertActive();
-			const result = await operation(entry.manager);
+			result = await operation(entry.manager);
 			this.assertActive();
 			this.assertReady(id, entry.manager);
-			return result;
 		} catch (error) {
 			this.assertActive();
 			const manager = entry.manager;
@@ -442,6 +489,10 @@ export class ChristinaRoster {
 			entry.transition = undefined;
 			this.notify();
 		}
+		// A responsive but unproven replacement stays reachable for management.
+		// This is not a failed spawn: never dispose it to report admission failure.
+		this.assertDispatchAllowed(entry.manager);
+		return result;
 	}
 
 	private async wake(id: string, signal?: AbortSignal): Promise<void> {
@@ -458,7 +509,7 @@ export class ChristinaRoster {
 		if (this.isLive(entry)) return;
 		// A wake of a crashed predecessor must not implicitly authorize replacing
 		// its manager. Only the explicit recovery path may retire the old lease.
-		if (entry.predecessor) {
+		if (entry.predecessor || this.needsSafeRecovery(entry.manager)) {
 			throw new Error(`Previous christina runtime for '${id}' requires an explicit restart with christina_control before waking.`);
 		}
 
@@ -473,6 +524,26 @@ export class ChristinaRoster {
 		}
 	}
 
+	private checkRelease(id: string, active: WorkerEntry & { manager: ChristinaWorkerManager }, recovering = false): WorkerSnapshot {
+		if (active.leases > 0) throw new Error(`Christina worker '${id}' has an operation in progress.`);
+		const snapshot = active.manager.getSnapshot();
+		if (snapshot.shutdownUncertain) {
+			if (recovering) throw new Error(`Safe restart blocked for '${id}': shutdown is uncertain. Keep the slot isolated and inspect christina_status.`);
+			throw new Error(`Cannot release '${id}': shutdown is uncertain. Inspect christina_status and use christina_control({ action: "restart", workerId: ${JSON.stringify(id)} }) to recover before retrying.`);
+		}
+		if (snapshot.pendingApprovals?.length > 0) {
+			throw new Error(`Cannot release '${id}': a deletion approval is pending. Inspect christina_approval({ action: "list", workerId: ${JSON.stringify(id)} }) before retrying.`);
+		}
+		return snapshot;
+	}
+
+	private checkReleased(id: string, manager: ChristinaWorkerManager): void {
+		this.assertActive();
+		if (!this.owns(id, manager) || manager.hasLiveProcess()) {
+			throw new Error(`Christina worker '${id}' changed or is still running after release.`);
+		}
+	}
+
 	private async release(id: string, signal?: AbortSignal): Promise<void> {
 		const entry = this.entries.get(id);
 		if (entry?.failedStart && !entry.manager && !entry.transition) {
@@ -484,21 +555,13 @@ export class ChristinaRoster {
 		if (active.predecessor) {
 			throw new Error(`Previous christina runtime for '${id}' cannot prove managed release. Explicitly restart this worker with christina_control before release.`);
 		}
-		if (active.leases > 0) throw new Error(`Christina worker '${id}' has an operation in progress.`);
-		const snapshot = active.manager.getSnapshot();
-		if (snapshot.shutdownUncertain) {
-			throw new Error(`Cannot release '${id}': shutdown is uncertain. Inspect christina_status and use christina_control({ action: "restart", workerId: ${JSON.stringify(id)} }) to recover before retrying.`);
-		}
-		if (snapshot.pendingApprovals?.length > 0) {
-			throw new Error(`Cannot release '${id}': a deletion approval is pending. Inspect christina_approval({ action: "list", workerId: ${JSON.stringify(id)} }) before retrying.`);
-		}
+		this.checkRelease(id, active);
 		active.transition = "releasing";
 		this.notify();
 		try {
 			this.assertActive();
 			await active.manager.releaseIdle(signal);
-			this.assertActive();
-			if (active.manager.hasLiveProcess()) throw new Error(`Christina worker '${id}' is still running after release.`);
+			this.checkReleased(id, active.manager);
 			this.entries.delete(id);
 		} finally {
 			active.transition = undefined;

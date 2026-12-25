@@ -139,6 +139,7 @@ export class ChristinaRpcClient {
 	onWorkerRebind?: () => void;
 	private radius?: RadiusReceiver;
 	private guardChannel?: WorkerGuardChannel;
+	private approvalRequired = false;
 	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
 	private exitListeners = new Set<(code: number | null) => void>();
 	private processExitListeners = new Set<() => void>();
@@ -164,6 +165,13 @@ export class ChristinaRpcClient {
 		this.env = env;
 		this.askChannel = env && readAskChannel(env);
 		this.askAvailable = !!this.askChannel;
+	}
+
+	get guardAdmission() { return this.guardChannel?.admission; }
+
+	setApprovalRequired(required: boolean): void {
+		this.approvalRequired = required;
+		this.guardChannel?.setApprovalRequired(required);
 	}
 
 	onEvent(listener: (event: RpcEvent) => void): () => void {
@@ -293,6 +301,7 @@ export class ChristinaRpcClient {
 		if (this.preparing || this.alive || !this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous christina containment is still active.");
 		delete spawnEnv[GUARD_TOKEN_ENV];
 		this.guardChannel = this.env?.[DELETE_GUARD_CHILD_ENV] === "1" ? new WorkerGuardChannel() : undefined;
+		this.guardChannel?.setApprovalRequired(this.approvalRequired);
 		this.radius = this.guardChannel && new RadiusReceiver(this.guardChannel.token);
 		if (this.guardChannel) spawnEnv[GUARD_TOKEN_ENV] = this.guardChannel.token;
 		const previousWatch = this.processDrainWatch;

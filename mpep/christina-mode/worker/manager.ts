@@ -22,6 +22,7 @@ import {
 	DELETE_CANCEL_PREFIX,
 	type DeleteApprovalDecision,
 } from "../../shared/delete-approval.ts";
+import { requireGuardAdmission } from "./guard-channel.ts";
 import { WorkerActivity } from "./control/activity.ts";
 import { ASK_AVAILABILITY_COMMAND, syncWorkerAskAvailability } from "./control/ask-availability.ts";
 import { ABORT_QUEUE_COMMAND } from "./task-queue/withdrawal.ts";
@@ -130,6 +131,7 @@ export class ChristinaWorkerManager {
 
 	private meta: WorkerMeta;
 	private client: ChristinaRpcClient | undefined;
+	private approvalRequired = false;
 	private lastStderr: string | undefined;
 	private disposed = false;
 	private disposal?: Promise<void>;
@@ -241,6 +243,25 @@ export class ChristinaWorkerManager {
 		this.availableModels = models;
 		this.projectTrusted = trusted;
 		this.verifyApiKeyForProvider = verify;
+	}
+
+	get guardAdmission() { return this.client?.guardAdmission; }
+
+	setApprovalRequired(required: boolean): void {
+		this.approvalRequired = required;
+		this.client?.setApprovalRequired(required);
+	}
+
+	private assertDispatchAllowed(): void {
+		if (this.approvalRequired) requireGuardAdmission(this.workerId, this.guardAdmission);
+	}
+
+	// The roster must retire a restricted writer via releaseIdle, not the
+	// ordinary forced recovery path. Recheck inside the startup barrier.
+	private assertRecoveryAllowed(): void {
+		if (this.client && (this.approvalRequired || this.guardAdmission === "invalid")) {
+			requireGuardAdmission(this.workerId, this.guardAdmission);
+		}
 	}
 
 	private creationDefaults() {
@@ -464,6 +485,7 @@ export class ChristinaWorkerManager {
 		this.meta.thinking = thinking;
 		this.writeMeta(this.meta);
 		const client = createManagedRpcClient(this.meta.cwd, args, env);
+		client.setApprovalRequired(this.approvalRequired);
 		this.client = client;
 		if (client.askChannel) client.onWorkerRebind = () => {
 			if (this.client === client) this.revokeQuestions();
@@ -1100,6 +1122,7 @@ export class ChristinaWorkerManager {
 	): Promise<T> {
 		this.assertAcceptingWork();
 		this.assertNoNavigation();
+		this.assertDispatchAllowed();
 		const queuedGen = this.generation;
 		const operation = this.operationSignal(signal);
 		const instruction = { mode, text: message };
@@ -1112,8 +1135,8 @@ export class ChristinaWorkerManager {
 			if (sync) {
 				await sync;
 				this.assertActive(queuedGen, opSignal);
-				if (this.client !== client) throw new Error("Worker changed before dispatch.");
 			}
+			if (this.client !== client) throw new Error("Worker changed before dispatch.");
 			if (this.hasPendingApprovals || this.status === "waiting_approval") {
 				throw new Error(
 					`Worker is paused waiting for deletion approval. Use ${this.approvalListCall()} to inspect pending requests before resolving them.`,
@@ -1133,8 +1156,11 @@ export class ChristinaWorkerManager {
 			if (this.compaction.pending || client.hasOutstandingRemoteCommands()) {
 				throw new Error(`A previous worker command has not reached a confirmed terminal response. Do not resend it; inspect ${this.statusCall()} or explicitly restart the worker.`);
 			}
-			this.activity.touchHeartbeat();
 
+			// Both instructions and Ask replies can wait behind a route update or
+			// another mutation. The live proof may have changed during that wait.
+			this.assertDispatchAllowed();
+			this.activity.touchHeartbeat();
 			markDispatched();
 			return send(client, opSignal);
 		});
@@ -1357,6 +1383,7 @@ export class ChristinaWorkerManager {
 
 		if (action === "restart") return this.runWithBarrier(async () => {
 			this.assertAcceptingWork(true);
+			this.assertRecoveryAllowed();
 			if (releaseIdentityUnresolved(this.dir)) throw new Error(`${RELEASE_IDENTITY_UNRESOLVED} ${this.recoveryGuidance()}`);
 			// From the first teardown action, report the real recovery result rather than caller cancellation.
 			// Deliberate teardown detaches the old exit listener. Report that pipe's
@@ -1375,6 +1402,7 @@ export class ChristinaWorkerManager {
 		if (action === "reset") {
 			return this.runWithBarrier(async () => {
 				this.assertAcceptingWork(true);
+				this.assertRecoveryAllowed();
 				const lock = this.acquireOwnership();
 				if (!lock.ok) {
 					const holderDesc = lock.holderPid ? ` (PID ${lock.holderPid})` : "";

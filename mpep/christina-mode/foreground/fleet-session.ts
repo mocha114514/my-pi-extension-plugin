@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { AskBridge } from "../../shared/ask.ts";
 import {
 	attachWorkerId,
 	isChristinaWorkerNoticeEvent,
@@ -15,6 +16,7 @@ import type { ChristinaWorkerHooks, ChristinaWorkerManager, WorkerLaunchOverride
 
 const RELOADING = "Christina roster is reloading; retry once the session is ready.";
 const MANAGER_UNREAD_HOOK = Symbol.for("mpep.christina-mode.unread-hook.v4");
+const GUARDED_ASK = Symbol.for("mpep.christina-mode.guarded-ask.v1");
 const RUN_COMPLETION_HOOK = Symbol.for("mpep.christina-mode.run-completion-hook.v3");
 const NOTICE_IMPORT_BATCHES = Symbol.for("mpep.christina-mode.notice-import-batches.v1");
 const UNREAD_RETRY_MS = 250;
@@ -40,6 +42,7 @@ export interface ChristinaNoticeImportResult {
 }
 
 interface FleetBinding {
+	approvalRequired?: boolean;
 	askBridge?: ChristinaWorkerHooks["askBridge"];
 	radiusPayg?(): void;
 	make(id: string, hooks: ChristinaWorkerHooks, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager;
@@ -167,6 +170,36 @@ export class FleetSession {
 		return settle;
 	}
 
+	// Pre-upgrade managers keep their original enqueue code. Interpose on
+	// replies only; preserve the original lookup, owner checks and identity
+	// for the lifetime of each upstream bridge, including repeated adoption.
+	private guardLegacyAnswers(manager: ChristinaWorkerManager, hooks: ChristinaWorkerHooks): void {
+		const lookup = hooks.askBridge;
+		if (typeof manager.setApprovalRequired === "function" || !lookup || Object.hasOwn(lookup, GUARDED_ASK)) return;
+		const bridges = new WeakMap<AskBridge, AskBridge>();
+		const guarded = () => {
+			const upstream = lookup.call(hooks);
+			if (!upstream) return;
+			let bridge = bridges.get(upstream);
+			if (!bridge) {
+				bridge = {
+					signal: upstream.signal,
+					register: request => upstream.register({
+						...request,
+						deliver: async answer => {
+							this.roster.assertDispatchAllowed(manager);
+							return request.deliver(answer);
+						},
+					}),
+				};
+				bridges.set(upstream, bridge);
+			}
+			return bridge;
+		};
+		Object.defineProperty(guarded, GUARDED_ASK, { value: true });
+		hooks.askBridge = guarded;
+	}
+
 	private reconcileManagers(): void {
 		ChristinaRoster.adopt(
 			this.roster,
@@ -177,6 +210,7 @@ export class FleetSession {
 			const { workerId } = manager;
 			const { hooks } = manager as unknown as { hooks?: ChristinaWorkerHooks };
 			if (!hooks) continue;
+			this.guardLegacyAnswers(manager, hooks);
 			if (!hooks.onRunCompletion || !Object.hasOwn(hooks.onRunCompletion, RUN_COMPLETION_HOOK)) {
 				hooks.onRunCompletion = this.runCompletionHook(workerId, () => manager);
 			}
@@ -438,6 +472,7 @@ export class FleetSession {
 
 	bind(binding: FleetBinding): void {
 		this.reconcileManagers();
+		this.roster.setApprovalRequired(binding.approvalRequired === true);
 		for (const manager of this.roster.managers()) binding.refresh?.(manager);
 		this.stageBinding(binding);
 		this.tryFlushUnread();
