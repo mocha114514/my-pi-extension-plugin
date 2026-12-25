@@ -30,6 +30,7 @@ import { StringDecoder } from "node:string_decoder";
 import { RadiusReceiver } from "../radius.ts";
 import { THINKING_LEVELS } from "../agents/catalog.ts";
 import { getPiInvocation } from "../startup/pi-invocation.ts";
+import { ASK_SUPERVISOR } from "./ask-submission.ts";
 import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } from "./command-work.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { isPluginEnabled } from "../../manager/preferences.ts";
@@ -133,6 +134,12 @@ interface PromptDispatchObserver {
 	promptId?: string;
 	onSent(): void;
 	onPreflightRejected(): void;
+}
+
+/** One passive receipt slot per actual Ask write. No payload, promise or timer
+ * survives the caller's deadline here; only the exact RPC ID can decide it. */
+export interface AskReplyState {
+	outcome?: AskReceipt | "rejected";
 }
 
 interface PendingRequest {
@@ -239,7 +246,7 @@ export class RpcSubprocess {
 	private runStartVersion = 0;
 	private activePromptId: string | undefined;
 	readonly askChannel: string | undefined;
-	private askRepliesInFlight = 0;
+	private readonly askReplies = new Map<string, AskReplyState>();
 	onRadiusPayg?: () => void;
 	private radius?: RadiusReceiver;
 	private capabilityToken: string | undefined;
@@ -492,6 +499,7 @@ export class RpcSubprocess {
 		const error = customError ?? new RpcTransportError(`pi RPC process exited (code ${code}). ${this.stderrText()}`.trim());
 		for (const { reject } of this.pending.values()) reject(error);
 		this.pending.clear();
+		this.askReplies.clear();
 		const listeners = [...this.exitListeners];
 		this.exitListeners.clear();
 		for (const listener of listeners) {
@@ -615,6 +623,16 @@ export class RpcSubprocess {
 
 		if (message.type === "response") {
 			const id = typeof message.id === "string" ? message.id : "";
+			// The normal waiter can time out before Pi completes _prepareRun.
+			// A late, matched response records evidence only: never wake a turn,
+			// redeliver input, or turn malformed data into permission to resend.
+			const reply = this.askReplies.get(id);
+			if (reply && message.command === "prompt" && typeof message.success === "boolean") {
+				const disposition = (message.data as { disposition?: unknown } | undefined)?.disposition;
+				if (!message.success || disposition === "handled") reply.outcome = "rejected";
+				else if (disposition === "queued" || disposition === "started") reply.outcome = disposition;
+				if (reply.outcome) this.askReplies.delete(id);
+			}
 			const entry = this.pending.get(id);
 			if (!entry) return;
 			if (typeof message.success !== "boolean" || message.command !== entry.command) {
@@ -695,7 +713,9 @@ export class RpcSubprocess {
 		return this.sendInternal(command).promise;
 	}
 
-	private sendInternal(command: Record<string, unknown>, observer?: PromptDispatchObserver): { id: string; promise: Promise<unknown> } {
+	private sendInternal(
+		command: Record<string, unknown>, observer?: PromptDispatchObserver, reply?: AskReplyState,
+	): { id: string; promise: Promise<unknown> } {
 		const stdin = this.proc?.stdin;
 		if (!stdin || !this.alive || stdin.destroyed || stdin.writableEnded) {
 			return { id: "", promise: Promise.reject(new RpcTransportError("pi RPC process is not running")) };
@@ -722,6 +742,7 @@ export class RpcSubprocess {
 		const promise = new Promise((resolve, reject) => {
 			const pending = { command: type, resolve, reject, observer };
 			this.pending.set(id, pending);
+			if (reply) this.askReplies.set(id, reply);
 			const onWriteError = (cause: unknown) => {
 				this.pending.delete(id);
 				const detail = cause instanceof Error ? cause.message : String(cause);
@@ -776,6 +797,7 @@ export class RpcSubprocess {
 		const previousRun = this.runStartVersion;
 		let lastProgressAt = performance.now();
 		let seenEvents = this.forwardEventVersion;
+		this.askReplies.clear();
 		const promptId = this.activePromptId = observer?.promptId ?? randomUUID();
 		const text = this.capabilityToken ? framePrompt(this.capabilityToken, promptId, message) : message;
 		const { id, promise } = this.sendInternal({ type: "prompt", message: text, streamingBehavior: "followUp" }, observer);
@@ -838,27 +860,31 @@ export class RpcSubprocess {
 	}
 
 	get hasPendingAskReply(): boolean {
-		return this.askRepliesInFlight !== 0;
+		// An unresolved write may still start the old task after a soft abort.
+		return this.askReplies.size !== 0;
 	}
 
 	/** A reply is input to the current prompt, not an RPC root. In particular it
 	 * must not replace activePromptId, open a new submission scope, or change the
 	 * followUp behavior of ordinary dispatches. Pi chooses queue vs wake atomically. */
-	async replyToAsk(promptId: string, card: AskCard, answer: string): Promise<AskReceipt> {
+	async replyToAsk(
+		promptId: string, card: AskCard, answer: string, state: AskReplyState = {},
+	): Promise<AskReceipt> {
 		if (!this.askChannel || this.activePromptId !== promptId) {
+			state.outcome = "rejected";
 			throw new Error("The original subagent prompt is no longer active.");
 		}
-		this.askRepliesInFlight++;
+		const reply = askReplyPrompt(ASK_SUPERVISOR, card, answer);
+		const message = this.capabilityToken ? framePrompt(this.capabilityToken, promptId, reply.message) : reply.message;
+		const { id, promise } = this.sendInternal({ ...reply, message }, undefined, state);
+		if (!id) state.outcome = "rejected"; // The transport never attempted a write.
 		try {
-			const reply = askReplyPrompt("subagent supervisor", card, answer);
-			// Re-enter the child's existing async scope, even after its initial
-			// session.prompt returned. Only the wire request id is new.
-			const message = this.capabilityToken ? framePrompt(this.capabilityToken, promptId, reply.message) : reply.message;
-			// Bound only the RPC preflight, never how long a parent may take to answer.
-			const data = await this.sendWithTimeout({ ...reply, message }, PROMPT_IDLE_TIMEOUT_MS);
+			const data = await (id ? this.boundRequest(id, promise, PROMPT_IDLE_TIMEOUT_MS, true) : promise);
 			return requireAskReceipt(data);
-		} finally {
-			this.askRepliesInFlight--;
+		} catch (error) {
+			if (error instanceof RpcCommandError) throw new RpcCommandError("prompt", "Ask reply preflight rejected.");
+			if (id && !state.outcome) throw new RpcTransportError("The Ask reply is still awaiting confirmation.");
+			throw error;
 		}
 	}
 
@@ -875,6 +901,7 @@ export class RpcSubprocess {
 			throw new RpcProtocolError("Pi did not confirm the original subagent prompt seal");
 		}
 		this.activePromptId = undefined;
+		this.askReplies.clear();
 		return true;
 	}
 

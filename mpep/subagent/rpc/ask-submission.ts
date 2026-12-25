@@ -1,5 +1,29 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { readChildAsk } from "../../shared/ask.ts";
+import { askReplyPrompt, readChildAsk, type AskCard, type AskReceipt } from "../../shared/ask.ts";
+
+export const ASK_SUPERVISOR = "subagent supervisor";
+
+type Reply = { message: string; receipt?: AskReceipt };
+type Question = { card: AskCard; reply?: Reply };
+
+// Derive the fixed label from the shared formatter. An unrelated steer can
+// end in JSON too; only the exact private reply envelope belongs here.
+const envelope = askReplyPrompt(ASK_SUPERVISOR, { questionId: "", question: "", options: [] }, "").message;
+const replyPrefix = envelope.slice(0, envelope.indexOf("\n") + 1);
+
+function identifyReply(message: string, questions: Map<string, Question>): Question | undefined {
+	if (!message.startsWith(replyPrefix)) return;
+	let body: unknown;
+	try { body = JSON.parse(message.slice(replyPrefix.length)); }
+	catch { throw new Error("Malformed Ask reply."); }
+	if (body && typeof body === "object" && "questionId" in body && "answer" in body &&
+		typeof body.questionId === "string" && typeof body.answer === "string") {
+		const question = questions.get(body.questionId);
+		// Reconstruct with the actual channel observation, not the claimed question.
+		if (question && askReplyPrompt(ASK_SUPERVISOR, question.card, body.answer).message === message) return question;
+	}
+	throw new Error("The Ask reply does not match an observed question in this prompt.");
+}
 
 // The managed runtime and child-output can be loaded by separate extension
 // loaders. Share only a weak membership test, never question data or callbacks.
@@ -13,10 +37,10 @@ export function hasUnansweredAsk(manager: object): boolean {
 /** Protect the one-shot output file. The parent owns waiting and routing; this
  * child-side guard only prevents premature publication, including an ask and
  * submit_result issued in parallel in one assistant message. */
-export function watchAskSubmission(session: AgentSession, channel: string) {
+export function watchAskSubmission(session: AgentSession, channel: string, live: () => boolean) {
 	const blocked = host[KEY] ??= new WeakSet<object>();
 	const manager = session.sessionManager;
-	const questions = new Set<string>();
+	const questions = new Map<string, Question>();
 	const replies = new Set<string>();
 	let consumed = 0;
 	let mixedBatch = false;
@@ -27,10 +51,12 @@ export function watchAskSubmission(session: AgentSession, channel: string) {
 	};
 
 	session.subscribe(event => {
+		if (!live()) return;
 		if (event.type === "tool_execution_end") {
 			const card = readChildAsk(event, channel);
 			if (!card) return;
-			questions.add(card.questionId);
+			// Repeated tool events must not reset an existing delivery receipt.
+			if (!questions.has(card.questionId)) questions.set(card.questionId, { card });
 			newQuestion = true;
 		} else if (event.type === "message_end" && event.message.role === "assistant") {
 			const calls = event.message.content.filter(part => part.type === "toolCall");
@@ -64,9 +90,30 @@ export function watchAskSubmission(session: AgentSession, channel: string) {
 			newQuestion = false;
 			return true;
 		},
-		track(message: string) {
+		/** Reserve synchronously, before invoking any Pi hooks. Keep this data out
+		 * of the command-work state, which is serialized to the parent. */
+		claim(message: string) {
+			const question = identifyReply(message, questions);
+			if (!question) return;
+			const previous = question.reply;
+			if (previous) {
+				if (previous.message !== message) throw new Error("A different answer already owns this question.");
+				if (!previous.receipt) throw new Error("The original Ask reply is still awaiting confirmation.");
+				return { receipt: previous.receipt } as const;
+			}
+
+			const reply: Reply = { message };
+			question.reply = reply;
 			replies.add(message);
-			return () => { replies.delete(message); };
+			return {
+				accept(receipt: AskReceipt) { reply.receipt = receipt; },
+				reject() {
+					// A late callback must not remove an identical reply in a newer root.
+					if (reply.receipt || questions.get(question.card.questionId) !== question || question.reply !== reply) return;
+					question.reply = undefined;
+					replies.delete(message);
+				},
+			};
 		},
 	};
 }

@@ -55,12 +55,18 @@ export function observeCommandWork(
 ): void {
 	if (installed.has(session)) return;
 	installed.add(session);
-	const submission = askChannel ? watchAskSubmission(session, askChannel) : undefined;
 	const current = new AsyncLocalStorage<CommandWorkState>();
+	// Pi can defer the unframed prompt during agent_settled, then re-enter
+	// session.prompt outside its original async context with the same callback.
+	const replyOwners = new WeakMap<object, CommandWorkState>();
 	// The original handler may return before its derived work begins. Keep the
 	// scope writable until the parent has observed stable idle and sealed it.
 	let latestRoot: CommandWorkState | undefined;
 	let sealed = false;
+	const submission = askChannel ? watchAskSubmission(session, askChannel, () => {
+		const owner = current.getStore();
+		return !!latestRoot && !sealed && (!owner || owner === latestRoot);
+	}) : undefined;
 	const publish = (state: CommandWorkState) => {
 		try { notify(`${NOTICE}${token}:${JSON.stringify(state)}`); }
 		catch { /* A closed UI transport must not replace a prompt's result or error. */ }
@@ -99,31 +105,48 @@ export function observeCommandWork(
 		if (root && options?.streamingBehavior === "steer") {
 			// A parent answer continues the original prompt. Replacing latestRoot
 			// here would orphan work started before the question and reopen a
-			// sealed submission gate. Count each continuation independently.
+			// sealed submission gate. Count only a genuinely new continuation.
 			const state = latestRoot;
 			if (!state || sealed || root.promptId !== state.promptId) {
 				throw new Error("Cannot deliver an answer to a different or sealed subagent prompt.");
 			}
-			// A rejected preflight is reported by this RPC's own receipt. It must
-			// not poison a later successful retry of the same question.
-			const rejectReply = submission?.track(root.text);
+			const claim = submission?.claim(root.text);
+			if (claim?.receipt) {
+				// Replay the real disposition only. No prompt, work notice or new
+				// submission credit is owed for the second RPC request ID.
+				options.preflightResult?.(claim.receipt);
+				return;
+			}
+			let decided = false;
 			let accepted = false;
+			const preflightResult: NonNullable<typeof options.preflightResult> = disposition => {
+				if (decided || sealed || latestRoot !== state) return;
+				if (disposition !== "started" && disposition !== "queued" && disposition !== "handled") return;
+				decided = true;
+				if (disposition === "started" || disposition === "queued") {
+					accepted = true;
+					claim?.accept(disposition);
+				} else claim?.reject();
+				options.preflightResult?.(disposition);
+			};
+			if (claim) replyOwners.set(preflightResult, state);
 			try {
-				await current.run(state, () => track(state, () => prompt(root.text, {
-					...options,
-					preflightResult(disposition) {
-						accepted = disposition === "started" || disposition === "queued";
-						if (!accepted) rejectReply?.();
-						options.preflightResult?.(disposition);
-					},
-				}), false));
+				await current.run(state, () => track(
+					state, () => prompt(root.text, { ...options, preflightResult }), false,
+				));
 			} catch (error) {
-				if (!accepted) rejectReply?.();
+				decided = true;
+				// Hook errors can contain the full answer. Neither a command-work
+				// notice nor a negative RPC response may echo that payload.
+				const failure = claim
+					? new Error(accepted ? "Ask reply failed after acceptance." : "Ask reply preflight rejected.")
+					: error;
+				if (!accepted) claim?.reject();
 				else {
-					rememberFailure(state, error);
+					rememberFailure(state, failure);
 					publish(state);
 				}
-				throw error;
+				throw failure;
 			}
 			// Pi can defer preflight during agent_settled. A resolved promise
 			// without a receipt is not a rejection of the queued callback.
@@ -142,8 +165,15 @@ export function observeCommandWork(
 		}
 		// Suppress stale fire-and-forget calls before Pi can emit untagged agent
 		// events or enqueue a message. A rejection would itself escape the old root.
-		const state = current.getStore();
+		const owner = options?.preflightResult && replyOwners.get(options.preflightResult);
+		const state = owner ?? current.getStore();
 		if (state && (sealed || state !== latestRoot)) return;
+		if (owner) {
+			// The RPC has already returned without a receipt. Only its actual
+			// preflight callback can confirm delivery, even on this deferred path.
+			try { return await current.run(owner, () => prompt(text, options)); }
+			catch { throw new Error("Deferred Ask reply failed."); }
+		}
 		if (state && options?.source === "extension") {
 			return track(state, () => prompt(text, options));
 		}

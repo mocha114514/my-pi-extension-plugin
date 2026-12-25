@@ -1,6 +1,6 @@
 import type { InstancePool } from "../pool.ts";
 import { readChildAsk, type AskBridge, type AskCard, type AskReceipt } from "../../shared/ask.ts";
-import { RpcSessionMismatchError, type RpcEvent, type RpcSubprocess } from "../rpc/client.ts";
+import { RpcSessionMismatchError, type AskReplyState, type RpcEvent, type RpcSubprocess } from "../rpc/client.ts";
 
 interface PromptScope {
 	client: RpcSubprocess;
@@ -85,6 +85,7 @@ export class AnswerWait {
 		}
 		const id = card.questionId;
 		let sending = false;
+		let attempt: { answer: string; turn: number; state: AskReplyState } | undefined;
 		const live = () => !this.closed && !signal.aborted && !bridge.signal.aborted &&
 			this.pending.has(id) && client.alive && this.scope.isCurrent();
 		const onLost = () => {
@@ -100,6 +101,9 @@ export class AnswerWait {
 				if (!this.canSend()) throw new Error("Cannot verify ownership of the original subagent question. No answer was sent.");
 			};
 			verifyOwnership();
+			if (attempt?.state.outcome === "rejected") attempt = undefined;
+			if (attempt && attempt.answer !== answer) throw new Error("A different answer already owns this question.");
+			if (attempt && !attempt.state.outcome) throw new Error("The original Ask reply is still awaiting confirmation.");
 			sending = true;
 			try {
 				// The process may have been idle indefinitely. Verify its bound session
@@ -107,8 +111,19 @@ export class AnswerWait {
 				await client.getState();
 				if (!live() || lookup() !== bridge) throw new Error("The original subagent question is no longer active.");
 				verifyOwnership();
-				const sentAtTurn = this.scope.turn();
-				const receipt = await client.replyToAsk(promptId, card, answer);
+				// Keep the original turn with the original request ID. A late ACK
+				// may arrive after a complete response; consuming it must not clear
+				// that result or wait for a fictitious next turn. Only a definite
+				// rejection above authorizes a new write with a new turn anchor.
+				let receipt: AskReceipt;
+				if (attempt) {
+					const { outcome } = attempt.state;
+					if (outcome !== "queued" && outcome !== "started") throw new Error("Ask reply not confirmed.");
+					receipt = outcome;
+				} else {
+					attempt = { answer, turn: this.scope.turn(), state: {} };
+					receipt = await client.replyToAsk(promptId, card, answer, attempt.state);
+				}
 				// A positive receipt is final for this dispatch, even when storage is
 				// temporarily unreadable. It is not authorization for another write.
 				if (!live() || this.scope.ownership() === "lost") {
@@ -117,7 +132,7 @@ export class AnswerWait {
 				}
 				// The shared Ask tool removes a successfully answered card itself.
 				// Keep it pending through preflight, including failed/unknown receipts.
-				this.remove(id, false, sentAtTurn);
+				this.remove(id, false, attempt.turn);
 				return receipt;
 			} catch (error) {
 				if (error instanceof RpcSessionMismatchError && !this.closed) this.scope.mismatch(error);

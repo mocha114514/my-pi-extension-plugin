@@ -289,6 +289,94 @@ test("natural idle parks without probes or sealing; each answer wakes only its o
 	assert.equal(run.counts().seals, 1);
 });
 
+/** Expire only the caller. The underlying RPC may still report preflight
+ * after a complete turn, or explicitly decline it much later. */
+async function expiredReply(t: TestContext) {
+	const run = fixture(t);
+	const card = createAskCard("private choice");
+	run.ask(card);
+	run.end("waiting");
+	await run.tick();
+	const request = run.pending.get(card.questionId)!;
+	const timeout = assert.rejects(request.deliver("original answer"), /awaiting confirmation/);
+	await flush();
+	assert.equal(run.prompts.length, 2);
+	t.mock.timers.tick(120_001);
+	await timeout;
+	assert.equal(run.client.hasPendingAskReply, true);
+	assert.equal(run.pending.get(card.questionId), request);
+	return { run, request, command: run.prompts[1]! };
+}
+
+for (const disposition of ["started", "queued"] as const) {
+	test(`late ${disposition} after timeout preserves an already completed turn on identical retry`, async t => {
+		const { run, request, command } = await expiredReply(t);
+		await assert.rejects(request.deliver("original answer"), /awaiting confirmation/);
+		await assert.rejects(request.deliver("different"), /different answer/);
+		run.start();
+		run.end("actual completed result");
+		await run.tick();
+		assert.equal(run.counts().seals, 0);
+		assert.equal(run.instance.finalOutput, "");
+		run.respond(command, { disposition });
+		assert.equal(run.client.hasPendingAskReply, false);
+		assert.deepEqual(run.notices, [], "a late ACK alone cannot wake the parent");
+		await assert.rejects(request.deliver("different"), /different answer/);
+		assert.equal(await request.deliver("original answer"), disposition);
+		await run.tick();
+		assert.equal(run.prompts.length, 2);
+		assert.equal(run.counts().seals, 1);
+		assert.equal(run.instance.finalOutput, "actual completed result");
+		assert.equal(run.notices.length, 1);
+		assert.doesNotMatch(run.notices.join(""), /private choice|original answer/);
+	});
+}
+
+for (const rejection of ["handled", "command error"]) {
+	test(`late ${rejection} permits a genuine retry anchored after the intervening turn`, async t => {
+		const { run, request, command } = await expiredReply(t);
+		run.start();
+		run.end("unrelated intermediate result");
+		await run.tick();
+		if (rejection === "handled") run.respond(command, { disposition: "handled" });
+		else run.send({ type: "response", command: "prompt", id: command.id, success: false, error: "private error" });
+		assert.equal(run.client.hasPendingAskReply, false);
+		const retry = request.deliver(rejection === "handled" ? "original answer" : "corrected");
+		await flush();
+		assert.equal(run.prompts.length, 3);
+		assert.notEqual(run.prompts[2]!.id, command.id);
+		run.respond(command, { disposition: "started" }); // The superseded RPC cannot settle the retry.
+		assert.equal(run.client.hasPendingAskReply, true);
+		run.respond(run.prompts[2]!, { disposition: "queued" });
+		assert.equal(await retry, "queued");
+		await run.tick();
+		assert.equal(run.counts().seals, 0, "a new write must wait for its own turn");
+		assert.equal(run.instance.finalOutput, "");
+		run.start();
+		run.end("answer to the retry");
+		await run.tick();
+		assert.equal(run.instance.finalOutput, "answer to the retry");
+		assert.equal(run.notices.length, 1);
+	});
+}
+
+test("unknown or mismatched reply evidence cannot authorize another write; cancellation still retires it", async t => {
+	const { run, request, command } = await expiredReply(t);
+	run.respond(command, { disposition: "unknown" });
+	run.send({ type: "response", id: command.id, command: "get_state", success: false });
+	run.respond({ ...command, id: "unrelated" }, { disposition: "started" });
+	await assert.rejects(request.deliver("original answer"), /awaiting confirmation/);
+	assert.equal(run.prompts.length, 2);
+	assert.equal(run.client.hasPendingAskReply, true);
+	run.instance.delivery!.cancel.abort();
+	run.respond(command, { disposition: "started" });
+	await assert.rejects(request.deliver("original answer"), /no longer available/);
+	await run.tick();
+	assert.equal(run.pending.size, 0);
+	assert.equal(run.instance.finalOutput, "");
+	assert.deepEqual(run.notices, []);
+});
+
 test("a structured task cannot be nudged or auto-released while waiting; abort revokes its reply", async t => {
 	const run = fixture(t, true);
 	const card = createAskCard("decision");
