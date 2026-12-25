@@ -36,6 +36,8 @@ export interface DeleteApprovalCaller {
 	instanceId: string;
 	agent: string;
 	client: ApprovalClient;
+	/** Local dispatch lifetime, independent of transient lease verification. */
+	dispatchSignal?: AbortSignal;
 	/** Check run identity, client, status and abort state as well as the lease.
 	 * Return retry if the lease cannot be verified yet. */
 	isCurrent: () => DeleteApprovalOwnership;
@@ -120,6 +122,9 @@ export class DeleteApprovalBroker {
 	get isRelaying(): boolean { return this.relay !== undefined; }
 
 	openRun(caller: DeleteApprovalCaller): DeleteApprovalRun {
+		const { dispatchSignal } = caller;
+		// An already retired dispatch must not displace a successor's listener.
+		if (dispatchSignal?.aborted) return { hasPending: () => false, close() {} };
 		// A resident process may be reused, but an earlier run's authority cannot.
 		this.closeClient(caller.client, "Child run was replaced.");
 		const run: RunState = {
@@ -214,6 +219,14 @@ export class DeleteApprovalBroker {
 			}
 		}));
 		run.detach.push(caller.client.onExit(() => this.closeRun(run, "Child process exited.")));
+		if (dispatchSignal) {
+			// Revoke only this run, never whichever run now uses the client. This
+			// also retires a buffered relay reply without waiting for a lease poll.
+			const retire = () => this.closeRun(run, "Child dispatch retired.");
+			dispatchSignal.addEventListener("abort", retire, { once: true });
+			run.detach.push(() => dispatchSignal.removeEventListener("abort", retire));
+			if (dispatchSignal.aborted) retire();
+		}
 		return {
 			hasPending: () => {
 				// Each polling loop only probes its own run. Pi has no active-tools

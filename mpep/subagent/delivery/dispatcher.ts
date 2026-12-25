@@ -298,8 +298,10 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				instanceId: instance.meta.id,
 				agent: instance.meta.agent,
 				client,
-				isCurrent: () => instance.client === client && instance.meta.status === "running" && !instance.abortInitiated
-					? activePool()?.ownershipState(instance) ?? "lost" : "lost",
+				// The original dispatch must still own this prompt before its lease
+				// can matter. A replacement may use the very same resident client.
+				dispatchSignal: hooks.dispatchSignal,
+				isCurrent: () => hooks.isCurrent() ? hooks.ownership() : "lost",
 				onPending: touchActivity,
 			});
 			const pushToolItem = (text: string) => {
