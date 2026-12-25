@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { COMPACTION_HANDOFF, type CompactionHandoff } from "../../mpep/shared/compaction-request.ts";
 import { DELETE_CANCEL_PREFIX, encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
 import { DeleteApprovalBroker, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approval/broker.ts";
@@ -47,12 +48,29 @@ function pendingApprovals(queue: (content: string, guard: SubagentNoticeGuard) =
 	};
 }
 
-function noticeRunner() {
+function noticeBus() {
+	const listeners = new Set<(data: unknown) => void>();
+	return {
+		on(channel: string, listener: (data: unknown) => void) {
+			assert.equal(channel, COMPACTION_HANDOFF);
+			listeners.add(listener);
+			return () => { listeners.delete(listener); };
+		},
+		handoff(signal: CompactionHandoff) {
+			for (const listener of [...listeners]) listener(signal);
+		},
+		count: () => listeners.size,
+	};
+}
+
+function noticeRunner(events = noticeBus()) {
+	const sessionManager = { getSessionId: () => "shared-id" } as ExtensionContext["sessionManager"];
 	let idle = true;
 	const listeners = new Map<string, (event: object) => unknown>();
 	const messages: Array<{ content: string; details?: unknown }> = [];
 	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
 	const pi = {
+		events,
 		on(type: string, listener: (event: object) => unknown) { listeners.set(type, listener); },
 		sendMessage(message: { content: string; details?: unknown }, options: { triggerTurn: boolean }) {
 			messages.push(message);
@@ -61,7 +79,8 @@ function noticeRunner() {
 	};
 	const emit = (type: string, fields = {}) => listeners.get(type)?.({ type, ...fields });
 	return {
-		...installSubagentNotices(pi as unknown as Pick<ExtensionAPI, "on" | "sendMessage">, () => ({ isIdle: () => idle })),
+		...installSubagentNotices(pi as unknown as ExtensionAPI, () => ({ isIdle: () => idle, sessionManager })),
+		request: () => ({ sessionManager, sessionId: sessionManager.getSessionId() }),
 		sent,
 		emit,
 		deliver(index: number) { emit("message_start", { message: { role: "custom", ...messages[index] } }); },
@@ -168,6 +187,65 @@ test("only the runner that requested compaction suppresses wakes, including the 
 	a.setIdle(true);
 	t.mock.timers.tick(250);
 	assert.deepEqual(a.sent.at(-1), { content: "during compaction", triggerTurn: true });
+});
+
+test("boundary handoff releases only its own queued request without a session_compact event", () => {
+	const bus = noticeBus();
+	const a = noticeRunner(bus);
+	const b = noticeRunner(bus);
+	const first = a.request();
+	const second = b.request();
+	a.startRequest();
+	b.startRequest();
+	bus.handoff({ kind: "hold", request: { ...first, sessionId: "other" } });
+	bus.handoff({ kind: "hold", request: second });
+	bus.handoff({ kind: "hold", request: first });
+	a.endRequest();
+	b.endRequest();
+	a.emit("agent_settled", { aborted: false });
+	bus.handoff({ kind: "continued", request: { ...first } });
+	a.queue("not the same request");
+	bus.handoff({ kind: "resume", request: first, text: "continue" });
+	a.queue("completion");
+	const approvals = pendingApprovals(a.queue);
+	approvals.request("waiting");
+	b.queue("still queued");
+	assert.deepEqual(a.sent.map(message => message.triggerTurn), [false, true, true]);
+	assert.equal(b.sent[0].triggerTurn, false);
+	bus.handoff({ kind: "continued", request: second });
+	b.queue("done");
+	assert.equal(b.sent[1].triggerTurn, true);
+	assert.equal(bus.count(), 0);
+});
+
+test("handoff cancellation beats late tool success and cannot release an unrelated compaction gate", t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const bus = noticeBus();
+	const runner = noticeRunner(bus);
+	const request = runner.request();
+	runner.startRequest();
+	bus.handoff({ kind: "hold", request });
+	runner.queue("during call");
+	bus.handoff({ kind: "cancelled", request });
+	runner.endRequest();
+	assert.equal(runner.sent[0].triggerTurn, true);
+	const next = runner.request();
+	runner.startRequest();
+	bus.handoff({ kind: "hold", request: next });
+	runner.endRequest();
+	bus.handoff({ kind: "cancelled", request });
+	runner.queue("unrelated cancellation");
+	assert.equal(runner.sent[1].triggerTurn, false);
+	runner.emit("session_before_compact");
+	bus.handoff({ kind: "cancelled", request: next });
+	runner.queue("wait for controller teardown");
+	assert.equal(runner.sent.length, 2);
+	runner.emit("session_compact_failed");
+	t.mock.timers.tick(0);
+	assert.equal(runner.sent[2].triggerTurn, true);
+	runner.startRequest();
+	runner.clear();
+	assert.equal(bus.count(), 0);
 });
 
 test("blocked, aborted, and preflight-failed compaction requests do not leave wake suppression behind", () => {

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../../shared/compaction-request.ts";
 import { SteerReceipts } from "../../shared/steer-receipts.ts";
 
 const REQUEST_COMPACTION = "request_compaction";
@@ -13,8 +14,8 @@ type Notice = { content: string; guard?: SubagentNoticeGuard };
 
 /** One notice queue per extension runner; no process-wide compaction state. */
 export function installSubagentNotices(
-	pi: Pick<ExtensionAPI, "on" | "sendMessage">,
-	getContext: () => Pick<ExtensionContext, "isIdle"> | undefined,
+	pi: Pick<ExtensionAPI, "on" | "sendMessage"> & Partial<Pick<ExtensionAPI, "events">>,
+	getContext: () => Pick<ExtensionContext, "isIdle"> & Partial<Pick<ExtensionContext, "sessionManager">> | undefined,
 ) {
 	const checkingCalls = new Set<string>();
 	let compactionQueued = false;
@@ -92,21 +93,52 @@ export function installSubagentNotices(
 		};
 	});
 
+	// Boundary compaction drafts do not emit session_compact. Observe (never
+	// claim) the forewarn handoff while this runner executes its own request.
+	// A native length recovery on the same bus is not a tool request.
+	let detachHandoff: (() => void) | undefined;
+	let request: CompactionRequest | undefined;
+	let releasedDuringCall = false;
+	const releaseRequest = () => {
+		compactionQueued = false;
+		request = undefined;
+		detachHandoff?.();
+		detachHandoff = undefined;
+	};
+	const observeHandoff = (value: unknown) => {
+		const signal = value as CompactionHandoff;
+		const manager = getContext()?.sessionManager;
+		if (!manager || signal?.request?.sessionManager !== manager || signal.request.sessionId !== manager.getSessionId()) return;
+		if (signal.kind === "hold") {
+			if (checkingCalls.size && !request) request = signal.request;
+			return;
+		}
+		if (signal.request !== request || !["continued", "cancelled", "resume"].includes(signal.kind)) return;
+		// Cancellation can beat tool_execution_end. Its late terminate receipt
+		// must not re-arm suppression, even for duplicates in the same batch.
+		releasedDuringCall = checkingCalls.size !== 0;
+		releaseRequest();
+	};
+
 	// Pi emits start before the tool hook/execute and end after the result, while
 	// the run is still active. Hold notices in that gap: a steer can extend even
 	// a terminating turn, but a silent message enters history at turn_end without
 	// keeping the run alive. Blocked/failed calls do not confirm a request.
 	pi.on("tool_execution_start", event => {
-		if (event.toolName === REQUEST_COMPACTION) checkingCalls.add(event.toolCallId);
+		if (event.toolName !== REQUEST_COMPACTION) return;
+		if (!checkingCalls.size) releasedDuringCall = false;
+		checkingCalls.add(event.toolCallId);
+		detachHandoff ??= pi.events?.on(COMPACTION_HANDOFF, observeHandoff);
 	});
 	pi.on("tool_execution_end", event => {
 		if (event.toolName !== REQUEST_COMPACTION || !checkingCalls.delete(event.toolCallId)) return;
-		if (!event.isError && event.result?.terminate === true) compactionQueued = true;
+		if (!releasedDuringCall && !event.isError && event.result?.terminate === true) compactionQueued = true;
+		if (!checkingCalls.size && !compactionQueued) releaseRequest();
 		flush();
 	});
 	pi.on("agent_settled", event => {
 		checkingCalls.clear();
-		if ("aborted" in event && event.aborted === true) compactionQueued = false;
+		if (!compactionQueued || ("aborted" in event && event.aborted === true)) releaseRequest();
 		// Forewarn starts its queued compaction in its own agent_settled handler.
 		// Do not clear a successful request at this moment, regardless of hook order.
 		flush();
@@ -170,7 +202,7 @@ export function installSubagentNotices(
 	const finishCompaction = () => {
 		// A native compaction can preempt a request, and a manual request can
 		// fail before session_before_compact (for example, too little history).
-		compactionQueued = false;
+		releaseRequest();
 		if (!compactionInFlight || settlementTimer !== undefined) return;
 		settlementTimer = setTimeout(probeSettlement, 0);
 		settlementTimer.unref?.();
@@ -193,7 +225,8 @@ export function installSubagentNotices(
 		stopTreeProbe();
 		stopProbe();
 		checkingCalls.clear();
-		compactionQueued = false;
+		releaseRequest();
+		releasedDuringCall = false;
 		compactionInFlight = false;
 		steers.clear();
 		held.clear();
