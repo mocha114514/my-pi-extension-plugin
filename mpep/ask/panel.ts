@@ -19,6 +19,7 @@ import {
 import type { AskCard } from "../shared/ask.ts";
 import { t } from "../shared/i18n/index.ts";
 import { panelFrame as box } from "../shared/panel-frame.ts";
+import { layoutDraft, pressDraft, type DraftLine } from "./input-layout.ts";
 
 interface PanelHost {
 	theme(): Theme;
@@ -33,6 +34,7 @@ interface Row {
 	text: string;
 	choice?: number;
 	first?: boolean;
+	draft?: DraftLine;
 }
 
 function optionName(index: number): string {
@@ -64,6 +66,11 @@ export class AskPanel implements Component, Focusable {
 	private pageSize = 1;
 	private rows: Row[] = [];
 	private layoutWidth = 0;
+	private layoutHeight = 0;
+	private draftStart = 0;
+	private draftDirty = true;
+	private caretRow = -1;
+	private pressedChoice?: number;
 	private confirmStart = 0;
 	private painted = false;
 	maxHeight = 0;
@@ -72,8 +79,9 @@ export class AskPanel implements Component, Focusable {
 
 	get focused(): boolean { return this.hasFocus; }
 	set focused(value: boolean) {
+		if (value && !this.hasFocus && this.custom) this.reveal = true;
 		this.hasFocus = value;
-		this.input.focused = value && this.custom;
+		this.syncInputFocus();
 	}
 
 	private get custom(): boolean {
@@ -85,24 +93,32 @@ export class AskPanel implements Component, Focusable {
 		// Appending a question must not reset the active choice, text cursor or scroll position.
 		if (card?.questionId === this.card?.questionId) return;
 		this.card = card;
+		this.pressedChoice = undefined;
 		this.input = new Input(); // Never carry undo/kill history to the next question.
 		this.selected = card?.options.length === 0 ? 0 : -1;
 		this.input.focused = this.focused && this.custom;
 		this.offset = 0;
-		this.reveal = false;
+		this.reveal = this.input.focused;
 		this.submitted = false;
 		this.invalidate();
 	}
 
 	invalidate(): void {
-		this.layoutWidth = 0;
+		this.rows = [];
 		this.painted = false;
 	}
 
 	private select(index: number, reveal: boolean): void {
 		this.selected = index;
 		this.reveal = reveal;
-		this.input.focused = this.focused && this.custom;
+		this.syncInputFocus();
+	}
+
+	private syncInputFocus(): void {
+		const focused = this.focused && this.custom;
+		if (focused === this.input.focused) return;
+		this.input.focused = focused;
+		this.draftDirty = true;
 	}
 
 	private get answer(): string | undefined {
@@ -145,6 +161,7 @@ export class AskPanel implements Component, Focusable {
 			// Letters, editing keys, IME commits and bracketed paste belong to the child input here.
 			this.reveal = true;
 			this.input.handleInput(data);
+			this.draftDirty = true;
 			return;
 		}
 		const key = decodePrintableKey(data) ?? data;
@@ -166,29 +183,33 @@ export class AskPanel implements Component, Focusable {
 		const close = inside && y === 0 && x >= width - 4;
 		const confirm = inside && y === height - 1 && x >= this.confirmStart && !!this.card;
 		const row = inside && y > 0 && y < height - 1 ? this.rows[this.offset + y - 1] : undefined;
-		if (!close && !confirm && row?.choice === undefined) return undefined;
+		// Moving the caret on press can remove an end-only row and shift the
+		// viewport before Pi delivers the click. Keep the original choice.
+		if (event.type === "press") this.pressedChoice = row?.choice;
+		const choice = event.type === "click" ? this.pressedChoice ?? row?.choice : row?.choice;
+		if (!close && !confirm && choice === undefined) return undefined;
 		if (event.type === "press") {
-			if (this.card && row?.choice === this.card.options.length) {
+			if (row?.draft) {
 				// The input starts after the frame and the two-cell selection marker.
-				this.input.handleMouse({ ...event, x: x - 3, y: 0, width: width - 4, height: 1 });
+				pressDraft(this.input, row.draft, { ...event, x: x - 3, width: width - 4 });
+				this.draftDirty = true;
 			}
 			return { handled: true, capture: true, focus: row?.choice !== undefined };
 		}
 		if (event.type !== "click") return undefined;
+		this.pressedChoice = undefined;
 		if (close) this.host.close();
 		else if (confirm) {
 			if ((event.clickCount ?? 1) === 1) this.submit();
-		} else if (row?.choice !== undefined) {
-			this.select(row.choice, false);
+		} else if (choice !== undefined) {
+			this.select(choice, choice === this.card?.options.length || choice !== row?.choice);
 			return { handled: true, focus: true };
 		}
 		// Never refocus a panel that a synchronous confirmation may already have closed.
 		return { handled: true };
 	}
 
-	private layout(width: number): void {
-		if (width === this.layoutWidth) return;
-		this.layoutWidth = width;
+	private layoutOptions(width: number): void {
 		const card = this.card;
 		if (!card) {
 			this.rows = [{ text: t("ask.panel.empty") }];
@@ -203,7 +224,30 @@ export class AskPanel implements Component, Focusable {
 				this.rows.push({ text: prefix + line, choice, first: index === 0 });
 			});
 		});
-		this.rows.push({ text: "", choice: card.options.length, first: true });
+	}
+
+	private layout(width: number): void {
+		const resized = width !== this.layoutWidth || this.maxHeight !== this.layoutHeight;
+		if (resized && this.input.focused) this.reveal = true;
+		this.layoutHeight = this.maxHeight;
+		if (!this.rows.length || width !== this.layoutWidth) {
+			this.layoutWidth = width;
+			this.layoutOptions(width);
+			this.draftStart = this.rows.length;
+			this.draftDirty = true;
+		}
+		// Editing only changes the suffix. The widget's pulse and manual scroll
+		// should not repeatedly measure long questions, options or pasted drafts.
+		if (!this.card || !this.draftDirty) return;
+		this.draftDirty = false;
+		this.rows.length = this.draftStart;
+		this.caretRow = -1;
+		const choice = this.card.options.length;
+		const lines = layoutDraft(this.input, width - 2, t("ask.panel.custom"));
+		for (const draft of lines) {
+			if (draft.caret) this.caretRow = this.rows.length;
+			this.rows.push({ text: draft.text, choice, first: draft.column === 0, draft });
+		}
 	}
 
 	render(width: number): string[] {
@@ -214,7 +258,9 @@ export class AskPanel implements Component, Focusable {
 		this.layout(inner);
 		this.pageSize = Math.min(this.rows.length, this.maxHeight - 2);
 		if (this.reveal) {
-			const target = this.rows.findIndex(row => row.choice === this.selected);
+			const target = this.custom && this.caretRow >= 0
+				? this.caretRow
+				: this.rows.findIndex(row => row.choice === this.selected);
 			if (target < this.offset) this.offset = target;
 			if (target >= this.offset + this.pageSize) this.offset = target - this.pageSize + 1;
 		}
@@ -236,13 +282,7 @@ export class AskPanel implements Component, Focusable {
 			if (row.choice !== undefined) {
 				const selected = this.selected === row.choice;
 				const marker = !row.first ? "  " : selected ? "● " : "○ ";
-				let content = row.text;
-				if (row.choice === this.card?.options.length) {
-					content = this.input.focused
-						? this.input.render(inner - 2)[0]
-						: `> ${this.input.getValue() || t("ask.panel.custom")}`;
-				}
-				text = theme.fg(selected ? "accent" : "muted", marker + content);
+				text = theme.fg(selected ? "accent" : "muted", marker + row.text);
 			}
 			lines.push(side + fit(text, inner) + side);
 		}

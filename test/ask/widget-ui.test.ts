@@ -360,3 +360,175 @@ test("an RPC context with hasUI is not a local terminal", () => {
 	noop.changed();
 	noop.dispose();
 });
+
+// The panel has one border, two choice cells and two prompt cells on the
+// left, plus one border on the right. At width 22 each draft row holds 16 cells.
+function openDraft(t: TestContext, card = second, columns = 22, rows = 20, regular = false) {
+	const f = fixture(t, regular);
+	f.terminal.columns = columns;
+	f.terminal.rows = rows;
+	const widget = f.mount();
+	f.frame();
+	f.pending.push(card);
+	widget.changed();
+	f.terminal.send(F6);
+	if (card.options.length) f.terminal.send("\x1b[A");
+	assert.ok(!f.editor.focused);
+	return { ...f, widget };
+}
+
+test("custom reply grows upward, keeps the exact-width end cursor and submits spaces verbatim", t => {
+	const f = openDraft(t);
+	f.terminal.send("Alpha  ");
+	const short = f.frame();
+	const header = short.findIndex(line => line.includes("╭ ask 1 "));
+	const footer = short.findIndex(line => line.includes("[ Confirm ]"));
+	assert.ok(header > 0);
+	assert.equal(footer, header + 3);
+	assert.equal(short[footer - 1], "│● > Alpha" + " ".repeat(11) + "│");
+	const exact = "Alpha  你好　Ｂ ";
+	assert.equal(visibleWidth(exact), 16);
+	f.terminal.send(exact.slice(7));
+	const full = f.frame();
+	assert.match(full[header - 1]!, /╭ ask 1 /);
+	assert.equal(full[footer - 2], "│● > " + exact + "│");
+	assert.equal(full[footer - 1], "│" + " ".repeat(20) + "│");
+	assert.ok(f.tui instanceof TuiAltScreen);
+	assert.match(f.tui.getScreenLines()[footer - 1]!, /\x1b\[7m \x1b\[27m/);
+	f.terminal.send("  end  ");
+	const grown = f.frame();
+	assert.equal(grown[footer], short[footer]);
+	assert.match(grown[footer - 1]!, /^│      end/);
+	assert.equal(grown.join("").match(/●/g)?.length, 1);
+	assert.ok(grown.every(line => visibleWidth(line) <= 22));
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["two", exact + "  end  "]]);
+	assert.equal(f.editor.getText(), "");
+});
+
+test("clicks on the first, middle and last draft rows respect wide cells and joined graphemes", t => {
+	const f = openDraft(t);
+	const prefix = "ABCDEFGHIJKLMNO";
+	const emoji = "👩🏽‍💻";
+	const middle = "中" + emoji + "e\u0301" + "01234567890";
+	assert.equal(visibleWidth(middle), 16);
+	f.terminal.send(prefix + middle + "尾巴");
+	const lines = f.frame();
+	const start = lines.findIndex(line => line.includes(prefix));
+	assert.ok(start >= 0);
+	assert.equal(lines[start], "│● > " + prefix + " │");
+	assert.equal(lines[start + 1], "│    " + middle + "│");
+	assert.match(lines[start + 2]!, /^│    尾巴/);
+
+	// The spare cell before a wide glyph maps to the adjacent row boundary.
+	f.click(prefix, 15);
+	f.terminal.send("!");
+	f.click("尾巴", 3);
+	f.terminal.send("加");
+	f.click(emoji, 1);
+	f.terminal.send("?");
+	f.terminal.send("\x1b[C"); // One native Right crosses the whole joined emoji.
+	f.terminal.send("~");
+	f.click("[ Confirm ]");
+	assert.deepEqual(f.answers, [["two", prefix + "!中?" + emoji + "~e\u030101234567890尾加巴"]]);
+});
+
+test("a long paste follows the caret, allows manual scrolling and reflows above the fixed footer", async t => {
+	const f = openDraft(t, second, 24, 11);
+	const chunks = Array.from({ length: 160 }, (_, i) => "row-" + String(i).padStart(3, "0") + ":0123456789");
+	const value = chunks.join("") + "  END";
+	f.terminal.send("\x1b[200~" + value.slice(0, 901));
+	f.terminal.send(value.slice(901) + "\x1b[201~");
+	const bottom = f.frame();
+	const footer = bottom.findIndex(line => line.includes("[ Confirm ]"));
+	assert.ok(footer > 1);
+	assert.match(bottom[footer - 1]!, /  END/);
+	assert.doesNotMatch(bottom.join(""), /row-000/);
+	f.terminal.send("\x1b[<64;6;3M"); // wheel up inside the overlay
+	const scrolled = f.frame();
+	assert.doesNotMatch(scrolled.join(""), /  END/);
+	assert.equal(scrolled[footer], bottom[footer]);
+	f.pending.push(first);
+	f.widget.changed();
+	assert.deepEqual(f.frame().slice(1, footer), scrolled.slice(1, footer));
+	f.terminal.send("\x1b[5~");
+	const page = f.frame();
+	assert.notDeepEqual(page.slice(1, footer), scrolled.slice(1, footer));
+	const label = page[footer - 2]!.match(/row-\d{3}:/)?.[0];
+	assert.ok(label);
+	f.click(label, 3);
+	f.terminal.send("!");
+	assert.match(f.frame().join(""), /row!-/);
+	f.terminal.send("\x01");
+	assert.match(f.frame().join(""), /row-000/);
+	f.terminal.send("\x05");
+	assert.match(f.frame().join(""), /  END/);
+
+	for (const width of [18, 42]) {
+		f.terminal.columns = width;
+		f.frame();
+		await Promise.resolve();
+		const resized = f.frame();
+		assert.match(resized[footer]!, /\[ Confirm \]/);
+		assert.match(resized[footer - 1]!, /END/);
+		assert.ok(resized.every(line => visibleWidth(line) <= width));
+	}
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["two", value.replace(label, label.replace("row", "row!"))]]);
+	assert.match(f.frame().join(""), /Choose a path/);
+});
+
+test("wrapped drafts survive option navigation, focus changes and editing after reopening", t => {
+	const f = openDraft(t, first);
+	const draft = "abcdefghijklmnopsecond line";
+	f.terminal.send(draft);
+	f.terminal.send("\x1b[A");
+	assert.match(f.frame().join(""), /● B\. South/);
+	f.terminal.send("\t");
+	assert.match(f.frame().join(""), /● > abcdefghijklmnop/);
+	f.terminal.send("\x1b[B");
+	assert.match(f.frame().join(""), /● A\. North/);
+	f.click("second line", 6);
+	f.terminal.send(F6);
+	assert.ok(f.editor.focused);
+	f.terminal.send(F6);
+	f.terminal.send("!");
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["one", "abcdefghijklmnopsecond! line"]]);
+});
+
+test("regular mode wraps drafts inside its height cap and keeps Pi paste undo", t => {
+	const original = getKeybindings();
+	setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.editor.undo": "ctrl+z" }));
+	t.after(() => setKeybindings(original));
+	const f = openDraft(t, second, 22, 12, true);
+	f.terminal.send("prior");
+	f.terminal.send("\x1b[200~" + "a".repeat(80) + "tail\x1b[201~");
+	const page = f.frame();
+	const top = page.findIndex(line => line.includes("╭ ask 1 "));
+	const bottom = page.findIndex(line => line.includes("[ Confirm ]"));
+	assert.ok(top >= 0);
+	assert.equal(bottom - top + 1, 6);
+	assert.match(page[bottom - 1]!, /tail/);
+	f.terminal.send("\x1a");
+	assert.match(f.frame().join(""), /● > prior/);
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["two", "prior"]]);
+});
+
+test("a repaint between press and release cannot turn a draft hit into the preceding option", t => {
+	const f = openDraft(t, first, 22, 11);
+	const value = "abcdefghijklmnop".repeat(5);
+	f.terminal.send(value);
+	const lines = f.frame();
+	const row = lines.findIndex(line => line.includes("● > abc"));
+	assert.ok(row >= 0);
+	const x = visibleWidth(lines[row]!.slice(0, lines[row]!.indexOf("def")));
+	const press = "\x1b[<0;" + (x + 1) + ";" + (row + 1);
+	f.terminal.send(press + "M");
+	f.frame(); // Moving off the end removes the cursor-only row at the bottom.
+	f.terminal.send(press + "m");
+	f.terminal.send("!");
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["one", "abc!" + value.slice(3)]]);
+});
