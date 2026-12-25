@@ -66,6 +66,9 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	let job: UsageJob | undefined;
 	let stopped = false;
 	const history = new SessionUsageHistory();
+	// Owned by this extension instance, not the panel: a closed panel can still
+	// finish in the background. Never pass this signal to recording or the ledger.
+	const historyLifetime = new AbortController();
 	const samples = new SessionUsageRecorder();
 	let sampling: ReturnType<typeof setInterval> | undefined;
 	let sampledWrites = Promise.resolve();
@@ -156,6 +159,7 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		const finalWrite = sampleEntries(ctx, event.reason === "reload" ? undefined : "retire");
 		stopped = true;
 		ui.dispose();
+		historyLifetime.abort();
 		await starting?.catch(() => {});
 		await finalWrite;
 		await ui.settled();
@@ -186,7 +190,7 @@ export default function usageExtension(pi: ExtensionAPI): void {
 							await sampleEntries(ctx, "report");
 							await recorder?.flush();
 						}),
-						(timeZone) => history.collect(ctx.sessionManager, timeZone),
+						(timeZone) => history.collect(ctx.sessionManager, timeZone, historyLifetime.signal),
 					);
 					ui.watch(job, ctx);
 				}

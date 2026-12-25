@@ -339,21 +339,27 @@ interface CachedUsage {
 
 /** Read Pi's persisted standalone usage separately from the extension's event ledger. */
 export class SessionUsageHistory {
-	private readonly cache = new Map<string, CachedUsage>();
+	private cache = new Map<string, CachedUsage>();
 
-	async collect(manager: SessionReader, timeZone: string): Promise<Bucket[]> {
+	async collect(manager: SessionReader, timeZone: string, signal?: AbortSignal): Promise<Bucket[]> {
+		// Shutdown may have started while the report was still committing the ledger.
+		signal?.throwIfAborted();
 		const active = manager.getSessionFile();
 		const sessionDir = manager.getSessionDir();
 		const defaultRoot = resolve(getAgentDir(), "sessions");
 		const lists = await Promise.all([
-			SessionManager.listAll(),
-			sessionDir && dirname(resolve(sessionDir)) !== defaultRoot ? SessionManager.listAll(sessionDir) : [],
+			SessionManager.listAll(undefined, signal),
+			sessionDir && dirname(resolve(sessionDir)) !== defaultRoot
+				? SessionManager.listAll(sessionDir, undefined, signal)
+				: [],
 		]);
+		signal?.throwIfAborted();
 		const files = new Set(lists.flat().map(({ path }) => resolve(path)));
 		if (active) files.add(resolve(active));
-		for (const path of this.cache.keys()) {
-			if (!files.has(path)) this.cache.delete(path);
-		}
+
+		// Reuse unchanged entries, but publish additions and evictions together. A
+		// cancelled scan must not replace even part of the previous complete cache.
+		const nextCache = new Map<string, CachedUsage>();
 
 		const formatter = dateFormatter(timeZone);
 		const seen = new Set<string>();
@@ -369,7 +375,11 @@ export class SessionUsageHistory {
 		};
 
 		for (const file of files) {
-			for (const sample of await this.read(file)) add(sample);
+			const result = await this.read(file, signal);
+			signal?.throwIfAborted();
+			if (!result) continue;
+			nextCache.set(file, result);
+			for (const sample of result.samples) add(sample);
 		}
 		// A file-backed Pi session may not have flushed its first conversation yet.
 		// --no-session has no Pi file and is recorded by the normal event ledger instead.
@@ -381,20 +391,27 @@ export class SessionUsageHistory {
 				if (sample) add(sample);
 			}
 		}
+		signal?.throwIfAborted();
+		this.cache = nextCache;
 		return [...totals.values()];
 	}
 
-	private async read(file: string): Promise<SessionSample[]> {
+	private async read(file: string, signal?: AbortSignal): Promise<CachedUsage | undefined> {
 		try {
 			const handle = await open(file, "r");
 			try {
+				signal?.throwIfAborted();
 				const { dev, ino, size, mtimeMs, ctimeMs } = await handle.stat();
+				signal?.throwIfAborted();
 				const stamp = `${dev}:${ino}:${size}:${mtimeMs}:${ctimeMs}`;
 				const cached = this.cache.get(file);
-				if (cached?.stamp === stamp) return cached.samples;
+				if (cached?.stamp === stamp) return cached;
 
 				const samples: SessionSample[] = [];
+				// Like Pi's listAll, check between lines rather than aborting a stream
+				// after readline may already have detached its error handler.
 				for await (const line of handle.readLines()) {
+					signal?.throwIfAborted();
 					if (!/"type"\s*:\s*"usage"/.test(line)) continue;
 					let value: unknown;
 					try { value = JSON.parse(line); } catch { continue; }
@@ -402,15 +419,13 @@ export class SessionUsageHistory {
 					// The prefilter can also match nested tool details. Only top-level usage belongs here.
 					if (sample?.standalone) samples.push(sample);
 				}
-				this.cache.set(file, { stamp, samples });
-				return samples;
+				return { stamp, samples };
 			} finally {
 				await handle.close();
 			}
 		} catch (error) {
 			if (errorCode(error) !== "ENOENT") throw error;
-			this.cache.delete(file);
-			return [];
+			return undefined;
 		}
 	}
 }
