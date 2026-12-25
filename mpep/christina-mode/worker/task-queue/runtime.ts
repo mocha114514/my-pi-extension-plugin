@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { AgentSession, type ExtensionContext, type PromptOptions } from "@earendil-works/pi-coding-agent";
+import { readAskChannel } from "../../../shared/ask.ts";
 import { wrapMethod } from "../../../shared/method-wrappers.ts";
+import { bindAskHandoff } from "./ask-handoff.ts";
 import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
 import { inspectPiRuntime } from "../launch/pi-runtime.ts";
 
@@ -146,7 +148,7 @@ function withdrawQueue(session: LiveSession): WithdrawnInstruction[] | undefined
 }
 
 type UserTrigger = { messageType: "user"; prompt: string; images?: PromptOptions["images"] };
-type QueueSession = LiveSession & Pick<AgentSession, "prompt" | "followUp" | "steer" | "isStreaming" | "isIdle"> & {
+type QueueSession = LiveSession & Pick<AgentSession, "prompt" | "followUp" | "steer" | "isStreaming" | "isIdle" | "subscribe"> & {
 	_isEmittingAgentSettled: boolean;
 	_deferredSettledActions: Array<() => Promise<void>>;
 	_startRun(trigger: UserTrigger | { messageType: "custom" }, started?: () => void): Promise<void>;
@@ -185,26 +187,68 @@ function markAbortingResume(session: QueueSession, nonce: string, isContinuation
  * input source, body or global "next prompt" flag cannot identify that call. */
 function bindCompactionQueue(ctx: ExtensionContext) {
 	const session = probeSession(ctx).session as QueueSession | undefined;
-	const queue = (session?.agent as QueueAgent | undefined)?.followUpQueue;
+	const agent = session?.agent as QueueAgent | undefined;
+	const queue = agent?.followUpQueue;
+	const steering = agent?.steeringQueue;
 	if (!session || !queue || !Array.isArray(queue.messages) ||
 		typeof Reflect.get(queue, "peek") !== "function" || typeof Reflect.get(queue, "hasItems") !== "function" ||
 		typeof session._startRun !== "function" || typeof session._queuePrompt !== "function" ||
 		!Array.isArray(session._deferredSettledActions)) return;
 
+	const channel = readAskChannel(process.env);
+	const answers = channel && agent && steering && Array.isArray(steering.messages) && typeof Reflect.get(queue, "drain") === "function"
+		? bindAskHandoff(session, agent, queue as PendingQueue & { peek(): object[] }, steering, channel, message =>
+			"role" in message && message.role === "user" && shared.deliveries.get(message) === "followUp")
+		: undefined;
 	const prompts = new AsyncLocalStorage<PromptOptions | undefined>();
 	let held = false;
-	const dispose = wrapMethod<QueueSession, Parameters<AgentSession["prompt"]>, Promise<void>>(
+	const restorePrompt = wrapMethod<QueueSession, Parameters<AgentSession["prompt"]>, Promise<void>>(
 		session, "prompt", (next, text, options) => {
 			// Use Pi's real queue (including input processing and receipts) during
 			// the idle gap. Slash commands such as queue withdrawal must run now.
-			if (held && !session.isStreaming && options?.source === "rpc" && options.streamingBehavior &&
-				!text.startsWith("/")) {
-				return session[options.streamingBehavior](text, options.images, { source: "rpc" })
-					.then(result => options.preflightResult?.(result));
-			}
-			return prompts.run(options, next, text, options);
+			const queueOnly = held && !session.isStreaming && options?.source === "rpc" && !text.startsWith("/")
+				? options.streamingBehavior : undefined;
+			const submit = () => queueOnly && options
+				? session[queueOnly](text, options.images, { source: "rpc" }).then(result => options.preflightResult?.(result))
+				: next(text, options);
+			const answer = answers?.guardFor(text, options);
+			if (!answer) return prompts.run(options, submit);
+
+			// An input hook can suspend a valid answer across a drain or rebind.
+			// Check again in the same stack as Pi's actual write, before it even
+			// updates the text mirror. A parked answer may start instead of queue.
+			return prompts.run(options, async () => {
+				answer.check();
+				const restoreQueue = wrapMethod<QueueSession, Parameters<QueueSession["_queuePrompt"]>, Promise<void>>(
+					session, queueOnly ? "_queueSteer" : "_queuePrompt", (commit, ...args) => {
+						if (prompts.getStore() !== options || (!queueOnly && args[2] !== options)) return commit(...args);
+						answer.check();
+						return answer.recordEnqueue(() => commit(...args));
+					},
+				);
+				const restoreStart = wrapMethod<QueueSession, Parameters<QueueSession["_startRun"]>, Promise<void>>(
+					session, "_startRun", (commit, trigger, started) => {
+						if (trigger.messageType === "user" && prompts.getStore() === options) {
+							answer.check();
+							// An idle start owns a whole run, not just this preflight.
+							restore();
+						}
+						return commit(trigger, started);
+					},
+				);
+				function restore() {
+					restoreQueue();
+					restoreStart();
+				}
+				try { await submit(); }
+				finally { restore(); }
+			});
 		},
 	);
+	function dispose() {
+		answers?.dispose();
+		restorePrompt();
+	}
 
 	function hold() {
 		if (held || !session?.isStreaming || !queue) return;
