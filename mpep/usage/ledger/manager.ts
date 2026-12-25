@@ -1,6 +1,6 @@
 import { t } from "../../shared/i18n/index.ts";
 import { mkdir, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { cleanup, sweep } from "./cleanup.ts";
 import { combine, difference, newLedger } from "../data.ts";
 import { withLedgerLock } from "./lock.ts";
@@ -25,6 +25,10 @@ import type {
 	SourceSnapshot,
 } from "../types.ts";
 import { sourceIdPattern } from "../types.ts";
+
+// Only bytes that were successfully read can fail journal validation. In particular,
+// a missing file after directory enumeration is not a corrupt or skippable record.
+class InvalidJournal extends Error {}
 
 export interface LedgerOptions {
 	probe?: Probe;
@@ -76,10 +80,19 @@ export class UsageLedger {
 	async readJournal(id: number): Promise<Journal> {
 		const cached = this.journalCache.get(id);
 		if (cached) return cached;
-		const content = await optionalRead(this.journalPath(id));
+		const path = this.journalPath(id);
+		const content = await optionalRead(path);
 		if (content === undefined) throw new Error(`Missing journal ${id}`);
-		const journal = decodeJournal(content);
-		if (journal.id !== id) throw new Error(`Journal ID mismatch: ${id}`);
+		let journal: Journal;
+		try {
+			journal = decodeJournal(content);
+			if (journal.id !== id) throw new Error(`Journal ID mismatch: ${id}`);
+		} catch (error) {
+			throw new InvalidJournal(
+				t("usage.corruptJournal", { name: basename(path), error: String(error) }),
+				{ cause: error },
+			);
+		}
 		this.journalCache.set(id, journal);
 		return journal;
 	}
@@ -96,26 +109,60 @@ export class UsageLedger {
 		);
 	}
 
-	async adopt(journal: Journal): Promise<void> {
+	private remember(file: SourceSnapshot, logId: number): void {
+		const previous = this.pending.get(file.id);
+		if (previous && previous.logId > logId) return;
+		this.pending.set(file.id, {
+			id: file.id,
+			logId,
+			endOffset: file.endOffset,
+			...(file.invalid || previous?.invalid
+				? { invalid: file.invalid ?? previous?.invalid }
+				: {}),
+		});
+	}
+
+	async adopt(journal: Journal, sources?: ReadonlySet<string>): Promise<void> {
 		for (const file of journal.files) {
-			if (!(await sourceExists(this.root, file.id))) {
-				this.pending.delete(file.id);
-				continue;
-			}
-			const previous = this.pending.get(file.id);
-			if (previous && previous.logId > journal.id) continue;
-			this.pending.set(file.id, {
-				id: file.id,
-				logId: journal.id,
-				endOffset: file.endOffset,
-				...(file.invalid || previous?.invalid
-					? { invalid: file.invalid ?? previous?.invalid }
-					: {}),
-			});
+			const present = sources ? sources.has(file.id) : await sourceExists(this.root, file.id);
+			if (present) this.remember(file, journal.id);
+			else this.pending.delete(file.id);
 		}
 	}
 
-	async initialize(): Promise<void> {
+	private async sourceIds(): Promise<string[]> {
+		return (await readdir(join(this.root, "now")))
+			.filter(name => name.endsWith(".jsonl") && sourceIdPattern.test(name.slice(0, -6)))
+			.map(name => name.slice(0, -6));
+	}
+
+	/**
+	 * The deletion queue is also the index of already billed, still present sources.
+	 * Repair the last commit first (a crash may have interrupted savePending). Only
+	 * an unindexed source needs a backwards search. Search once for the whole batch;
+	 * a first-ever source may require all retained journals, not just the last one.
+	 */
+	private async recoverBaselines(ids: number[], sources: string[]): Promise<void> {
+		if (!this.ledger.lastLogId) return;
+		const latest = await this.readJournal(this.ledger.lastLogId);
+		const missing = new Set(sources);
+		await this.adopt(latest, missing);
+		for (const id of this.pending.keys()) missing.delete(id);
+		let previous = latest.previous;
+		for (let i = ids.length - 1; i >= 0 && missing.size; i--) {
+			// The sweep can retire intermediate journals. Skip known unapplied IDs,
+			// but keep looking below a gap for other sources' retained baselines.
+			if (ids[i] > previous) continue;
+			const journal = await this.readJournal(ids[i]);
+			previous = journal.previous;
+			for (const file of journal.files) {
+				if (missing.delete(file.id)) this.remember(file, journal.id);
+			}
+		}
+	}
+
+	/** Scan exactly the inventory checked against the retained journals. */
+	async initialize(): Promise<string[]> {
 		await mkdir(join(this.root, "now"), { recursive: true });
 		await mkdir(join(this.root, "record"), { recursive: true });
 		const files = await readdir(join(this.root, "record"));
@@ -142,7 +189,8 @@ export class UsageLedger {
 			try {
 				journal = await this.readJournal(id);
 			} catch (error) {
-				this.warn(t("usage.journalInvalid", { id, error: String(error) }));
+				if (!(error instanceof InvalidJournal)) throw error;
+				this.warn(error.message);
 				continue;
 			}
 			await this.apply(journal);
@@ -151,9 +199,10 @@ export class UsageLedger {
 			join(this.root, "record", "fail_delete.jsonl"),
 		);
 		this.pending = decodePending(queue ?? "");
-		if (this.ledger.lastLogId > 0)
-			await this.adopt(await this.readJournal(this.ledger.lastLogId));
+		const sources = await this.sourceIds();
+		await this.recoverBaselines(ids, sources);
 		await this.savePending();
+		return sources;
 	}
 
 	private async apply(journal: Journal): Promise<void> {
@@ -239,14 +288,7 @@ export class UsageLedger {
 	}
 
 	async scan(ids?: string[]): Promise<void> {
-		const targets =
-			ids ??
-			(await readdir(join(this.root, "now")))
-				.filter(
-					(name) =>
-						name.endsWith(".jsonl") && sourceIdPattern.test(name.slice(0, -6)),
-				)
-				.map((name) => name.slice(0, -6));
+		const targets = ids ?? await this.sourceIds();
 		const snapshots: SourceSnapshot[] = [];
 		let delta: Bucket[] = [];
 		for (const id of targets) {
@@ -285,9 +327,9 @@ export class UsageLedger {
 		this.journalCache.clear();
 		this.progress = { phase: "recover", scanned: 0, removed: 0, swept: false, warnings: [] };
 		this.update("recover");
-		await this.initialize();
+		const sources = await this.initialize();
 		this.update("scan");
-		await this.scan();
+		await this.scan(sources);
 		this.update("clean");
 		await cleanup(this);
 		if (

@@ -1,5 +1,5 @@
 import { t } from "../../shared/i18n/index.ts";
-import { readdir, rename, unlink } from "node:fs/promises";
+import { readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { combine, difference } from "../data.ts";
 import type { UsageLedger } from "./manager.ts";
@@ -111,14 +111,11 @@ export async function sweep(store: UsageLedger): Promise<void> {
 		try {
 			journal = await store.readJournal(id);
 		} catch (error) {
-			store.warn(t("usage.corruptJournal", { name, error: String(error) }));
-			try {
-				await rename(join(recordDir, name), join(recordDir, `${name}-broken`));
-				await unlink(join(recordDir, `${name}-broken`));
-			} catch (failure) {
-				store.warn(`${name}: ${String(failure)}`);
-			}
-			continue;
+			// A partial inventory can make an older snapshot look authoritative.
+			// Neither a failed read nor a failed checksum permits dropping a
+			// baseline or replacing it with an older one. Retry the sweep later.
+			store.warn(error instanceof Error ? error.message : String(error));
+			return;
 		}
 		if (id > store.ledger.lastLogId) continue;
 		journals.push(journal);
@@ -132,6 +129,15 @@ export async function sweep(store: UsageLedger): Promise<void> {
 						(file.endOffset === old.file.endOffset && id > old.logId)))
 			)
 				best.set(file.id, { logId: id, file });
+		}
+	}
+	// A referenced journal may be missing from the listing altogether. Do
+	// not let a retained predecessor roll the source back in that case either.
+	for (const [id, pending] of store.pending) {
+		const latest = best.get(id);
+		if (!latest || latest.logId < pending.logId || latest.file.endOffset < pending.endOffset) {
+			store.warn(`${id}: Missing baseline from journal ${pending.logId}`);
+			return;
 		}
 	}
 	for (const [id, entry] of best) {
