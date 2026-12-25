@@ -14,6 +14,7 @@ import {
 	VStack,
 } from "@earendil-works/pi-tui";
 import { NavigationPanel, type NavigatorTheme, PromptPreview } from "./navigation-panel.ts";
+import { readingLayout, type ReadingPosition, type TranscriptFrame } from "./reading-position.ts";
 import { activeTurn, NAVIGATOR_COLUMNS, type TurnAnchor } from "./turn-index.ts";
 
 const MIN_RAIL_WIDTH = 20;
@@ -87,7 +88,8 @@ class ViewportAttachment {
 	private readonly keys = new WeakMap<Component, number>();
 	private nextKey = 0;
 	private anchors: readonly TurnAnchor[] = [];
-	private indexedOutput: { document: Component; width: number; lines: readonly string[] } | undefined;
+	private indexedOutput: TranscriptFrame | undefined;
+	private previousPosition: ReadingPosition | undefined;
 	private railHasRoom = true;
 	private panelRect: Rect | undefined;
 	private preview: OverlayHandle | undefined;
@@ -110,6 +112,7 @@ class ViewportAttachment {
 		this.panel = new NavigationPanel({
 			theme: options.theme,
 			jump: (index) => this.jump(index),
+			swapPosition: () => this.swapPosition(),
 			preview: (index, row) => this.showPreview(index, row),
 			redraw: () => this.redrawPanel(),
 		});
@@ -175,8 +178,13 @@ class ViewportAttachment {
 
 	private indexTurns(document: Component, width: number, lines: readonly string[]): TurnAnchor[] {
 		const anchors: TurnAnchor[] = [];
+		const leaves = readTranscriptLayout(document, width, lines) ?? [];
+		const saved = this.previousPosition;
+		if (saved && (saved.document !== document || !leaves.some(leaf => leaf.component === saved.anchor.component))) {
+			this.previousPosition = undefined;
+		}
 		// OSC 133 starts also belong to assistant messages; only trust painted components.
-		for (const { component, row } of readTranscriptLayout(document, width, lines) ?? []) {
+		for (const { component, row } of leaves) {
 			let text: string | undefined;
 			if (component instanceof UserMessageComponent) {
 				text = (component as unknown as { text?: string }).text;
@@ -223,6 +231,7 @@ class ViewportAttachment {
 		const document = this.scrollView.children[0];
 		if (!document || !Array.isArray(lines)) {
 			this.indexedOutput = undefined;
+			this.previousPosition = undefined;
 			this.anchors = [];
 			this.selection = undefined;
 		} else if (
@@ -263,11 +272,48 @@ class ViewportAttachment {
 		}
 	}
 
+	private readingPlace() {
+		const frame = this.indexedOutput;
+		if (!frame || frame.document !== this.scrollView.children[0]) return;
+		const layout = readingLayout(frame);
+		if (!layout) return;
+		const { scrollTop, viewportHeight, isFollowingEnd } = this.scrollView;
+		const selectedKey = this.selection?.top === scrollTop ? this.selection.key : undefined;
+		const position = layout.capture(scrollTop, isFollowingEnd, selectedKey);
+		const maxTop = Math.max(0, frame.lines.length - viewportHeight);
+		return position && { position, maxTop, resolve: layout.resolve };
+	}
+
+	private swapPosition(): void {
+		const saved = this.previousPosition;
+		if (!saved) return;
+		const current = this.readingPlace();
+		const row = current?.resolve(saved);
+		if (!current || row === undefined) {
+			this.previousPosition = undefined;
+			return;
+		}
+		// A resize can put both places at the same clamped offset. Keep the
+		// return available without changing the viewport's follow mode.
+		if (Math.min(row, current.maxTop) === this.scrollView.scrollTop) return;
+		// Restore follow only if the old content still lands at the end. New
+		// output while away must not pull the reader past the saved passage.
+		this.scrollView.scrollTo(row, { disableFollow: !saved.followingEnd });
+		this.previousPosition = current.position;
+		const key = saved.selectedKey;
+		const index = key === undefined ? -1 : this.anchors.findIndex(anchor => anchor.key === key);
+		this.selection = key !== undefined && index >= 0 ? { key, index, top: this.scrollView.scrollTop } : undefined;
+		this.internals.requestViewRender();
+	}
+
 	private jump(index: number): void {
 		const target = this.anchors[index];
 		if (!target) return;
 		this.hidePreview();
+		const top = this.scrollView.scrollTop;
+		const previous = this.readingPlace()?.position;
 		this.scrollView.scrollTo(target.row, { disableFollow: true });
+		if (this.scrollView.scrollTop !== top) this.previousPosition = previous;
 		// Distinct anchors can land on the same offset, and nearby turns may already
 		// cross the focus line. Keep the clicked anchor at the actual clamped landing.
 		this.selection = { key: target.key, index, top: this.scrollView.scrollTop };
@@ -341,6 +387,7 @@ class ViewportAttachment {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.previousPosition = undefined;
 		this.hidePreview();
 		for (const restore of this.restorers.reverse()) restore();
 		if (this.rootEntries[this.entryIndex]?.component === this.row)

@@ -24,6 +24,7 @@ export type NavigatorTheme = Pick<Theme, "fg" | "bg" | "bold">;
 export interface PanelActions {
 	theme(): NavigatorTheme;
 	jump(index: number): void;
+	swapPosition(): void;
 	preview(index: number | undefined, row?: number): void;
 	redraw(): void;
 }
@@ -110,6 +111,13 @@ export class NavigationPanel implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		// The modified click belongs to the entire rail, including blank margins.
+		// Claim the press so Pi suppresses clicks after a drag, just as on a marker.
+		if (event.ctrl && event.button === "left" && (event.type === "press" || event.type === "click")) {
+			if (event.type === "press") this.actions.redraw();
+			else this.actions.swapPosition();
+			return { handled: true, render: false };
+		}
 		const row = event.y - this.band.top;
 		if (row < 0 || row >= this.band.height || this.band.height < 3) {
 			this.leave();
