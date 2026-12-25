@@ -305,10 +305,11 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				isCurrent: () => hooks.isCurrent() ? hooks.ownership() : "lost",
 				onPending: touchActivity,
 			});
-			const pushToolItem = (text: string) => {
+			// Reset only the incoming line. The displayed row stays intact until
+			// the next assistant actually emits previewable text.
+			const resetPreview = () => {
 				currentTextItem = "";
 				previewComplete = false;
-				instance.displayItems.push({ type: "toolCall", text });
 			};
 			const report = (note: string) => {
 				onUpdate?.({
@@ -347,6 +348,10 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					// A command handler can await a model turn before replying to prompt.
 					// Its run watchdog must take over before that reply, not after it.
 					confirmIdle();
+				} else if (event.type === "message_start") {
+					// One dispatch can span several answers (e.g. Ask). A text block,
+					// queued user message or retry signal is not an assistant boundary.
+					if ((event.message as { role?: unknown } | undefined)?.role === "assistant") resetPreview();
 				} else if (event.type === "message_update") {
 					ran = true;
 					touchActivity();
@@ -359,15 +364,20 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							previewComplete = prefix.length > previewLimit || prefix.includes("\n");
 							currentTextItem = previewComplete ? truncate(prefix, previewLimit) : prefix;
 						}
-						const last = instance.displayItems[instance.displayItems.length - 1];
-						if (last?.type === "text") last.text = currentTextItem;
-						else instance.displayItems.push({ type: "text", text: currentTextItem });
+						// Neither whitespace nor a synthetic truncation marker is content.
+						if (currentTextItem.slice(0, previewLimit).trim()) {
+							const last = instance.displayItems.at(-1);
+							if (last?.type === "text") last.text = currentTextItem;
+							else instance.displayItems.push({ type: "text", text: currentTextItem });
+						}
 						report("subagent running");
 					}
 				} else if (event.type === "tool_execution_start") {
 					ran = true;
 					touchActivity();
-					pushToolItem(formatToolCallItem(String(event.toolName ?? "?"), (event.args ?? {}) as Record<string, unknown>));
+					resetPreview();
+					const text = formatToolCallItem(String(event.toolName ?? "?"), (event.args ?? {}) as Record<string, unknown>);
+					instance.displayItems.push({ type: "toolCall", text });
 					report("subagent running");
 				} else if (event.type === "auto_retry_start") {
 					// The retry may start before the next agent_start arrives.
