@@ -233,6 +233,7 @@ export const en = {
   "editor.cut": "Cut!",
   "editor.exitHint": "Press {key} again to exit, ESC to cancel",
   "editor.exitBorder": " Press {key} again to exit | ESC to cancel ",
+  "editor.exitBorderShort": "Press {key} again to exit",
   "activity.thinking": "thinking",
   "activity.custom": "note",
   "activity.thinkingPending": "Thinking...",

@@ -234,6 +234,7 @@ export const zhCN = {
   "editor.cut": "Cut!",
   "editor.exitHint": "再次按 {key} 退出，按 ESC 取消",
   "editor.exitBorder": " 再次按 {key} 退出 | 按 ESC 取消 ",
+  "editor.exitBorderShort": "再按 {key} 退出",
   "activity.thinking": "thinking",
   "activity.custom": "note",
   "activity.thinkingPending": "Thinking...",

@@ -16,7 +16,12 @@ interface BorderStatus {
 	renderSpinnerInBorder(width: number): string;
 }
 
+// Editor and label plugins can be evaluated separately. Let the editor reserve
+// cells for host-owned text without exposing its input state to contributors.
+export const TOP_BORDER_MIN_WIDTH = Symbol.for("mpep.editor-border.minimum-width.v1");
+
 interface EditorInternals {
+	[TOP_BORDER_MIN_WIDTH]?(width: number): number;
 	workingStatusIndicator?: BorderStatus;
 	renderedVisibleLineCount?: number;
 	borderColor(text: string): string;
@@ -43,6 +48,8 @@ export interface EditorBorderContribution {
 	position: "idle-left" | "right" | "bottom-right";
 	/** Top-right labels run left to right in ascending order, independent of plugin load order. */
 	order?: number;
+	/** Higher values keep their space first. Ties use ascending order, as before. */
+	priority?: number;
 	label(): string;
 	onClick?(event: TuiMouseEvent): void;
 }
@@ -123,15 +130,20 @@ function mountEditor(editor: CustomEditor): BorderMount {
 		const embedded = editor.embedWorkingStatus && working;
 		const spinnerWidth = hidden && embedded ? visibleWidth(embedded.renderSpinnerInBorder(width)) : 0;
 		const withIndicator = scrollWidth + 2 * (5 + spinnerWidth);
-		const minimum = hidden > 0 ? (embedded ? withIndicator : scrollWidth + 2) : 5;
+		const nativeMinimum = hidden > 0 ? (embedded ? withIndicator : scrollWidth + 2) : 5;
+		const minimum = Math.max(nativeMinimum, this[TOP_BORDER_MIN_WIDTH]?.(width) ?? 0);
 		let available = width;
 		const labels = [];
-		for (const contribution of values
-			.filter(value => value.position === "right")
-			.sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
+		// Reserve whole labels by priority, not by where they will be painted.
+		// An empty label opts out; a visible one must not be displaced by a smaller
+		// lower-priority button when the remaining space runs out.
+		const candidates = values.filter(value => value.position === "right");
+		candidates.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (a.order ?? 0) - (b.order ?? 0));
+		for (const contribution of candidates) {
 			const label = contribution.label();
 			const size = visibleWidth(label);
-			if (!size || available - size - 4 < minimum) continue;
+			if (!size) continue;
+			if (available - size - 4 < minimum) break;
 			available -= size + 4;
 			labels.push({ contribution, label, size });
 		}
@@ -154,13 +166,19 @@ function mountEditor(editor: CustomEditor): BorderMount {
 		if (!labels.length) return base;
 		const clipped = truncateToWidth(base, available, "");
 		let line = clipped + this.borderColor("─".repeat(Math.max(0, available - visibleWidth(clipped))));
-		// Hit-test just the painted text, never the spaces or separator between labels.
-		let column = available;
-		for (const { contribution, label, size } of labels) {
-			hits.push({ start: column + 1, end: column + 1 + size, contribution });
+		labels.sort((a, b) => (a.contribution.order ?? 0) - (b.contribution.order ?? 0));
+		for (const { label } of labels) {
 			line += this.borderColor(" ") + label + this.borderColor(" ──");
-			column += size + 4;
 		}
+
+		// Publish hits only after the line is complete, from those same measured
+		// labels in paint order. Spaces and separators still belong to the editor.
+		let column = available;
+		hits = labels.map(({ contribution, size }) => {
+			const start = column + 1;
+			column += size + 4;
+			return { start, end: start + size, contribution };
+		});
 		return line;
 	};
 

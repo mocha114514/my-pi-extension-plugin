@@ -8,6 +8,7 @@ import {
 } from "./editor-reflow.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
+import { TOP_BORDER_MIN_WIDTH } from "../shared/editor/border.ts";
 import {
 	editorPadding,
 	logicalColumn,
@@ -970,19 +971,36 @@ export class StylizedDesignEditor extends CustomEditor {
 		return { handled: true, render: true };
 	}
 
+	private exitBorderText(width: number): string | undefined {
+		if (!this.ctrlCPending) return;
+		const key = this.clearKeyLabel();
+		if (!key) return;
+
+		// Drop decoration before shortening the warning. Never clip a key chord
+		// or present a fragment of either localized instruction.
+		const full = t("editor.exitBorder", { key }).trim();
+		const text = visibleWidth(full) <= width ? full : t("editor.exitBorderShort", { key });
+		const cells = visibleWidth(text);
+		if (cells > width) return;
+		return cells + 2 <= width ? ` ${text} ` : text;
+	}
+
+	[TOP_BORDER_MIN_WIDTH](width: number): number {
+		if (!this.ctrlCPending) return 0;
+		// Decide against the entire row, before buttons compete for space. Keep
+		// the usual two dashes per side when possible; otherwise use the whole row.
+		const warning = this.exitBorderText(width);
+		return warning ? Math.min(width, visibleWidth(warning) + 4) : width;
+	}
+
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {
-		// While the double-confirm exit is pending, show a highlighted warning bar in the top border
-		if (this.ctrlCPending) {
-			const warning = t("editor.exitBorder", { key: this.clearKeyLabel() });
-			const warningLen = visibleWidth(warning);
-			if (width >= warningLen + 4) {
-				const leftDash = Math.max(1, Math.floor((width - warningLen) / 2));
-				const rightDash = Math.max(1, width - warningLen - leftDash);
-				const yellowWarning = `\x1b[1;33m${warning}\x1b[0m`;
-				return this.borderColor("─".repeat(leftDash)) + yellowWarning + this.borderColor("─".repeat(rightDash));
-			}
-		}
-		return super.renderTopBorder(width, hiddenLineCount);
+		const warning = this.exitBorderText(width);
+		if (!warning) return super.renderTopBorder(width, hiddenLineCount);
+
+		const spare = width - visibleWidth(warning);
+		const left = Math.floor(spare / 2);
+		const highlighted = `\x1b[1;33m${warning}\x1b[0m`;
+		return this.borderColor("─".repeat(left)) + highlighted + this.borderColor("─".repeat(spare - left));
 	}
 
 	/**
