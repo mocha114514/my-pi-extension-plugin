@@ -154,7 +154,7 @@ export function renderTableCell(tokens: InlineToken[], renderer: CellRenderer): 
 		// Keep ordinary cells on the original rendering path, including recursive
 		// inline styles and the original handling of HTML and native breaks.
 		const text = renderer.renderInline(tokens);
-		return { text, wrap: (width) => renderer.wrapText(text, width) };
+		return { text, wrap: (width) => wrapBounded(text, width, renderer) };
 	}
 
 	const rendered = lines.map((line) => ({
