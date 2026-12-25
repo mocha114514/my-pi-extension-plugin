@@ -383,6 +383,94 @@ test("a new steer after dequeue proves only earlier unacknowledged batches were 
 	assert.deepEqual(runner.context(), []);
 });
 
+for (const terminal of ["session_compact", "session_compact_failed"]) {
+	test(`length recovery rechecks missing steers after ${terminal} without a second wake`, t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const runner = noticeRunner();
+		runner.setIdle(false);
+		let unread = true;
+		runner.queue("read meanwhile", { key: "mailbox", isLive: () => unread });
+		runner.queue("still pending");
+		runner.emit("turn_end", { context: { pendingMessages: [] } });
+		assert.deepEqual(runner.context(), ["read meanwhile\nstill pending"]);
+		runner.assistantEnd("length");
+		runner.emit("turn_end", { messageEntryId: "cut", context: { pendingMessages: [] } });
+		runner.emit("agent_end");
+		runner.emit("session_before_compact", { reason: "overflow", willRetry: true });
+		const retry = terminal === "session_compact";
+		runner.emit(terminal, { reason: "overflow", willRetry: retry, aborted: false });
+		if (!retry) {
+			runner.emit("agent_before_settle", { context: { pendingMessages: [] } });
+			runner.emit("agent_settled", { aborted: false });
+		}
+		unread = false;
+		runner.emit("agent_start");
+		assert.deepEqual(runner.context(), ["still pending"]);
+		runner.assistantEnd();
+		assert.deepEqual(runner.context(), []);
+		assert.equal(runner.sent.length, 2);
+	});
+}
+
+test("ordinary length is consumed on continuation or settlement, but cancellation preserves the projection", () => {
+	for (const end of ["continuation", "settled", "cancelled"]) {
+		const runner = noticeRunner();
+		runner.setIdle(false);
+		runner.queue("missing");
+		runner.emit("turn_end", { context: { pendingMessages: [] } });
+		assert.deepEqual(runner.context(), ["missing"]);
+		runner.assistantEnd("length");
+		if (end === "continuation") runner.emit("turn_start");
+		else runner.emit("agent_settled", { aborted: end === "cancelled" });
+		assert.deepEqual(runner.context(), end === "cancelled" ? ["missing"] : []);
+		assert.equal(runner.sent.length, 1);
+	}
+});
+
+test("inter-turn threshold completion queues before Pi's second steering poll, even on failure", () => {
+	for (const terminal of ["session_compact", "session_compact_failed"]) {
+		const runner = noticeRunner();
+		runner.setIdle(false);
+		runner.emit("agent_start");
+		runner.emit("turn_start");
+		runner.emit("turn_end", { context: { pendingMessages: [] } });
+		runner.emit("session_before_compact", { reason: "threshold", signal: new AbortController().signal });
+		runner.queue("during compaction");
+		assert.equal(runner.sent.length, 0);
+		runner.emit(terminal, { reason: "threshold", willRetry: false, aborted: false });
+		// prepareNextTurn returns and steering is polled before turn_start.
+		assert.deepEqual(runner.sent, [{ content: "during compaction", triggerTurn: true }]);
+		runner.emit("turn_start");
+		runner.deliver(0);
+		assert.deepEqual(runner.context(), []);
+		assert.equal(runner.sent.length, 1);
+	}
+});
+
+test("busy, ended, aborted, manual and navigation controllers never authorize early steering", t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const mode of ["busy", "ended", "aborted", "manual", "tree"]) {
+		const runner = noticeRunner();
+		runner.setIdle(false);
+		if (mode !== "busy") runner.emit("agent_start");
+		if (mode === "tree") runner.emit("session_before_tree");
+		const reason = mode === "manual" ? "manual" : "threshold";
+		const controller = new AbortController();
+		runner.emit("session_before_compact", { reason, signal: controller.signal });
+		runner.queue(mode);
+		if (mode === "ended") runner.emit("agent_end");
+		if (mode === "aborted") controller.abort();
+		runner.emit(mode === "aborted" ? "session_compact_failed" : "session_compact", {
+			reason, aborted: mode === "aborted", willRetry: false,
+		});
+		t.mock.timers.tick(0);
+		assert.equal(runner.sent.length, 0, mode);
+		runner.setIdle(true);
+		t.mock.timers.tick(250);
+		assert.deepEqual(runner.sent, [{ content: mode, triggerTurn: true }]);
+	}
+});
+
 test("an aborted projection survives until an assistant succeeds without another wakeup", () => {
 	const runner = noticeRunner();
 	runner.setIdle(false);

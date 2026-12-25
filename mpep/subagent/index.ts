@@ -812,7 +812,9 @@ export default function (pi: ExtensionAPI): void {
 
 	// ---- Session lifecycle: recovery scan, reminder injection, sweep, cleanup ----
 
-	const { queue: queueNotice, clear: resetNoticeQueue } = installSubagentNotices(pi, () => closed ? undefined : ctx);
+	const { queue: queueNotice, clear: resetNoticeQueue } = installSubagentNotices(
+		pi, () => closed ? undefined : ctx, finishRecoveryProjection,
+	);
 
 	function clearSessionNotices(): void {
 		resetNoticeQueue();
@@ -891,11 +893,9 @@ export default function (pi: ExtensionAPI): void {
 		}] };
 	});
 
-	pi.on("message_end", (event, context) => {
-		const message = event.message;
-		if (!pool || closed || !projectedRequest.size || message.role !== "assistant" ||
-			sessionKey(context) !== pool.sessionKey) return;
-		if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+	function finishRecoveryProjection(context: ExtensionContext, accepted: boolean): void {
+		if (!pool || closed || !projectedRequest.size || sessionKey(context) !== pool.sessionKey) return;
+		if (accepted) {
 			for (const [id, mailbox] of projectedRequest) {
 				const entry = pendingReminders.get(id);
 				if (entry?.mailbox !== mailbox || recoveryMailbox(entry.instance.meta) !== mailbox) continue;
@@ -904,7 +904,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 		}
 		projectedRequest.clear();
-	});
+	}
 
 	// A new run means queued follow-up notifications have been consumed: from
 	// now on the sweep may reclaim those instances if the model never decides.

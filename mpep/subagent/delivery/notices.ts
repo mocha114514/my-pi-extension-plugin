@@ -12,14 +12,30 @@ export interface SubagentNoticeGuard {
 
 type Notice = { content: string; guard?: SubagentNoticeGuard };
 
+// Pi 1.11 omits a recoverable length response *before* trying to prepare
+// compaction. If preparation returns nothing, neither compaction hook fires.
+// Check just the tail appended after agent_end, never an unrelated omission
+// or a missing message that an ordinary threshold summary simply moved past.
+function omittedAfterRun(manager: ExtensionContext["sessionManager"], entryId: string, leaf: string): boolean {
+	for (let entry = manager.getLeafEntry(); entry && entry.id !== leaf; ) {
+		if (entry.type === "context_edit" && entry.targetId === entryId) return entry.replacement === null;
+		if (!entry.parentId) break;
+		entry = manager.getEntry(entry.parentId);
+	}
+	return false;
+}
+
 /** One notice queue per extension runner; no process-wide compaction state. */
 export function installSubagentNotices(
 	pi: Pick<ExtensionAPI, "on" | "sendMessage"> & Partial<Pick<ExtensionAPI, "events">>,
 	getContext: () => Pick<ExtensionContext, "isIdle"> & Partial<Pick<ExtensionContext, "sessionManager">> | undefined,
+	finishRecoveryProjection?: (context: ExtensionContext, accepted: boolean) => void,
 ) {
 	const checkingCalls = new Set<string>();
 	let compactionQueued = false;
 	let compactionInFlight = false;
+	let activeRun: object | undefined;
+	let interTurn: { run: object; signal: AbortSignal } | undefined;
 	const held = new Map<string | symbol, Notice>();
 	let settlementTimer: ReturnType<typeof setTimeout> | undefined;
 	let treeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -69,12 +85,41 @@ export function installSubagentNotices(
 		if (message.role !== "custom") return;
 		steers.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
 	});
-	pi.on("message_end", ({ message }) => {
-		if (message.role === "assistant" && steers.size && getContext()) steers.finishProjection(message.stopReason);
+	// A projection exists only in the provider request. A length response is
+	// provisional until Pi decides whether it will keep that attempt. Share
+	// the decision with recovery reminders, but never retain rendered text.
+	let pendingLength: { entryId?: string; leaf?: string; recovering?: boolean } | undefined;
+	const finishProjection = (context: ExtensionContext, accepted: boolean) => {
+		pendingLength = undefined;
+		if (accepted) steers.finishProjection("stop");
+		else steers.deferProjection();
+		finishRecoveryProjection?.(context, accepted);
+	};
+	const resolveLength = (context: ExtensionContext, aborted = false) => {
+		if (!pendingLength) return;
+		const { entryId, leaf, recovering } = pendingLength;
+		const retry = aborted || recovering || (entryId && leaf && omittedAfterRun(context.sessionManager, entryId, leaf));
+		finishProjection(context, !retry);
+	};
+	pi.on("message_end", ({ message }, context) => {
+		if (message.role !== "assistant" || !getContext()) return;
+		if (message.stopReason === "length") pendingLength = {};
+		else finishProjection(context, message.stopReason !== "error" && message.stopReason !== "aborted");
 	});
-	pi.on("turn_end", event => steers.observeQueue(event.context.pendingMessages));
-	pi.on("agent_before_settle", event => steers.observeQueue(event.context.pendingMessages));
-	pi.on("context", event => {
+	pi.on("turn_end", event => {
+		if (pendingLength) pendingLength.entryId = event.messageEntryId;
+		steers.observeQueue(event.context.pendingMessages);
+	});
+	pi.on("agent_end", () => {
+		activeRun = undefined;
+		if (pendingLength) pendingLength.leaf = getContext()?.sessionManager?.getLeafId?.() ?? undefined;
+	});
+	pi.on("agent_before_settle", (event, context) => {
+		resolveLength(context, event.outcome === "aborted");
+		steers.observeQueue(event.context.pendingMessages);
+	});
+	pi.on("context", (event, context) => {
+		resolveLength(context);
 		if (!steers.size || !getContext()) return;
 		const lines: string[] = [];
 		for (const notice of steers.projectMissing()) {
@@ -136,7 +181,9 @@ export function installSubagentNotices(
 		if (!checkingCalls.size && !compactionQueued) releaseRequest();
 		flush();
 	});
-	pi.on("agent_settled", event => {
+	pi.on("agent_settled", (event, context) => {
+		activeRun = undefined;
+		resolveLength(context, event.aborted);
 		checkingCalls.clear();
 		if (!compactionQueued || ("aborted" in event && event.aborted === true)) releaseRequest();
 		// Forewarn starts its queued compaction in its own agent_settled handler.
@@ -179,7 +226,11 @@ export function installSubagentNotices(
 		if (settlementTimer !== undefined) clearTimeout(settlementTimer);
 		settlementTimer = undefined;
 	};
-	pi.on("session_before_compact", () => {
+	pi.on("session_before_compact", event => {
+		// Failure reports willRetry:false even after the response was omitted.
+		if (pendingLength && event.reason === "overflow" && event.willRetry) pendingLength.recovering = true;
+		interTurn = activeRun && event.reason === "threshold" && !compactionQueued && !compactionInFlight
+			? { run: activeRun, signal: event.signal } : undefined;
 		// The custom-message trigger path does not check isCompacting. Starting a
 		// run here would also let the compaction-end rebuild erase its streaming UI.
 		compactionInFlight = true;
@@ -199,11 +250,23 @@ export function installSubagentNotices(
 		compactionInFlight = false;
 		flush();
 	};
-	const finishCompaction = () => {
+	const finishCompaction = (event: { reason: string; willRetry: boolean; aborted?: boolean }) => {
+		if (pendingLength && event.reason === "overflow" && event.willRetry) pendingLength.recovering = true;
+		const original = interTurn;
+		interTurn = undefined;
 		// A native compaction can preempt a request, and a manual request can
 		// fail before session_before_compact (for example, too little history).
 		releaseRequest();
 		if (!compactionInFlight || settlementTimer !== undefined) return;
+		// Pi polls steering again after prepareNextTurn, BEFORE turn_start.
+		// A matching live loop queues synchronously instead of starting a run.
+		// Busy alone is not proof: a manual controller also makes isIdle false.
+		if (original && original.run === activeRun && event.reason === "threshold" &&
+			!original.signal?.aborted && !event.aborted && getContext()?.isIdle() === false) {
+			compactionInFlight = false;
+			flush();
+			return;
+		}
 		settlementTimer = setTimeout(probeSettlement, 0);
 		settlementTimer.unref?.();
 	};
@@ -215,8 +278,12 @@ export function installSubagentNotices(
 		compactionInFlight = false;
 		flush();
 	};
-	pi.on("agent_start", flushOnResumedTurn);
+	pi.on("agent_start", () => {
+		activeRun = {};
+		flushOnResumedTurn();
+	});
 	pi.on("turn_start", () => {
+		activeRun ??= {};
 		steers.startTurn();
 		flushOnResumedTurn();
 	});
@@ -227,6 +294,9 @@ export function installSubagentNotices(
 		checkingCalls.clear();
 		releaseRequest();
 		releasedDuringCall = false;
+		pendingLength = undefined;
+		activeRun = undefined;
+		interTurn = undefined;
 		compactionInFlight = false;
 		steers.clear();
 		held.clear();

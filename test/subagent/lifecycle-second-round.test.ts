@@ -425,6 +425,78 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	await instance.runPromise;
 });
 
+test("recovery reminders survive omitted length attempts and recheck each mailbox before retry", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { root, runner } = reloadSandbox(t);
+	const mailbox = (id: string): Instance => ({
+		meta: {
+			id, agent: "plain", sessionId: randomUUID(), dispatchId: randomUUID(), task: "fixture",
+			status: "recovered", unread: true, createdAt: 1, updatedAt: 2,
+		},
+		dir: root, displayItems: [], finalOutput: "", usage: emptyUsage(),
+	});
+	const retained = mailbox("still-unread");
+	const checked = mailbox("checked-during-compaction");
+	t.mock.method(InstancePool.prototype, "recoverFromDisk", () => [retained, checked]);
+	t.mock.method(InstancePool.prototype, "retryDiscoveryForContext", () => {});
+	t.mock.method(InstancePool.prototype, "ownershipState", () => "owned");
+
+	for (const mode of ["retry", "failed", "no preparation", "unrelated edit"]) {
+		checked.meta.unread = true;
+		const run = runner();
+		const session = mainSessionKey(undefined, root, run.id);
+		const projected = (item: Instance) => hasProjectedRecoveryReminder(session, item.meta.sessionId, item.meta.dispatchId!);
+		const context = async () => (await run.emit("context", { messages: [] }))?.messages?.at(-1)?.content ?? "";
+		// The manager exposes only synthetic entries for this run. The final
+		// edit omits a tool result; the preceding one identifies the assistant.
+		let omitted = false;
+		Object.assign(run.context.sessionManager, {
+			getLeafId: () => "cut",
+			getLeafEntry: () => omitted ? {
+				type: "context_edit", id: "tail", targetId: "tool", replacement: null, parentId: "edit",
+			} : { id: "cut" },
+			getEntry: (id: string) => id === "edit" ? {
+				type: "context_edit", id, targetId: mode === "unrelated edit" ? "other" : "cut",
+				replacement: null, parentId: "cut",
+			} : { id },
+		});
+		await run.emit("session_start");
+		const first = await context();
+		assert.match(first, /still-unread/);
+		assert.match(first, /checked-during-compaction/);
+		await run.emit("message_end", { message: { role: "assistant", stopReason: "length" } });
+		await run.emit("turn_end", { messageEntryId: "cut", context: { pendingMessages: [] } });
+		await run.emit("agent_end");
+		assert.equal(projected(retained), false);
+		omitted = true;
+		checked.meta.unread = false;
+		if (mode === "retry" || mode === "failed") {
+			await run.emit("session_before_compact", { reason: "overflow", willRetry: true });
+			await run.emit(mode === "retry" ? "session_compact" : "session_compact_failed", {
+				reason: "overflow", willRetry: mode === "retry", aborted: false,
+			});
+		}
+		if (mode !== "retry") {
+			await run.emit("agent_before_settle", { context: { pendingMessages: [] } });
+			await run.emit("agent_settled", { aborted: false });
+		}
+		await run.emit("agent_start");
+		const next = await context();
+		if (mode === "unrelated edit") {
+			assert.equal(next, "");
+		} else {
+			assert.equal(projected(retained), false);
+			assert.match(next, /still-unread/);
+			assert.doesNotMatch(next, /checked-during-compaction/);
+			await run.emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
+		}
+		assert.equal(projected(retained), true);
+		assert.equal(await context(), "");
+		assert.deepEqual(run.notices, []);
+		await run.shutdown();
+	}
+});
+
 test("reload keeps the same queue, in-flight reaper and projection until the release reaches the new runner", async t => {
 	const { root, runner } = reloadSandbox(t);
 	const original = runner();
