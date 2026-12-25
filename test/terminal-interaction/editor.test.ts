@@ -369,6 +369,123 @@ for (const [kind, payload] of [
 	});
 }
 
+test("terminal-interaction: collapsing Ctrl+A ends the previous typing undo group", (t) => {
+	const { editor, terminal } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+	for (const key of ["a", "b", "c", ctrlA, "\x1b[D", "X"]) terminal.input!(key);
+	assert.equal(editor.getText(), "Xabc");
+	terminal.input!("\x1a");
+	assert.equal(editor.getText(), "abc");
+});
+
+test("terminal-interaction: Ctrl+A invalidates yank-pop before it can delete an unrelated suffix", (t) => {
+	const { editor, terminal } = fixture(t);
+	// Kill two words separately, then yank the second one before the original suffix.
+	for (const key of ["a", "\x15", "b", "\x15", "c", "\x1b[H", "\x19"]) terminal.input!(key);
+	assert.equal(editor.getText(), "bc");
+	assert.equal(editor.getCursor().col, 1);
+	terminal.input!(ctrlA);
+	terminal.input!("\x1by");
+	assert.equal(editor.getText(), "bc");
+});
+
+function bracketed(text: string): string {
+	return `\x1b[200~${text}\x1b[201~`;
+}
+
+for (const payload of ["文".repeat(1001), "行\n".repeat(10) + "末"]) {
+	test(`terminal-interaction: large paste (${payload.length} chars) replaces only the selected part of a literal id`, (t) => {
+		const { editor, terminal, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+		const literal = "[paste #1]";
+		const expected = "[p" + payload + "te #1]";
+		const submitted: string[] = [];
+		editor.onSubmit = text => { submitted.push(text); };
+		editor.setText(literal);
+		const replace = () => {
+			draw();
+			terminal.drag(4, 1, 3); // Only "as", before Pi registers paste #1.
+			terminal.input!(bracketed(payload));
+		};
+		replace();
+		assert.match(editor.getText(), /^\[p\[paste #1 [^\]]+\]te #1\]$/);
+		assert.equal(editor.getExpandedText(), expected);
+		terminal.input!("\x1a");
+		assert.equal(editor.getExpandedText(), literal);
+		replace();
+		terminal.input!("\r");
+		assert.deepEqual(submitted, [expected]);
+	});
+}
+
+test("terminal-interaction: deleting the middle of a wrapped marker retires its payload and undo restores it", (t) => {
+	const { editor, terminal, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 14);
+	const payload = "x".repeat(1001);
+	terminal.input!(bracketed(payload));
+	const marker = editor.getText();
+	assert.equal(stripTerminalSequences(draw()[2]!).trim(), "1001 chars]");
+	terminal.drag(2, 2, 3);
+	terminal.input!("\x1b[3~");
+	assert.equal(editor.getText(), "");
+	terminal.input!(bracketed("[paste #1]"));
+	assert.equal(editor.getExpandedText().length, "[paste #1]".length);
+	assert.equal(editor.getExpandedText(), "[paste #1]");
+	terminal.input!("\x1a");
+	terminal.input!("\x1a");
+	assert.equal(editor.getText(), marker);
+	assert.equal(editor.getExpandedText(), payload);
+});
+
+test("terminal-interaction: clicking a wrapped paste continuation cannot split the marker", (t) => {
+	const { editor, terminal, draw } = fixture(t, {}, 14);
+	const payload = "x".repeat(1001);
+	const submitted: string[] = [];
+	editor.onSubmit = text => { submitted.push(text); };
+	terminal.input!(bracketed(payload));
+	assert.equal(stripTerminalSequences(draw()[2]!).trim(), "1001 chars]");
+	terminal.click(3, 2);
+	assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
+	terminal.input!("中");
+	terminal.input!("\r");
+	assert.deepEqual(submitted, ["中" + payload]);
+});
+
+for (const [kind, payload, expected] of [
+	["threshold", "." + "x".repeat(999), undefined],
+	["chars", "/" + "图".repeat(1000), "[paste #1 1001 chars]"],
+	["lines", "~/dir\n".repeat(10) + "end", "[paste #1 +11 lines]"],
+	["literal space", " ./dir\n".repeat(10) + "end", "[paste #1 +11 lines]"],
+] as const) {
+	test(`terminal-interaction: path replacement keeps clipboard whitespace and size (${kind})`, (t) => {
+		const { editor, terminal, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+		editor.setText("中xxB");
+		draw();
+		terminal.drag(3, 1, 4);
+		terminal.input!(bracketed(payload));
+		assert.equal(editor.getText(), "中" + (expected ?? payload) + "B");
+		assert.equal(editor.getExpandedText(), "中" + payload + "B");
+		terminal.input!("\x1a");
+		assert.equal(editor.getText(), "中xxB");
+
+		const submitted: string[] = [];
+		editor.onSubmit = text => { submitted.push(text); };
+		draw();
+		terminal.drag(3, 1, 4);
+		terminal.input!(bracketed(payload));
+		terminal.input!("\r");
+		assert.deepEqual(submitted, ["中" + payload + "B"]);
+	});
+}
+
+test("terminal-interaction: empty or filtered bracketed paste never deletes a selection", (t) => {
+	const { editor, terminal } = fixture(t);
+	editor.setText("保留");
+	terminal.input!(ctrlA);
+	terminal.input!(bracketed(""));
+	terminal.input!(bracketed("\x01"));
+	assert.equal(editor.getText(), "保留");
+	terminal.input!(bracketed("./new"));
+	assert.equal(editor.getText(), "./new");
+});
+
 test("terminal-interaction: extension shortcuts win, remapped clear confirms twice and Escape cancels", (t) => {
 	const { editor, tui } = fixture(t, { "app.clear": "alt+x", "app.message.copy": "ctrl+r" });
 	const flash = t.mock.method(tui, "flash");

@@ -35,6 +35,7 @@ interface SelectionLayout extends VisualLayout {
 interface EditorInsertionInternals extends VisualEditor {
 	isInPaste: boolean;
 	pasteBuffer: string;
+	pasteCounter: number;
 	pastes: Map<number, string>;
 	pushUndoSnapshot(): void;
 	cancelAutocomplete(): void;
@@ -105,7 +106,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	private ctrlCPending: { timer: NodeJS.Timeout } | null = null;
 	private internalSelection: InternalSelection | null = null;
 	private latestClipboardRequest: symbol | undefined;
-	private pasteIdsBeforeInput?: ReadonlySet<number>;
+	private pasteReplacement?: { range: EditorRange; previousCounter: number };
 	private version = 0;
 	private disposed = false;
 
@@ -142,21 +143,41 @@ export class StylizedDesignEditor extends CustomEditor {
 			insertCharacter(text, range ? true : skipUndoCoalescing);
 		};
 		editor.insertTextAtCursorInternal = (text) => {
-			if (text && (editor.isInPaste || clipboardContext.getStore()?.editor === this)) {
-				const range = this.getActiveEditorRange();
-				// Pi already captured the undo state for bracketed or programmatic paste.
+			if (text) {
+				const paste = editor.isInPaste ? this.pasteReplacement : undefined;
+				const clipboard = clipboardContext.getStore()?.editor === this;
+				const range = paste?.range ?? (clipboard ? this.getActiveEditorRange() : null);
 				if (range) {
-					// Pi inserts a separating space before a pasted path based on the
-					// old cursor. A replacement has its own exact boundaries; remove
-					// only that synthetic space, never whitespace from the clipboard.
-					if (editor.isInPaste && /^[./~]/.test(editor.pasteBuffer) && text.startsWith(" ")) {
-						text = text.slice(1);
-					}
+					if (paste) text = this.removePasteSeparator(text, paste.previousCounter);
+					// Pi already saved undo. Do not delete until it delivers nonempty input.
 					this.deleteSelectionRange(range, { snapshot: false, notify: false });
 				}
 			}
 			insertText(text);
 		};
+	}
+
+	private removePasteSeparator(text: string, previousCounter: number): string {
+		const editor = this.insertionInternals;
+		// Pi may prefix paths with a space based on the old cursor. Never remove
+		// whitespace supplied by the user, even when pasting a literal marker.
+		if (!/^[./~]/.test(editor.pasteBuffer)) return text;
+		const id = editor.pasteCounter;
+		if (id === previousCounter) return text.startsWith(" ") ? text.slice(1) : text;
+
+		const stored = editor.pastes.get(id);
+		if (!stored?.startsWith(" ")) return text;
+		const payload = stored.slice(1);
+		// Pi 1.11 counts the separator before applying its 1000-character limit.
+		// A line-count marker stays large regardless of that one character.
+		const byChars = text.endsWith(" chars]");
+		if (byChars && payload.length === 1000) {
+			editor.pastes.delete(id);
+			editor.pasteCounter = previousCounter;
+			return payload;
+		}
+		editor.pastes.set(id, payload);
+		return byChars ? `[paste #${id} ${payload.length} chars]` : text;
 	}
 
 	override setText(text: string): void {
@@ -241,6 +262,9 @@ export class StylizedDesignEditor extends CustomEditor {
 		// Finish snapping in buffer space, after rejecting empty padding drags.
 		start.col = this.chipBoundary(layout, start.line, start.col, false);
 		end.col = this.chipBoundary(layout, end.line, end.col, true);
+		// Snap before slicing: deletion, marker cleanup and copying must agree.
+		start.col = this.markerBoundary(start.line, start.col, false);
+		end.col = this.markerBoundary(end.line, end.col, true);
 		const selected = this.insertionInternals.state.lines.slice(start.line, end.line + 1);
 		selected[selected.length - 1] = selected[selected.length - 1]!.slice(0, end.col);
 		selected[0] = selected[0]!.slice(start.col);
@@ -316,7 +340,6 @@ export class StylizedDesignEditor extends CustomEditor {
 		range: EditorRange,
 		{ snapshot = true, notify = true }: { snapshot?: boolean; notify?: boolean } = {},
 	): void {
-		range = this.expandMarkerBounds(range);
 		this.version++;
 		if (snapshot) this.insertionInternals.pushUndoSnapshot();
 		this.insertionInternals.cancelAutocomplete();
@@ -336,7 +359,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		if (range.selectedText.includes("[paste #")) {
 			for (const match of range.selectedText.matchAll(/\[paste #(\d+)\b/g)) {
 				const id = Number(match[1]);
-				if (this.pasteIdsBeforeInput && !this.pasteIdsBeforeInput.has(id)) continue;
+				if (this.pasteReplacement && id > this.pasteReplacement.previousCounter) continue;
 				if (!lines.some((line) => line.includes("[paste #" + id + " ") || line.includes("[paste #" + id + "]"))) {
 					this.insertionInternals.pastes.delete(id);
 				}
@@ -385,6 +408,8 @@ export class StylizedDesignEditor extends CustomEditor {
 		if (lastLine === 0 && lastCol === 0) return;
 		this.clearActiveSelection();
 		this.internalSelection = { anchorLine: 0, anchorCol: 0, focusLine: lastLine, focusCol: lastCol };
+		// Repositioning ends both typing coalescence and yank-pop eligibility.
+		this.insertionInternals.lastAction = null;
 		this.insertionInternals.state.cursorLine = lastLine;
 		this.insertionInternals.setCursorCol(lastCol);
 		this.tui?.requestRender?.();
@@ -455,31 +480,18 @@ export class StylizedDesignEditor extends CustomEditor {
 		return this.getInternalSelectionRange() ?? this.getEditorSelectionRange();
 	}
 
-	private expandMarkerBounds(range: EditorRange): EditorRange {
-		const lines = this.insertionInternals.state.lines;
-		const snap = (line: number, col: number, end: boolean): number => {
-			const text = lines[line] ?? "";
-			if (!text.includes("[paste #")) return col;
-			for (const { segment, index } of this.insertionInternals.segment(text, "grapheme")) {
-				const after = index + segment.length;
-				if (index < col && col < after && PASTE_MARKER.test(segment)) return end ? after : index;
-				if (index >= col) break;
-			}
-			return col;
-		};
-		return {
-			...range,
-			startCol: snap(range.startLine, range.startCol, false),
-			endCol: snap(range.endLine, range.endCol, true),
-		};
-	}
-
-	private getExpandedSelectionText(range: EditorRange): string {
-		const { startLine, startCol, endLine, endCol } = this.expandMarkerBounds(range);
-		const selected = this.insertionInternals.state.lines.slice(startLine, endLine + 1);
-		selected[selected.length - 1] = selected[selected.length - 1]!.slice(0, endCol);
-		selected[0] = selected[0]!.slice(startCol);
-		return this.insertionInternals.expandPasteMarkers(selected.join("\n"));
+	// A narrow row may contain only a fragment of a marker. Segment the full
+	// logical line so Pi, not a label-shaped literal, decides which IDs are live.
+	private markerBoundary(line: number, col: number, end: boolean): number {
+		const editor = this.insertionInternals;
+		const text = editor.state.lines[line] ?? "";
+		if (!editor.pastes.size || !text.includes("[paste #")) return col;
+		for (const { segment, index } of editor.segment(text, "grapheme")) {
+			if (index >= col) break;
+			const after = index + segment.length;
+			if (col < after && PASTE_MARKER.test(segment)) return end ? after : index;
+		}
+		return col;
 	}
 
 	private snapshotSelection(range: EditorRange | null): SelectionSnapshot {
@@ -525,7 +537,8 @@ export class StylizedDesignEditor extends CustomEditor {
 		const snapshot = this.snapshotSelection(selection);
 		try {
 			if (selection) {
-				await (this.services.copyText ?? copyToClipboard)(this.getExpandedSelectionText(selection));
+				const text = this.insertionInternals.expandPasteMarkers(selection.selectedText);
+				await (this.services.copyText ?? copyToClipboard)(text);
 			} else if (!tui.copyActiveSelectionToClipboard) {
 				this.showClipboardError("copy");
 				return;
@@ -582,12 +595,15 @@ export class StylizedDesignEditor extends CustomEditor {
 			this.version++;
 			// A paste chunk can itself look like a shortcut. Only the Editor's
 			// bracketed-paste decoder should see it, not CustomEditor's shortcuts.
-			const previous = this.pasteIdsBeforeInput;
-			this.pasteIdsBeforeInput = new Set(this.insertionInternals.pastes.keys());
+			// Pi registers a large paste before insertion. Resolve the old selection
+			// while a literal matching the incoming ID is still ordinary text.
+			const previous = this.pasteReplacement;
+			const range = this.getActiveEditorRange();
+			this.pasteReplacement = range ? { range, previousCounter: this.insertionInternals.pasteCounter } : undefined;
 			try {
 				return Editor.prototype.handleInput.call(this, data);
 			} finally {
-				this.pasteIdsBeforeInput = previous;
+				this.pasteReplacement = previous;
 			}
 		}
 		if (data.startsWith("\x1b") && isKeyRelease(data)) return;
@@ -658,6 +674,7 @@ export class StylizedDesignEditor extends CustomEditor {
 			this.deleteSelectionRange(selection);
 		} else if (collapse && selection) {
 			this.internalSelection = null;
+			this.insertionInternals.lastAction = null;
 			this.insertionInternals.state.cursorLine = left ? selection.startLine : selection.endLine;
 			this.insertionInternals.setCursorCol(left ? selection.startCol : selection.endCol);
 			tui.requestRender();
@@ -688,8 +705,16 @@ export class StylizedDesignEditor extends CustomEditor {
 		}
 		const baseResult = super.handleMouse(event);
 		if (baseResult) {
-			// A click positions the cursor -> collapse any Ctrl+A selection
-			if (event.type === "click") this.clearInternalSelection();
+			if (event.type === "click") {
+				this.clearInternalSelection();
+				const editor = this.insertionInternals;
+				if (event.button === "left" && event.y > 0 && event.y <= editor.renderedVisibleLineCount) {
+					// Pi hit-tests a row fragment. Match its intact-marker click behavior.
+					const { cursorLine, cursorCol } = editor.state;
+					const col = this.markerBoundary(cursorLine, cursorCol, false);
+					if (col !== cursorCol) editor.setCursorCol(col);
+				}
+			}
 			return baseResult;
 		}
 		// Press/drag/release stay unhandled for the renderer's native selection, but a fresh press
