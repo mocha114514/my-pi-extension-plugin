@@ -17,6 +17,7 @@ export const en = {
   "plugin.delete-guard.name": "Deletion approval",
   "plugin.delete-guard.desc": "Each deletion is approved independently: the main AI waits up to 60s for the user; child deletions wait for supervisor approval without a timeout",
   "deleteGuard.title": "Deletion requires your approval",
+  "deleteGuard.preferencesError": "MPEP plugin settings are invalid or unreadable. Each deletion still requires your approval.",
   "deleteGuard.tool": "Tool: {name}",
   "deleteGuard.cwd": "Working directory: {path}",
   "deleteGuard.rules": "Detected: {rules}",

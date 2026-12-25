@@ -18,6 +18,7 @@ export const zhCN = {
   "plugin.delete-guard.name": "删除操作审批",
   "plugin.delete-guard.desc": "每次删除独立审批：主 AI 等待用户批准，60 秒超时阻止；子代理不限时等待主 AI 审批",
   "deleteGuard.title": "删除操作需要你的批准",
+  "deleteGuard.preferencesError": "MPEP 插件开关配置有误或无法读取，删除操作仍需逐次审批。",
   "deleteGuard.tool": "工具：{name}",
   "deleteGuard.cwd": "工作目录：{path}",
   "deleteGuard.rules": "命中规则：{rules}",

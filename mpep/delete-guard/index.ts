@@ -15,6 +15,7 @@ interface RunnerGuard {
 	sessionId: string;
 	lifetime: AbortController;
 	queue: ApprovalQueue;
+	preferencesErrorReported?: boolean;
 	warnAboutOrder: (ctx: ExtensionContext) => void;
 }
 
@@ -151,8 +152,29 @@ export function installManagedDeleteGuard(pi: ExtensionAPI, entryUrl: string): v
 	registerDeleteGuard(pi, true, entry, true);
 }
 
+function reportPreferencesError(guard: RunnerGuard, ctx: ExtensionContext): void {
+	// Duplicate factories and repeated starts share this runner, not a process-wide flag.
+	if (guard.preferencesErrorReported) return;
+	guard.preferencesErrorReported = true;
+	try {
+		const message = t("deleteGuard.preferencesError");
+		if (ctx.hasUI) ctx.ui.notify(message, "error");
+		else console.warn(message);
+	} catch {
+		// An unavailable notification channel must not interfere with approval.
+	}
+}
+
 function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, managed = false): void {
-	if (!isPluginEnabled("delete-guard")) return;
+	let preferencesFailed = false;
+	try {
+		if (!isPluginEnabled("delete-guard")) return;
+	} catch (error) {
+		// Only ordinary Pi can fall back to per-call human approval. Child startup
+		// and managed registration must propagate the original configuration error.
+		if (child || managed) throw error;
+		preferencesFailed = true;
+	}
 	const owner = Symbol();
 
 	const bind = (ctx: ExtensionContext, starting = false): RunnerGuard | null | undefined => {
@@ -169,6 +191,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 				current.owner = owner;
 				current.warnAboutOrder = makeOrderWarning(entry);
 			}
+			if (preferencesFailed) reportPreferencesError(current, ctx);
 			return current;
 		}
 		const guard: RunnerGuard = {
@@ -181,6 +204,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 		};
 		installations.set(key, guard);
 		current?.lifetime.abort();
+		if (preferencesFailed) reportPreferencesError(guard, ctx);
 		return guard;
 	};
 
