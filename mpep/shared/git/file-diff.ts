@@ -14,7 +14,7 @@ import { constants } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { GIT_PREVIEW_MAX_BYTES as MAX_BYTES, runGit, resolveGitPath } from "./command.ts";
-import type { GitChangeFile } from "./changes.ts";
+import { type GitChangeFile, readWorkspaceHead } from "./changes.ts";
 import type { GitCommit } from "./history.ts";
 
 export type GitFileSource =
@@ -38,6 +38,7 @@ export interface GitTextDiff {
 
 export type GitFileDiff =
 	| GitTextDiff
+	| { kind: "stale" }
 	| { kind: "binary" | "unavailable" | "tooLarge" };
 
 /** Status entries may carry the HEAD blob recorded by porcelain v2. The public file type does not. */
@@ -526,23 +527,6 @@ async function readRegularFile(path: string, size: number, signal?: AbortSignal)
 	}
 }
 
-async function readHead({ root, signal }: DiffRequest): Promise<string | null | undefined> {
-	let output: Buffer | undefined;
-	try {
-		output = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal });
-	} catch (error) {
-		if (limitError(error)) throw new DiffLimitError();
-		signal?.throwIfAborted();
-		// A quiet missing HEAD is exit 1. Any other failure is not an empty history.
-		if ((error as { code?: number | string }).code === 1) return null;
-		return undefined;
-	}
-	if (!Buffer.isBuffer(output)) return undefined;
-	const hash = output.toString("utf8").trim();
-	if (!hash) return null;
-	return isOid(hash) ? hash.toLowerCase() : undefined;
-}
-
 async function revisionReady(request: DiffRequest, hash: string): Promise<boolean | undefined> {
 	const info = await describeObject(request, hash);
 	if (info === undefined) return undefined;
@@ -625,17 +609,18 @@ export async function readGitFileDiff(
 		signal?.throwIfAborted();
 		if (!file?.path || !resolveGitPath(root, file.path)) return { kind: "unavailable" };
 		if (file.originalPath && !resolveGitPath(root, file.originalPath)) return { kind: "unavailable" };
-		// The change list already asked Git, which classified this path as binary.
-		if (file.kind === "binary") return { kind: "binary" };
 		if (source.kind === "workspace") {
-			const head = await readHead(request);
+			const head = await readWorkspaceHead(root, signal);
 			signal?.throwIfAborted();
-			if (head === undefined) return { kind: "unavailable" };
+			// Check the list baseline before using even a recorded rename blob or binary flag.
+			if (file.workspaceHead !== undefined && file.workspaceHead !== head) return { kind: "stale" };
+			if (file.kind === "binary") return { kind: "binary" };
 			const sides = await readWorkspaceSide(request, file, head);
 			signal?.throwIfAborted();
 			return combine(sides.before, sides.after);
 		}
 		if (source.kind === "commit") {
+			if (file.kind === "binary") return { kind: "binary" };
 			const sides = await readCommitSide(request, source.commit, file);
 			if (!sides) return { kind: "unavailable" };
 			signal?.throwIfAborted();

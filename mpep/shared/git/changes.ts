@@ -27,6 +27,8 @@ export const GIT_CHANGE_CATEGORIES: readonly GitChangeCategory[] = [
 
 export interface GitChangeFile {
 	path: string;
+	/** Commit used for counts: null before the first commit, omitted outside the workspace list. */
+	workspaceHead?: string | null;
 	originalPath?: string;
 	categories: GitChangeCategory[];
 	additions: number | null;
@@ -185,13 +187,27 @@ async function visitFiles(files: StatusFile[], visit: (file: StatusFile) => Prom
 	}));
 }
 
+/** Only a quiet missing HEAD denotes an unborn branch, never a failed or malformed read. */
+export async function readWorkspaceHead(root: string, signal?: AbortSignal): Promise<string | null> {
+	let output: Buffer;
+	try {
+		output = await git(root, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal });
+	} catch (error) {
+		signal?.throwIfAborted();
+		if ((error as { code?: string | number }).code === 1) return null;
+		throw error;
+	}
+	const hash = output.toString("utf8").trim().toLowerCase();
+	if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash) || /^0+$/.test(hash)) {
+		throw new Error("Invalid Git HEAD object ID");
+	}
+	return hash;
+}
+
 export async function readGitChanges(root: string, signal?: AbortSignal): Promise<GitChangeFile[]> {
 	const [status, head] = await Promise.all([
 		git(root, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], { signal }),
-		git(root, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal }).then(value => value.toString("utf8").trim()).catch(error => {
-			if ((error as { code?: string | number }).code === 1) return null;
-			throw error;
-		}),
+		readWorkspaceHead(root, signal),
 	]);
 	signal?.throwIfAborted();
 	const files = parseGitChangeFiles(status.toString("utf8")).filter(file => localPath(root, file.path) !== undefined);
@@ -212,6 +228,7 @@ export async function readGitChanges(root: string, signal?: AbortSignal): Promis
 	for (let index = 0; index + 2 < values.length; index += 3) diffAttributes.set(values[index], values[index + 2]);
 	await visitFiles(files, async file => {
 		signal?.throwIfAborted();
+		file.workspaceHead = head;
 		const target = localPath(root, file.path)!;
 		try {
 			const stat = await lstat(target).catch(error => {

@@ -281,6 +281,7 @@ export class GitCodePreviewPanel implements Component {
 	private message(): string {
 		if (this.failed) return t("gitPreview.codeFailed");
 		if (!this.data) return t("gitPreview.codeLoading");
+		if (this.data.kind === "stale") return t("gitPreview.codeStale");
 		if (this.data.kind === "binary") return t("gitPreview.codeBinary");
 		if (this.data.kind === "tooLarge") return t("gitPreview.codeTooLarge");
 		if (this.data.kind === "unavailable") return t("gitPreview.codeUnavailable");

@@ -68,6 +68,7 @@ export const en = {
   "gitPreview.findHint": "↑↓ Select · Enter Open · Esc Cancel",
   "gitPreview.codeLoading": "Reading complete file and changes…",
   "gitPreview.codeFailed": "Could not read this file. Close the preview and try again.",
+  "gitPreview.codeStale": "The current commit has changed. To refresh the list, press Esc twice, then double-click the Git area in the status bar.",
   "gitPreview.codeBinary": "This is a binary file; code preview is not available.",
   "gitPreview.codeTooLarge": "File size or diff complexity exceeds the safe preview limit (16 MiB per version).",
   "gitPreview.codeUnavailable": "This entry has no readable file content (for example, a submodule or an unavailable path).",

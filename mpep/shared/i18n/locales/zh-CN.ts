@@ -69,6 +69,7 @@ export const zhCN = {
   "gitPreview.findHint": "↑↓ 选择 · Enter 展开 · Esc 取消",
   "gitPreview.codeLoading": "正在读取完整文件和修改内容…",
   "gitPreview.codeFailed": "读取文件失败，请关闭预览后重试。",
+  "gitPreview.codeStale": "当前提交已变，请刷新后再查看。按两次 Esc 退出预览，再双击状态栏的 Git 区域。",
   "gitPreview.codeBinary": "这是二进制文件，无法进行代码预览。",
   "gitPreview.codeTooLarge": "文件大小或差异复杂度超过安全预览限制（单个版本最大 16 MiB）。",
   "gitPreview.codeUnavailable": "此条目没有可读取的文件内容，例如子模块或不可访问的路径。",
