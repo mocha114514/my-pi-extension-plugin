@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import test from "node:test";
 
-// Load the ESM implementation without importing the media factory or its decoder.
+// Use only synthetic readers; no media file or decoder process is needed.
 const protocol = () => import("../../mpep/responses-openai-hosted-tools/video-read/protocol.ts");
 const executor = () => import("../../mpep/responses-openai-hosted-tools/video-read/executor.ts");
 type Execute = Awaited<ReturnType<typeof executor>>["executeVideoCall"];
@@ -149,6 +149,23 @@ test("video: reject invalid geometry and excessive requests before decoding", as
         { fps: 120, size: { width: 4096, height: 4096 } },
     ]) assert.equal(typeof (await executeVideoCall({ ...read, frames }, sources, reader)).output, "string");
     assert.deepEqual(calls.map(call => call[0]), ["probe", "probe", "probe"]);
+});
+
+test("video: a long seek admits exactly 128 frame slots but rejects 129 before decoding", async () => {
+    const { executeVideoCall } = await executor();
+    const { reader, calls } = fixture({
+        probe: async () => ({ ...source, durationSeconds: 3700 }),
+        readFrames: async () => Array.from({ length: 128 }, (_, i) => image(3600 + i / 20)),
+    });
+    const selection: Call = {
+        ...read, start_seconds: 3600, end_seconds: 3606.4, modalities: ["frames"], frames: { fps: 20 },
+    };
+    const { output } = await executeVideoCall(selection, sources, reader);
+    assert.ok(typeof output === "object" && "frames" in output);
+    assert.equal(output.frames?.length, 128);
+    const over = await executeVideoCall({ ...selection, end_seconds: 3606.400001 }, sources, reader);
+    assert.match(String(over.output), /too large/);
+    assert.deepEqual(calls.map(call => call[0]), ["probe", "frames", "probe"]);
 });
 
 test("video: invalid frame order, exclusive end, malformed WAV, short or shifted audio fail closed", async () => {

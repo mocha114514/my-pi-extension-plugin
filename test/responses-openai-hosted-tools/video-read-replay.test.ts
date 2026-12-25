@@ -197,7 +197,7 @@ test("video replay: match Pi's normalized arguments, not raw JSON spelling or ed
     assert.equal(f.probes(), 1);
 });
 
-test("video replay: keep completed function and grammar inputs when item snapshots are sparse", async () => {
+test("video replay: keep function and grammar inputs and namespaces when item snapshots are sparse", async () => {
     const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
     const { processResponsesStream } = await import("@earendil-works/pi-ai/api/openai-responses-shared");
     const { VideoStream } = await import("../../mpep/responses-openai-hosted-tools/video-read/replay.ts");
@@ -211,12 +211,12 @@ test("video replay: keep completed function and grammar inputs when item snapsho
     const stream = new VideoStream();
     async function* events() {
         yield { type: "response.created", response: { id: response.id } };
-        yield { type: "response.output_item.added", output_index: 0, item: fn };
+        yield { type: "response.output_item.added", output_index: 0, item: { ...fn, namespace: "tools" } };
         yield { type: "response.output_item.added", output_index: 1, item: custom };
         yield { type: "response.function_call_arguments.delta", output_index: 0, delta: '{"query":' };
         yield { type: "response.custom_tool_call_input.delta", output_index: 1, delta: "return" };
         yield { type: "response.custom_tool_call_input.done", output_index: 1, input: code };
-        yield { type: "response.output_item.done", output_index: 1, item: custom };
+        yield { type: "response.output_item.done", output_index: 1, item: { ...custom, namespace: "scripts" } };
         yield { type: "response.function_call_arguments.done", output_index: 0, arguments: search.arguments };
         yield { type: "response.output_item.done", output_index: 0, item: fn };
         yield { type: "response.output_item.done", output_index: 2, item: metadata };
@@ -232,6 +232,11 @@ test("video replay: keep completed function and grammar inputs when item snapsho
     assert.ok(pending);
     const next = f.render([...history, message, searchResult, result]);
     const grammar = next.input.find(item => item.type === "custom_tool_call")!;
+    assert.equal(next.input.find(item => item.type === "function_call")?.namespace, "tools");
+    assert.equal(grammar.namespace, "scripts");
+    grammar.namespace = "other";
+    await assert.rejects(f.send(next, pending), /history/);
+    grammar.namespace = "scripts";
     assert.equal(grammar.input, code);
     grammar.input = "return 'edited';";
     await assert.rejects(f.send(next, pending), /history/);
@@ -239,9 +244,26 @@ test("video replay: keep completed function and grammar inputs when item snapsho
     grammar.input = code;
     const replay = await f.send(next, pending);
     const start = first.payload.input.length;
-    assert.deepEqual(replay.payload.input.slice(start, start + 2), [search, { ...custom, input: code }]);
+    assert.deepEqual(replay.payload.input.slice(start, start + 2), [
+        { ...search, namespace: "tools" }, { ...custom, input: code, namespace: "scripts" },
+    ]);
+    assert.ok(!("namespace" in fn) && !("namespace" in custom));
     assert.equal(fn.arguments, "");
     assert.ok(!("input" in custom));
+});
+
+test("video replay: conflicting namespaces in a stream never grant a continuation", async () => {
+    const { VideoStream } = await import("../../mpep/responses-openai-hosted-tools/video-read/replay.ts");
+    const event = { ...turn(searchResult), message: searched };
+    const initial = { ...search, namespace: "tools" };
+    const changed = { ...search, namespace: "other" };
+    for (const [done, final] of [[changed, search], [search, changed]]) {
+        const stream = new VideoStream();
+        stream.observe({ type: "response.output_item.added", output_index: 0, item: initial });
+        stream.observe({ type: "response.output_item.done", output_index: 0, item: done });
+        stream.observe({ type: "response.completed", response: { output: [final, metadata] } });
+        assert.throws(() => stream.finish(event, true), /history/);
+    }
 });
 
 test("video replay: reject changed history, calls, results and incomplete synthetic tool loads before reading", async () => {

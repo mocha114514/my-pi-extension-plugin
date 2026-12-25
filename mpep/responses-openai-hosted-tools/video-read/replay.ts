@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { MediaReader } from "../../shared/media/types.ts";
 import { executeVideoCall, type AuthorizedVideos } from "./executor.ts";
@@ -35,6 +36,7 @@ export class VideoStream {
     private readonly done = new Map<number, Item>();
     private readonly started = new Set<number>();
     private readonly inputs = new Map<number, string>();
+    private readonly namespaces = new Map<number, string>();
     private responseId?: string;
     private output?: Item[];
     private invalid = false;
@@ -64,6 +66,14 @@ export class VideoStream {
             }
             if (native(event.item)) this.started.add(index);
             if (event.item.type === "function_call" || event.item.type === "custom_tool_call") {
+                // Pi initializes the namespace on added and retains it when done
+                // omits it. Never resolve contradictory snapshots by guessing.
+                const namespace = event.item.namespace;
+                if (namespace !== undefined) {
+                    const known = this.namespaces.get(index);
+                    if (typeof namespace !== "string" || (known !== undefined && known !== namespace)) this.invalid = true;
+                    else this.namespaces.set(index, namespace);
+                }
                 const value = event.item.type === "function_call" ? event.item.arguments : event.item.input;
                 if (typeof value === "string" && value) this.inputs.set(index, value);
                 else if (event.type === "response.output_item.added") this.inputs.set(index, "");
@@ -106,6 +116,12 @@ export class VideoStream {
         // Copy only sparse calls. Never mutate the adapter's event or replace
         // nonempty terminal arguments that must pass the projection check.
         this.output = items.map((item, index) => {
+            const namespace = this.namespaces.get(index);
+            if (namespace !== undefined) {
+                if (item.type !== "function_call" && item.type !== "custom_tool_call") this.invalid = true;
+                else if (item.namespace === undefined) item = { ...item, namespace };
+                else if (item.namespace !== namespace) this.invalid = true;
+            }
             if (item.type === "function_call" && !item.arguments && this.inputs.get(index)) {
                 return { ...item, arguments: this.inputs.get(index) };
             }
@@ -115,6 +131,7 @@ export class VideoStream {
             return item;
         });
         this.inputs.clear();
+        this.namespaces.clear();
     }
 
     finish(event: TurnEndEvent, involved: boolean): Item[] | undefined {
@@ -138,6 +155,8 @@ type ClientCall = VideoCall | OrdinaryCall;
 export interface SentRequest {
     /** Pi's projection, before the video bridge added any raw items. */
     baseline: VideoPayload;
+    /** Only recorded when Pi and the finalized request agree on the effort protocol. */
+    effortMode?: EffortMode;
     /** The actual stateless wire input, including this run's earlier media. */
     input: Item[];
     ids: Set<string>;
@@ -224,6 +243,23 @@ function effortUpdate(item: Item | undefined): boolean {
         isDeepStrictEqual(item, { type: "configuration_update", reasoning: { effort } });
 }
 
+type EffortMode = "updates" | "off";
+
+/** Pi 1.11 uses a fixed medium baseline with updates. Turning thinking off
+ * switches to a single top-level effort and omits even historical updates. */
+export function piEffortMode(model: Model<Api>, payload: unknown): EffortMode | undefined {
+    const compat = model.compat;
+    if (model.api !== "openai-responses" || !model.reasoning || !compat ||
+        !("supportsMidConvoEffort" in compat) || compat.supportsMidConvoEffort !== true ||
+        !record(payload) || !Array.isArray(payload.input) || !record(payload.reasoning)) return;
+
+    if (payload.reasoning.effort === "medium" && typeof payload.reasoning.summary === "string" &&
+        effortUpdate(payload.input.at(-1))) return "updates";
+    if (model.provider !== "github-copilot" && model.thinkingLevelMap?.off !== null &&
+        isDeepStrictEqual(payload.reasoning, { effort: model.thinkingLevelMap?.off ?? "none" }) &&
+        !payload.input.some(item => item?.type === "configuration_update")) return "off";
+}
+
 function validateTail(tail: Item[], calls: ClientCall[]): void {
     const ids = new Set(calls.map(call => call.call_id));
     for (let i = 0; i < tail.length; i++) {
@@ -250,7 +286,7 @@ function validateTail(tail: Item[], calls: ClientCall[]): void {
  * reconstructs message annotations and serializes tool results itself. Replacing
  * this one span (not the entire new request) preserves queued user/system items.
  */
-function align(previous: Pending, payload: VideoPayload) {
+function align(previous: Pending, payload: VideoPayload, effortMode?: EffortMode) {
     const { baseline, output } = previous;
     const { input } = payload;
     // Pi owns the live local loadout. Never union it with the old declarations:
@@ -262,6 +298,12 @@ function align(previous: Pending, payload: VideoPayload) {
 
     let history = baseline.input;
     let wire = previous.input;
+    if (previous.effortMode === "updates" && effortMode === "off") {
+        // Mirror only this serializer transition. Keep the ordinary prefix
+        // comparison below intact and do not replay stale effort on the wire.
+        history = history.filter(item => !effortUpdate(item));
+        wire = wire.filter(item => !effortUpdate(item));
+    }
     if (history.some(item => item.type === "tool_search_call") && !input.some(item => item.type === "tool_search_call")) {
         // On removal/redefinition Pi folds all earlier synthetic loads into the
         // current top-level tools. Remove exactly the same pairs from the wire.
@@ -352,12 +394,13 @@ export async function prepareVideoRequest(
     sources: AuthorizedVideos,
     reader: MediaReader,
     signal: AbortSignal,
+    effortMode?: EffortMode,
 ): Promise<{ sent: SentRequest; payload: VideoPayload }> {
     signal.throwIfAborted();
     if (!previous && !sources.size) {
         // No media to splice. Leave even the transport and include options to Pi.
         // If this reply attaches a file, planContinuation checks the baseline then.
-        return { sent: { baseline: payload, input: payload.input, ids: new Set(), rounds: 0 }, payload };
+        return { sent: { baseline: payload, effortMode, input: payload.input, ids: new Set(), rounds: 0 }, payload };
     }
     requireStateless(payload);
     let input: Item[];
@@ -373,7 +416,7 @@ export async function prepareVideoRequest(
         rounds = previous.rounds + Number(previous.hasVideoCalls);
         if (rounds > MAX_VIDEO_ROUNDS) throw new Error("Video continuation limit reached.");
         for (const id of [...previous.ids, ...previous.added]) if (!sources.has(id)) throw alignmentError();
-        const { wire, ordinary, tail } = align(previous, payload);
+        const { wire, ordinary, tail } = align(previous, payload, effortMode);
         input = [...wire, ...previous.output];
         for (const call of previous.calls) {
             if ("video_id" in call) {
@@ -389,7 +432,7 @@ export async function prepareVideoRequest(
     const include = new Set(Array.isArray(payload.include) ? payload.include : []);
     include.add("reasoning.encrypted_content");
     return {
-        sent: { baseline: payload, input, ids: new Set(sources.keys()), rounds },
+        sent: { baseline: payload, effortMode, input, ids: new Set(sources.keys()), rounds },
         payload: { ...payload, store: false, include: [...include], input },
     };
 }

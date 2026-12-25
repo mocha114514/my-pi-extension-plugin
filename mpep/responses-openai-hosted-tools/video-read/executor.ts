@@ -1,5 +1,11 @@
 import { Buffer } from "node:buffer";
-import type { MediaAudio, MediaFrame, MediaProbe, MediaReader } from "../../shared/media/types.ts";
+import {
+    frameSlotCount,
+    type MediaAudio,
+    type MediaFrame,
+    type MediaProbe,
+    type MediaReader,
+} from "../../shared/media/index.ts";
 import {
     parseVideoCall,
     type VideoCall,
@@ -131,7 +137,7 @@ async function readInterval(
             return "Crop is outside the video frame.";
         }
         const { width, height } = size ?? crop ?? info;
-        const count = Math.ceil(seconds * fps);
+        const count = frameSlotCount(interval, fps);
         if (fps > MAX_FPS || count > MAX_FRAMES || width > MAX_EDGE || height > MAX_EDGE ||
             width * height * count > MAX_TOTAL_PIXELS) return smallerRead;
 

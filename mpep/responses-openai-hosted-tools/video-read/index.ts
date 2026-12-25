@@ -13,6 +13,7 @@ import {
 import {
     alignmentError,
     clientPayload,
+    piEffortMode,
     planContinuation,
     prepareVideoRequest,
     VideoStream,
@@ -252,6 +253,9 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
             onPayload: async (payload, requested) => {
                 signal.throwIfAborted();
                 current.waitingForRoute = false;
+                // A hook can edit the payload in place. Its edits alone cannot
+                // establish that Pi switched the effort protocol.
+                const mode = piEffortMode(requested, payload);
                 const replacement = await onPayload(payload, requested);
                 const finalized = replacement === undefined ? payload : replacement;
                 signal.throwIfAborted();
@@ -278,7 +282,8 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
                         prepared = retry;
                         retry = undefined;
                     } else {
-                        prepared = await prepareVideoRequest(finalized, current.pending, sources, media, signal);
+                        const effortMode = mode && mode === piEffortMode(requested, finalized) ? mode : undefined;
+                        prepared = await prepareVideoRequest(finalized, current.pending, sources, media, signal, effortMode);
                     }
                     signal.throwIfAborted();
                     if (!owns(current, current.ctx) || !enabled(requested)) throw alignmentError();

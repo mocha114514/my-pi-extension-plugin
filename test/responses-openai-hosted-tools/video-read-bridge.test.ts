@@ -321,6 +321,87 @@ test("video: done-only ordering, incomplete responses and normally terminated or
     assert.deepEqual(terminated.reads, [`probe:${path}`]);
 });
 
+async function checkEffortSwitch(scenario: "off" | "forged" | "edited") {
+    const { normalizeContext } = await import("@earendil-works/pi-ai");
+    const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
+    const route: Model<"openai-responses"> = {
+        ...model, api: "openai-responses", baseUrl: "https://fixture.invalid/v1", reasoning: true,
+        contextWindow: 32000, maxTokens: 1024, compat: { supportsMidConvoEffort: true },
+    };
+    const f = await fixture();
+    const id = await f.register();
+    await f.emit("agent_end");
+    await f.start();
+
+    // Let the installed adapter build both payloads, including providerThinkingLevel.
+    // Replace only fetch: no credentials, service or real media are involved.
+    const raw: Wire[] = [];
+    const sent: Wire[] = [];
+    async function round(reasoning: "high" | undefined, output: Wire[]) {
+        const messages = (await f.emit("context_with_system", { messages: f.history }))?.messages ?? f.history;
+        const context = normalizeContext({ messages: messages as Message[] });
+        const options = f.bridge.wrapOptions(route, {
+            ...f.original, reasoning, apiKey: "offline", maxRetries: 0,
+            async onPayload(payload, requested) {
+                raw.push(structuredClone(payload) as Wire);
+                if (raw.length === 3) {
+                    const next = payload as Wire;
+                    if (scenario === "forged") {
+                        next.reasoning = { effort: "none" };
+                        next.input = next.input.filter((item: Wire) => item.type !== "configuration_update");
+                    } else if (scenario === "edited") {
+                        next.input.find((item: Wire) => item.role === "user").content[0].text = "changed";
+                    }
+                }
+                return f.original.onPayload!(payload, requested);
+            },
+            async fetch(input, init) {
+                sent.push(await new Request(input, init).json() as Wire);
+                const response = { id: `resp_effort_${sent.length}`, status: "completed", output };
+                const events = [
+                    ...output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
+                    { type: "response.completed", response },
+                ];
+                return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+                    headers: { "Content-Type": "text/event-stream" },
+                });
+            },
+        });
+        const message = await streamSimple(route, context, options).result();
+        await f.emit("message_end", { message });
+        f.history.push(message);
+        return message;
+    }
+
+    const first = await round("high", [ordinary, metadata(id)]);
+    assert.equal(first.providerThinkingLevel, "high");
+    await f.finish(first, [{
+        role: "toolResult", toolName: "lookup", toolCallId: "lookup|fc_lookup", isError: false,
+        content: [{ type: "text", text: "original result" }],
+    }]);
+    const second = await round("high", [read(id)]);
+    assert.equal(second.stopReason, "stop", second.errorMessage ?? "Expected an intermediate video read");
+    await f.finish(second);
+    const last = await round(scenario === "forged" ? "high" : undefined, [answer]);
+    if (scenario !== "off") {
+        assert.match(last.errorMessage ?? "", /history/);
+        assert.equal(sent.length, 2);
+        assert.ok(!f.reads.some(entry => entry.startsWith("frames:")));
+        return;
+    }
+    const update = (item: Wire) => item.type === "configuration_update";
+    assert.equal(raw[1].input.filter(update).length, 2);
+    assert.deepEqual(raw[2].reasoning, { effort: "none" });
+    assert.deepEqual(raw[2].input, raw[1].input.filter((item: Wire) => !update(item)));
+    assert.equal(last.stopReason, "stop", last.errorMessage ?? "Expected the final response");
+    assert.deepEqual(sent[2].input.slice(0, -2), sent[1].input.filter((item: Wire) => !update(item)));
+    assert.deepEqual(sent[2].input.slice(-2).map((item: Wire) => item.type), ["video_read_call", "video_read_call_output"]);
+}
+
+test("video: Pi turns off the entire effort timeline without changing ordinary history", () => checkEffortSwitch("off"));
+test("video: a payload hook cannot fake the effort switch", () => checkEffortSwitch("forged"));
+test("video: turning off effort does not allow edited history", () => checkEffortSwitch("edited"));
+
 async function preparedRead() {
     const f = await fixture();
     const id = await f.register();
