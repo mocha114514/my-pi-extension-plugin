@@ -4,6 +4,7 @@ import { appendFile, type FileHandle, mkdir, readFile, rm, writeFile } from "nod
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { UsageLedger } from "../../mpep/usage/ledger/manager.ts" with { "resolution-mode": "import" };
+import type { OwnerState } from "../../mpep/usage/types.ts" with { "resolution-mode": "import" };
 
 const owner = { platform: "fixture", host: "offline", pid: 1, start: "synthetic" };
 
@@ -152,6 +153,7 @@ for (const detection of ["scan", "final inspection"]) {
 		await cleanup(store);
 		const marked = await store.baseline(source.id);
 		assert.ok(marked?.invalid);
+		assert.equal(store.progress.incomplete, true);
 		assert.deepEqual(marked, { ...original, invalid: marked.invalid });
 		assert.ok(store.progress.warnings.some(warning => warning.includes(source.id)));
 		const markerId = store.ledger.lastLogId;
@@ -179,7 +181,7 @@ function failJournalRead(t: TestContext, store: UsageLedger, target: number) {
 }
 
 // Use the production journal/ledger stages with synthetic sources and no process probes.
-async function baselineFixture(t: TestContext, increment = 0) {
+async function baselineFixture(t: TestContext, increment = 0, kind = "assistant") {
 	const root = await isolatedRoot(t);
 	const { UsageLedger } = await import("../../mpep/usage/ledger/manager.ts");
 	const { Recorder } = await import("../../mpep/usage/ledger/recorder.ts");
@@ -191,7 +193,7 @@ async function baselineFixture(t: TestContext, increment = 0) {
 		...emptyTotals(),
 		type: "usage" as const,
 		timestamp: Date.UTC(2026, 3, 1),
-		kind: "assistant",
+		kind,
 		provider: "p",
 		model: "m",
 		calls: 1,
@@ -219,6 +221,176 @@ async function baselineFixture(t: TestContext, increment = 0) {
 		source: join(root, "now", "A.jsonl"),
 	};
 }
+
+// A second window reads only the shared artifacts, never the writer's in-memory error.
+// Drive the same stages as UsageLedger.run without taking a real process lock.
+async function peerReport(root: string, state: OwnerState) {
+	const { UsageLedger } = await import("../../mpep/usage/ledger/manager.ts");
+	const { cleanup } = await import("../../mpep/usage/ledger/cleanup.ts");
+	const { UsageJob } = await import("../../mpep/usage/ui/controller.ts");
+	const peer = new UsageLedger(root, { probe: async () => state });
+	const job = new UsageJob({
+		async run(notify) {
+			await peer.scan(await peer.initialize());
+			await cleanup(peer);
+			peer.update("done");
+			notify?.(peer.progress);
+			return peer.ledger;
+		},
+	});
+	await job.promise;
+	assert.equal(job.error, undefined);
+	return job;
+}
+
+for (const tail of ["absent", "partial", "complete"]) {
+	test(`a peer respects the last confirmed boundary: uncertain tail ${tail}`, async t => {
+		const root = await isolatedRoot(t);
+		const { Recorder, UncertainUsageWrite, quarantinePath } = await import("../../mpep/usage/ledger/recorder.ts");
+		const { makeUsageRow } = await import("../../mpep/usage/session-usage.ts");
+		const writer = new Recorder(root, owner, "writer");
+		const row = (input: number) => makeUsageRow(
+			{ input }, "assistant:chat:openai-completions", "p", "m", Date.UTC(2026, 3, 1),
+		)!;
+		await writer.start();
+		t.after(() => writer.close());
+		await writer.append(row(100));
+		const prefix = await readFile(writer.path);
+		const handle = Reflect.get(writer, "handle") as FileHandle;
+		t.mock.method(handle, "sync", async () => { throw new Error("synthetic sync failure"); });
+		if (tail !== "absent") {
+			const truncate = handle.truncate.bind(handle);
+			t.mock.method(handle, "truncate", async () => {
+				if (tail === "partial") await truncate(prefix.length + 9);
+				throw new Error("synthetic rollback failure");
+			});
+		}
+		await assert.rejects(writer.append(row(25)), UncertainUsageWrite);
+		await assert.rejects(writer.flush(), UncertainUsageWrite);
+		const original = await readFile(writer.path);
+		const marker = quarantinePath(writer.path);
+		assert.equal(await readFile(marker, "utf8"), String(prefix.length));
+
+		for (const state of ["alive", "unknown", "gone"] as const) {
+			const report = await peerReport(root, state);
+			assert.equal(report.state.incomplete, true);
+			assert.equal(report.state.ledger?.daily[0].input, 100);
+			assert.equal(report.state.ledger?.lastLogId, 1);
+			assert.equal(report.state.removed, 0);
+			if (state === "gone") assert.ok(report.state.warnings.some(w => w.includes(writer.id)));
+		}
+		assert.deepEqual(await readFile(writer.path), original);
+		assert.equal(await readFile(marker, "utf8"), String(prefix.length));
+	});
+}
+
+test("a recovered baseline ahead of a late marker is never reversed, recharged or deleted", async t => {
+	const { store, source, charge, queue } = await baselineFixture(t, 25);
+	const { quarantinePath } = await import("../../mpep/usage/ledger/recorder.ts");
+	const { sweep } = await import("../../mpep/usage/ledger/cleanup.ts");
+	const oldOffset = (await store.readJournal(1)).files[0].endOffset;
+	const retained = store.pending.get("A")!;
+	await writeFile(quarantinePath(source), String(oldOffset));
+	await rm(queue);
+	const { UsageLedger } = await import("../../mpep/usage/ledger/manager.ts");
+	const reader = new UsageLedger(store.root, { probe: async () => "unknown" });
+	await reader.scan(await reader.initialize());
+	await sweep(reader);
+	assert.equal(reader.progress.incomplete, true);
+	assert.equal(reader.pending.get("A")?.endOffset, retained.endOffset);
+	assert.equal(reader.ledger.daily[0].input, 175);
+	assert.equal(reader.ledger.lastLogId, 3);
+
+	// An unrelated writer continues to contribute, even if the marker becomes unreadable as an offset.
+	await writeFile(quarantinePath(source), "");
+	await appendFile(join(store.root, "now", "B.jsonl"), JSON.stringify(charge(5)) + "\n");
+	const job = await peerReport(store.root, "unknown");
+	assert.equal(job.state.incomplete, true);
+	assert.equal(job.state.ledger?.daily[0].input, 180);
+});
+
+test("a fence published during an inconclusive owner probe affects this report", async t => {
+	const { store, source } = await baselineFixture(t);
+	const { cleanup } = await import("../../mpep/usage/ledger/cleanup.ts");
+	const { quarantinePath } = await import("../../mpep/usage/ledger/recorder.ts");
+	const { UsageLedger } = await import("../../mpep/usage/ledger/manager.ts");
+	const reader = new UsageLedger(store.root, {
+		probe: async () => {
+			await writeFile(quarantinePath(source), String(store.pending.get("A")!.endOffset));
+			return "unknown";
+		},
+	});
+	await reader.scan(await reader.initialize());
+	assert.ok(!reader.progress.incomplete);
+	await cleanup(reader);
+	assert.equal(reader.progress.incomplete, true);
+	assert.equal(reader.ledger.daily[0].input, 150);
+	assert.equal(reader.pending.get("A")?.reason, "unknown");
+});
+
+test("incomplete reports keep local price editing; cleanup warnings and failures stay distinct", async t => {
+	const { store, source } = await baselineFixture(t, 0, "assistant:chat:openai-completions");
+	const { quarantinePath } = await import("../../mpep/usage/ledger/recorder.ts");
+	const { UsageUI, UsageJob } = await import("../../mpep/usage/ui/controller.ts");
+	const { UsagePanel } = await import("../../mpep/usage/ui/panel.ts");
+	const { buildReport } = await import("../../mpep/usage/ui/table.ts");
+	const { t: translate } = await import("../../mpep/shared/i18n/index.ts");
+	const theme = {
+		fg: (_color: string, text: string) => text,
+		bold: (text: string) => text,
+	} as Parameters<typeof buildReport>[2];
+
+	// Observe the actual background notification decision without opening a terminal or starting a timer.
+	const ui = new UsageUI();
+	const notifications: string[] = [];
+	Object.defineProperty(ui, "toast", {
+		value: (_ctx: unknown, message: string) => notifications.push(message),
+	});
+	const notice = async (job: InstanceType<typeof UsageJob>) => {
+		ui.watch(job, { hasUI: true } as Parameters<typeof ui.watch>[1]);
+		await job.promise;
+		return notifications.shift();
+	};
+	const normal = await peerReport(store.root, "unknown");
+	assert.equal(buildReport(normal, 0, theme, 160).status, translate("usage.phase.done"));
+	assert.equal(await notice(normal), translate("usage.complete"));
+	normal.state.warnings.push(translate("usage.cleanupFailed", { id: "B", error: "busy" }));
+	assert.equal(await notice(normal), translate("usage.retryPending"));
+	assert.equal(buildReport(normal, 0, theme, 160).status, translate("usage.phase.done"));
+
+	await writeFile(quarantinePath(source), String(store.pending.get("A")!.endOffset));
+	const partial = await peerReport(store.root, "alive");
+	const status = translate("usage.incomplete");
+	assert.equal(buildReport(partial, 0, theme, 160).status, status);
+	assert.equal(await notice(partial), status);
+	assert.equal(await notice(await peerReport(store.root, "gone")), status);
+	for (const rows of [40, 9]) {
+		const clicks: string[] = [];
+		const panel = new UsagePanel({
+			source: partial, days: 0, theme, modelOrder: [], rows: () => rows,
+			redraw() {}, close() {}, matches: () => false,
+			editPrice: target => clicks.push(`${target.provider}/${target.model}:${target.chatApi}`),
+		});
+		const lines = panel.render(160);
+		assert.ok(lines.some(line => line.includes(status)));
+		const y = lines.findIndex(line => line.includes("p/m"));
+		assert.ok(y >= 0);
+		const click = { type: "click", button: "left", x: lines[y].indexOf("p/m"), y };
+		panel.handleMouse(click as Parameters<typeof panel.handleMouse>[0]);
+		assert.deepEqual(clicks, ["p/m:openai-completions"]);
+	}
+
+	const failure = new UsageJob({
+		async run(notify) {
+			notify?.(partial.state);
+			throw new Error("write failed");
+		},
+	});
+	assert.equal(await notice(failure), translate("usage.failed", { error: "write failed" }));
+	const failed = buildReport(failure, 0, theme, 160);
+	assert.equal(failed.status, translate("usage.statusFailed", { error: "write failed" }));
+	assert.deepEqual(failed.models, []);
+});
 
 for (const damage of ["missing", "empty", "missing A"]) {
 	test(`usage recovery restores an older source before scanning: ${damage}`, async t => {

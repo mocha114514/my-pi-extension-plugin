@@ -5,7 +5,7 @@ import { cleanup, sweep } from "./cleanup.ts";
 import { combine, difference, newLedger } from "../data.ts";
 import { withLedgerLock } from "./lock.ts";
 import { probeOwner } from "../process/index.ts";
-import { InvalidSource, readSnapshot, sourceExists } from "./recorder.ts";
+import { InvalidSource, quarantinePath, readSnapshot, sourceExists } from "./recorder.ts";
 import {
 	atomicWrite,
 	decodeJournal,
@@ -131,7 +131,12 @@ export class UsageLedger {
 	}
 
 	private async sourceIds(): Promise<string[]> {
-		return (await readdir(join(this.root, "now")))
+		const names = await readdir(join(this.root, "now"));
+		// A marker is evidence even if its source is missing or cannot be parsed.
+		const suffix = quarantinePath(".jsonl");
+		if (names.some(name => name.endsWith(suffix) && sourceIdPattern.test(name.slice(0, -suffix.length))))
+			this.progress.incomplete = true;
+		return names
 			.filter(name => name.endsWith(".jsonl") && sourceIdPattern.test(name.slice(0, -6)))
 			.map(name => name.slice(0, -6));
 	}
@@ -262,14 +267,28 @@ export class UsageLedger {
 		if (previous?.invalid)
 			return (await sourceExists(this.root, id)) ? previous : undefined;
 		try {
-			if (
-				previous &&
-				(await stat(join(this.root, "now", `${id}.jsonl`))).size <
-					previous.endOffset
-			) {
-				return { ...previous, invalid: "截止位置缩小" };
+			const file = join(this.root, "now", `${id}.jsonl`);
+			const size = (await stat(file)).size;
+			// Read the fence after capturing the size, regardless of the owner's liveness.
+			// A newline alone does not prove that the writer synced the last row.
+			const marker = await optionalRead(quarantinePath(file));
+			let limit = size;
+			if (marker !== undefined) {
+				this.progress.incomplete = true;
+				limit = Number(marker);
+				// An unfinished marker cannot authorize any new charges. Never rewind
+				// an existing journal, including one written before the fence appeared.
+				if (
+					!Number.isSafeInteger(limit) ||
+					String(limit) !== marker ||
+					limit > size ||
+					limit <= (previous?.endOffset ?? 0)
+				) return previous;
 			}
-			const current = await readSnapshot(this.root, id, this.ledger.timeZone);
+			if (previous && size < previous.endOffset)
+				return { ...previous, invalid: "截止位置缩小" };
+			const current = await readSnapshot(this.root, id, this.ledger.timeZone, limit);
+			if (marker !== undefined && current?.endOffset !== limit) return previous;
 			if (!current) return undefined;
 			if (
 				previous &&
@@ -296,6 +315,7 @@ export class UsageLedger {
 				const previous = await this.baseline(id);
 				const current = await this.inspect(id, previous);
 				if (!current) continue;
+				if (current.invalid) this.progress.incomplete = true;
 				if (
 					!previous ||
 					current.endOffset !== previous.endOffset ||
@@ -309,6 +329,8 @@ export class UsageLedger {
 						);
 				}
 			} catch (error) {
+				// Failure to inspect a source affects totals; a cleanup retry alone does not.
+				this.progress.incomplete = true;
 				this.warn(`${id}: ${String(error)}`);
 			}
 			this.progress.scanned++;

@@ -83,6 +83,10 @@ export class UsageUI {
 	watch(job: UsageJob, ctx: ExtensionContext): void {
 		void job.promise.then(() => {
 			if (this.disposed || this.foreground || !ctx.hasUI) return;
+			if (job.error === undefined && job.state.incomplete) {
+				this.toast(ctx, t("usage.incomplete"), "warning");
+				return;
+			}
 			this.toast(
 				ctx,
 				job.error !== undefined
@@ -94,7 +98,7 @@ export class UsageUI {
 		});
 	}
 
-	private toast(ctx: ExtensionContext, message: string): void {
+	private toast(ctx: ExtensionContext, message: string, color: "accent" | "warning" = "accent"): void {
 		this.closeToast?.();
 		void ctx.ui
 			.custom<void>(
@@ -103,7 +107,7 @@ export class UsageUI {
 					this.closeToast = done;
 					return {
 						render: (width) =>
-							new Text(theme.fg("accent", message), 1, 0).render(width),
+							new Text(theme.fg(color, message), 1, 0).render(width),
 						invalidate() {},
 						dispose: () => {
 							clearTimeout(timer);

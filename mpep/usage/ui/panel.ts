@@ -195,8 +195,12 @@ export class UsagePanel implements Component {
 				x: cell.x + 2,
 				y: cell.y + 1 + status.length,
 			}));
+		// Short panels omit the status row. Keep the warning pinned without moving click targets.
+		const title = !status.length && source.state.incomplete && source.error === undefined
+			? view.status
+			: t("usage.title", { period: days ? t("usage.recentDays", { days }) : t("usage.allHistory") });
 		const label = truncateToWidth(
-			` ${t("usage.title", { period: days ? t("usage.recentDays", { days }) : t("usage.allHistory") })} `,
+			` ${title} `,
 			width - 2,
 			"",
 		);

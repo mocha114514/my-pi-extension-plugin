@@ -148,6 +148,8 @@ export async function readSnapshot(
 	root: string,
 	id: string,
 	timeZone: string,
+	// The scanner may have already captured a shorter, confirmed byte boundary.
+	readThrough?: number,
 ): Promise<SourceSnapshot | undefined> {
 	if (!sourceIdPattern.test(id)) throw new Error("Invalid source ID");
 	const file = join(root, "now", `${id}.jsonl`);
@@ -159,7 +161,7 @@ export async function readSnapshot(
 		throw error;
 	}
 	try {
-		const size = (await handle.stat()).size;
+		const size = readThrough ?? (await handle.stat()).size;
 		const formatter = dateFormatter(timeZone);
 		const decoder = new TextDecoder("utf-8", { fatal: true });
 		const totals = new Map<string, Bucket>();

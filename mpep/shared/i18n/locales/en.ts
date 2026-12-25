@@ -178,6 +178,7 @@ export const en = {
   "usage.failed": "Usage report failed: {error}",
   "usage.retryPending": "Usage report complete; some items need retrying",
   "usage.complete": "Usage report complete",
+  "usage.incomplete": "Usage report incomplete",
   "usage.recentDays": "Last {days} days",
   "usage.allHistory": "All history",
   "usage.title": "MPEP Usage  {period}",

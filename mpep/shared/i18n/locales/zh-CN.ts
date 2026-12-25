@@ -179,6 +179,7 @@ export const zhCN = {
   "usage.failed": "用量统计失败: {error}",
   "usage.retryPending": "用量统计完成，部分项目待重试",
   "usage.complete": "用量统计完成",
+  "usage.incomplete": "统计不完整",
   "usage.recentDays": "最近{days}天",
   "usage.allHistory": "全部历史",
   "usage.title": "MPEP Usage  {period}",

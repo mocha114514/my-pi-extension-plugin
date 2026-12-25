@@ -268,11 +268,13 @@ export function buildReport(
 		// The ledger finishes before standalone session usage has been merged.
 		done: t("usage.reading"),
 	};
+	// Finishing the job and certifying its totals are separate. Price edits only
+	// change the local catalog, so they still use the normal completion gate below.
 	const status = source.error !== undefined
-		? t("usage.statusFailed", { error: source.error })
-		: source.complete
-			? t("usage.phase.done")
-			: phases[state.phase];
+		? theme.fg("error", t("usage.statusFailed", { error: source.error }))
+		: state.incomplete
+			? theme.fg("warning", theme.bold(t("usage.incomplete")))
+			: theme.fg("dim", source.complete ? t("usage.phase.done") : phases[state.phase]);
 	const body: string[] = [];
 	const models: ModelCell[] = [];
 	for (const [index, row] of rows.entries()) {
@@ -313,7 +315,7 @@ export function buildReport(
 		total: rows.length ? renderRow(data[data.length - 1], true) : [],
 		cells,
 		models,
-		status: theme.fg(source.error !== undefined ? "error" : "dim", status),
+		status,
 		footers: [
 			t("usage.scan", { scanned: state.scanned, removed: state.removed }) + (state.swept ? t("usage.fullAudit") : ""),
 		],

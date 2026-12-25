@@ -23,6 +23,7 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 			// An invalid snapshot still carries the last trusted offset and totals.
 			// Keep both the source and that journal reference, even for a dead owner.
 			if (previous.invalid) {
+				store.progress.incomplete = true;
 				store.warn(`${id}: ${previous.invalid}`);
 				continue;
 			}
@@ -32,14 +33,16 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 				state = await store.probe(previous.owner);
 				identities.set(key, state);
 			}
+			// A fence can appear between the scan and the owner probe. It affects
+			// the report even when no cleanup is due. Preserve the existing retry reasons.
+			const source = join(store.root, "now", `${id}.jsonl`);
+			const quarantined = await optionalRead(quarantinePath(source)) !== undefined;
+			if (quarantined) store.progress.incomplete = true;
 			if (state !== "gone") {
 				pending.reason = state;
 				continue;
 			}
-			// Check after the owner has exited: a live writer may still be fencing a
-			// failed rollback. Even a valid-looking final line is not safe to delete.
-			const source = join(store.root, "now", `${id}.jsonl`);
-			if (await optionalRead(quarantinePath(source)) !== undefined) {
+			if (quarantined) {
 				pending.reason = "Uncertain usage write";
 				store.warn(id + ": " + pending.reason);
 				continue;
@@ -47,10 +50,12 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 			// Read the final boundary only after the original process is confirmed gone.
 			const current = await store.inspect(id, previous);
 			if (!current) {
+				store.progress.incomplete = true;
 				pending.reason = "incomplete";
 				continue;
 			}
 			if (current.invalid) {
+				store.progress.incomplete = true;
 				// Damage between scan and final inspection: commit the marker once.
 				changed.push(current);
 				store.warn(`${id}: ${current.invalid}`);

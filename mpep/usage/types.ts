@@ -81,6 +81,8 @@ export interface Progress {
 	scanned: number;
 	removed: number;
 	swept: boolean;
+	/** Report-only evidence of unreliable usage, independent of retryable cleanup warnings. */
+	incomplete?: boolean;
 	warnings: string[];
 	ledger?: Ledger;
 }
