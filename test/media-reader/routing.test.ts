@@ -11,7 +11,7 @@ import { installMediaRouting } from "../../mpep/media-reader/access/routing.ts";
 import { getMediaDeclaration } from "../../mpep/media-reader/tool/definition.ts";
 import { installResponsesOverlay } from "../../mpep/responses-ws/provider-overlay.ts";
 import { registerNativeVideoPolicy, type MediaAccess } from "../../mpep/shared/media/access.ts";
-import type { ToolAudioPlan } from "../../mpep/shared/tool-audio.ts";
+import { createToolAudioStore, type ToolAudioPlan } from "../../mpep/shared/tool-audio.ts";
 
 const model = (api: string, id = "enabled") => ({ provider: "test", id, api }) as Model<string>;
 const responses = model("openai-responses");
@@ -44,7 +44,7 @@ function parameters(context: TranscriptContext) {
 }
 
 /** Drive the real dispatcher and event hooks with in-memory requests. No Pi session or profile. */
-function fixture(plan: ToolAudioPlan = [], external?: Model<string>) {
+function fixture(plan: ToolAudioPlan = [], external?: Model<string>, hasClips = () => plan.length > 0) {
 	const active = new Set(["read_media", "codemode"]);
 	const handlers = new Map<string, (event: object, ctx: ExtensionContext) => unknown>();
 	const pi = {
@@ -73,6 +73,7 @@ function fixture(plan: ToolAudioPlan = [], external?: Model<string>) {
 	const permissions = installMediaPermissions(pi);
 	const planned: MediaAccess[] = [];
 	const dispose = installMediaRouting(ctx, rules, permissions, {
+		hasClips,
 		plan: (_context, access) => { planned.push(access); return plan; },
 	});
 	function emit(name: string, event: object, owner = ctx) {
@@ -279,6 +280,40 @@ test("media routing: Codemode-only stays a sample, and nested calls require a re
 	assert.equal(f.requireAccess("call/1", f.ctx).mode, "full");
 	f.emit("model_select", {});
 	assert.throws(() => f.requireAccess("call/1", f.ctx));
+});
+
+test("media routing: skip planning until a clip is bound, without suppressing the tool or empty slots", async t => {
+	const hooks = new Map<string, (event: object, ctx: ExtensionContext) => void>();
+	const store = createToolAudioStore({
+		on: (name: string, handler: (event: object, ctx: ExtensionContext) => void) => hooks.set(name, handler),
+	} as unknown as ExtensionAPI);
+	const f = fixture([], undefined, store.hasClips);
+	t.after(f.dispose);
+	const { context } = await f.dispatch(chat);
+	assert.ok(parameters(context)?.audio);
+	assert.equal(f.planned.length, 0);
+
+	const call = { type: "toolCall" as const, id: "clip", name: "read_media", arguments: { audio: true } };
+	const counters = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const batch = normalizeContext({ messages: [{
+		role: "assistant", api: chat.api, provider: chat.provider, model: chat.id,
+		content: [call], stopReason: "toolUse", timestamp: 1,
+		usage: { ...counters, totalTokens: 0, cost: { ...counters, total: 0 } },
+	}] });
+	assert.deepEqual(store.plan(batch, { model: chat, mode: "full" }), [
+		[{ toolCallId: "clip", toolName: "read_media", clips: [] }],
+	]);
+	const ref = store.register("clip", { startSeconds: 0, mimeType: "audio/wav", data: Buffer.alloc(2) }, "audio");
+	await f.dispatch(chat);
+	assert.equal(f.planned.length, 0);
+	const result = { toolName: "read_media", toolCallId: "clip", isError: false, details: { mpepAudio: [ref] } };
+	hooks.get("tool_result")!({ ...result, input: { audio: true } }, f.ctx);
+	hooks.get("message_end")!({ message: { ...result, role: "toolResult", timestamp: 1 } }, f.ctx);
+	await f.dispatch(chat);
+	assert.equal(f.planned.length, 1);
+	store.clear();
+	await f.dispatch(chat);
+	assert.equal(f.planned.length, 1);
 });
 
 test("media routing: concurrent owners, auxiliary requests and empty plans do not cross grants", async t => {

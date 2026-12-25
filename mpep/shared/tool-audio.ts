@@ -25,6 +25,8 @@ export type ApplyToolAudio = (payload: unknown, plan: ToolAudioPlan) => unknown;
 
 export interface ToolAudioStore {
 	register(toolCallId: string, audio: MediaAudio, source: "audio" | "video"): ToolAudioRef;
+	/** Pending registrations are not replayable until bound to a successful result. */
+	hasClips(): boolean;
 	plan(context: TranscriptContext, access: MediaAccess): ToolAudioPlan;
 	clear(): void;
 }
@@ -246,6 +248,8 @@ export function createToolAudioStore(pi: ExtensionAPI): ToolAudioStore {
 			pending.set(key, { toolCallId, audio, source });
 			return { version: 1, key, sourceToolCallId: toolCallId };
 		},
+
+		hasClips: () => clips.size > 0,
 
 		plan(context, access) {
 			return planBatches(context, (call, result) => {

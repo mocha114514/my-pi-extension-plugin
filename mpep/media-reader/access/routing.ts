@@ -15,7 +15,7 @@ export function installMediaRouting(
 	ctx: Pick<ExtensionContext, "modelRegistry" | "sessionManager">,
 	rules: MediaRules,
 	permissions: MediaPermissions,
-	audio: Pick<ToolAudioStore, "plan">,
+	audio: Pick<ToolAudioStore, "hasClips" | "plan">,
 ): () => void {
 	const { modelRegistry: registry, sessionManager: manager } = ctx;
 	const id = manager.getSessionId();
@@ -34,6 +34,8 @@ export function installMediaRouting(
 			context = route.context;
 			if (access.mode !== "full" && access.mode !== "audio-only") return { context, options };
 
+			// Keep the projected declaration even when there is no audio to replay.
+			if (!audio.hasClips()) return { context, options };
 			const adapter = getAudioAdapter(access.model.api);
 			if (!adapter) return { context, options };
 			const plan = audio.plan(context, access);
