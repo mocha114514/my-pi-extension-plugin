@@ -23,10 +23,13 @@ export function isThinkingOnlyAssistantMessage(value: unknown): boolean {
 	for (const block of value.content) {
 		if (!isRecord(block)) return false;
 		if (block.type === "thinking" && typeof block.thinking === "string") {
+			// A provider signature can carry the only replayable representation
+			// of an encrypted reasoning item. Never inspect or strip that payload.
+			if (block.redacted || block.thinkingSignature) return false;
 			hasThinking = true;
 			continue;
 		}
-		if (block.type === "text" && typeof block.text === "string" && block.text.trim() === "") {
+		if (block.type === "text" && !block.textSignature && typeof block.text === "string" && block.text.trim() === "") {
 			continue;
 		}
 		return false;

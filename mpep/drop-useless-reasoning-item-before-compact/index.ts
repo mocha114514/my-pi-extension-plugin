@@ -22,6 +22,13 @@ export default function dropUselessReasoningBeforeCompact(pi: ExtensionAPI): voi
 		);
 	});
 
+	// A restored branch can send a request before either boundary runs. This
+	// also covers the retained tail, which is not part of the summary input.
+	pi.on("context", ({ messages }) => {
+		if (!messages.some(isThinkingOnlyAssistantMessage)) return;
+		return { messages: messages.filter(message => !isThinkingOnlyAssistantMessage(message)) };
+	});
+
 	pi.on("turn_end", buildCleanupBoundaryResult);
 	// Pre-settlement covers the final boundary without requesting another run.
 	// turn_end is the primary hook before native compaction preparation.
