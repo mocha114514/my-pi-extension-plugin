@@ -213,7 +213,7 @@ export function renderExport(input: RenderInput): string {
 	if (input.model.archive !== undefined) {
 		hiddenToggle = '<button type="button" id="toggle-hidden" aria-pressed="false" aria-controls="transcript">' +
 			`${escapeHtml(input.labels.showHiddenMessages)}</button>`;
-		// Keep the original branch searchable, but never feed it to Markdown or JavaScript.
+		// The original branch is available for manual inspection and copying, not timeline search.
 		sections.push(
 			'<section class="block archive" data-fold="1" data-open="0">' +
 				head(input.labels.records, "", input.labels) +

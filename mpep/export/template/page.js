@@ -96,20 +96,33 @@
 	function addCopyButtons() {
 		transcript.querySelectorAll('pre').forEach(function (pre) {
 			if (pre.querySelector('.copy')) return;
-			// Capture only the code, before appending the copy control or search highlights.
-			var value = pre.textContent || '';
 			var button = document.createElement('button');
 			button.type = 'button';
 			button.className = 'copy';
 			button.textContent = text('copy', 'copy');
-			button.addEventListener('click', function (event) {
+			var attempt = 0;
+			var reset;
+			button.addEventListener('click', async function (event) {
 				event.stopPropagation();
-				var done = function () {
-					button.textContent = text('copied', 'copied');
-					setTimeout(function () { button.textContent = text('copy', 'copy'); }, 1200);
-				};
-				if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(value).then(done, done);
-				else done();
+				var current = ++attempt;
+				clearTimeout(reset);
+				button.textContent = text('copy', 'copy');
+				try {
+					var clipboard = navigator.clipboard;
+					if (!clipboard || typeof clipboard.writeText !== 'function') return;
+					// Read even a large archive only on demand. Search marks preserve
+					// textContent; the button itself is not part of the copied text.
+					var value = '';
+					for (var node = pre.firstChild; node && node !== button; node = node.nextSibling) {
+						value += node.textContent;
+					}
+					await clipboard.writeText(value);
+				} catch (error) {
+					return;
+				}
+				if (current !== attempt) return;
+				button.textContent = text('copied', 'copied');
+				reset = setTimeout(function () { button.textContent = text('copy', 'copy'); }, 1200);
 			});
 			pre.appendChild(button);
 		});
@@ -142,44 +155,65 @@
 	});
 
 	// ── search ───────────────────────────────────────────────────────────────
+	// This is a page-wide DOM budget, not a limit on the number of matching blocks.
+	var maxMarks = 512;
+	var marks = [];
+
 	function clearMarks() {
-		transcript.querySelectorAll('mark').forEach(function (mark) {
+		var parents = new Set();
+		marks.forEach(function (mark) {
 			var parent = mark.parentNode;
 			if (!parent) return;
-			parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
-			parent.normalize();
+			parent.replaceChild(document.createTextNode(mark.textContent), mark);
+			parents.add(parent);
 		});
+		marks = [];
+		parents.forEach(function (parent) { parent.normalize(); });
 	}
 
-	function highlight(root, query) {
-		var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-			acceptNode: function (node) {
-				var parent = node.parentNode;
-				if (!parent || !node.nodeValue) return NodeFilter.FILTER_REJECT;
-				var name = parent.nodeName;
-				if (name === 'BUTTON' || name === 'MARK' || name === 'SCRIPT' || name === 'STYLE') return NodeFilter.FILTER_REJECT;
-				return node.nodeValue.toLowerCase().indexOf(query) === -1 ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+	function searchBlock(root, pattern) {
+		// Match the original text across inline formatting, excluding UI controls.
+		// Regex indices refer to the source, even when lowercasing would change its length.
+		var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		var nodes = [];
+		var body = '';
+		while (walker.nextNode()) {
+			var node = walker.currentNode;
+			if (!node.nodeValue || node.parentElement.closest('.copy, .hint, script, style')) continue;
+			body += node.nodeValue;
+			if (marks.length < maxMarks) nodes.push(node);
+		}
+		pattern.lastIndex = 0;
+		var match = pattern.exec(body);
+		if (!match) return false;
+
+		// Split a match spanning several text nodes without flattening the markup.
+		var offset = 0;
+		for (var i = 0; i < nodes.length && match && marks.length < maxMarks; i++) {
+			var target = nodes[i];
+			var value = target.nodeValue;
+			var end = offset + value.length;
+			if (match.index < end) {
+				var fragment = document.createDocumentFragment();
+				var cursor = 0;
+				while (match && match.index < end && marks.length < maxMarks) {
+					var start = Math.max(0, match.index - offset);
+					var finish = match.index + match[0].length;
+					if (start > cursor) fragment.appendChild(document.createTextNode(value.slice(cursor, start)));
+					var mark = document.createElement('mark');
+					cursor = Math.min(value.length, finish - offset);
+					mark.textContent = value.slice(start, cursor);
+					fragment.appendChild(mark);
+					marks.push(mark);
+					if (finish > end) break;
+					match = pattern.exec(body);
+				}
+				if (cursor < value.length) fragment.appendChild(document.createTextNode(value.slice(cursor)));
+				target.parentNode.replaceChild(fragment, target);
 			}
-		});
-		var targets = [];
-		while (walker.nextNode()) targets.push(walker.currentNode);
-		targets.forEach(function (node) {
-			var value = node.nodeValue || '';
-			var lower = value.toLowerCase();
-			var fragment = document.createDocumentFragment();
-			var index = 0;
-			var at = lower.indexOf(query, index);
-			while (at !== -1) {
-				if (at > index) fragment.appendChild(document.createTextNode(value.slice(index, at)));
-				var mark = document.createElement('mark');
-				mark.textContent = value.slice(at, at + query.length);
-				fragment.appendChild(mark);
-				index = at + query.length;
-				at = lower.indexOf(query, index);
-			}
-			if (index < value.length) fragment.appendChild(document.createTextNode(value.slice(index)));
-			node.parentNode.replaceChild(fragment, node);
-		});
+			offset = end;
+		}
+		return true;
 	}
 
 	function openSearchMatch(fold) {
@@ -188,22 +222,23 @@
 	}
 
 	function applySearch() {
-		var query = (searchInput.value || '').trim().toLowerCase();
+		var query = (searchInput.value || '').trim();
+		var pattern = query ? new RegExp(query.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu') : null;
 		clearMarks();
 		autoOpened.forEach(function (fold) { fold.setAttribute('data-open', '0'); });
 		autoOpened = [];
 		// Keep terminal-hidden messages out of both the transcript and search until enabled.
 		var hits = 0;
 		Array.prototype.forEach.call(transcript.children, function (block) {
+			// Never inspect, hide, auto-open or count the raw archive during search.
+			if (block.classList.contains('archive')) return;
 			var excluded = !showHiddenMessages && block.hasAttribute('data-hidden-message');
-			// textContent (not innerText) so collapsed disclosures are searched too.
-			var found = !excluded && (!query || (block.textContent || '').toLowerCase().includes(query));
+			var found = !excluded && (!pattern || searchBlock(block, pattern));
 			block.hidden = !found;
 			if (!found || !query) return;
 			hits += 1;
 			if (block.matches('[data-fold][data-open="0"]')) openSearchMatch(block);
 			block.querySelectorAll('[data-fold][data-open="0"]').forEach(openSearchMatch);
-			highlight(block, query);
 		});
 		matchesLabel.textContent = !query ? '' : hits
 			? text('matches', '{count}').replace('{count}', String(hits))

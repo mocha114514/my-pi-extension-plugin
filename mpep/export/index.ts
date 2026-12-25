@@ -56,9 +56,21 @@ export async function resolveExportOptions(
 	return { path, open, mode };
 }
 
-function defaultOutputPath(cwd: string): string {
-	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-	return join(cwd, `mpep-session-${stamp}.html`);
+/** Let the filesystem decide who owns each name, including across Pi processes. */
+export function writeDefaultExport(cwd: string, html: string, now = new Date()): string {
+	const stamp = now.toISOString().replace(/[:.]/g, "-").slice(0, 19);
+	mkdirSync(cwd, { recursive: true });
+	for (let index = 0; ; index++) {
+		const suffix = index ? `-${index}` : "";
+		const target = join(cwd, `mpep-session-${stamp}${suffix}.html`);
+		try {
+			writeFileSync(target, html, { encoding: "utf8", flag: "wx" });
+			return target;
+		} catch (error) {
+			// A collision belongs to someone else. Never truncate or unlink it.
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
 }
 
 /** Page labels. Terminal wording is reused so HTML and TUI read the same. */
@@ -114,7 +126,6 @@ export default function exportExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const cwd = ctx.sessionManager.getCwd();
-				const target = options.path ? resolve(cwd, options.path) : defaultOutputPath(cwd);
 				const lang = getLocale();
 				const html = renderExport({
 					model,
@@ -124,8 +135,14 @@ export default function exportExtension(pi: ExtensionAPI): void {
 					palette: readPalette(ctx.ui.theme),
 					...readExportLibraries(),
 				});
-				mkdirSync(dirname(target), { recursive: true });
-				writeFileSync(target, html, "utf8");
+				let target: string;
+				if (options.path) {
+					target = resolve(cwd, options.path);
+					mkdirSync(dirname(target), { recursive: true });
+					writeFileSync(target, html, "utf8");
+				} else {
+					target = writeDefaultExport(cwd, html);
+				}
 				ctx.ui.notify(t("export.done", { path: target }), "info");
 				if (options.open && !(await openInBrowser(target))) {
 					ctx.ui.notify(t("export.openFailed", { path: target }), "warning");

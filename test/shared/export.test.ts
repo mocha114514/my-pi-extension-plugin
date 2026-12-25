@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -9,7 +10,7 @@ import { renderExport } from "../../mpep/export/render.ts";
 // Each file runs in a separate test worker. Never consult the installed agent profile.
 process.env.PI_CODING_AGENT_DIR = join(import.meta.dirname, randomUUID());
 process.env.PI_OFFLINE = "1";
-const { default: register, pageLabels, resolveExportOptions } = await import("../../mpep/export/index.ts");
+const { default: register, pageLabels, resolveExportOptions, writeDefaultExport } = await import("../../mpep/export/index.ts");
 const { FALLBACK_PALETTE } = await import("../../mpep/export/palette.ts");
 const labels = pageLabels();
 
@@ -53,6 +54,18 @@ test("export selects a mode with UI or requires an explicit flag; preserves path
 		await assert.rejects(resolveExportOptions(args, headless.ctx), /--share.*--archive/);
 	}
 	assert.equal(headless.prompts(), 0);
+});
+
+test("default exports claim distinct names in the same second without changing earlier files", t => {
+	const parent = join("vb-test", "export");
+	mkdirSync(parent, { recursive: true });
+	const cwd = mkdtempSync(join(parent, "collision-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const now = new Date("2026-01-02T03:04:05.678Z");
+	const contents = ["share", "archive", "next"];
+	const paths = contents.map(html => writeDefaultExport(cwd, html, now));
+	assert.deepEqual(paths, ["", "-1", "-2"].map(suffix => join(cwd, `mpep-session-2026-01-02T03-04-05${suffix}.html`)));
+	assert.deepEqual(paths.map(path => readFileSync(path, "utf8")), contents);
 });
 
 test("export cancellation and missing noninteractive mode stop before reading the branch", async () => {
