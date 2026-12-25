@@ -296,7 +296,9 @@ class TipsPanel implements Component, Focusable {
 		}
 		this.lastClick = { mode: this.mode, action: hit.action };
 		this.activate(hit.action);
-		return { handled: true, focus: true, render: true };
+		// Closing hides the overlay synchronously. Pi applies this focus request
+		// after the click returns, so never reclaim focus from the restored editor.
+		return { handled: true, focus: !this.closed, render: true };
 	}
 
 	private scrollBy(delta: number): void {
