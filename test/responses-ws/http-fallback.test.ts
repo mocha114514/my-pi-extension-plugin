@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
-import type { WsLease } from "../../mpep/responses-ws/ws-client.ts" with { "resolution-mode": "import" };
 
 const model = {
     api: "openai-responses", provider: "fixture", id: "fixture", name: "Fixture", baseUrl: "https://fixture.invalid/v1",
@@ -35,20 +34,15 @@ async function run(
     const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
     const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
     const owner = new AbortController();
-    const counts = { turns: 0, ws: 0, http: 0 };
+    const counts = { turns: 0, handshakes: 0, http: 0 };
     const events: string[] = [];
     const statuses: number[] = [];
     const http = async () => reply(++counts.http);
     const pool = {
-        async acquire(): Promise<WsLease> {
-            return {
-                interrupted: new AbortController().signal,
-                send: () => { counts.ws++; },
-                // The socket closes without acknowledging this create.
-                events: (async function* () {})(),
-                release: reusable => assert.equal(reusable, false),
-                redactErrorMessage: text => text,
-            };
+        async acquire(): Promise<never> {
+            // Fallback is legal only before a WS create could have been written.
+            counts.handshakes++;
+            throw new Error("Handshake failed");
         },
     };
     const result = await retryAssistantCall(async () => {
@@ -81,7 +75,7 @@ for (const [name, reply] of [
     test(`WS fallback: Pi must not replay an accepted HTTP stream after ${name}`, async () => {
         const { counts, retryable, result, events } = await run(reply);
         assert.equal(result.stopReason, "error");
-        assert.deepEqual({ ...counts, retryable }, { turns: 1, ws: 1, http: 1, retryable: false }, result.errorMessage ?? name);
+        assert.deepEqual({ ...counts, retryable }, { turns: 1, handshakes: 1, http: 1, retryable: false }, result.errorMessage ?? name);
         assert.match(result.errorMessage ?? "", /server accepted/i);
         assert.equal(events.length, 1);
     });
@@ -92,7 +86,7 @@ test("WS fallback: pre-ack interruptions and ordinary HTTP keep Pi's retry polic
         const first = ordinary ? created : ": response.created\n\ndata: {\"type\":\"ping\"}\n\n";
         for (const reply of [() => sse(first, broken), () => sse(first)]) {
             const { counts, retryable } = await run(reply, { ordinary });
-            assert.deepEqual(counts, { turns: 2, ws: ordinary ? 0 : 2, http: 2 });
+            assert.deepEqual(counts, { turns: 2, handshakes: ordinary ? 0 : 2, http: 2 });
             assert.equal(retryable, true);
         }
     }
@@ -102,7 +96,7 @@ test("WS fallback: HTTP retries before acknowledgement stay on HTTP, then commit
     const { counts, statuses, retryable } = await run(attempt => attempt === 1
         ? new Response("busy", { status: 429, headers: { "retry-after-ms": "1" } })
         : sse(created));
-    assert.deepEqual({ ...counts, retryable }, { turns: 1, ws: 1, http: 2, retryable: false });
+    assert.deepEqual({ ...counts, retryable }, { turns: 1, handshakes: 1, http: 2, retryable: false });
     assert.deepEqual(statuses, [429, 200]);
 });
 
@@ -130,7 +124,7 @@ test("WS fallback: preserve terminal events, explicit refusal and caller abort",
         const { counts, result, events } = await run(() => sse(created + end));
         assert.equal(result.stopReason, "stop");
         assert.deepEqual(events, ["response.created", "response.completed"]);
-        assert.deepEqual(counts, { turns: 1, ws: 1, http: 1 });
+        assert.deepEqual(counts, { turns: 1, handshakes: 1, http: 1 });
     }
     const refusal = frame("response.failed", { status: "failed", error: { code: "invalid", message: "fixture denial" } });
     for (const end of [
@@ -140,10 +134,10 @@ test("WS fallback: preserve terminal events, explicit refusal and caller abort",
     ]) {
         const { counts, result } = await run(() => sse(created, end));
         assert.match(result.errorMessage ?? "", /fixture denial/);
-        assert.deepEqual(counts, { turns: 1, ws: 1, http: 1 });
+        assert.deepEqual(counts, { turns: 1, handshakes: 1, http: 1 });
     }
     const cancelled = await run(() => sse(created, broken), { abort: true });
     assert.equal(cancelled.result.stopReason, "aborted");
     assert.doesNotMatch(cancelled.result.errorMessage ?? "", /server accepted/i);
-    assert.deepEqual(cancelled.counts, { turns: 1, ws: 1, http: 1 });
+    assert.deepEqual(cancelled.counts, { turns: 1, handshakes: 1, http: 1 });
 });

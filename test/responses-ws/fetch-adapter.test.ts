@@ -11,7 +11,7 @@ const reject = { type: "message", message: { type: "error", error: { code: "inva
 const stall = Symbol("stall");
 
 /** No SDK socket or network. A stalled read settles only through the adapter's own idle or abort path. */
-async function transport(frames: unknown[], signal?: AbortSignal, timeoutMs = 1000) {
+async function transport(frames: unknown[], signal?: AbortSignal, timeoutMs = 1000, sendError?: Error) {
     const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
     const sent: unknown[] = [];
     const released: boolean[] = [];
@@ -29,7 +29,10 @@ async function transport(frames: unknown[], signal?: AbortSignal, timeoutMs = 10
     const lease: WsLease = {
         events,
         interrupted: new AbortController().signal,
-        send: payload => { sent.push(payload); },
+        send(payload) {
+            sent.push(payload);
+            if (sendError) throw sendError;
+        },
         release: reusable => { released.push(reusable); },
         redactErrorMessage: text => text.replaceAll("secret", "[filtered]"),
     };
@@ -42,19 +45,65 @@ async function transport(frames: unknown[], signal?: AbortSignal, timeoutMs = 10
     return { fetch, sent, released, http };
 }
 
-test("WS: open without acknowledgement still permits HTTP fallback and regular HTTP retries", async () => {
-    for (const failure of [close, stall, new Error("socket hang up"), { type: "reconnecting" }]) {
+test("WS: one unconfirmed write rejects fetch without an adapter HTTP replay", async () => {
+    for (const failure of [close, stall, undefined, new Error("socket hang up"), { type: "reconnecting" }, { type: "raw" }]) {
         const f = await transport([{ type: "open" }, failure], undefined, 10);
-        for (let attempt = 0; attempt < 2; attempt++) {
-            const response = await f.fetch(url, post);
-            assert.equal(response.status, 429);
-            assert.equal(response.headers.get("retry-after"), "1");
-            assert.equal(await response.text(), "HTTP fallback");
-            assert.equal(await f.http[attempt].text(), post.body);
-        }
+        await assert.rejects(f.fetch(url, post), /closed|timeout|socket hang up|interrupted|non-JSON/i);
         assert.equal(f.sent.length, 1);
         assert.deepEqual(f.released, [false]);
+        assert.equal(f.http.length, 0);
     }
+});
+
+test("WS: an ambiguous send exception cannot prove non-delivery or leak its cause", async () => {
+    const fault = new Error("write failed: secret", { cause: new Error("secret") });
+    const f = await transport([], undefined, 1000, fault);
+    await assert.rejects(f.fetch(url, post), (error: Error) => {
+        assert.match(error.message, /write failed: \[filtered\]/);
+        assert.equal(error.cause, undefined);
+        return true;
+    });
+    assert.deepEqual([f.sent.length, f.http.length], [1, 0]);
+});
+
+test("WS: JSON ping is not acceptance and does not lock out the caller's next attempt", async () => {
+    const ping = { type: "message", message: { type: "ping" } };
+    const f = await transport([ping, close, ping, message("response.completed")]);
+    await assert.rejects(f.fetch(url, post), /closed/);
+    assert.deepEqual([f.sent.length, f.http.length], [1, 0]);
+    const next = await f.fetch(url, post);
+    assert.match(await next.text(), /response\.completed/);
+    assert.deepEqual([f.sent.length, f.http.length], [2, 0]);
+    assert.deepEqual(f.released, [false, true]);
+
+    const accepted = await transport([ping, message("response.output_text.delta"), close]);
+    const reader = (await accepted.fetch(url, post)).body!.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /response\.output_text\.delta/);
+    await assert.rejects(reader.read(), /server accepted/i);
+    assert.deepEqual([accepted.sent.length, accepted.http.length], [1, 0]);
+});
+
+test("WS: a handshake failure keeps the original POST intact and retries stay on HTTP", async () => {
+    const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
+    let handshakes = 0;
+    const http: Request[] = [];
+    const fetch = createWsFetch({
+        async acquire(): Promise<never> {
+            handshakes++;
+            throw new Error("handshake failed");
+        },
+    }, { provider: "fixture" }, async (input, init) => {
+        http.push(new Request(input, init));
+        return new Response("HTTP fallback", { status: 429, headers: { "retry-after": "1" } });
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await fetch(url, post);
+        assert.equal(response.status, 429);
+        assert.equal(response.headers.get("retry-after"), "1");
+        assert.equal(await response.text(), "HTTP fallback");
+        assert.equal(await http[attempt].text(), post.body);
+    }
+    assert.deepEqual([handshakes, http.length], [1, 2]);
 });
 
 test("WS: acknowledgement commits even without output, including disconnects, EOF and idle expiry", async () => {
@@ -113,8 +162,8 @@ test("WS: SDK socket errors and explicit server errors share a channel but not a
         }),
     };
     const unconfirmed = await transport([interrupted]);
-    assert.equal((await unconfirmed.fetch(url, post)).status, 429);
-    assert.equal(unconfirmed.http.length, 1);
+    await assert.rejects(unconfirmed.fetch(url, post), /socket timeout 503/);
+    assert.equal(unconfirmed.http.length, 0);
     const accepted = await transport([message("response.queued"), interrupted]);
     await assert.rejects((await accepted.fetch(url, post)).text(), /server accepted/i);
     assert.equal(accepted.http.length, 0);

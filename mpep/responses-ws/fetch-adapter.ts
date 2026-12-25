@@ -4,10 +4,11 @@
  */
 
 import type { FetchFunction } from "@earendil-works/pi-ai";
-import { acceptedInterruption, guardFallback, TERMINAL_EVENTS } from "./response-lifecycle.ts";
+import { acceptedInterruption, guardFallback, isResponseEvent, TERMINAL_EVENTS } from "./response-lifecycle.ts";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	ResponsesWsError,
+	WsNotSentError,
 	type ResponsesWsPool,
 	type ResponsesStreamMessage,
 	type WsLease,
@@ -56,8 +57,11 @@ export function createWsFetch(
 			// response event (even created, queued or in_progress) commits it.
 			// Return immediately so Pi's SDK leaves its HTTP retry boundary and
 			// its request timer cannot turn a later stall into a fresh fetch.
-			const first = await nextResponseMessage(lease, stop, idleMs, () => false);
-			if (!first) throw new ResponsesWsError("Missing Responses acknowledgement.");
+			let first: ResponseMessage | undefined;
+			do {
+				first = await nextResponseMessage(lease, stop, idleMs, () => false);
+				if (!first) throw new ResponsesWsError("Missing Responses acknowledgement.");
+			} while (!isResponseEvent(first.type));
 			accepted = true;
 			if (stop?.aborted) throw abortedError(stop);
 			return streamWsResponse(lease, stop, idleMs, first);
@@ -67,6 +71,10 @@ export function createWsFetch(
 			if (stop?.aborted) throw abortedError(stop);
 			if (rejection) return failedResponse(rejection);
 			if (accepted) return failedResponse(acceptedInterruption());
+			// A missing acknowledgement does not prove non-delivery. Reject this
+			// fetch without committing the logical request or pinning an HTTP route:
+			// only Pi may decide whether to try again. SDK send errors are ambiguous too.
+			if (lease && !(error instanceof WsNotSentError)) throw redactLeaseError(lease, error);
 			// Unsupported requests were never WS creates. Do not observe their
 			// HTTP bodies. A real fallback keeps its guard across SDK retries.
 			httpRoute = eligible ? fallback : httpFetch;

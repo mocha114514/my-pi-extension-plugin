@@ -2,6 +2,11 @@ import { ResponsesWsError } from "./ws-client.ts";
 
 export const TERMINAL_EVENTS = new Set(["response.completed", "response.incomplete", "response.failed"]);
 
+/** A transport notification such as JSON ping is not a Responses acknowledgement. */
+export function isResponseEvent(type: unknown): boolean {
+	return typeof type === "string" && type.startsWith("response.");
+}
+
 // Pi 1.11 decides whether to replay the whole turn by matching the assistant's
 // error text. Never append raw socket errors, their causes or status codes here.
 export function acceptedInterruption(): ResponsesWsError {
@@ -42,7 +47,7 @@ class FallbackProgress {
 			const event = JSON.parse(payload);
 			if (explicitError || event?.type === "error" || event?.error) {
 				this.terminal = true;
-			} else if (typeof event?.type === "string" && event.type.startsWith("response.")) {
+			} else if (isResponseEvent(event?.type)) {
 				this.accepted = true;
 				this.terminal = TERMINAL_EVENTS.has(event.type);
 			}

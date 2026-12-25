@@ -190,18 +190,35 @@ for (const accepted of [false, true]) {
         const pending = fetch(`${model.baseUrl}/responses`, {
             method: "POST", body: JSON.stringify({ model: model.id, stream: true, input: [] }),
         }).then(response => response.text());
-        const check = accepted ? assert.rejects(pending, /server accepted/i) : pending;
+        const check = assert.rejects(pending, accepted ? /server accepted/i : /idle timeout after 25ms/i);
         await setImmediate();
         t.mock.timers.tick(24);
         await setImmediate();
         assert.equal(f.transport.sockets[0].readyState, 1);
         assert.equal(f.counts.http, 0);
         t.mock.timers.tick(1);
-        const result = await check;
-        if (!accepted) assert.equal(result, "fallback");
-        assert.deepEqual(f.counts, { sockets: 1, sends: 1, http: accepted ? 0 : 1 });
+        await check;
+        assert.deepEqual(f.counts, { sockets: 1, sends: 1, http: 0 });
     });
 }
+
+test("WS SDK: a socket lost between acquisition and send is provably unsent", async t => {
+    const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
+    const f = await fixture(t);
+    const fetch = createWsFetch({
+        async acquire(...args) {
+            const lease = await f.pool.acquire(...args);
+            f.transport.sockets[0].close(1006);
+            return lease;
+        },
+    }, f.context, async () => {
+        f.counts.http++;
+        return new Response("fallback");
+    });
+    const response = await fetch(model.baseUrl + "/responses", { method: "POST", body: "{}" });
+    assert.equal(await response.text(), "fallback");
+    assert.deepEqual(f.counts, { sockets: 1, sends: 0, http: 1 });
+});
 
 test("WS connect: recovered physical socket inherits disabled handshake without replaying the create", async t => {
     const f = await fixture(t, created, disconnect);
@@ -304,3 +321,123 @@ test("WS SDK: scrub failed terminal errors without changing normal output", asyn
     assert.equal(fallback.errorMessage, "incomplete: [redacted]");
     assert.equal(f.isRetryableAssistantError(fallback), false);
 });
+
+// Pi can call the same fetch again for a provider retry or start a fresh
+// provider request on an Agent retry. Neither is an adapter fallback.
+for (const [fault, retry, turns, attempts] of [
+    ["disconnect", "none", 1, 1],
+    ["disconnect", "provider", 1, 2],
+    ["ping then disconnect", "agent", 2, 2],
+    ["SDK timeout", "agent", 2, 2],
+    ["ping then SDK timeout", "agent", 2, 2],
+    ["ping then acceptance", "both", 1, 1],
+] as const) {
+    test(`WS dispatch: ${fault}, retry=${retry}`, async t => {
+        const { randomUUID } = await import("node:crypto");
+        const { join } = await import("node:path");
+        const { pathToFileURL } = await import("node:url");
+        const { syncBuiltinESMExports } = await import("node:module");
+        const { resolve } = await import("import-meta-resolve");
+        const fs = (await import("node:fs/promises")).default;
+        const previous = process.env;
+        const dir = join(process.cwd(), "vb-test", `ws-dispatch-${randomUUID()}`);
+        process.env = {
+            HOME: dir, USERPROFILE: dir, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: dir,
+            GOOGLE_CLOUD_API_KEY: "offline-vertex",
+        };
+        t.after(() => { process.env = previous; });
+        const http = t.mock.method(globalThis, "fetch", async () => new Response("Unexpected HTTP", { status: 400 }));
+        const sdk = await import("@earendil-works/pi-coding-agent");
+        const ai = await import("@earendil-works/pi-ai");
+        const { default: ws } = await import("../../mpep/responses-ws/index.ts");
+        const entry = resolve("@earendil-works/pi-coding-agent", pathToFileURL(join(process.cwd(), "package.json")).href);
+        const { loadExtensionFromFactory } = await import(new URL("./core/extensions/loader.js", entry).href);
+        const runtime = await sdk.ModelRuntime.create({
+            credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
+            modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
+        });
+        const physical = runtime.getModels("openai").find(m => m.api === model.api);
+        assert.ok(physical);
+        await runtime.setRuntimeApiKey(physical.provider, "offline-test-token");
+        const requests = t.mock.method(runtime, "streamSimple");
+        const provider = runtime.getProvider(physical.provider);
+        assert.ok(provider);
+        const streamSimple = provider.streamSimple.bind(provider);
+        let fetches = 0;
+        const counted: typeof provider.streamSimple = (route, context, options) => {
+            const fetch = options?.fetch;
+            assert.ok(fetch);
+            return streamSimple(route, context, {
+                ...options,
+                fetch(...args) {
+                    fetches++;
+                    return fetch(...args);
+                },
+            });
+        };
+        t.mock.method(provider, "streamSimple", counted);
+        const timeout = fault.endsWith("timeout");
+        const settingsManager = sdk.SettingsManager.inMemory({
+            compaction: { enabled: false }, cacheWarming: "off",
+            retry: {
+                enabled: retry === "agent" || retry === "both", maxRetries: 1, baseDelayMs: 100,
+                provider: { maxRetries: retry === "provider" || retry === "both" ? 1 : 0, timeoutMs: 25 },
+            },
+        });
+        const resourceLoader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager });
+        const loaded = resourceLoader.getExtensions();
+        loaded.extensions.push(await loadExtensionFromFactory(ws, dir, sdk.createEventBus(), loaded.runtime));
+        const { session } = await sdk.createAgentSession({
+            cwd: dir, agentDir: dir, modelRuntime: runtime, model: physical, settingsManager, resourceLoader,
+            sessionManager: sdk.SessionManager.inMemory(dir), noTools: "all",
+        });
+        t.after(async () => { session.dispose(); await runtime.dispose(); });
+        assert.equal(sdk.getAgentDir(), dir);
+        const rules = { providers: { openai: { models: [{ id: physical.id, ws: true }] } } };
+        const read = t.mock.method(fs, "readFile", async (file: unknown) => {
+            assert.equal(file, join(dir, "models.json"));
+            return JSON.stringify(rules);
+        });
+        syncBuiltinESMExports();
+        try {
+            await session.bindExtensions({ mode: "print", onError: e => assert.fail(e.error) });
+        } finally {
+            read.mock.restore();
+            syncBuiltinESMExports();
+        }
+        const f = await fixture(t);
+        if (fault.startsWith("ping")) f.frames.push({ type: "ping" });
+        if (fault === "ping then acceptance") f.frames.push(created);
+        if (!timeout) f.frames.push(disconnect);
+        f.transport.autoOpen = !timeout;
+        const outcomes: string[] = [];
+        session.subscribe(event => {
+            if (event.type === "message_end" && event.message.role === "assistant") {
+                outcomes.push(event.message.errorMessage ?? event.message.stopReason);
+            }
+        });
+        const pending = session.prompt("synthetic");
+        await setImmediate();
+        if (timeout) {
+            // Open 5 ms into the SDK budget. Its deadline now precedes WS idle.
+            t.mock.timers.tick(5);
+            f.transport.autoOpen = true;
+            f.transport.sockets[0].open();
+            await setImmediate();
+            t.mock.timers.tick(20);
+            await setImmediate();
+        }
+        assert.equal(f.counts.sends, 1);
+        f.frames.splice(0, f.frames.length, completed);
+        t.mock.timers.tick(501);
+        await setImmediate();
+        await pending;
+        const observed = [requests.mock.callCount(), fetches, f.counts.sends, http.mock.callCount()];
+        t.diagnostic(`Pi requests / adapter calls / WS creates / HTTP: ${observed.join(" / ")}`);
+        assert.deepEqual(observed, [turns, attempts, attempts, 0]);
+        assert.equal(outcomes.length, turns);
+        if (fault === "ping then acceptance") assert.match(outcomes[0], /server accepted/i);
+        else assert.ok(outcomes.every(result => !/server accepted|offline-test-token/i.test(result)));
+        if (attempts > 1) assert.equal(outcomes.at(-1), "stop");
+    });
+}

@@ -127,6 +127,9 @@ export class ResponsesWsError extends Error {
 	}
 }
 
+/** Only local lease checks before SDK handoff can prove a create was never sent. */
+export class WsNotSentError extends ResponsesWsError {}
+
 type PlatformSocket = WebSocket;
 
 interface PoolEntry {
@@ -576,13 +579,13 @@ export class ResponsesWsPool {
 		payload: Record<string, unknown>,
 	): void {
 		if (entry.generation !== generation || entry.state !== "leased") {
-			throw new ResponsesWsError("Responses WebSocket lease is not active.");
+			throw new WsNotSentError("Responses WebSocket lease is not active.");
 		}
 		// Never enqueue a business request into the SDK's reconnect send queue.
 		if (entry.recovering || entry.interruption?.signal.aborted
 			|| platformSocket(entry.socket)?.readyState !== READY_STATE_OPEN) {
 			entry.failed = true;
-			throw new ResponsesWsError("Responses WebSocket is not open.");
+			throw new WsNotSentError("Responses WebSocket is not open.");
 		}
 		entry.socket.send(payload as unknown as Parameters<ResponsesWS["send"]>[0]);
 	}
