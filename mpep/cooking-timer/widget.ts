@@ -44,8 +44,17 @@ export function createCookedWidget(
 				const entries = ctx.sessionManager.getBranch();
 				branch = { leaf, entries, turns: collectTurns(entries) };
 			}
-			const timing = timingForTurn(selectViewportTurn(tui, branch.entries, branch.turns));
-			const next = timing ? t(TIMING_LABELS[timing.outcome], { elapsed: formatElapsed(timing.elapsedMs / 1000) }) : "";
+			const turn = selectViewportTurn(tui, branch.entries, branch.turns);
+			const timing = timingForTurn(turn);
+			let next = "";
+			if (timing) {
+				// A length stop ends the timed reply, but is not a successful completion.
+				// Use Pi's final stop reason without changing which turns own a duration.
+				const label = turn?.assistant?.message.stopReason === "length"
+					? "turnNotify.truncatedWithSeconds"
+					: TIMING_LABELS[timing.outcome];
+				next = t(label, { elapsed: formatElapsed(timing.elapsedMs / 1000) });
+			}
 			// A missing duration must not resize the dock and shift the viewport center.
 			const nextReserve = branch.turns.length > 0;
 			if (next === text && nextReserve === reserveRow) return;
