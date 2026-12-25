@@ -30,6 +30,41 @@ test("a failed root probe is retried, and a manual refresh can discover a nested
 	assert.ok(tracker.getLastManualRefreshAt() > 0);
 });
 
+test("only the newest manual probe for this cwd can release a preview", async t => {
+	const first = Promise.withResolvers<string>();
+	const last = Promise.withResolvers<string>();
+	let directory = cwd;
+	const results = [Promise.resolve("/repo"), first.promise, last.promise];
+	const roots = t.mock.fn(() => results.shift() ?? Promise.resolve(null));
+	const ready: (string | null | undefined)[] = [];
+	const tracker = new GitStatusTracker({
+		intervalMs: 60_000,
+		getCwd: () => directory,
+		source: { resolveRoot: roots, readStatus: async () => snapshot },
+		onUpdate: () => { ready.push(tracker.getPreviewRoot()); },
+	});
+	t.after(() => tracker.stop());
+	tracker.start();
+	await setImmediate();
+	assert.equal(tracker.getPreviewRoot(), null, "a cached display is not a manual refresh");
+	tracker.refresh({ manual: true });
+	tracker.refresh({ manual: true });
+	tracker.refresh({ manual: true });
+	assert.equal(tracker.getPreviewRoot(), undefined);
+	first.resolve("/repo");
+	await setImmediate();
+	assert.deepEqual(ready, [null, undefined]);
+	assert.equal(roots.mock.callCount(), 3, "a burst queues only one follow-up");
+	last.resolve(cwd);
+	await setImmediate();
+	assert.equal(tracker.getPreviewRoot(), cwd);
+	directory = "/different";
+	assert.equal(tracker.getPreviewRoot(), null);
+	tracker.stop();
+	directory = cwd;
+	assert.equal(tracker.getPreviewRoot(), null);
+});
+
 test("stopping cancels the probe and a late result cannot repaint over a restarted tracker", async t => {
 	const old = Promise.withResolvers<GitStatusSnapshot>();
 	const signals: AbortSignal[] = [];

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 async function setup(t: TestContext) {
 	const previous = process.env.PI_CODING_AGENT_DIR;
@@ -36,7 +37,7 @@ async function setup(t: TestContext) {
 	let footer!: Footer;
 	let dock: Row | undefined;
 	const ctx = {
-		cwd: "/fixture",
+		cwd: "/fixture/nested",
 		ui: {
 			setFooter(factory: (target: object, theme: object, provider: object) => Footer) {
 				footer = factory(tui, {}, data);
@@ -66,9 +67,17 @@ async function setup(t: TestContext) {
 	};
 	// The tracker only sees synthetic snapshots. No git process, terminal or provider.
 	const readStatus = t.mock.fn(async () => parseGitStatus(`# branch.head ${state.branch}\n`));
+	const resolveRoot = t.mock.fn(async (): Promise<string | null> => "/fixture");
+	const opened: string[] = [];
+	let close: (() => void) | undefined;
+	const hide = t.mock.fn(() => close?.());
 	registerStatusline(api as unknown as Parameters<typeof registerStatusline>[0], {
-		resolveRoot: async () => "/fixture",
+		resolveRoot,
 		readStatus,
+	}, ({ root, onClose }) => {
+		opened.push(root);
+		close = onClose;
+		return hide;
 	});
 	const settle = async () => {
 		await Promise.resolve();
@@ -76,17 +85,106 @@ async function setup(t: TestContext) {
 	};
 	const width = 180;
 	const paint = () => [...footer.render(width), ...dock?.render(width) ?? []].join("\n");
-	const click = () => footer.handleMouse({ type: "click", button: "left", x: width - 1, y: 0, clickCount: 1 });
+	const click = (clickCount = 1) => footer.handleMouse({ type: "click", button: "left", x: width - 1, y: 0, clickCount });
 	emit("session_start");
 	t.after(() => footer.dispose());
 	await settle();
 	paint();
 	updates.mock.resetCalls();
 	return {
-		updates, list, context, entries, statuses, state, ctx, readStatus, emit, paint, click, settle,
+		updates, list, context, entries, statuses, state, ctx, readStatus, resolveRoot, opened, hide, emit, paint, click, settle,
 		branchChanged: () => branchChanged?.(),
 		marker: translate("status.gitRefreshed"),
 	};
+}
+
+test("a double click waits behind background work and opens the newly resolved repository once", async t => {
+	const f = await setup(t);
+	const { parseGitStatus } = await import("../../mpep/shared/git/status.ts");
+	const snapshot = parseGitStatus("# branch.head main\n");
+	const background = Promise.withResolvers<typeof snapshot>();
+	const root = Promise.withResolvers<string>();
+	const status = Promise.withResolvers<typeof snapshot>();
+	f.readStatus.mock.mockImplementationOnce(() => background.promise);
+	f.branchChanged();
+	f.resolveRoot.mock.mockImplementationOnce(() => root.promise);
+	f.click();
+	f.click(2);
+	f.click(2);
+	assert.deepEqual(f.opened, []);
+	assert.equal(f.resolveRoot.mock.callCount(), 1);
+
+	background.resolve(snapshot);
+	await setImmediate();
+	assert.deepEqual(f.opened, [], "the previous repository is not a preview fallback");
+	assert.equal(f.resolveRoot.mock.callCount(), 2);
+	f.readStatus.mock.mockImplementationOnce(() => status.promise);
+	root.resolve("/fixture/nested");
+	await setImmediate();
+	assert.deepEqual(f.opened, [], "root resolution alone is not a successful status probe");
+	assert.ok(!f.paint().includes(f.marker));
+	status.resolve(snapshot);
+	await setImmediate();
+	assert.deepEqual(f.opened, ["/fixture/nested"]);
+	assert.ok(f.paint().includes(f.marker));
+	f.click(2);
+	assert.equal(f.opened.length, 1);
+
+	// The next pair can arrive with the opposite timing: completion before click two.
+	f.hide();
+	f.click();
+	await setImmediate();
+	assert.equal(f.opened.length, 1);
+	f.click(2);
+	assert.deepEqual(f.opened, ["/fixture/nested", "/fixture"]);
+	f.emit("session_shutdown");
+	assert.equal(f.hide.mock.callCount(), 2);
+});
+
+test("a background refresh between clicks must confirm the same root or cancel the preview", async t => {
+	const f = await setup(t);
+	const { parseGitStatus } = await import("../../mpep/shared/git/status.ts");
+	for (const success of [false, true]) {
+		f.click();
+		await setImmediate();
+		const status = Promise.withResolvers<ReturnType<typeof parseGitStatus>>();
+		f.readStatus.mock.mockImplementationOnce(() => status.promise);
+		f.branchChanged();
+		f.click(2);
+		assert.equal(f.opened.length, 0);
+		if (success) status.resolve(parseGitStatus("# branch.head newer\n"));
+		else status.reject(new Error("offline"));
+		await setImmediate();
+		if (!success) {
+			f.branchChanged();
+			await setImmediate();
+			assert.equal(f.opened.length, 0, "recovery cannot revive a failed gesture");
+		}
+	}
+	assert.deepEqual(f.opened, ["/fixture"]);
+});
+
+for (const reason of ["missing root", "status error", "cwd change", "shutdown"]) {
+	test(`a pending preview is discarded on ${reason}, including after recovery`, async t => {
+		const f = await setup(t);
+		const root = Promise.withResolvers<string | null>();
+		f.resolveRoot.mock.mockImplementationOnce(() => root.promise);
+		f.click();
+		f.click(2);
+		if (reason === "shutdown") f.emit("session_shutdown");
+		if (reason === "cwd change") f.ctx.cwd = "/elsewhere";
+		if (reason === "status error") {
+			f.readStatus.mock.mockImplementationOnce(async () => { throw new Error("offline"); });
+		}
+		root.resolve(reason === "missing root" ? null : "/old");
+		await setImmediate();
+		// The previous hit region may still be on screen until the next paint.
+		f.click(2);
+		f.branchChanged();
+		await setImmediate();
+		assert.deepEqual(f.opened, []);
+		assert.ok(!f.paint().includes(f.marker));
+	});
 }
 
 test("unchanged probes and idle ticks do not repaint or scan history; asynchronous changes do", async t => {

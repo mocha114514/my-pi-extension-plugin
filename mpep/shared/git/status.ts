@@ -218,7 +218,10 @@ export class GitStatusTracker {
 	private timer: ReturnType<typeof setInterval> | null = null;
 	private inFlight?: AbortController;
 	private pending = false;
-	private manualQueued = false;
+	// Bind the two clicks to the same probe, even when a background probe
+	// is still running. A queued manual request supersedes an older one.
+	private queuedManualCwd?: string;
+	private manualCwd?: string;
 	private refreshedAt = 0;
 
 	private readonly options: GitStatusTrackerOptions;
@@ -246,7 +249,8 @@ export class GitStatusTracker {
 		this.inFlight?.abort();
 		this.inFlight = undefined;
 		this.pending = false;
-		this.manualQueued = false;
+		this.queuedManualCwd = undefined;
+		this.manualCwd = undefined;
 	}
 
 	/**
@@ -255,12 +259,22 @@ export class GitStatusTracker {
 	 */
 	refresh(flags: { manual?: boolean } = {}): void {
 		if (this.timer === null) return;
-		if (flags.manual) this.manualQueued = true;
+		if (flags.manual) this.queuedManualCwd = this.options.getCwd();
 		if (this.inFlight) {
 			this.pending = true;
 			return;
 		}
 		void this.probe();
+	}
+
+	/** Only a manual probe re-resolves the root. Undefined means wait for that
+	 * probe; null means the gesture has no valid result. Never use the display fallback. */
+	getPreviewRoot(): string | null | undefined {
+		if (this.timer === null) return null;
+		const cwd = this.options.getCwd();
+		if ((this.queuedManualCwd ?? this.manualCwd) !== cwd) return null;
+		if (this.queuedManualCwd !== undefined || this.inFlight) return undefined;
+		return this.rootCwd === cwd && this.snapshot ? this.projectRoot : null;
 	}
 
 	/** Latest snapshot, or null when git is unavailable or nothing has been read yet. */
@@ -291,9 +305,13 @@ export class GitStatusTracker {
 		const controller = new AbortController();
 		const { signal } = controller;
 		this.inFlight = controller;
-		const manual = this.manualQueued;
-		this.manualQueued = false;
 		const cwd = this.options.getCwd();
+		const manual = this.queuedManualCwd === cwd;
+		// An automatic pass between the two clicks may reuse the verified
+		// root. Wait for its status too; failure must revoke the gesture.
+		if (manual) this.manualCwd = cwd;
+		else if (this.rootCwd !== cwd || !this.projectRoot) this.manualCwd = undefined;
+		this.queuedManualCwd = undefined;
 		try {
 			if (this.rootCwd !== cwd) {
 				this.rootCwd = cwd;
@@ -321,7 +339,9 @@ export class GitStatusTracker {
 			// A stopped probe may settle after start() has already launched a new one.
 			if (this.inFlight === controller) {
 				this.inFlight = undefined;
-				if (cwd === this.options.getCwd()) this.options.onUpdate?.();
+				const current = cwd === this.options.getCwd();
+				if (!current || !this.snapshot) this.manualCwd = undefined;
+				if (current) this.options.onUpdate?.();
 				if (this.pending) {
 					this.pending = false;
 					void this.probe();

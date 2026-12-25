@@ -105,7 +105,11 @@ export default function (pi: ExtensionAPI) {
 	registerStatusline(pi);
 }
 
-export function registerStatusline(pi: ExtensionAPI, source?: GitStatusSource) {
+export function registerStatusline(
+	pi: ExtensionAPI,
+	source?: GitStatusSource,
+	openPreview: typeof showGitPreview = showGitPreview,
+) {
 	let active: { tracker: GitStatusTracker; dispose(): void } | undefined;
 	const sessionUsage = createSessionUsageCache();
 	const modelStatus = createModelStatusCache();
@@ -122,6 +126,7 @@ export function registerStatusline(pi: ExtensionAPI, source?: GitStatusSource) {
 			// Geometry of the git area in the last render, shared by refresh and preview clicks.
 			let gitRegion: { start: number; end: number } | null = null;
 			let closePreview: (() => void) | undefined;
+			let previewRequested = false;
 
 			let disposed = false;
 			let markerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -133,6 +138,8 @@ export function registerStatusline(pi: ExtensionAPI, source?: GitStatusSource) {
 				getCwd: () => ctx.cwd,
 				onUpdate() {
 					if (disposed) return;
+					// A gesture can finish without changing any visible counter.
+					tryOpenPreview();
 					// Probes return a new object even when all visible counters are unchanged.
 					const next = JSON.stringify([tracker.getProjectRoot(ctx.cwd), tracker.getSnapshot()]);
 					const refreshedAt = tracker.getLastManualRefreshAt();
@@ -150,6 +157,22 @@ export function registerStatusline(pi: ExtensionAPI, source?: GitStatusSource) {
 					tui.requestRender();
 				},
 			});
+
+			// The second click can arrive on either side of the manual probe's
+			// completion. Consume the request once, never on a later recovery.
+			function tryOpenPreview(): void {
+				if (disposed || !previewRequested || closePreview) return;
+				const root = tracker.getPreviewRoot();
+				if (root === undefined) return;
+				previewRequested = false;
+				if (!root) return;
+				closePreview = openPreview({
+					tui,
+					theme: () => ui.theme,
+					root,
+					onClose: () => { closePreview = undefined; },
+				});
+			}
 
 			const modelSlot = setEditorStatusSlot(
 				ui,
@@ -305,18 +328,16 @@ export function registerStatusline(pi: ExtensionAPI, source?: GitStatusSource) {
 				 * A first click refreshes; the second opens an on-demand file browser.
 				 */
 				handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-					if (event.y !== 0 || event.button !== "left") return undefined;
+					if (disposed || event.y !== 0 || event.button !== "left") return undefined;
 					if (event.type !== "press" && event.type !== "click") return undefined;
 					if (gitRegion === null || event.x < gitRegion.start || event.x >= gitRegion.end) return undefined;
 					if (event.type === "click") {
-						if ((event.clickCount ?? 1) === 1) tracker.refresh({ manual: true });
-						else if (event.clickCount === 2 && !closePreview) {
-							closePreview = showGitPreview({
-								tui,
-								theme: () => ui.theme,
-								root: tracker.getProjectRoot(ctx.cwd),
-								onClose: () => { closePreview = undefined; },
-							});
+						if ((event.clickCount ?? 1) === 1) {
+							previewRequested = false;
+							tracker.refresh({ manual: true });
+						} else if (event.clickCount === 2 && !closePreview) {
+							previewRequested = true;
+							tryOpenPreview();
 						}
 					}
 					return { handled: true };
