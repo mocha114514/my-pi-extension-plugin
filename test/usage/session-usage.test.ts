@@ -224,6 +224,21 @@ test("idle polls skip unchanged logs, periodically catch hidden appends and retr
 	assert.deepEqual(saved.map(row => row.kind), ["session:cache_warm", "session:hidden", "session:ok", "session:retry"]);
 });
 
+test("unflushed standalone usage is fenced even outside the incremental buffer", async t => {
+	const { recorder, entries, reader, root, warm, saved, append } = await setup(t);
+	const { UncertainUsageWrite } = await import("../../mpep/usage/ledger/recorder.ts");
+	const manager = reader(join(root, "not-created.jsonl"));
+	recorder.observe(manager);
+	entries.push(warm);
+	const failure = new UncertainUsageWrite("fixture", [new Error("write"), new Error("rollback")]);
+	const write = t.mock.fn(async () => { throw failure; });
+	await assert.rejects(recorder.record(manager, write, true), failure);
+	assert.equal(write.mock.callCount(), 1);
+	await recorder.record(manager, append, true);
+	assert.deepEqual(saved, []);
+	assert.throws(() => recorder.assertComplete(manager), failure);
+});
+
 test("a slow write coalesces a burst and preserves the retirement snapshot across manager reuse", async t => {
 	const { recorder, entries, reader, saved, append, root, warm, tool } = await setup(t);
 	const manager = reader(join(root, "not-flushed.jsonl"));

@@ -3,8 +3,8 @@ import { readdir, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { combine, difference } from "../data.ts";
 import type { UsageLedger } from "./manager.ts";
-import { sourceExists } from "./recorder.ts";
-import { atomicWrite, errorCode } from "../storage.ts";
+import { quarantinePath, sourceExists } from "./recorder.ts";
+import { atomicWrite, errorCode, optionalRead } from "../storage.ts";
 import type { Bucket, Journal, OwnerState, SourceSnapshot } from "../types.ts";
 
 export async function cleanup(store: UsageLedger): Promise<void> {
@@ -34,6 +34,14 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 			}
 			if (state !== "gone") {
 				pending.reason = state;
+				continue;
+			}
+			// Check after the owner has exited: a live writer may still be fencing a
+			// failed rollback. Even a valid-looking final line is not safe to delete.
+			const source = join(store.root, "now", `${id}.jsonl`);
+			if (await optionalRead(quarantinePath(source)) !== undefined) {
+				pending.reason = "Uncertain usage write";
+				store.warn(id + ": " + pending.reason);
 				continue;
 			}
 			// Read the final boundary only after the original process is confirmed gone.

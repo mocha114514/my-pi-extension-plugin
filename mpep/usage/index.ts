@@ -13,7 +13,7 @@ import { UsageLedger } from "./ledger/manager.ts";
 import { PriceSync } from "./pricing/sync.ts";
 import { loadPrices, refreshPrices, savePrices } from "./pricing/prices.ts";
 import { currentOwner } from "./process/index.ts";
-import { Recorder } from "./ledger/recorder.ts";
+import { Recorder, UncertainUsageWrite } from "./ledger/recorder.ts";
 import { SessionUsageHistory, SessionUsageRecorder } from "./session-usage.ts";
 import type { Owner, UsageRow } from "./types.ts";
 import { UsageJob, UsageUI } from "./ui/controller.ts";
@@ -73,6 +73,13 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	const start = (ctx: ExtensionContext) => {
 		activeContext = ctx;
 		starting ??= (async () => {
+			// Only a quarantined writer can leave a recorder without a startup
+			// promise. Retire its listener before publishing a fresh source.
+			if (recorder) {
+				await recorder.close();
+				await sync.stopReceiver();
+				recorder = undefined;
+			}
 			recorder = await startUsageRecorder(root, await currentOwner(), sync, () => {
 				ctx.ui.notify(t("usage.receiverFailed"), "warning");
 			});
@@ -88,13 +95,21 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		const append = async (row: UsageRow) => {
 			await start(ctx);
 			if (!recorder) throw new Error("Usage recorder did not start");
-			await recorder.append(row);
+			try {
+				await recorder.append(row);
+			} catch (error) {
+				if (error instanceof UncertainUsageWrite) starting = undefined;
+				throw error;
+			}
 		};
 		const write = typeof boundary === "object"
 			? samples.recordTurn(ctx.sessionManager, append, boundary)
 			: samples.record(ctx.sessionManager, append, boundary === "retire");
 		// A report must fail instead of authorizing edits against a partial ledger.
-		if (boundary === "report") return write;
+		if (boundary === "report") {
+			const manager = ctx.sessionManager;
+			return write.then(() => samples.assertComplete(manager));
+		}
 		sampledWrites = write.catch((error) => {
 			ctx.ui.notify(t("usage.recordFailed", { error: String(error) }), "error");
 		});

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, type FileHandle, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 
@@ -17,6 +17,94 @@ async function isolatedRoot(t: TestContext) {
 		await rm(root, { recursive: true, force: true });
 	});
 	return root;
+}
+
+for (const rollback of ["confirmed", "truncate failed", "sync failed"]) {
+	test(`usage retirement after a failed write sync: ${rollback}`, async t => {
+		const root = await isolatedRoot(t);
+		const { Recorder, UncertainUsageWrite } = await import("../../mpep/usage/ledger/recorder.ts");
+		const { SessionUsageRecorder } = await import("../../mpep/usage/session-usage.ts");
+		const source = new Recorder(root, owner, "fault");
+		await source.start();
+		const header = await readFile(source.path, "utf8");
+		const handle = Reflect.get(source, "handle") as FileHandle;
+		const sync = handle.sync.bind(handle);
+		let syncs = 0;
+		t.mock.method(handle, "sync", async () => {
+			if (++syncs === 1) throw new Error("write sync failed");
+			if (syncs === 2 && rollback === "sync failed") throw new Error("rollback sync failed");
+			await sync();
+		});
+		if (rollback === "truncate failed") {
+			t.mock.method(handle, "truncate", async () => { throw new Error("truncate failed"); });
+		}
+
+		const samples = new SessionUsageRecorder();
+		const entry = {
+			type: "usage", id: "first", timestamp: "2026-04-01T00:00:00Z",
+			kind: "warm", provider: "p", model: "m", usage: { input: 10 },
+		};
+		const entries = [entry];
+		const manager = {
+			getSessionId: () => "fixture",
+			getSessionFile: () => undefined,
+			getEntries: () => entries.slice(),
+			getLeafEntry: () => entries.at(-1),
+		} as unknown as Parameters<typeof samples.record>[0];
+		let queued: Promise<void> | undefined;
+		const append = t.mock.fn((row: Parameters<typeof source.append>[0]) => {
+			const first = source.append(row);
+			if (rollback !== "confirmed" && !queued) {
+				// Already queued before the failing append learns that rollback failed.
+				queued = assert.rejects(source.append(row), /quarantined/);
+			}
+			return first;
+		});
+		try {
+			const final = samples.record(manager, append, true);
+			if (rollback === "confirmed") {
+				await final;
+				await source.flush();
+				assert.equal(append.mock.callCount(), 2);
+				const tail = (await readFile(source.path, "utf8")).slice(header.length);
+				assert.equal(JSON.parse(tail).input, 10, "one complete row at the original byte offset");
+				return;
+			}
+			await assert.rejects(final, (error: unknown) => {
+				assert.ok(error instanceof UncertainUsageWrite);
+				assert.match(error.message, /write sync failed/);
+				assert.match(error.message, /truncate failed|rollback sync failed/);
+				return true;
+			});
+			await queued;
+			assert.equal(append.mock.callCount(), 1);
+			await assert.rejects(source.flush(), UncertainUsageWrite);
+		} finally {
+			await source.close();
+		}
+
+		const original = await readFile(source.path, "utf8");
+		assert.equal(original.slice(header.length).trimEnd().split("\n").filter(Boolean).length,
+			rollback === "truncate failed" ? 1 : 0);
+		// A reload may write new charges but cannot replay or certify the ambiguous one.
+		const next = new SessionUsageRecorder();
+		next.observe(manager);
+		entries.push({ ...entry, id: "second", kind: "new" });
+		const saved: string[] = [];
+		await next.record(manager, async row => { saved.push(row.kind); }, true);
+		assert.deepEqual(saved, ["session:new"]);
+		assert.throws(() => next.assertComplete(manager), UncertainUsageWrite);
+
+		const { UsageLedger } = await import("../../mpep/usage/ledger/manager.ts");
+		const { cleanup } = await import("../../mpep/usage/ledger/cleanup.ts");
+		const store = new UsageLedger(root, { probe: async () => "gone" });
+		await store.initialize();
+		await store.scan();
+		await cleanup(store);
+		assert.equal(store.progress.removed, 0);
+		assert.ok(store.progress.warnings.some(warning => warning.includes(source.id)));
+		assert.equal(await readFile(source.path, "utf8"), original);
+	});
 }
 
 for (const detection of ["scan", "final inspection"]) {

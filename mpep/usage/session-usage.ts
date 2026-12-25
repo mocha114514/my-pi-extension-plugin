@@ -7,6 +7,7 @@ import {
 import { open, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { bucketKey, dateFormatter, isLocalPricingApi, isObject, rowBucket } from "./data.ts";
+import { UncertainUsageWrite } from "./ledger/recorder.ts";
 import { errorCode } from "./storage.ts";
 import type { Bucket, UsageRow } from "./types.ts";
 import { fields } from "./types.ts";
@@ -111,6 +112,8 @@ interface RecordingState {
 	sessionId: string;
 	file: string | undefined;
 	seen: Set<string>;
+	// Neither committed nor retryable. Keep the fence across a recorder reload.
+	uncertain?: Map<string, UncertainUsageWrite>;
 	// getEntries() returns the entire append-only log, not the path to the leaf.
 	// The tail guards the cursor; a branch change can move the leaf arbitrarily.
 	cursor?: { length: number; tail: Entries[number] | undefined };
@@ -148,9 +151,8 @@ function recordingState(manager: SessionReader, fork = false): RecordingState {
 	// identities. A fresh session on the same manager must not inherit that fence.
 	// Older installations sharing this symbol stored only seen and queue.
 	const legacy = existing && existing.sessionId === undefined;
-	const seen = existing && (legacy || (fork && !file && !existing.file))
-		? new Set(existing.seen)
-		: new Set<string>();
+	const inheritedState = existing && (legacy || (fork && !file && !existing.file)) ? existing : undefined;
+	const seen = new Set(inheritedState?.seen);
 	// The existing ledger has no per-entry IDs. Do not backfill old file-backed
 	// messages or summaries on resume/fork: some were already charged by older versions.
 	if (file && !legacy) {
@@ -173,6 +175,7 @@ function recordingState(manager: SessionReader, fork = false): RecordingState {
 		sessionId,
 		file,
 		seen,
+		uncertain: inheritedState?.uncertain && new Map(inheritedState.uncertain),
 		idleTicks: 0,
 		buffer: new Map(),
 		queue: existing?.queue ?? Promise.resolve(),
@@ -203,7 +206,9 @@ async function hasUnflushedUsage(file: string, entries: Entries): Promise<boolea
 function bufferEntry(state: RecordingState, entry: Entries[number]): void {
 	if (state.file && entry.type === "usage") return;
 	const sample = sessionUsageSample(entry);
-	if (sample && !state.seen.has(sample.key)) state.buffer.set(sample.key, sample.row);
+	if (sample && !state.seen.has(sample.key) && !state.uncertain?.has(sample.key)) {
+		state.buffer.set(sample.key, sample.row);
+	}
 }
 
 async function drain(
@@ -211,22 +216,31 @@ async function drain(
 	append: Append,
 	retirement: Entries | undefined,
 ): Promise<void> {
-	// New arrivals belong to the next drain. Failed rows stay buffered even
-	// if the cursor has advanced or a reload replaces the writer.
-	for (const [key, row] of [...state.buffer]) {
-		await append(row);
+	async function persist(key: string, row: UsageRow): Promise<void> {
+		if (state.seen.has(key) || state.uncertain?.has(key)) return;
+		try {
+			await append(row);
+		} catch (error) {
+			if (error instanceof UncertainUsageWrite) {
+				(state.uncertain ??= new Map()).set(key, error);
+				state.buffer.delete(key);
+			}
+			throw error;
+		}
 		state.seen.add(key);
 		state.buffer.delete(key);
 	}
+
+	// Snapshot only pending rows. A confirmed rollback leaves the row buffered.
+	for (const [key, row] of [...state.buffer]) await persist(key, row);
+
 	// File-backed standalone charges normally belong to history. Revisit
 	// the entire retirement snapshot, including rows behind the cursor.
 	if (!retirement || !state.file || !(await hasUnflushedUsage(state.file, retirement))) return;
 	for (const entry of retirement) {
 		if (entry.type !== "usage") continue;
 		const sample = sessionUsageSample(entry);
-		if (!sample || state.seen.has(sample.key)) continue;
-		await append(sample.row);
-		state.seen.add(sample.key);
+		if (sample) await persist(sample.key, sample.row);
 	}
 }
 
@@ -241,7 +255,7 @@ function scheduleWrite(state: RecordingState, append: Append): Promise<void> {
 		try {
 			await drain(state, append, retirement);
 		} catch (error) {
-			if (!retirement) throw error;
+			if (!retirement || error instanceof UncertainUsageWrite) throw error;
 			// There is no next sample on shutdown. Retry once from the captured
 			// snapshot, never by rereading a manager that may have been reused.
 			await drain(state, append, retirement);
@@ -270,6 +284,12 @@ export class SessionUsageRecorder {
 	observe(manager: SessionReader, fork = false): void {
 		// A reload keeps committed identities and failed rows but rechecks the log.
 		recordingState(manager, fork).cursor = undefined;
+	}
+
+	/** A fresh writer can service unrelated rows, but not certify a partial report. */
+	assertComplete(manager: SessionReader): void {
+		const uncertain = recordedByManager.get(manager)?.uncertain;
+		if (uncertain?.size) throw uncertain.values().next().value;
 	}
 
 	/** Only the idle timer may skip a snapshot. An append followed by navigation

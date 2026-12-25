@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { FileHandle } from "node:fs/promises";
-import { mkdir, open, stat } from "node:fs/promises";
+import { mkdir, open, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
@@ -21,6 +21,30 @@ import type {
 } from "../types.ts";
 import { fields, sourceIdPattern } from "../types.ts";
 
+/** The row may already be present. Never replay it, even through another recorder. */
+export class UncertainUsageWrite extends AggregateError {
+	constructor(id: string, failures: unknown[]) {
+		super(failures, `Uncertain usage write (${id}): ${failures.map(String).join("; ")}`);
+		this.name = "UncertainUsageWrite";
+	}
+}
+
+/** A complete JSON line can still belong to a failed sync. Keep the original for inspection. */
+export function quarantinePath(source: string): string {
+	return `${source}.uncertain`;
+}
+
+/** Truncation does not rewind the handle's current position. Always start the
+ * next row at the last synced boundary, including after a partial write. */
+async function writeRow(handle: FileHandle, data: Buffer, offset: number): Promise<void> {
+	let written = 0;
+	while (written < data.length) {
+		const { bytesWritten } = await handle.write(data, written, data.length - written, offset + written);
+		if (bytesWritten === 0) throw new Error("Usage write made no progress");
+		written += bytesWritten;
+	}
+}
+
 export class Recorder {
 	readonly id: string;
 	readonly path: string;
@@ -29,6 +53,7 @@ export class Recorder {
 	private ended = false;
 	private header: SourceHeader;
 	private offset = 0;
+	private failure?: UncertainUsageWrite;
 
 	constructor(
 		root: string,
@@ -49,8 +74,11 @@ export class Recorder {
 	}
 
 	async start(): Promise<void> {
+		if (this.failure) throw this.failure;
 		await mkdir(join(this.path, ".."), { recursive: true });
-		this.handle = await open(this.path, "ax");
+		// Windows append-only handles cannot truncate a failed row. This file
+		// still has exactly one writer, created exclusively and serialized below.
+		this.handle = await open(this.path, "wx");
 		const data = Buffer.from(`${JSON.stringify(this.header)}\n`);
 		try {
 			await this.handle.writeFile(data);
@@ -68,16 +96,32 @@ export class Recorder {
 		if (!validTotals(row) || !Number.isFinite(row.timestamp))
 			return Promise.reject(new Error("Invalid usage"));
 		const operation = this.queue.then(async () => {
+			// Check inside the queue: later rows may already be waiting when rollback fails.
+			// They have not been attempted, so do not classify them as uncertain too.
+			if (this.failure) throw new Error("Usage recorder is quarantined", { cause: this.failure });
 			if (!this.handle) throw new Error("Recorder not started");
 			const data = Buffer.from(`${JSON.stringify(row)}\n`);
 			try {
-				await this.handle.writeFile(data);
+				await writeRow(this.handle, data, this.offset);
 				await this.handle.sync();
 				this.offset += data.length;
 			} catch (error) {
-				// Only the unfinished tail owned by this writer may be rolled back.
-				await this.handle.truncate(this.offset);
-				await this.handle.sync();
+				try {
+					await this.handle.truncate(this.offset);
+					await this.handle.sync();
+				} catch (rollbackError) {
+					const failures = [error, rollbackError];
+					try {
+						// Do not modify the suspect tail again. Record the last trusted byte
+						// separately so dead-owner cleanup cannot discard the evidence.
+						await writeFile(quarantinePath(this.path), String(this.offset), { flag: "wx" });
+					} catch (markerError) {
+						failures.push(markerError);
+					}
+					this.failure = new UncertainUsageWrite(this.id, failures);
+					throw this.failure;
+				}
+				// Only a durable rollback makes retrying the original failure safe.
 				throw error;
 			}
 		});
@@ -87,6 +131,7 @@ export class Recorder {
 
 	async flush(): Promise<void> {
 		await this.queue;
+		if (this.failure) throw this.failure;
 	}
 
 	async close(): Promise<void> {
