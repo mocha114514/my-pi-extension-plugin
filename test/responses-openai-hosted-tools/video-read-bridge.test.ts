@@ -43,6 +43,7 @@ async function fixture() {
     const { createVideoReadBridge } = await import("../../mpep/responses-openai-hosted-tools/video-read/index.ts");
     const { installVideoTools } = await import("../../mpep/responses-openai-hosted-tools/video-tools.ts");
     const { injectHostedTools } = await import("../../mpep/responses-openai-hosted-tools/payload.ts");
+    const { installDisplayProjection } = await import("../../mpep/responses-openai-hosted-tools/display-projection.ts");
     const handlers = new Map<string, ((event: Wire, ctx: Wire) => any)[]>();
     let tool: Wire;
     const selection = new Set([active, "lookup"]);
@@ -70,6 +71,7 @@ async function fixture() {
         },
         async readAudio() { throw new Error("Unexpected audio"); },
     };
+    installDisplayProjection(pi);
     const bridge = createVideoReadBridge(pi, { media, enabled, videoTools });
     const branch: (Wire & { id: string })[] = [];
     let owner = new AbortController();
@@ -85,6 +87,9 @@ async function fixture() {
     };
     async function emit(type: string, fields: Wire = {}): Promise<any> {
         let result;
+        if (type === "session_before_compact") {
+            fields = { preparation: { messagesToSummarize: [], turnPrefixMessages: [] }, ...fields };
+        }
         for (const handler of handlers.get(type) ?? []) {
             const value = await handler({ type, ...fields }, ctx);
             if (value !== undefined) result = value;
@@ -252,6 +257,47 @@ test("video: mixed native, hosted and ordinary calls replay once in wire order i
     assert.equal(next.input.at(-1).content[0].text, "Follow-up");
 });
 
+test("video: restore signed citations and joined refusals, but never restore edited message text", async () => {
+    const { CitationCollector } = await import("../../mpep/responses-openai-hosted-tools/citations.ts");
+    for (const edit of [false, true]) {
+        const f = await fixture();
+        const id = await f.register();
+        await f.request();
+        const item = {
+            ...answer, id: "msg_" + "x".repeat(65), phase: "commentary",
+            content: [
+                { type: "output_text", text: "See [1]", annotations: [
+                    { type: "url_citation", url: "https://fixture.invalid/doc", start_index: 4, end_index: 7 },
+                ] },
+                { type: "refusal", refusal: " No more." },
+            ],
+        };
+        const message = await f.reply([item, metadata(id)]);
+        const collector = new CitationCollector();
+        for (const event of f.events) collector.observe(event);
+        const displayed = collector.apply(message);
+        assert.ok(displayed);
+        Object.assign(message, displayed);
+        await f.finish(message);
+        const previous = f.original.onPayload!;
+        f.original.onPayload = async (payload, requested) => {
+            const next = await previous(payload, requested) as Wire;
+            const projected = next.input.find((entry: Wire) => entry.type === "message");
+            assert.equal(projected.content[0].text, "See [1] No more.");
+            if (edit) projected.content[0].text = "Edited by a request hook";
+            return next;
+        };
+        if (edit) {
+            await assert.rejects(f.request(), /history/);
+            assert.deepEqual(f.reads, [`probe:${path}`]);
+        } else {
+            const next = await f.request();
+            assert.deepEqual(next.input.at(-3), item);
+            assert.equal(next.input.at(-1).type, "video_metadata_call_output");
+        }
+    }
+});
+
 test("video: done-only ordering, incomplete responses and normally terminated ordinary batches", async () => {
     const f = await fixture();
     const id = await f.register();
@@ -354,6 +400,37 @@ test("video: nested physical tool permission, not virtual selection, UI or promp
     f.selection.add(active);
     await f.invoke(nested);
     assert.deepEqual(f.reads, [`probe:${path}`]);
+});
+
+test("video: only finalized successful nested attachments grant reads", async () => {
+    const parent = "lookup|fc_lookup";
+    for (const outerFailed of [false, true]) {
+        const f = await fixture();
+        await f.request();
+        const message = await f.reply([ordinary]);
+        const calls = [
+            { id: parent + "/1", name: active, status: "ok" },
+            { id: parent + "/2", name: active, status: "error" },
+            { id: parent + "/3", name: active, status: "unfinished" },
+            { id: parent + "/4", name: "other", status: "ok" },
+            { id: parent + "/6", name: "wrapper", status: "error" },
+            { id: parent + "/6/1", name: active, status: "ok" },
+        ];
+        // The probe succeeded for each candidate, before Pi ran tool_result hooks.
+        const ids: string[] = [];
+        for (const suffix of ["/1", "/2", "/3", "/4", "/5", "/6/1"]) {
+            const result = await f.invoke(parent + suffix);
+            ids.push(JSON.parse(result.content[0].text).video_id);
+        }
+        await f.finish(message, [{
+            role: "toolResult", toolName: "lookup", toolCallId: parent, isError: outerFailed,
+            content: [{ type: "text", text: "handled" }], nestedCalls: { complete: false, calls },
+        }]);
+        const next = await f.request();
+        const references = next.input.flatMap((item: Wire) => item.content ?? [])
+            .filter((part: Wire) => part.type === "input_video_reference");
+        assert.deepEqual(references.map((part: Wire) => part.video_id), outerFailed ? [] : [ids[0]]);
+    }
 });
 
 test("video: auxiliary requests, stale branches, shutdown and same-instance restart", async () => {

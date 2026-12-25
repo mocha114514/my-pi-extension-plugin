@@ -3,6 +3,7 @@ import type { TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { MediaReader } from "../../shared/media/types.ts";
 import { executeVideoCall, type AuthorizedVideos } from "./executor.ts";
 import { parseVideoCall, videoReference, type VideoCall } from "./protocol.ts";
+import { matchesProjection } from "./projection.ts";
 
 type Item = Record<string, unknown>;
 export interface VideoPayload extends Item {
@@ -33,12 +34,28 @@ function native(item: Item): boolean {
 export class VideoStream {
     private readonly done = new Map<number, Item>();
     private readonly started = new Set<number>();
+    private readonly inputs = new Map<number, string>();
     private responseId?: string;
     private output?: Item[];
     private invalid = false;
 
     observe(event: unknown): void {
         if (!record(event)) return;
+        // Pi retains streamed arguments when the final item omits them. Keep
+        // the same fallback by output index, not by completion order. A done
+        // value replaces (rather than appends to) the accumulated deltas.
+        const slot = event.output_index;
+        if (typeof slot === "number" && this.inputs.has(slot)) {
+            if (event.type === "response.function_call_arguments.delta" || event.type === "response.custom_tool_call_input.delta") {
+                if (typeof event.delta === "string") this.inputs.set(slot, this.inputs.get(slot)! + event.delta);
+                return;
+            }
+            if (event.type === "response.function_call_arguments.done" || event.type === "response.custom_tool_call_input.done") {
+                const value = event.type === "response.function_call_arguments.done" ? event.arguments : event.input;
+                if (typeof value === "string") this.inputs.set(slot, value);
+                return;
+            }
+        }
         if (event.type === "response.output_item.added" || event.type === "response.output_item.done") {
             const index = event.output_index;
             if (!record(event.item) || typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
@@ -46,6 +63,11 @@ export class VideoStream {
                 return;
             }
             if (native(event.item)) this.started.add(index);
+            if (event.item.type === "function_call" || event.item.type === "custom_tool_call") {
+                const value = event.item.type === "function_call" ? event.item.arguments : event.item.input;
+                if (typeof value === "string" && value) this.inputs.set(index, value);
+                else if (event.type === "response.output_item.added") this.inputs.set(index, "");
+            }
             if (event.type === "response.output_item.done") {
                 const previous = this.done.get(index);
                 if (previous && !isDeepStrictEqual(previous, event.item)) this.invalid = true;
@@ -81,7 +103,18 @@ export class VideoStream {
             if (!final || item.type !== final.type || item.id !== final.id || item.call_id !== final.call_id ||
                 (native(item) && item.video_id !== final.video_id)) this.invalid = true;
         }
-        this.output = items;
+        // Copy only sparse calls. Never mutate the adapter's event or replace
+        // nonempty terminal arguments that must pass the projection check.
+        this.output = items.map((item, index) => {
+            if (item.type === "function_call" && !item.arguments && this.inputs.get(index)) {
+                return { ...item, arguments: this.inputs.get(index) };
+            }
+            if (item.type === "custom_tool_call" && item.input === undefined && this.inputs.has(index)) {
+                return { ...item, input: this.inputs.get(index) };
+            }
+            return item;
+        });
+        this.inputs.clear();
     }
 
     finish(event: TurnEndEvent, involved: boolean): Item[] | undefined {
@@ -256,10 +289,7 @@ function align(previous: Pending, payload: VideoPayload) {
         // Pi may omit a reasoning-only assistant via context_edit. The original
         // encrypted item is still required and remains in previous.output.
         if (original.type === "reasoning" && item?.type !== "reasoning") continue;
-        if (!item || item.type !== original.type) throw alignmentError();
-        if (original.type === "function_call" || original.type === "custom_tool_call") {
-            if (item.call_id !== original.call_id || item.name !== original.name) throw alignmentError();
-        } else if (item.id !== original.id) throw alignmentError();
+        if (!item || !matchesProjection(original, item)) throw alignmentError();
         cursor++;
     }
     const ordinary = new Map<string, Item>();

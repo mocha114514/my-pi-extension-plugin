@@ -174,6 +174,76 @@ test("video replay: an omitted reasoning-only reply can move the terminal effort
     assert.equal(f.probes(), 2);
 });
 
+test("video replay: match Pi's normalized arguments, not raw JSON spelling or edited contents", async () => {
+    const f = await fixture();
+    const first = await f.send(f.render(history));
+    const raw = { ...search, arguments: '{ "query": "a\nb", "limit": 1.0 }' };
+    const pending = f.planContinuation(first.sent, [raw, metadata], [], turn(searchResult));
+    assert.ok(pending);
+    const reply = assistant({
+        type: "toolCall", name: search.name, id: searchResult.toolCallId, arguments: { limit: 1, query: "a\nb" },
+    });
+    const next = f.render([...history, reply, searchResult]);
+    const call = next.input.find(item => item.type === "function_call")!;
+    const valid = call.arguments;
+    for (const edited of ['{"limit":1,"query":"changed"}', "not json", undefined]) {
+        call.arguments = edited;
+        await assert.rejects(f.send(next, pending), /history/);
+    }
+    assert.equal(f.probes(), 0);
+    call.arguments = valid;
+    const replay = await f.send(next, pending);
+    assert.deepEqual(replay.payload.input[first.payload.input.length], raw);
+    assert.equal(f.probes(), 1);
+});
+
+test("video replay: keep completed function and grammar inputs when item snapshots are sparse", async () => {
+    const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+    const { processResponsesStream } = await import("@earendil-works/pi-ai/api/openai-responses-shared");
+    const { VideoStream } = await import("../../mpep/responses-openai-hosted-tools/video-read/replay.ts");
+    const grammarToolInputProperties = new Map([["script", "code"]]);
+    const f = await fixture({ grammarToolInputProperties });
+    const first = await f.send(f.render(history));
+    const fn = { ...search, arguments: "" };
+    const custom = { type: "custom_tool_call", id: "ctc_1", name: "script", call_id: "script" };
+    const code = "return 'ok';";
+    const response = { id: "resp", status: "completed", output: [fn, custom, metadata] };
+    const stream = new VideoStream();
+    async function* events() {
+        yield { type: "response.created", response: { id: response.id } };
+        yield { type: "response.output_item.added", output_index: 0, item: fn };
+        yield { type: "response.output_item.added", output_index: 1, item: custom };
+        yield { type: "response.function_call_arguments.delta", output_index: 0, delta: '{"query":' };
+        yield { type: "response.custom_tool_call_input.delta", output_index: 1, delta: "return" };
+        yield { type: "response.custom_tool_call_input.done", output_index: 1, input: code };
+        yield { type: "response.output_item.done", output_index: 1, item: custom };
+        yield { type: "response.function_call_arguments.done", output_index: 0, arguments: search.arguments };
+        yield { type: "response.output_item.done", output_index: 0, item: fn };
+        yield { type: "response.output_item.done", output_index: 2, item: metadata };
+        yield { type: "response.completed", response };
+    }
+    const message = assistant();
+    await processResponsesStream(events() as never, message, createAssistantMessageEventStream(), {
+        ...model, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }, { grammarToolInputProperties, onProviderStreamEvent: data => stream.observe(data) });
+    const result = { ...searchResult, toolName: custom.name, toolCallId: "script|ctc_1" };
+    const event = { ...turn(searchResult, result), message };
+    const pending = f.planContinuation(first.sent, stream.finish(event, true)!, [], event);
+    assert.ok(pending);
+    const next = f.render([...history, message, searchResult, result]);
+    const grammar = next.input.find(item => item.type === "custom_tool_call")!;
+    assert.equal(grammar.input, code);
+    grammar.input = "return 'edited';";
+    await assert.rejects(f.send(next, pending), /history/);
+    assert.equal(f.probes(), 0);
+    grammar.input = code;
+    const replay = await f.send(next, pending);
+    const start = first.payload.input.length;
+    assert.deepEqual(replay.payload.input.slice(start, start + 2), [search, { ...custom, input: code }]);
+    assert.equal(fn.arguments, "");
+    assert.ok(!("input" in custom));
+});
+
 test("video replay: reject changed history, calls, results and incomplete synthetic tool loads before reading", async () => {
     const f = await fixture({ supportsMidConvoSystemMessages: true, supportsToolSearch: true });
     const first = await f.send(f.render(history));

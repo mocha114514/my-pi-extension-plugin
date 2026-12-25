@@ -84,6 +84,21 @@ interface Source {
     model: HostedToolsModel;
 }
 
+// An outer script can catch an inner failure. Pi records each nested call's
+// final status after tool_result hooks, even when only the outer result persists.
+function confirmedAttachment(result: TurnEndEvent["toolResults"][number], callId: string): boolean {
+    if (callId === result.toolCallId) return !result.isError;
+    if (result.isError !== false) return false;
+    const calls = result.nestedCalls?.calls;
+    let id = callId;
+    while (id !== result.toolCallId) {
+        const record = calls?.find(call => call.id === id);
+        if (record?.status !== "ok" || (id === callId && record.name !== "attach_video")) return false;
+        id = id.slice(0, id.lastIndexOf("/"));
+    }
+    return true;
+}
+
 /** In-memory only. A failed/intercepted batch cannot grant a native read. */
 export class VideoRegistry {
     private readonly files = new Map<string, Source>();
@@ -95,7 +110,9 @@ export class VideoRegistry {
             // Pi-generated numeric path segments may identify a nested call.
             const index = event.toolResults.findIndex(({ toolCallId }) => callId === toolCallId ||
                 (callId.startsWith(`${toolCallId}/`) && /^(?:\/\d+)+$/.test(callId.slice(toolCallId.length))));
-            if (index < 0 || event.toolResults[index].isError) continue;
+            if (index < 0) continue;
+            const result = event.toolResults[index];
+            if (!confirmedAttachment(result, callId)) continue;
             const anchor = event.toolResultEntryIds[index] ?? event.messageEntryId;
             this.files.set(id, { path, anchor, model: batch.model });
             added.push(id);
