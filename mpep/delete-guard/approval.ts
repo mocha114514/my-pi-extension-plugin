@@ -14,12 +14,38 @@ export type HumanDecision = "approved" | "denied" | "cancelled" | "timeout";
 
 /** One visible human dialog at a time; queued requests do not spend their 60s. */
 export class ApprovalQueue {
-	private tail: Promise<void> = Promise.resolve();
+	private readonly waiting = new Set<() => Promise<void>>();
+	private running = false;
 
-	run<T>(work: () => Promise<T>): Promise<T> {
-		const result = this.tail.then(work);
-		this.tail = result.then(() => undefined, () => undefined);
-		return result;
+	/** A retired waiter must settle even if an unrelated dialog stays open.
+	 * Once dequeued, askHuman owns cancellation and the 60-second deadline. */
+	run<T>(work: () => Promise<T>, cancel?: { signal: AbortSignal; value: T }): Promise<T> {
+		if (cancel?.signal.aborted) return Promise.resolve(cancel.value);
+		return new Promise<T>((resolve, reject) => {
+			const onAbort = () => {
+				if (cancel && this.waiting.delete(start)) resolve(cancel.value);
+			};
+			const start = async () => {
+				cancel?.signal.removeEventListener("abort", onAbort);
+				try { resolve(await work()); }
+				catch (error) { reject(error); }
+			};
+			this.waiting.add(start);
+			cancel?.signal.addEventListener("abort", onAbort, { once: true });
+			if (!this.running) {
+				this.running = true;
+				queueMicrotask(() => void this.drain());
+			}
+		});
+	}
+
+	private async drain(): Promise<void> {
+		// Set iteration preserves FIFO and includes additions while work is pending.
+		for (const start of this.waiting) {
+			this.waiting.delete(start);
+			await start();
+		}
+		this.running = false;
 	}
 }
 

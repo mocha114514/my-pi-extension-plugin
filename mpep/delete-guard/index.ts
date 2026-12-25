@@ -8,6 +8,7 @@ import { t } from "../shared/i18n/index.ts";
 import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
 import { provideManagedGuard } from "./managed-proof.ts";
 import { detectDeletion } from "./detection.ts";
+import { HumanApprovalLifetime } from "./human-lifetime.ts";
 import { describeRequest, visible } from "./review.ts";
 
 interface RunnerGuard {
@@ -16,6 +17,7 @@ interface RunnerGuard {
 	sessionId: string;
 	lifetime: AbortController;
 	queue: ApprovalQueue;
+	human?: HumanApprovalLifetime;
 	preferencesErrorReported?: boolean;
 	warnAboutOrder: (ctx: ExtensionContext) => void;
 }
@@ -185,6 +187,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			sessionId,
 			lifetime: new AbortController(),
 			queue: new ApprovalQueue(),
+			human: child ? undefined : new HumanApprovalLifetime(),
 			warnAboutOrder: makeOrderWarning(entry),
 		};
 		installations.set(key, guard);
@@ -203,6 +206,9 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			// has no approver, but still allows ordinary non-deletion calls.
 			if (guard === undefined) return managed ? blocked("Managed deletion guard lost ownership.") : undefined;
 			if (!managed) guard?.warnAboutOrder(ctx);
+			// A non-deleting tool can own nested deletion requests. Record its
+			// validated input before the detector skips it, never the cloned prompt.
+			const branch = child ? undefined : guard?.human?.claim(event, ctx.signal);
 			const sessionDir = ctx.cwd;
 			const { intent, info } = detectToolDeletion(pi, event.toolName, event.input, sessionDir);
 			if (!intent) {
@@ -224,7 +230,8 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			const previous = guard.dispatches.get(ctx);
 			if (previous?.event === event && previous.toolName === event.toolName && previous.input === originalInput) return;
 			guard.dispatches.set(ctx, { event, toolName: event.toolName, input: originalInput });
-			const signal = ctx.signal ? AbortSignal.any([ctx.signal, lifetime.signal]) : lifetime.signal;
+			const task = ctx.signal ? AbortSignal.any([ctx.signal, lifetime.signal]) : lifetime.signal;
+			const signal = branch ? AbortSignal.any([task, branch]) : task;
 			if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 
 			if (child) {
@@ -266,7 +273,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 					return;
 				}
 				return blocked(`Deletion ${decision === "denied" ? "rejected by the user" : "cancelled without approval"}. Nothing was executed. ${doNotBypass}`);
-			});
+			}, { signal, value: blocked("Deletion approval was cancelled. Nothing was executed.") });
 		} catch (error) {
 			// Pi 1.9 propagates tool_call exceptions and blocks execution. Return an
 			// explicit block to give detection/UI failures a consistent approval reason.
@@ -284,6 +291,20 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			},
 		});
 	} else attach();
+
+	if (!child) {
+		// Late results must never rebind a retired runner or replace another
+		// session's owner. Only session/turn start and dispatch may bind.
+		const current = (ctx: ExtensionContext) => {
+			const guard = installations.get(ctx.modelRegistry);
+			if (guard?.owner === owner && guard.sessionId === ctx.sessionManager.getSessionId()) return guard.human;
+		};
+		pi.on("turn_start", (event, ctx) => { bind(ctx)?.human?.begin(event.turnIndex, ctx.signal); });
+		pi.on("tool_execution_start", (event, ctx) => { current(ctx)?.start(event, ctx.signal); });
+		pi.on("tool_result", (event, ctx) => { current(ctx)?.finish(event, ctx.signal); });
+		pi.on("turn_end", (event, ctx) => { current(ctx)?.retire(ctx.signal, event.turnIndex); });
+		pi.on("agent_end", (_event, ctx) => { current(ctx)?.retire(ctx.signal); });
+	}
 
 	pi.on("session_start", (_event, ctx) => { bind(ctx, true); });
 	// Pi emits this after session_start handlers finish, including on reload.
