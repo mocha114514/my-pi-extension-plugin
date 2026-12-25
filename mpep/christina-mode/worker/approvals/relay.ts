@@ -26,8 +26,13 @@ export class WorkerRelayApprovals {
 	}
 
 	disconnect(): void {
+		const previous = this.binding;
 		this.binding = undefined;
-		this.broker.cancel();
+		// The old channel also owns submitted requests that are no longer
+		// decidable. Retire by foreground request ID, never by a reused relay ID.
+		if (previous) {
+			for (const id of previous.open.values()) this.broker.cancelRequest(id);
+		}
 	}
 
 	isCurrent(client: ChristinaRpcClient | undefined): boolean {

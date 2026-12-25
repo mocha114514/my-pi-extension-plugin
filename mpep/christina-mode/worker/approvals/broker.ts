@@ -71,6 +71,9 @@ export interface WorkerApprovalDelivery {
 
 export class WorkerApprovalBroker {
 	private pending = new Map<string, ApprovalEntry>();
+	// Retain only delivery metadata here, never the request, reason or responder.
+	// Membership is observational: pending and the relay binding still own all gates.
+	private readonly unsettled = new Map<string, WorkerApprovalDelivery>();
 	private deliveries: WorkerApprovalDelivery[] = [];
 	private seenCalls = new Set<string>();
 	private pendingRevision = 0;
@@ -123,18 +126,21 @@ export class WorkerApprovalBroker {
 		return entry.detailText ??= JSON.stringify(source ? { source, request } : request, null, 2);
 	}
 
-	/** Writes are non-retryable as soon as they start. Keep fenced writes
-	 * queryable even if their entry falls outside the recent delivery history. */
 	listDeliveries(): WorkerApprovalDelivery[] {
-		const visible = new Map(this.deliveries.map(entry => [entry.requestId, { ...entry }]));
-		for (const entry of this.pending.values()) {
-			if (entry.inFlight) visible.set(entry.data.requestId, { ...entry.inFlight, awaitingWorker: true });
+		const visible = this.deliveries.map(entry => ({ ...entry }));
+		for (const record of this.unsettled.values()) {
+			// An exact end can precede the local write callback. The attempt is
+			// still submitting, but the worker no longer owns an outstanding dialog.
+			const waiting = record.delivery !== "submitting" || this.pending.get(record.requestId)?.inFlight === record;
+			visible.push(waiting ? { ...record, awaitingWorker: true } : { ...record });
 		}
-		return [...visible.values()];
+		return visible;
 	}
 
-	private recordDelivery(entry: WorkerApprovalDelivery): void {
-		this.deliveries.push(entry);
+	private archive(record: WorkerApprovalDelivery): void {
+		if (this.unsettled.get(record.requestId) !== record) return;
+		this.unsettled.delete(record.requestId);
+		this.deliveries.push(record);
 		if (this.deliveries.length > 20) this.deliveries.shift();
 	}
 
@@ -214,8 +220,9 @@ export class WorkerApprovalBroker {
 		if ((requireCompleteDetails || entry.data.source) && entry.deliveredThrough !== this.detailText(entry).length) {
 			throw new ApprovalDetailsIncompleteError(requestId, entry.deliveredThrough);
 		}
-		const attempt = { requestId, decision, attemptedAt: Date.now() };
-		entry.inFlight = { ...attempt, delivery: "submitting" };
+		const attempt: WorkerApprovalDelivery = { requestId, decision, attemptedAt: Date.now(), delivery: "submitting" };
+		entry.inFlight = attempt;
+		this.unsettled.set(requestId, attempt);
 		try {
 			let written: boolean;
 			try {
@@ -223,28 +230,37 @@ export class WorkerApprovalBroker {
 				const source = entry.data.source;
 				written = await entry.respond({ value: JSON.stringify(source ? { relayId: source.relayId, ...response } : response) });
 			} catch (error) {
-				const evidence = { ...attempt, delivery: "submission_unknown" as const };
-				this.recordDelivery(evidence);
-				if (this.pending.get(requestId) === entry) {
-					entry.inFlight = evidence;
-					this.pendingRevision++;
-				}
+				attempt.delivery = "submission_unknown";
+				if (this.pending.get(requestId) === entry) this.pendingRevision++;
+				else this.archive(attempt);
 				throw new Error(`Submission of approval request ${requestId} is unconfirmed; do not resend it. Inspect the worker.`, { cause: error });
 			}
-			if (!written) throw new Error(`Approval request ${requestId} was not submitted (worker unreachable).`);
+			if (!written) {
+				// The responder declined before writing. This is not an uncertain send.
+				this.unsettled.delete(requestId);
+				throw new Error(`Approval request ${requestId} was not submitted (worker unreachable).`);
+			}
 			// The write can race a worker-side abort. Neither a successful write nor a
 			// subsequent tool-end event proves that Pi accepted this decision.
-			this.recordDelivery({ ...attempt, delivery: "submitted_not_acknowledged" });
+			attempt.delivery = "submitted_not_acknowledged";
+			// Only a live relay still gates operations after a successful write.
+			// A prior end or disconnect retired this exact entry, even if a new
+			// client has since presented the same child-supplied relay ID.
+			if (!entry.data.source || this.pending.get(requestId) !== entry) this.archive(attempt);
 			return { ...entry.data, delivery: "submitted_not_acknowledged" };
 		} finally {
 			// An uncertain write keeps the mutation gate closed until the matching
 			// tool ends, Pi cancels the prompt, or the client is retired.
-			if (entry.inFlight?.delivery !== "submission_unknown") this.remove(requestId);
+			if (attempt.delivery !== "submission_unknown" && this.pending.get(requestId) === entry) this.remove(requestId);
 		}
 	}
 
 	/** A relay end receipt identifies an exact entry, never a worker tool subtree. */
 	cancelRequest(requestId: string): boolean {
+		// A successfully written relay no longer has a pending entry. Its exact
+		// receipt still moves the pinned record into bounded terminal history.
+		const attempt = this.unsettled.get(requestId);
+		if (attempt && attempt.delivery !== "submitting") this.archive(attempt);
 		const entry = this.pending.get(requestId);
 		if (!entry) return false;
 		this.remove(requestId);
