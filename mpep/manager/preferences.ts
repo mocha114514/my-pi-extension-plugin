@@ -1,9 +1,10 @@
-import { randomInt, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomInt } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { t } from "../shared/i18n/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
+import { tryWriteClaim } from "../shared/write-claim.ts";
 
 export interface RegistryItem {
 	id: string;
@@ -47,57 +48,18 @@ const MAX_ATTEMPTS = 10;
 const PLUGINS_FILE = "plugins.json";
 const STAGE = `${PLUGINS_FILE}.pending`;
 
-// Local filesystem and a single host/PID namespace only. A live, reused or
-// inaccessible PID is not evidence of a crash. Never reclaim another name.
-function writerIsGone(suffix: string): boolean {
-	const match = /^([1-9]\d{0,9})\.[0-9a-f]{32}$/.exec(suffix);
-	if (!match) return false;
-	const pid = Number(match[1]);
-	if (pid === process.pid || pid > 0x7fffffff) return false;
-	try {
-		process.kill(pid, 0);
-		return false;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ESRCH";
-	}
-}
-
-function soleWriter(directory: string, own: string): boolean {
-	let visible = false;
-	for (const entry of readdirSync(directory, { withFileTypes: true })) {
-		if (entry.name === own) {
-			visible = entry.isFile();
-			continue;
-		}
-		if (entry.name === STAGE) return false; // A fixed claim carries no PID evidence.
-		if (!entry.name.startsWith(`${STAGE}.`)) continue;
-		if (!entry.isFile() || !writerIsGone(entry.name.slice(STAGE.length + 1))) return false;
-	}
-	return visible;
-}
-
 function tryPluginWrite(directory: string, changes: Record<string, boolean>): boolean {
 	const file = join(directory, PLUGINS_FILE);
-	const name = `${STAGE}.${process.pid}.${randomUUID().replaceAll("-", "")}`;
-	const pending = join(directory, name);
-	const fd = openSync(pending, "wx", 0o600);
-	let published = false;
+	const claim = tryWriteClaim(directory, STAGE);
+	if (!claim) return false;
 	try {
-		try {
-			// Publish before scanning, and keep the claim visible through rename.
-			// A later writer either sees us and yields, or reads our committed patch.
-			if (!soleWriter(directory, name)) return false;
-			const previous = readPreferences(file) ?? { version: 1, enabled: {} };
-			const next = { ...previous, enabled: { ...previous.enabled, ...changes } };
-			writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-		} finally {
-			closeSync(fd);
-		}
-		renameSync(pending, file);
-		published = true;
+		const previous = readPreferences(file) ?? { version: 1, enabled: {} };
+		const next = { ...previous, enabled: { ...previous.enabled, ...changes } };
+		writeFileSync(claim.fd, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+		claim.publish(file);
 		return true;
 	} finally {
-		if (!published) unlinkSync(pending);
+		claim.release();
 	}
 }
 

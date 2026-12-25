@@ -1,5 +1,6 @@
 import { t } from "../../shared/i18n/index.ts";
-import { createHash, randomUUID } from "node:crypto";
+import { tryWriteClaim } from "../../shared/write-claim.ts";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import {
 	mkdir,
 	open,
@@ -9,7 +10,8 @@ import {
 	rm,
 	stat,
 } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -239,22 +241,39 @@ export function updatedPriceDocument(
 	return bom + text;
 }
 
-export async function savePrices(
-	file: string,
-	target: ModelTarget,
-	prices: Prices,
-	registry: ChatRegistry,
-	expectedRevision: string,
-): Promise<boolean> {
-	try {
-		file = await realpath(file);
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") throw error;
+const saveWaitMs = 500;
+const maxAttempts = 32;
+
+async function claimPriceWrite(file: string) {
+	// The directory scopes the claim. Hash only the leaf so aliases of the
+	// parent agree, and the empty marker looks like neither data nor staging.
+	const directory = dirname(file);
+	const name = basename(file);
+	const key = process.platform === "win32" || process.platform === "darwin"
+		? name.normalize().toLowerCase()
+		: name;
+	const stage = `.mpep-price-${createHash("sha256").update(key).digest("hex")}`;
+	const deadline = performance.now() + saveWaitMs;
+	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		const claim = tryWriteClaim(directory, stage);
+		if (claim) return claim;
+
+		// Our failed attempt has already withdrawn. Yield so another save in
+		// this event loop can finish its outstanding I/O and release its claim.
+		const remaining = deadline - performance.now();
+		if (remaining <= 0 || attempt === maxAttempts) break;
+		await delay(Math.min(remaining, randomInt(8, 25)));
 	}
-	const original = await readConfig(file);
-	const updated = updatedPriceDocument(original, target, prices, registry, expectedRevision);
-	if (updated === original) return false;
-	await mkdir(dirname(file), { recursive: true });
+	throw new Error(t("price.saveFailed"));
+}
+
+async function replacePrices(
+	file: string,
+	original: string | undefined,
+	updated: string,
+	target: ModelTarget,
+	registry: ChatRegistry,
+): Promise<void> {
 	const mode = original === undefined ? 0o600 : (await stat(file)).mode & 0o777;
 	const pending = await writePending(file, updated, mode);
 	let backup: string | undefined;
@@ -270,7 +289,42 @@ export async function savePrices(
 		await rm(pending, { force: true });
 		if (backup) await rm(backup, { force: true });
 	}
-	return true;
+}
+
+export async function savePrices(
+	file: string,
+	target: ModelTarget,
+	prices: Prices,
+	registry: ChatRegistry,
+	expectedRevision: string,
+): Promise<boolean> {
+	const prepare = async () => {
+		const original = await readConfig(file);
+		const updated = updatedPriceDocument(original, target, prices, registry, expectedRevision);
+		return updated === original ? undefined : { original, updated };
+	};
+
+	// Invalid, stale and unchanged drafts need no directory or write access.
+	// Never carry a prepared document across a wait for another writer.
+	if (!(await prepare())) return false;
+	try {
+		file = await realpath(file);
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT") throw error;
+		const directory = dirname(file);
+		await mkdir(directory, { recursive: true });
+		file = join(await realpath(directory), basename(file));
+	}
+
+	const claim = await claimPriceWrite(file);
+	try {
+		const edit = await prepare();
+		if (!edit) return false;
+		await replacePrices(file, edit.original, edit.updated, target, registry);
+		return true;
+	} finally {
+		claim.release();
+	}
 }
 
 export async function refreshPrices(
