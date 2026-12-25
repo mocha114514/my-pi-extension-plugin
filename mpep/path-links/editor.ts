@@ -184,6 +184,26 @@ function offsetAtColumn(editor: EditorInternals, row: VisualRow, column: number,
 	return lastOnLine ? row.text.length : lastOffset;
 }
 
+// Only clicks address individual filename characters. Selection and vertical
+// navigation still use the full path projection, including its hidden prefix.
+function clickColumn(layout: ProjectedLayout, row: VisualRow, offset: number, line: string): number {
+	const visual = row.startCol + offset;
+	const chip = layout.chips[row.logicalLine]?.find(({ start, end }) => start <= visual && visual < end);
+	const map = layout[visualMaps]?.[row.logicalLine];
+	if (!chip || !map) return logicalColumn(layout, row, offset);
+
+	// Image labels are the filename minus square brackets. Walk back from this
+	// token's end, never searching for a repeated name in the directory or line.
+	// offsetAtColumn already resolved the clicked grapheme to a UTF-16 offset.
+	let remaining = chip.end - visual;
+	const start = map.toLogical[chip.start]!;
+	for (let col = map.toLogical[chip.end]! - 1; col >= start; col--) {
+		if (line[col] === "[" || line[col] === "]") continue;
+		if (--remaining === 0) return col;
+	}
+	return start;
+}
+
 function segmentAt(editor: EditorInternals, line: string, col: number): Intl.SegmentData | undefined {
 	for (const segment of editor.segment(line, "grapheme")) {
 		if (segment.index > col) break;
@@ -372,9 +392,11 @@ function installLayers(proto: object, theme: () => PathTheme, layers: (() => voi
 			if (!row) return { handled: true, focus: true };
 			const last = layout.rows[index + 1]?.logicalLine !== row.logicalLine;
 			const x = Math.max(0, event.x - editorPadding(this.paddingX, event.width));
-			const col = logicalColumn(layout, row, offsetAtColumn(this, row, x, last));
+			const line = this.state.lines[row.logicalLine]!;
+			const offset = offsetAtColumn(this, row, x, last);
+			const col = clickColumn(layout as ProjectedLayout, row, offset, line);
 			this.state.cursorLine = row.logicalLine;
-			this.setCursorCol(segmentAt(this, this.state.lines[row.logicalLine]!, col)?.index ?? col);
+			this.setCursorCol(segmentAt(this, line, col)?.index ?? col);
 			this.lastAction = null;
 			this.exitHistoryBrowsing();
 			if (this.autocompleteState) this.updateAutocomplete();

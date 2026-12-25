@@ -72,10 +72,55 @@ for (const clipped of [false, true]) {
 		assert.ok(draw().some(line => stripTerminalSequences(line).trim() === input));
 		const cursor = editor.getCursor();
 		assert.equal(cursor.line, clipped ? 4 : 0);
-		assert.ok(cursor.col >= 4 && cursor.col < 4 + image.length);
+		// One padding cell plus "see " puts the 'p' in sample.png at cell 8.
+		assert.equal(cursor.col, input.indexOf("sample.png") + 3);
 		assert.equal(editor.getText(), lines.join("\n"));
 		terminal.input!("Z");
-		lines[cursor.line] = input.slice(0, cursor.col) + "Z" + input.slice(cursor.col);
+		lines[cursor.line] = input.replace("sample.png", "samZple.png");
 		assert.equal(editor.getText(), lines.join("\n"), "typing edits the expanded path at the clicked position");
+	});
+}
+
+const root = process.platform === "win32" ? "D:/项目/" : "/项目/";
+
+// The bar marks the expected insertion point in the original text. Coordinates
+// are zero-based terminal cells, including one cell of editor padding.
+for (const { name, marked, x, y = 1, width = 80 } of [
+	{ name: "same name in directory", marked: `${root}pic.png/|pic.png`, x: 1 },
+	{ name: "second equal label", marked: `${root}pic.png ${root}b/pic.pn|g`, x: 15 },
+	{ name: "quoted space", marked: `中 "${root}My Folder/封面| 图.png"`, x: 9 },
+	{ name: "second cell of Chinese glyph", marked: `中 "${root}My Folder/封面 |图.png"`, x: 11 },
+	{ name: "combining mark", marked: `${root}a|e\u0301图.png`, x: 2 },
+	{ name: "after combined glyph", marked: `${root}ae\u0301|图.png`, x: 3 },
+	{ name: "hidden brackets", marked: `${root}[ab]|图.png`, x: 3 },
+	{ name: "wrapped continuation", marked: `${root}abcdefghijx|y图.png`, x: 2, y: 2, width: 12 },
+]) {
+	test(`editor filename hit: ${name}`, t => {
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		t.after(resetCapabilitiesCache);
+		t.after(installEditorPathChips(pathTheme));
+		const terminal = new MemoryTerminal(width, 14);
+		const opened: string[] = [];
+		const tui = new TuiAltScreen(terminal, true, undefined, {
+			openUrl: url => opened.push(url),
+			copyOnSelect: false,
+			copySelection: async () => true,
+		});
+		const editor = new Editor(tui, editorTheme, { paddingX: 1 });
+		const input = marked.replace("|", "");
+		editor.setText(input);
+		tui.setLayoutRoot(editor);
+		tui.setFocus(editor);
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		tui.renderNow();
+		assert.ok(getOsc8LinkAtColumn(tui.getScreenLines()[y]!, x), "click must hit a painted chip");
+		terminal.click(x, y);
+		assert.deepEqual(opened, []);
+		assert.equal(editor.getText(), input);
+		assert.deepEqual(editor.getCursor(), { line: 0, col: marked.indexOf("|") });
+		tui.renderNow();
+		terminal.input!("Z");
+		assert.equal(editor.getText(), marked.replace("|", "Z"));
 	});
 }
