@@ -60,6 +60,7 @@ function capturePool(t: TestContext) {
 		assert.ok(pool, "session_start initialized the extension pool");
 		const storage = pool as unknown as {
 			requireLease(item: Instance, retry?: string): object;
+			assertLiveMailbox(item: Instance): Instance["meta"];
 			persistMeta(item: Instance, lease: object, meta: Instance["meta"]): Instance["meta"];
 			admitDrop(item: Instance): Promise<boolean>;
 			probeIdentity(): undefined;
@@ -67,6 +68,7 @@ function capturePool(t: TestContext) {
 			discoverKey(): undefined;
 		};
 		const lease = t.mock.method(storage, "requireLease", () => ({}));
+		t.mock.method(storage, "assertLiveMailbox", (item: Instance) => item.meta);
 		const persist = t.mock.method(storage, "persistMeta", (_item: Instance, _lease: object, meta: Instance["meta"]) => meta);
 		t.mock.method(storage, "discoverKey", () => undefined);
 		t.mock.method(storage, "probeLegacy", () => []);
@@ -84,6 +86,7 @@ function capturePool(t: TestContext) {
 				dir: pool.directoryFor(id), displayItems: [], finalOutput: "", usage: emptyUsage(),
 			};
 			instances.set(canonicalId(id), item);
+			pool["leases"].set(item, {} as ReturnType<InstancePool["requireLease"]>);
 			return item;
 		}
 		return { pool, candidates, instances, insert, lease, persist };
@@ -96,32 +99,23 @@ test("host lookup prefers exact IDs, accepts unique hyphenated suffixes and refu
 	await host.emit("session_start");
 	const { pool, instances, insert } = opened();
 	const read = t.mock.method(pool, "markRead");
-	const check = async (instance: string) => {
-		await host.call("subagent_check", { instance });
-		return read.mock.calls.at(-1)!.arguments[0];
-	};
+	const check = (instance: string, runRef?: string) => host.call("subagent_check", { instance, runRef });
 	const first = insert("worker-build");
 	const longer = insert("worker-doc-worker-build");
-	assert.equal(await check(first.meta.id), first);
-	assert.equal(await check("doc-worker-build"), longer);
+	const original = (await check(first.meta.id)).details;
+	assert.equal(original.instanceId, first.meta.id);
+	assert.ok(original.runRef);
+	assert.equal((await check("doc-worker-build")).details.instanceId, longer.meta.id);
 	await assert.rejects(check("build"), /Ambiguous/);
-	assert.equal(read.mock.callCount(), 2);
-
-	// Observe target identity at the check boundary, not a destructive decision. A future
-	// stale-reference guard can decline a lookup without changing the suffix contract above.
-	async function target(previous: Instance["meta"]) {
-		try {
-			const { meta } = await check(previous.id);
-			return { id: meta.id, sameSession: meta.sessionId === previous.sessionId, sameRun: meta.dispatchId === previous.dispatchId };
-		} catch (error) { return String(error); }
-	}
 	instances.delete(first.meta.id);
-	const fallback = await target(first.meta);
+	assert.equal((await check(first.meta.id)).details.instanceId, longer.meta.id);
+	await assert.rejects(check(first.meta.id, original.runRef), /subagent_list/);
 	const replacement = insert(first.meta.id);
-	const reuse = await target(first.meta);
-	const prior = { ...replacement.meta };
+	await assert.rejects(check(first.meta.id, original.runRef), /subagent_list/);
+	const prior = (await check(first.meta.id)).details.runRef;
 	replacement.meta.dispatchId = randomUUID();
-	t.diagnostic(JSON.stringify({ fallback, reuse, continuation: await target(prior) }));
+	await assert.rejects(check(first.meta.id, prior), /subagent_list/);
+	assert.equal(read.mock.callCount(), 0);
 	instances.clear();
 });
 
@@ -143,7 +137,12 @@ async function resultHost(t: TestContext, mode: ScriptMode) {
 	assert.ok(active.includes("subagent_check"));
 	assert.ok(!active.includes("codemode"));
 	if (mode !== "inactive") session.setActiveToolsByName([...active, "codemode"]);
-	const params = { instance: item.meta.id };
+	t.mock.method(storage.pool, "rescanFromDisk", () => storage.pool.list());
+	const list = await invoke(session, "subagent_list", {});
+	const { runRef } = (list.details as { instances: { runRef: string }[] }).instances[0];
+	assert.ok(runRef && JSON.stringify(list.content).includes(runRef));
+	// Even a script that supplies a valid runRef must not consume the result.
+	const params = { instance: item.meta.id, runRef };
 	const direct = () => fauxToolCall("subagent_check", params);
 	const script = (fail = false) => fauxToolCall("codemode", {
 		code: `const result = await tools.subagent_check(${JSON.stringify(params)});
@@ -424,7 +423,9 @@ for (const route of ["initial", "ask_reply"] as const) {
 				}
 				let abort: Promise<string> | undefined;
 				if (action === "abort") {
-					abort = invoke(parent.session, "subagent_abort", { instance: item.meta.id })
+					const lookup = await invoke(parent.session, "subagent_check", { instance: item.meta.id });
+					const { runRef } = lookup.details as { runRef: string };
+					abort = invoke(parent.session, "subagent_abort", { instance: item.meta.id, runRef })
 						.then(() => "accepted", error => String(error));
 					await flush();
 				}

@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { finishDrop, prepareDrop, retireDrop } from "../../mpep/subagent/drop/storage.ts";
 import { DropStorage } from "../../mpep/subagent/storage/durability.ts";
 import { claimInstanceLease } from "../../mpep/subagent/storage/lease.ts";
-import { META_FILE, type InstanceMeta } from "../../mpep/subagent/mailbox/meta.ts";
+import { META_FILE } from "../../mpep/subagent/mailbox/meta.ts";
 import { migrateLegacyMainSession } from "../../mpep/subagent/storage/main-session-migration.ts";
 import {
 	instanceDir, instanceLeaseDir, legacySessionIdDirectory, legacyV2MainSessionKey, mainSessionDir,
@@ -15,16 +15,7 @@ import {
 } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool } from "../../mpep/subagent/pool.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
-
-function mailbox(dir: string, id: string, mainSession?: InstanceMeta["mainSession"], body = `body for ${id}`): void {
-	const meta: InstanceMeta = {
-		id, mainSession, sessionId: "child-session", agent: "test", task: "private legacy task",
-		status: "kept", createdAt: 1, updatedAt: 1,
-	};
-	fs.mkdirSync(dir, { recursive: true });
-	fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify(meta));
-	fs.writeFileSync(path.join(dir, "result.md"), body);
-}
+import { mailbox } from "./helpers/legacy-mailbox.ts";
 
 function diskFixture(t: TestContext) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-subagent-identity-recovery-"));

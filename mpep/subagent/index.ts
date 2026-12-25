@@ -47,6 +47,7 @@ import {
 import { ensureSubagentDirs, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./storage/paths.ts";
 import { buildSpawn, resolveWorkingDirectory } from "./startup/spawn-policy.ts";
 import { commitDispatch } from "./mailbox/dispatch.ts";
+import { committedRunRef, staleRun } from "./mailbox/run-ref.ts";
 import { formatRunTiming } from "./mailbox/timing.ts";
 import { installSubagentWidget, type SubagentWidgetController } from "./ui/widget.ts";
 import {
@@ -178,9 +179,27 @@ export default function (pi: ExtensionAPI): void {
 		return pool.resolveSuffixDiscovery(ref);
 	}
 
+	// Conditional and missing references are checked here rather than by schema
+	// validation so callers always get actionable re-query instructions.
+	const runRefParameter = (description: string) => Type.Optional(Type.String({
+		description: `${description} Copy the current runRef from subagent_list or a preview after verifying the task.`,
+	}));
+	function requireRun(current: InstancePool, instance: Instance, runRef?: string) {
+		if (instance.foreignOwner) {
+			throw new Error(`${current.foreignMessage(instance.meta.id, instance.foreignOwner)} ` +
+				"Omit runRef to preview. Query subagent_list again after ownership changes.");
+		}
+		return current.runs.require(instance, runRef);
+	}
+	function selectRun(current: InstancePool, ref: string, runRef?: string) {
+		const instance = resolveInstance(current, ref);
+		if (!instance) throw staleRun();
+		return { instance, verifyRun: requireRun(current, instance, runRef) };
+	}
+
 	const decisionInstruction = (id: string) =>
 		"\n\n---\nREQUIRED: before finishing your current run, call subagent_decide with " +
-		`instance "${id}" and decision "keep" (retain it for follow-up exchanges) or "drop" (delete it). ` +
+		`instance "${id}", its current runRef and decision "keep" (retain it for follow-up exchanges) or "drop" (delete it). ` +
 		"If you have not decided by the time your run ends, it is dropped automatically.";
 
 	// Embed the agent list so the model sees its options without a discovery
@@ -194,15 +213,15 @@ export default function (pi: ExtensionAPI): void {
 		description:
 			"Delegate a task to a specialized subagent running as an isolated resident Pi process. " +
 			"Start a new one with { agent, task } and an optional absolute cwd (defaults to the main agent's directory); " +
-			"continue an existing one with { instance, task } in its original directory (omit cwd). " +
+			"continue an existing one with { instance, runRef, task } in its original directory (omit cwd). " +
 			`Available agents (reload the main session after adding or renaming role templates): ${agentsSummary}. ` +
 			"Every dispatch is ASYNCHRONOUS: the call returns immediately, a light notification arrives when the " +
 			"subagent completes, and you fetch the full result with subagent_check. " +
-			"After reading a result you must call subagent_decide to keep or drop the instance.",
+			"Use the returned runRef for a direct read, continuation, abort or decision. A new dispatch replaces it.",
 		promptSnippet: "delegate an isolated task to a specialized subagent process",
 		promptGuidelines: [
-			"After reading a subagent result via subagent_check, immediately call subagent_decide (keep or drop) for that instance.",
-			"Pass the instance id to continue a kept subagent instead of starting a new one.",
+			"After consuming a result via direct subagent_check with runRef, call subagent_decide (keep or drop) with that runRef.",
+			"Pass the instance id and current runRef to continue a kept subagent instead of starting a new one.",
 			"Dispatches are asynchronous: do not idle-wait after dispatching; the completion notification will arrive.",
 			"When a subagent is interrupted or ends without output (usually a provider failure), do NOT drop it immediately: resume it with a short wrap-up inquiry first — its accumulated work is usually still in context and harvestable.",
 			"Name new instances meaningfully (snake_case via the name parameter), e.g. name: frontend_auth_investigation.",
@@ -214,6 +233,7 @@ export default function (pi: ExtensionAPI): void {
 			})),
 			task: Type.String({ description: "The task or follow-up instruction for the subagent." }),
 			instance: Type.Optional(Type.String({ description: "Existing instance id to continue; omit to start fresh." })),
+			runRef: runRefParameter("Required to continue or retry an existing reservation; omit for a new instance."),
 			name: Type.Optional(Type.String({
 			description:
 				"Custom name for a NEW instance (ignored when continuing via instance). The full id becomes \"<agent>-<name>\". " +
@@ -229,12 +249,11 @@ export default function (pi: ExtensionAPI): void {
 			let instance: Instance;
 			let agent: AgentConfig | undefined;
 			let retryFresh = false;
+			let verifyRun: (() => void) | undefined;
 			if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
 			if (params.instance !== undefined) {
 				if (params.cwd !== undefined) throw new Error("Omit cwd when continuing an existing instance.");
-				const existing = resolveInstance(currentPool, params.instance);
-				if (!existing) throw new Error(`No subagent instance "${params.instance}" in this session.`);
-				instance = existing;
+				({ instance, verifyRun } = selectRun(currentPool, params.instance, params.runRef));
 				currentPool.assertOwned(instance);
 				currentPool.assertAbortSettled(instance);
 				if (instance.starting || instance.meta.status === "running") {
@@ -262,6 +281,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 				const existing = currentPool.get(id);
 				if (existing && currentPool.hasRetryableFreshReservation(existing)) {
+					verifyRun = currentPool.runs.require(existing, params.runRef);
 					currentPool.assertOwned(existing);
 					if (existing.starting || existing.meta.cwd !== cwd) {
 						throw new Error(`Subagent "${id}" still holds an earlier reservation. Retry cleanup with subagent_decide (drop).`);
@@ -271,6 +291,7 @@ export default function (pi: ExtensionAPI): void {
 					instance = existing;
 					retryFresh = true;
 				} else {
+					if (params.runRef !== undefined) throw staleRun();
 					const now = Date.now();
 					instance = {
 						meta: {
@@ -292,6 +313,7 @@ export default function (pi: ExtensionAPI): void {
 				done: new Promise<void>(resolve => { finishStartup = resolve; }),
 				cleanupFailure: undefined as Error | undefined,
 			};
+			verifyRun?.();
 			const detachStartup = currentPool.trackStartup(instance, startup.done);
 			const generation = bumpGeneration(instance);
 			starts.set(instance, startup);
@@ -302,6 +324,7 @@ export default function (pi: ExtensionAPI): void {
 				if (!sameStartup()) throw new Error(`Subagent "${instance.meta.id}" startup was superseded.`);
 				currentPool.assertOwned(instance);
 				startupSignal.throwIfAborted();
+				verifyRun?.();
 			};
 			instance.starting = true;
 			refreshWidget();
@@ -378,7 +401,10 @@ export default function (pi: ExtensionAPI): void {
 				// Readiness can outlive the selected cwd or history. Check before
 				// retiring the prior mailbox, while its keep receipt is still current.
 				assertColdInputs?.();
+				verifyRun?.();
 				commitDispatch(currentPool, instance, next);
+				// Cold writer callbacks now check the committed dispatch, not its predecessor.
+				verifyRun = undefined;
 				runInBackground(instance, next.hasStructuredOutput === true, task, currentPool);
 			} catch (error) {
 				if (startup.cleanupFailure) throw startup.cleanupFailure; // A retry failed; keep the original owner.
@@ -389,11 +415,14 @@ export default function (pi: ExtensionAPI): void {
 				}
 				try {
 					if ((spawned || warmMismatch) && client && sameStartup() && currentPool.managesClient(instance)) {
+						verifyRun?.();
 						needsReap.add(client);
 						await client.stopAndConfirm();
-						if (currentPool.owns(instance)) currentPool.detachStoppedClient(instance, client);
+						verifyRun?.();
+						if (sameStartup() && currentPool.owns(instance)) currentPool.detachStoppedClient(instance, client);
 					}
 					if (params.instance === undefined && generations.get(instance) === generation && currentPool.managesClient(instance)) {
+						verifyRun?.();
 						await currentPool.rollbackUnstarted(instance);
 					}
 				} catch (cleanup) {
@@ -414,16 +443,18 @@ export default function (pi: ExtensionAPI): void {
 				if (pool === currentPool) refreshWidget();
 			}
 
+			const runRef = committedRunRef(currentPool.sessionKey, instance.meta);
 			return {
 				content: [{
 					type: "text" as const,
-					text: `Subagent "${instance.meta.id}" is now running asynchronously. ` +
+					text: `Subagent "${instance.meta.id}" is now running asynchronously.\nrunRef=${runRef}\n` +
 						"You will receive a light notification when it completes; fetch its result with subagent_check. " +
 						"Do not idle-wait for it: continue with other work or end your turn. To interrupt it, call subagent_abort.",
 				}],
 				details: {
 					status: "running",
 					instanceId: instance.meta.id,
+					runRef,
 					agent: instance.meta.agent,
 					...snapshotProgress(instance),
 					finalOutput: "",
@@ -441,22 +472,17 @@ export default function (pi: ExtensionAPI): void {
 		description:
 			"decide what happens to a subagent instance after its result has been read via subagent_check: " +
 			"\"keep\" retains the resident process and archives saved history; continuation depends on what is usable. \"drop\" kills it and deletes its files. " +
-			"Mandatory after every subagent_check of a finished instance; undecided instances are dropped automatically when the run ends.",
+			"Requires the current runRef. Mandatory after consuming a finished result; unread previews are not swept.",
 		promptSnippet: "keep or drop a delivered subagent instance",
 		parameters: Type.Object({
 			instance: Type.String({ description: "Instance id from the subagent tool result." }),
+			runRef: runRefParameter("Required for keep and drop."),
 			decision: Type.Union([Type.Literal("keep"), Type.Literal("drop")], { description: "\"keep\" or \"drop\"." }),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, context) {
 			const currentPool = ensurePool(context, params.instance);
-			const instance = resolveInstance(currentPool, params.instance);
-			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session.`);
-			if (instance.foreignOwner) {
-				throw new Error(
-					currentPool.foreignMessage(instance.meta.id, instance.foreignOwner),
-				);
-			}
+			const { instance, verifyRun } = selectRun(currentPool, params.instance, params.runRef);
 
 			if (params.decision === "drop") {
 				const startup = starts.get(instance);
@@ -468,8 +494,8 @@ export default function (pi: ExtensionAPI): void {
 					if (instance.client) needsReap.add(instance.client);
 					// The pool owns the RPC stop. Drain any installer before deleting its mailbox.
 					return startup?.done.then(() => { if (startup.cleanupFailure) throw startup.cleanupFailure; });
-				});
-				if (!dropped) throw new Error("Drop interrupted by session replacement.");
+				}, verifyRun);
+				if (!dropped) throw new Error("Drop interrupted by session replacement. Query subagent_list again.");
 				return {
 					content: [{ type: "text" as const, text: `Subagent instance "${instance.meta.id}" dropped and its files deleted.` }],
 					details: { instanceId: instance.meta.id, decision: "drop" },
@@ -492,7 +518,7 @@ export default function (pi: ExtensionAPI): void {
 			}[history];
 			const continueNote = continuation === "unavailable"
 				? (history === "archive-only-non-utf8" ? "This archive cannot be used for continuation." : "The original process is not available for continuation.")
-				: `Continue it with subagent({ instance: "${instance.meta.id}", task }). ` +
+				: `Continue it with subagent({ instance: "${instance.meta.id}", runRef, task }). ` +
 					(continuation === "hot-only" ? "This works only while the original process remains usable. " : "") +
 					"After the next delivery you must decide again; it is dropped automatically if you do not.";
 			return {
@@ -510,25 +536,21 @@ export default function (pi: ExtensionAPI): void {
 		label: "Abort Subagent Run",
 		description:
 			"Interrupt a running subagent WITHOUT killing it: aborts its current task but keeps the process and " +
-			"its full context alive, so you can then continue it with new instructions via subagent({ instance, task }) " +
+			"its full context alive, so you can then continue it with new instructions via subagent({ instance, runRef, task }) " +
 			"or drop it via subagent_decide. Mainly for instances stuck in loops or heading the wrong way. " +
 			"(Subagents are decoupled from the main agent: the user interrupting YOU with Esc never affects them — " +
 			"this tool is the only way to interrupt one.)",
 		promptSnippet: "interrupt a running subagent, keeping its process and context alive",
 		parameters: Type.Object({
 			instance: Type.String({ description: "Instance id of the running subagent to interrupt." }),
+			runRef: runRefParameter("Required to interrupt this task or startup."),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, context) {
 			const currentPool = ensurePool(context, params.instance);
-			const instance = resolveInstance(currentPool, params.instance);
-			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session.`);
-			if (instance.foreignOwner) {
-				throw new Error(
-					currentPool.foreignMessage(instance.meta.id, instance.foreignOwner),
-				);
-			}
+			const { instance, verifyRun } = selectRun(currentPool, params.instance, params.runRef);
 			currentPool.assertOwned(instance);
+			verifyRun();
 			if (currentPool.retryAbortedRun(instance)) {
 				return {
 					content: [{ type: "text" as const, text: `Finished saving the abort state for "${instance.meta.id}".` }],
@@ -572,6 +594,8 @@ export default function (pi: ExtensionAPI): void {
 						await client.abort();
 						// Abort alone leaves queued user and custom messages behind. Drain
 						// them before joining the poller, under the same retirement deadline.
+						verifyRun();
+						if (!currentPool.abortInFlight(instance) || instance.client !== client) return false;
 						await client.clearQueue();
 						await retiring?.catch(() => undefined);
 						return true;
@@ -591,6 +615,7 @@ export default function (pi: ExtensionAPI): void {
 			// A drop attempt may only have suspended writes and then failed. Wait
 			// for its outcome; storage errors are not proof of a committed drop.
 			await currentPool.waitForDrop(instance);
+			verifyRun();
 			let reapError: Error | undefined;
 			if (currentPool.abortInFlight(instance) && client && instance.client === client &&
 				(!retired || needsReap.has(client) || !client.alive)) {
@@ -600,6 +625,7 @@ export default function (pi: ExtensionAPI): void {
 				reapError = client.killSync();
 				if (!reapError) await retiring?.catch(() => undefined);
 				await currentPool.waitForDrop(instance);
+				verifyRun();
 			}
 			if (!currentPool.abortInFlight(instance)) {
 				throw new Error(`Cannot finalize abort for "${instance.meta.id}": the original instance is no longer writable.`);
@@ -620,7 +646,7 @@ export default function (pi: ExtensionAPI): void {
 						type: "text" as const,
 						text: `Subagent "${instance.meta.id}" was interrupted and its process was confirmed stopped. ` +
 							`Its context is preserved. Do NOT drop it right away: resume it first with a short wrap-up inquiry, e.g. ` +
-							`subagent({ instance: "${instance.meta.id}", task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
+							`subagent({ instance: "${instance.meta.id}", runRef, task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
 							`— interrupted work is usually still in context and harvestable. Only drop it (subagent_decide) if the resume also fails.`,
 					}],
 					details: { instanceId: instance.meta.id, aborted: true, killed: true },
@@ -632,7 +658,7 @@ export default function (pi: ExtensionAPI): void {
 				content: [{
 					type: "text" as const,
 					text: `Subagent "${instance.meta.id}" aborted. Its process and context are intact. ` +
-						`Keep it via subagent_decide({ instance: "${instance.meta.id}", decision: "keep" }) before continuing, or drop it with subagent_decide.` +
+						`Keep it via subagent_decide({ instance: "${instance.meta.id}", runRef, decision: "keep" }) before continuing, or drop it with subagent_decide.` +
 						decisionInstruction(instance.meta.id),
 				}],
 				details: { instanceId: instance.meta.id, aborted: true },
@@ -652,29 +678,35 @@ export default function (pi: ExtensionAPI): void {
 		name: "subagent_check",
 		label: "Check Subagent Result",
 		description:
-			"Fetch the result of a subagent instance and mark it as read. This is the ONLY way results are " +
+			"Preview a result and its runRef. Only a direct call with the matching runRef marks it read; scripts always preview. This is the ONLY way results are " +
 			"delivered: completion notifications are light pings, the full output lives here. " +
 			"Works for finished (awaiting decision), interrupted (recovered) and kept instances; for a still-running " +
 			"instance it reports progress instead. Includes the latest task's start time and elapsed duration (not lifetime totals). " +
-			"After reading a finished result you MUST keep or drop it via subagent_decide.",
-		promptSnippet: "fetch a subagent's result and mark it read",
+			"After consuming a finished result you MUST keep or drop it via subagent_decide with that runRef.",
+		promptSnippet: "preview a result or consume it with a direct check and its current runRef",
 		parameters: Type.Object({
 			instance: Type.String({ description: "Instance id to check (exact id or the unique name suffix)." }),
+			runRef: runRefParameter("Omit to preview. Required to mark read outside scripts."),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, context) {
 			const currentPool = ensurePool(context, params.instance);
 			const instance = resolveInstance(currentPool, params.instance);
-			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
-			const preview = previews.delete(params);
+			if (!instance) {
+				if (params.runRef !== undefined) throw staleRun();
+				throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
+			}
+			const preview = previews.delete(params) || params.runRef === undefined;
+			if (params.runRef !== undefined) requireRun(currentPool, instance, params.runRef);
 			if (!instance.foreignOwner) {
 				if (preview) currentPool.assertPreviewable(instance);
 				else currentPool.markRead(instance);
 			}
+			const runRef = instance.foreignOwner ? undefined : preview ? currentPool.runs.query(instance) : params.runRef;
 			const runTiming = instance.starting ? "Starting: this task has not been dispatched or timed yet."
 				: formatRunTiming(currentPool.metaWithRunTiming(instance));
 			const mcpDiagnostics = instance.client?.mcpDiagnostics() ?? [];
-			const timing = mcpDiagnostics.length ? `${runTiming}\n${mcpDiagnostics.join("\n")}` : runTiming;
+			const timing = [runTiming, ...mcpDiagnostics, ...(runRef ? [`instance=${instance.meta.id} runRef=${runRef}`] : [])].join("\n");
 
 			const { lastError, outputTruncated } = instance.meta;
 			const output = instance.finalOutput;
@@ -699,6 +731,7 @@ export default function (pi: ExtensionAPI): void {
 					}],
 					details: {
 						instanceId: instance.meta.id,
+						runRef,
 						agent: instance.meta.agent,
 						...snapshotProgress(instance),
 						finalOutput: output,
@@ -728,6 +761,7 @@ export default function (pi: ExtensionAPI): void {
 					}],
 					details: {
 						instanceId: instance.meta.id,
+						runRef,
 						agent: instance.meta.agent,
 						...snapshotProgress(instance),
 						finalOutput: "",
@@ -743,11 +777,12 @@ export default function (pi: ExtensionAPI): void {
 						type: "text" as const,
 						text: `${timing}\n${renderBody(`Subagent "${instance.meta.id}" was interrupted and has no result.`)}\n` +
 							`Its context is preserved. Do NOT drop it right away: resume it first with a short wrap-up inquiry, e.g. ` +
-							`subagent({ instance: "${instance.meta.id}", task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
+							`subagent({ instance: "${instance.meta.id}", runRef, task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
 							`— interrupted work is usually still in context and harvestable. Only drop it (subagent_decide) if the resume also fails.`,
 					}],
 					details: {
 						instanceId: instance.meta.id,
+						runRef,
 						agent: instance.meta.agent,
 						...snapshotProgress(instance),
 						finalOutput: "",
@@ -761,13 +796,15 @@ export default function (pi: ExtensionAPI): void {
 
 			const isError = Boolean(lastError);
 			const guidance = preview
-				? "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged."
+				? "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged. " +
+					(runRef ? "To mark read, call subagent_check directly with this runRef." : "No confirmed runRef. Query subagent_list again.")
 				: decisionInstruction(instance.meta.id);
 			return {
 				isError,
 				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}${guidance}` }],
 				details: {
 					instanceId: instance.meta.id,
+					runRef,
 					agent: instance.meta.agent,
 					...snapshotProgress(instance),
 					finalOutput: output,
@@ -786,7 +823,7 @@ export default function (pi: ExtensionAPI): void {
 		name: "subagent_list",
 		label: "List Subagents",
 		description:
-			"List the subagent instances of the current session with their status " +
+			"List the subagent instances of the current session with their current runRef (verify the task before use) and status " +
 			"(starting / running / awaiting decision / kept / recovered leftover / deleting), whether the process is alive, " +
 			"and an UNREAD marker on results not yet fetched via subagent_check. " +
 			"Timing describes the latest task (not the instance lifetime) and is omitted during startup and deletion cleanup. " +
@@ -799,21 +836,24 @@ export default function (pi: ExtensionAPI): void {
 		async execute(_toolCallId, _params, _signal, _onUpdate, context) {
 			const currentPool = ensurePool(context);
 			const instances = currentPool.rescanFromDisk();
+			const references = instances.map(i => ({ instanceId: i.meta.id, runRef: currentPool.runs.query(i) }));
 			const now = Date.now();
 			const lines = instances.length === 0
 				? ["Instances: none"]
-				: ["Instances:", ...instances.map((i) => {
+				: ["Instances:", ...instances.map((i, index) => {
+						const { runRef } = references[index];
+						const identity = runRef ? ` runRef=${runRef}` : "";
 						const live = i.foreignOwner
 							? currentPool.foreignMessage(i.meta.id, i.foreignOwner)
 							: i.client?.alive
 								? "resident"
 								: "no process";
 						const transition = currentPool.listTransition(i);
-						if (transition) return `  ${i.meta.id} [${transition}, ${live}] agent=${i.meta.agent}`;
+						if (transition) return `  ${i.meta.id} [${transition}, ${live}] agent=${i.meta.agent}${identity}`;
 						const unread = !i.foreignOwner && i.meta.unread ? " UNREAD (call subagent_check)" : "";
 						const status = i.meta.status === "running" ? runningStatus(i) : i.meta.status;
 						return `  ${i.meta.id} [${status}, ${live}${unread}] agent=${i.meta.agent} ` +
-							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
+							`task="${truncate(i.meta.task, 80)}"${identity}\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
 					})];
 			const legacy = currentPool.legacyListStatus();
 			if (legacy.blocked.length) {
@@ -821,7 +861,7 @@ export default function (pi: ExtensionAPI): void {
 				for (const row of legacy.blocked) lines.push(`  ${row.id} [${row.state}]`);
 			}
 			if (legacy.unverified) lines.push("Some legacy storage could not be verified and was not imported.");
-			return { content: [{ type: "text" as const, text: lines.join("\n") }], details: {} };
+			return { content: [{ type: "text" as const, text: lines.join("\n") }], details: { instances: references } };
 		},
 	});
 

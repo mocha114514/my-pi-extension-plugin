@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { queryRunRef } from "./helpers/run-ref.ts";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -47,7 +48,8 @@ test("reload and SDK runners keep independent ownership; 429 does not consume a 
 	assert.doesNotMatch(original.tools.get("subagent")!.description, /added-test-role/);
 	await original.call("subagent_list", {});
 	assert.doesNotMatch(original.tools.get("subagent")!.description, /added-test-role/);
-	const recovered = await original.call("subagent_check", { instance: "test-proven" });
+	const runRef = await queryRunRef(original, "test-proven");
+	const recovered = await original.call("subagent_check", { instance: "test-proven", runRef });
 	assert.equal(recovered.isError, true);
 	assert.match(recovered.content[0].text, /interrupted and has no result/);
 	const dir = instanceDir(key, "test-proven");
@@ -55,11 +57,11 @@ test("reload and SDK runners keep independent ownership; 429 does not consume a 
 	fs.writeFileSync(path.join(dir, `2026-11-24T00-00-00_${sessionId}.jsonl`), JSON.stringify({
 		type: "session", version: 3, id: sessionId, timestamp: "2026-11-24T00:00:00.000Z", cwd: root,
 	}) + "\n");
-	const kept = await original.call("subagent_decide", { instance: "test-proven", decision: "keep" });
+	const kept = await original.call("subagent_decide", { instance: "test-proven", runRef, decision: "keep" });
 	assert.equal(kept.details.history, "resumable");
 	assert.equal(kept.details.continuation, "unavailable"); // History exists; its role definition does not.
 	assert.match(kept.content[0].text, /definition is unavailable/);
-	await original.call("subagent_decide", { instance: "test-proven", decision: "drop" });
+	await original.call("subagent_decide", { instance: "test-proven", runRef, decision: "drop" });
 	await original.shutdown();
 	assert.match((await other.call("subagent_list", {})).content[0].text, /none/i);
 	const reloaded = runner(original.id);
@@ -120,15 +122,18 @@ test("the Pi 1.8 child reports a registered local command as handled without a m
 	].join("\n"));
 	await r.emit("session_start");
 	try {
-		await r.call("subagent", { agent: "local-sdk", name: "receipt", task: "/local-receipt" });
+		const { details } = await r.call("subagent", { agent: "local-sdk", name: "receipt", task: "/local-receipt" });
 		const instance = add.mock.calls.at(-1)!.arguments[0];
 		await instance.runPromise;
-		const result = await r.call("subagent_check", { instance: instance.meta.id });
+		const result = await r.call("subagent_check", { instance: instance.meta.id, runRef: details.runRef });
 		assert.equal(result.isError, false);
 		assert.match(result.content[0].text, /no model turn started/);
 	} finally {
 		const instance = add.mock.calls.at(-1)?.arguments[0];
-		if (instance && fs.existsSync(instance.dir)) await r.call("subagent_decide", { instance: instance.meta.id, decision: "drop" });
+		if (instance && fs.existsSync(instance.dir)) {
+			const runRef = await queryRunRef(r, instance.meta.id);
+			await r.call("subagent_decide", { instance: instance.meta.id, runRef, decision: "drop" });
+		}
 	}
 });
 
@@ -182,7 +187,9 @@ test("subagent results stay unchanged as a child runs and keep the Pi archive re
 	assert.deepEqual(runningCheck.details.displayItems, [{ type: "text", text: "first" }]);
 	assert.deepEqual(runningCheck.details.usage, emptyUsage());
 
-	const finishedCheck = await r.call("subagent_check", { instance: instance.meta.id });
+	assert.ok(result.details.runRef);
+	assert.equal(result.details.runRef, runningCheck.details.runRef);
+	const finishedCheck = await r.call("subagent_check", { instance: instance.meta.id, runRef: result.details.runRef });
 	assert.equal(finishedCheck.details.usage.input, 12);
 	assert.notEqual(finishedCheck.details.usage, instance.usage);
 	assert.notEqual(finishedCheck.details.displayItems, instance.displayItems);
@@ -213,7 +220,7 @@ test("aborting a fresh startup waits for its owner; a resumed turn flushes a hel
 	const check = await r.call("subagent_check", { instance: "plain-first" });
 	assert.equal(check.details.status, "starting");
 	assert.match(check.content[0].text, /not been dispatched/i);
-	await r.call("subagent_abort", { instance: "plain-first" });
+	await r.call("subagent_abort", { instance: "plain-first", runRef: check.details.runRef });
 	await rejected;
 	assert.match((await r.call("subagent_list", {})).content[0].text, /none/i);
 	const key = mainSessionStorageKey(mainSessionIdentity(undefined, root, r.id));
@@ -235,7 +242,8 @@ test("aborting a fresh startup waits for its owner; a resumed turn flushes a hel
 	const pending = r.call("subagent", { agent: "plain", name: "drop", task: "task" });
 	const stopped = assert.rejects(pending, /dropped during startup/i);
 	await Promise.race([began.promise, pending]);
-	const dropping = r.call("subagent_decide", { instance: "plain-drop", decision: "drop" });
+	const startupRef = await queryRunRef(r, "plain-drop");
+	const dropping = r.call("subagent_decide", { instance: "plain-drop", runRef: startupRef, decision: "drop" });
 	try {
 		await Promise.race([cancelled.promise, dropping]);
 		assert.ok(fs.existsSync(instanceDir(key, "plain-drop")));
@@ -249,11 +257,11 @@ test("aborting a fresh startup waits for its owner; a resumed turn flushes a hel
 	t.mock.method(RpcSubprocess.prototype, "getState", async () => ({ sessionId: "child", isStreaming: false, isCompacting: false, pendingMessageCount: 0 }));
 	const add = t.mock.method(InstancePool.prototype, "add");
 	await r.emit("session_before_compact");
-	await r.call("subagent", { agent: "plain", name: "second", task: "local command" });
+	const { details } = await r.call("subagent", { agent: "plain", name: "second", task: "local command" });
 	await add.mock.calls.at(-1)!.arguments[0].runPromise;
 	assert.equal(r.notices.length, 0);
 	await r.emit("session_compact");
 	await r.emit("turn_start");
 	assert.match(r.notices.join(""), /no model turn started/);
-	await r.call("subagent_decide", { instance: "plain-second", decision: "drop" });
+	await r.call("subagent_decide", { instance: "plain-second", runRef: details.runRef, decision: "drop" });
 });

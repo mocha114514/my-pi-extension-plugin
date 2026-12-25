@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { queryRunRef } from "./helpers/run-ref.ts";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -104,7 +105,7 @@ test("failed concurrent drop clears the startup flag and retains the exact insta
 	const [instance] = add.mock.calls[0]!.arguments;
 	try {
 		await Promise.race([installer.entered, starting]);
-		const deleting = runner.call("subagent_decide", drop);
+		const deleting = runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
 		const notDeleted = assert.rejects(deleting, /installer stop unconfirmed/);
 		installer.fail();
 		await Promise.all([rejected, notDeleted]);
@@ -112,10 +113,11 @@ test("failed concurrent drop clears the startup flag and retains the exact insta
 		assert.ok(fs.existsSync(instance.dir));
 
 		const resolvedBeforeRetry = installer.resolve.mock.callCount();
-		await assert.rejects(runner.call("subagent", dispatch), /original installer still busy/);
+		const runRef = await queryRunRef(runner, drop.instance);
+		await assert.rejects(runner.call("subagent", { ...dispatch, runRef }), /original installer still busy/);
 		assert.equal(installer.resolve.mock.callCount(), resolvedBeforeRetry, "retry must not authorize another installer");
 		assert.equal(add.mock.callCount(), 1);
-		const retryDrop = runner.call("subagent_decide", drop);
+		const retryDrop = runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
 		await Promise.race([draining.promise, retryDrop]);
 		assert.ok(fs.existsSync(instance.dir));
 		assert.ok(fs.existsSync(scratch));
@@ -153,14 +155,14 @@ test("a same-name retry waits for cleanup before proving its reservation is fres
 		fs.mkdirSync(checkout);
 		installer.fail();
 		await rejected;
-		const retry = runner.call("subagent", dispatch);
+		const retry = runner.call("subagent", { ...dispatch, runRef: await queryRunRef(runner, drop.instance) });
 		await Promise.race([entered.promise, retry]);
 		assert.equal(start.mock.callCount(), 0);
 		drain.resolve();
 		await retry;
 		assert.equal(add.mock.callCount(), 1);
 		assert.equal(start.mock.callCount(), 1);
-		await runner.call("subagent_decide", drop);
+		await runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
 		await add.mock.calls[0]!.arguments[0].runPromise;
 	} finally { installer.fail(); drain.resolve(); }
 });
@@ -207,7 +209,7 @@ test("a session switch fences startup until its installer is handed to the retir
 		assert.equal(await tick(5_000), true);
 		assert.equal(attempts, 2);
 		assert.ok(!fs.existsSync(scratch));
-		await next.call("subagent_decide", drop);
+		await next.call("subagent_decide", { ...drop, runRef: await queryRunRef(next, drop.instance) });
 		assert.ok(!fs.existsSync(instance.dir));
 	} finally { installer.fail(); }
 });
@@ -283,7 +285,7 @@ test("a warm probe cannot authorize a replacement cwd or consume the keep receip
 		fs.mkdirSync(cwd);
 		return history;
 	});
-	await assert.rejects(runner.call("subagent", { instance: drop.instance, task: "next" }), /working directory was replaced/);
+	await assert.rejects(runner.call("subagent", { instance: drop.instance, runRef: await queryRunRef(runner, drop.instance), task: "next" }), /working directory was replaced/);
 	assert.equal(guard.mock.callCount(), 1);
 	guard.mock.restore();
 	assert.equal(instance.meta, before);
@@ -311,7 +313,7 @@ test("busy warm probes cannot commit over the previous mailbox", async t => {
 	for (const busy of [{ isStreaming: true }, { isCompacting: true }, { pendingMessageCount: 1 }]) {
 		probe.mock.mockImplementationOnce(async () => ({ sessionId: instance.meta.sessionId, sessionFile: history,
 			isStreaming: false, isCompacting: false, pendingMessageCount: 0, ...busy }));
-		await assert.rejects(runner.call("subagent", { instance: drop.instance, task: "next" }), /still busy/);
+		await assert.rejects(runner.call("subagent", { instance: drop.instance, runRef: await queryRunRef(runner, drop.instance), task: "next" }), /still busy/);
 		assert.equal(fs.readFileSync(body, "utf8"), "previous result");
 		assert.equal(fs.readFileSync(path.join(instance.dir, "meta.json"), "utf8"), before);
 	}
@@ -343,7 +345,8 @@ for (const mode of ["custom", "followUp", "invalid receipt", "timeout"] as const
 			// Custom steers are cleared too, despite not appearing in the receipt.
 			return { steering: [], followUp: mode === "followUp" ? ["old"] : [] };
 		});
-		const abort = runner.call("subagent_abort", { instance: drop.instance });
+		const runRef = await queryRunRef(runner, drop.instance);
+		const abort = runner.call("subagent_abort", { instance: drop.instance, runRef });
 		// Spend ten seconds on abort itself; clear_queue must not restart the deadline.
 		if (mode === "timeout") t.mock.timers.tick(10_000);
 		abortReply.resolve();
@@ -381,11 +384,12 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	const history = path.join(instance.dir, `2026-11-24T00-00-00_${instance.meta.sessionId}.jsonl`);
 	fs.writeFileSync(history, JSON.stringify({ type: "session", version: 3, id: instance.meta.sessionId, cwd: root,
 		timestamp: "2026-11-24T00:00:00.000Z" }) + "\n");
-	await runner.call("subagent_check", { instance: drop.instance });
-	await runner.call("subagent_decide", { instance: drop.instance, decision: "keep" });
+	const runRef = await queryRunRef(runner, drop.instance);
+	await runner.call("subagent_check", { instance: drop.instance, runRef });
+	await runner.call("subagent_decide", { instance: drop.instance, runRef, decision: "keep" });
 
 	const previous = fs.readFileSync(path.join(instance.dir, "meta.json"), "utf8");
-	const continuation = { instance: drop.instance, task: "follow-up" };
+	const continuation = { instance: drop.instance, runRef, task: "follow-up" };
 	let mismatch = false;
 	const verify = t.mock.method(RpcSubprocess.prototype, "verifySession", async () => {
 		if (mismatch) throw new RpcSessionMismatchError("sessionId", instance.meta.sessionId, "different");
@@ -406,6 +410,7 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	assert.equal(resident.alive, true);
 
 	mismatch = true;
+	continuation.runRef = await queryRunRef(runner, drop.instance);
 	await assert.rejects(runner.call("subagent", continuation), (error: AggregateError) => {
 		assert.ok(error.errors[0] instanceof RpcSessionMismatchError);
 		return /stop unconfirmed/.test(error.message);
@@ -414,6 +419,7 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	assert.equal(prompt.mock.callCount(), 0);
 	assert.equal(fs.readFileSync(path.join(instance.dir, "meta.json"), "utf8"), previous);
 
+	continuation.runRef = await queryRunRef(runner, drop.instance);
 	await runner.call("subagent", continuation);
 	assert.equal(stop.mock.callCount(), 2);
 	assert.equal(resident.alive, false);
@@ -421,7 +427,7 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	assert.equal(start.mock.callCount(), 1);
 	assert.equal(prompt.mock.callCount(), 1);
 	assert.notEqual(instance.client, resident);
-	await runner.call("subagent_decide", drop);
+	await runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
 	await instance.runPromise;
 });
 

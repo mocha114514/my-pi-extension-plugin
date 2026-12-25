@@ -53,6 +53,7 @@ import {
 import { finishStartupArtifacts, trackStartupArtifacts } from "./startup/artifacts.ts";
 import { matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup/directory.ts";
 import { finishRunTiming } from "./mailbox/timing.ts";
+import { RunReferences } from "./mailbox/run-ref.ts";
 import {
 	META_FILE, SAFE_ID,
 	isValidMeta, probeMailboxIdentity, readKeptReadIntent, readMeta, readStoredMeta, reconcileReadIntent,
@@ -126,6 +127,7 @@ interface UnstartedMailbox {
 
 interface DropAttempt {
 	readonly explicit: boolean;
+	readonly verifyRun?: () => void;
 	readonly abandonKeep?: PendingKeep;
 	readonly rollback?: UnstartedMailbox;
 	readonly lease: InstanceLease;
@@ -194,6 +196,7 @@ export class InstancePool {
 	private finalizingExit = false;
 	private reaping?: Promise<boolean>;
 	readonly sessionKey: string;
+	readonly runs: RunReferences;
 
 	private readonly onDiscoveredUnread?: (instance: Instance) => void;
 
@@ -206,6 +209,24 @@ export class InstancePool {
 		if (mainSession && mainSessionStorageKey(mainSession) !== sessionKey) throw new Error("Main session storage binding mismatch.");
 		this.sessionKey = sessionKey;
 		this.onDiscoveredUnread = onDiscoveredUnread;
+		this.runs = new RunReferences(sessionKey, instance => {
+			const lease = this.leases.get(instance);
+			if (!lease || this.closed || instance.foreignOwner || this.get(instance.meta.id) !== instance ||
+				this.dispatchUnconfirmed(instance)) return;
+			const startup = this.activeStartups.get(instance);
+			return { lease, startup, verify: () => {
+				// A committed drop retry can already have moved the directory. Only
+				// its existing lease and durable dispatch can authorize that retry.
+				if (instance.meta.dispatchId && !startup && (this.deleting.has(instance) || this.uncertainMoves.has(instance))) {
+					lease.assertHeld();
+					return;
+				}
+				const saved = this.assertLiveMailbox(instance, lease);
+				if (saved.createdAt !== instance.meta.createdAt || saved.task !== instance.meta.task) {
+					throw new Error("Mailbox no longer matches the selected task.");
+				}
+			} };
+		});
 	}
 
 	directoryFor(id: string): string {
@@ -338,13 +359,17 @@ export class InstancePool {
 	/** Only proven replacement/release is terminal. A temporarily unreadable lease grants no writes. */
 	ownershipState(instance: Instance): "owned" | "lost" | "retry" {
 		if (this.closed || instance.foreignOwner || this.get(instance.meta.id) !== instance ||
-			!this.leases.has(instance) || this.deleting.has(instance)) return "lost";
+			!this.leases.has(instance) || this.deleting.has(instance)) {
+			this.runs.forget(instance);
+			return "lost";
+		}
 		if (this.dropping.has(instance)) return "retry";
 		try {
 			// A protected unread mailbox is still owned and can be projected on reload.
 			this.requireLease(instance, "check", false);
 			return "owned";
 		} catch (error) {
+			if (error instanceof LeaseLostError) this.runs.forget(instance);
 			return error instanceof LeaseLostError ? "lost" : "retry";
 		}
 	}
@@ -364,6 +389,7 @@ export class InstancePool {
 		if (!this.managesClient(instance) || !this.leases.has(instance) || this.activeStartups.has(instance)) {
 			throw new Error(`Cannot reserve startup for subagent "${instance.meta.id}".`);
 		}
+		this.runs.clearSelection(instance);
 		this.activeStartups.set(instance, done);
 		instance.preparePreflight = (tree, assets) => {
 			if (this.activeStartups.get(instance) !== done) throw new Error("Installer preflight startup was superseded.");
@@ -371,6 +397,7 @@ export class InstancePool {
 		};
 		return () => {
 			if (this.activeStartups.get(instance) !== done) return;
+			this.runs.clearSelection(instance);
 			this.activeStartups.delete(instance);
 			instance.preparePreflight = undefined;
 		};
@@ -524,7 +551,11 @@ export class InstancePool {
 			!(retry === "keep" && this.pendingKeeps.has(instance))) {
 			throw new Error(`Read for "${instance.meta.id}" is unresolved; retry subagent_check first.`);
 		}
-		lease.assertDirectory(instance.dir);
+		try { lease.assertDirectory(instance.dir); }
+		catch (error) {
+			this.runs.forget(instance);
+			throw error;
+		}
 		if (!statEntry(instance.dir)?.isDirectory()) throw new Error(`Missing subagent instance directory: ${instance.dir}`);
 		this.settleFailedDispatch(instance, lease);
 		const failed = this.pendingFailedDrops.get(instance);
@@ -538,7 +569,7 @@ export class InstancePool {
 	}
 
 	/** A borrowed cleanup lease blocks release, not writes to a proven live mailbox. */
-	private assertLiveMailbox(instance: Instance, lease: InstanceLease, dispatch: DispatchIdentity = instance.meta): void {
+	private assertLiveMailbox(instance: Instance, lease: InstanceLease, dispatch: DispatchIdentity = instance.meta): InstanceMeta {
 		if (this.leases.get(instance) !== lease || (!this.closed && this.get(dispatch.id) !== instance) ||
 			this.deleting.has(instance) || this.uncertainMoves.has(instance) || !sameDispatch(instance.meta, dispatch)) {
 			throw new Error(`Cannot verify the live dispatch for "${dispatch.id}".`);
@@ -546,6 +577,7 @@ export class InstancePool {
 		lease.assertDirectory(instance.dir);
 		const saved = readStoredMeta(instance.dir)?.meta;
 		if (!saved || !sameDispatch(saved, dispatch)) throw new Error(`Live dispatch changed for "${dispatch.id}".`);
+		return saved;
 	}
 
 	private matchesOriginalClient(instance: Instance, client: RpcSubprocess | undefined): boolean {
@@ -935,6 +967,7 @@ export class InstancePool {
 	}
 
 	private finishDispatchCommit(instance: Instance, meta: InstanceMeta): void {
+		this.runs.forget(instance);
 		instance.meta = meta;
 		this.unstarted.delete(instance);
 		finishStartupArtifacts(instance);
@@ -1108,8 +1141,8 @@ export class InstancePool {
 	}
 
 	/** Only an explicit decision may abandon a pending keep or read. */
-	dropExplicitly(id: string, onAdmitted?: () => void | Promise<void>): Promise<boolean> {
-		return this.admitDrop(this.get(id), { onAdmitted, explicit: true });
+	dropExplicitly(id: string, onAdmitted?: () => void | Promise<void>, verifyRun?: () => void): Promise<boolean> {
+		return this.admitDrop(this.get(id), { onAdmitted, explicit: true, verifyRun });
 	}
 
 	/** Called by the startup owner on failure. Its reservation may still be set,
@@ -1139,10 +1172,12 @@ export class InstancePool {
 	/** Only the caller winning admission may invalidate a running dispatch. Joined or
 	 * rejected drops do not own the generation and must not cancel result delivery. */
 	private async admitDrop(instance: Instance | undefined, {
-		onAdmitted, explicit = false, rollback, sweep,
+		onAdmitted, explicit = false, rollback, sweep, verifyRun,
 	}: {
 		onAdmitted?: () => void | Promise<void>; explicit?: boolean; rollback?: UnstartedMailbox; sweep?: DispatchIdentity;
+		verifyRun?: () => void;
 	} = {}): Promise<boolean> {
+		verifyRun?.();
 		if (instance?.foreignOwner && !rollback) instance = this.recheckForeign(instance);
 		if (!instance || this.get(instance.meta.id) !== instance || this.closed) return false;
 		if (rollback && (this.dropping.has(instance) || !this.canRollback(instance, rollback))) return false;
@@ -1156,8 +1191,9 @@ export class InstancePool {
 		// A retry need not write a terminal record just to delete the mailbox and
 		// may already have moved it. Verify the key now, then reconcile under the barrier.
 		if (retrying) lease.assertHeld();
+		verifyRun?.();
 		const attempt: DropAttempt = {
-			explicit, abandonKeep, rollback, lease,
+			explicit, abandonKeep, rollback, lease, verifyRun,
 			dispatch: dispatchIdentity(instance.meta),
 			delivery: instance.delivery,
 			client: this.processFor(instance),
@@ -1167,7 +1203,10 @@ export class InstancePool {
 		if (!retrying) this.discardStagedResult(instance, lease);
 		const drain = onAdmitted?.();
 		const target = instance;
-		const pending = Promise.resolve(drain).then(() => this.dropOwned(target, lease, attempt));
+		const pending = Promise.resolve(drain).then(() => {
+			verifyRun?.();
+			return this.dropOwned(target, lease, attempt);
+		});
 		this.dropAttempts.set(target, attempt);
 		this.dropping.set(target, pending);
 		try {
@@ -1220,10 +1259,12 @@ export class InstancePool {
 			const recovery = this.recoveringDrops.get(canonicalId(instance.meta.id));
 			if (recovery) await recovery;
 			if (!this.closed) {
+				attempt.verifyRun?.();
 				const cleanup = this.retryPreflightCleanup(instance);
 				if (cleanup) await cleanup;
 			}
 			if (!this.closed) {
+				attempt.verifyRun?.();
 				this.resolveUncertainMove(instance, lease);
 				const dropped = await this.dropWithStorage(instance, lease, storage, attempt);
 				if (dropped || attempt.rollback) return dropped;
@@ -1264,6 +1305,7 @@ export class InstancePool {
 				this.dropStoppedClients.add(client);
 			}
 			if (this.closed || this.get(id) !== instance) return false;
+			attempt.verifyRun?.();
 			if (this.processFor(instance) !== client) throw new Error(`Subagent "${id}" changed processes while being dropped.`);
 			lease.assertDirectory(instance.dir);
 			if (client) {
@@ -1277,6 +1319,7 @@ export class InstancePool {
 
 			drop = await prepareDrop(instance.dir, leaseDir, storage);
 			if (this.closed || this.get(id) !== instance) return false;
+			attempt.verifyRun?.();
 			this.assertLiveMailbox(instance, lease, attempt.dispatch);
 			if (attempt.rollback && !this.canRollback(instance, attempt.rollback)) return false;
 			if (keep) {
@@ -1480,6 +1523,7 @@ export class InstancePool {
 			throw new Error("Subagent startup cleanup still holds its lease.");
 		}
 		lease.release();
+		this.runs.forget(instance);
 		this.leases.delete(instance);
 		this.guardedClients.delete(instance);
 		this.unstarted.delete(instance);
@@ -1938,7 +1982,8 @@ export class InstancePool {
 		}
 		if (matches.length > 1) {
 			matches.sort((a, b) => a.createdAt - b.createdAt);
-			throw new Error(`Ambiguous subagent instance "${ref}". Matching instances: ${matches.map(m => m.id).join(", ")}.`);
+			throw new Error(`Ambiguous subagent instance "${ref}". Matching instances: ${matches.map(m => m.id).join(", ")}. ` +
+				"Query subagent_list again and choose the exact instance ID.");
 		}
 		if (local.length) return local[0];
 		if (!foreign.length) return undefined;

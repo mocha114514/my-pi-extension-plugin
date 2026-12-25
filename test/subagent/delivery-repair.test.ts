@@ -58,8 +58,11 @@ test("Pi SDK marks interrupted checks as actual tool errors and direct dispose r
 	one.pool.add(failed);
 	two.pool.add(untouched);
 
-	const args = { instance: failed.meta.id };
 	const check = one.session.getToolDefinition("subagent_check")!;
+	const preview = await check.execute("preview", { instance: failed.meta.id }, undefined, undefined,
+		one.session.extensionRunner.createToolContext("preview", undefined));
+	assert.equal(failed.meta.unread, true);
+	const args = { instance: failed.meta.id, runRef: (preview.details as { runRef: string }).runRef };
 	const result = await check.execute("check", args, undefined, undefined, one.session.extensionRunner.createToolContext("check", undefined));
 	assert.equal(result.isError, true);
 	assert.ok(result.details, "native errors retain the render details");

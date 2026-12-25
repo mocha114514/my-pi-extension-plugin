@@ -223,7 +223,9 @@ test("keep does not advertise an unrepresentable archive as hot-only", async t =
 	// Raw filenames only exist on POSIX; simulate the same archival outcome on Windows.
 	if (process.platform === "win32") t.mock.method(pool, "keep", () => "archive-only-non-utf8");
 	else history(instance, Buffer.concat([Buffer.from(`${instance.dir}/session-`), Buffer.from([0xff]), Buffer.from(".jsonl")]));
-	const result = await extension.call("subagent_decide", { instance: instance.meta.id, decision: "keep" });
+	const { instances } = (await extension.call("subagent_list", {})).details;
+	const { runRef } = instances.find((row: { instanceId: string }) => row.instanceId === instance.meta.id);
+	const result = await extension.call("subagent_decide", { instance: instance.meta.id, runRef, decision: "keep" });
 	assert.equal(result.details.history, "archive-only-non-utf8");
 	assert.equal(result.details.continuation, "unavailable");
 	assert.doesNotMatch(result.content[0].text, /Continue it with/);

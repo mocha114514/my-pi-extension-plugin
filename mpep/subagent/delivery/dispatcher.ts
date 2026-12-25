@@ -4,6 +4,7 @@ import {
 } from "../rpc/client.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import { AnswerWait } from "./answer-wait.ts";
+import { committedRunRef } from "../mailbox/run-ref.ts";
 import { COMMAND_WORK_EVENT } from "../rpc/command-work.ts";
 import type { DeleteApprovalBroker } from "../delete-approval/broker.ts";
 import type { SubagentNoticeGuard } from "./notices.ts";
@@ -18,7 +19,7 @@ export { TOKEN_LIMIT_NOTICE } from "./outcome.ts";
 
 export function startUnconfirmedNotice(id: string): string {
 	return `Subagent "${id}" [start_unconfirmed]: startup is still unconfirmed after 120s without progress. ` +
-		"The original request is still monitored. Do not dispatch it again. Use subagent_abort to interrupt it.";
+		"The original request is still monitored. Do not dispatch it again. Use subagent_abort with its current runRef from subagent_list to interrupt it.";
 }
 
 type ProgressUpdate = (partial: {
@@ -178,8 +179,10 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			const summary = result.lastError ? `was interrupted: ${truncate(result.lastError, 200)}.`
 				: observed.handled && !observed.ran && result.output === HANDLED_NOTICE ? "handled the input locally; no model turn started."
 					: result.outputTruncated ? `has completed with partial output ${TOKEN_LIMIT_NOTICE}.` : "has completed.";
+			const runRef = committedRunRef(currentPool.sessionKey, instance.meta);
+			const check = JSON.stringify({ instance: instance.meta.id, runRef });
 			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary} ` +
-				`Call subagent_check({ instance: "${instance.meta.id}" }) for details before continuing or dropping it.`, {
+				`Call subagent_check(${check}) for details before continuing or dropping it.`, {
 					key: noticeKey, isLive: () => current() && instance.meta.unread === true,
 				});
 		})().catch((error: unknown) => {

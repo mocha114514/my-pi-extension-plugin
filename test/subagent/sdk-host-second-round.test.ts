@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { queryRunRef } from "./helpers/run-ref.ts";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -36,22 +37,28 @@ test("Pi 1.8 handles a command in the supervised child, then continues the same 
 		assert.ok(instance, launched.content[0].text);
 		const writer = instance.client;
 		assert.ok(writer, "dispatch must have a live child to reuse");
+		let runRef = launched.details.runRef;
+		assert.ok(runRef);
 		for (let round = 0; round < 2; round++) {
-			if (round) await r.call("subagent", { instance: id, task: "/local-only" });
+			if (round) {
+				const next = await r.call("subagent", { instance: id, runRef, task: "/local-only" });
+				assert.notEqual(next.details.runRef, runRef);
+				runRef = next.details.runRef;
+			}
 			await instance.runPromise;
 			assert.equal(instance.client, writer);
-			const checked = await r.call("subagent_check", { instance: id });
+			const checked = await r.call("subagent_check", { instance: id, runRef });
 			assert.match(checked.content[0].text, /no model turn started/);
-			await r.call("subagent_decide", { instance: id, decision: "keep" });
+			await r.call("subagent_decide", { instance: id, runRef, decision: "keep" });
 		}
-		await r.call("subagent", { instance: id, task: "/local-error" });
+		runRef = (await r.call("subagent", { instance: id, runRef, task: "/local-error" })).details.runRef;
 		await instance.runPromise;
-		const failure = await r.call("subagent_check", { instance: id });
+		const failure = await r.call("subagent_check", { instance: id, runRef });
 		assert.match(failure.content[0].text, /command failed in child/);
 		assert.doesNotMatch(failure.content[0].text, /no model turn started/);
 	} finally {
 		if (add.mock.calls.length && fs.existsSync(add.mock.calls[0].arguments[0].dir)) {
-			await r.call("subagent_decide", { instance: id, decision: "drop" });
+			await r.call("subagent_decide", { instance: id, runRef: await queryRunRef(r, id), decision: "drop" });
 		}
 	}
 });

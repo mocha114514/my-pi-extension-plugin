@@ -230,7 +230,8 @@ test("cold continuation rechecks the cwd after readiness and preserves the prior
 		fs.mkdirSync(project);
 	});
 	const prompt = t.mock.method(RpcSubprocess.prototype, "prompt", async () => { throw new Error("unexpected prompt"); });
-	await assert.rejects(r.call("subagent", { instance: instance.meta.id, task: "follow-up" }), /cwd changed before startup/);
+	const { runRef } = (await r.call("subagent_check", { instance: instance.meta.id })).details;
+	await assert.rejects(r.call("subagent", { instance: instance.meta.id, runRef, task: "follow-up" }), /cwd changed before startup/);
 	assert.equal(start.mock.callCount(), 1);
 	assert.equal(prompt.mock.callCount(), 0);
 	assert.equal(fs.readFileSync(metaFile, "utf8"), prior);
