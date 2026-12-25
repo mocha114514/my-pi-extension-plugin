@@ -33,9 +33,9 @@ import { readTemplate, selectTemplates } from "./templates.ts";
  * Delivery is passive: session start, model changes, /m-tips edits, and branch
  * switches stage updates locally and flush right before the user's next prompt
  * (on `input` when idle, so the reminder lands before the user entry in the
- * session tree rather than trailing it). Mid-turn tool edits, 25% / 50% / 75%
- * compaction-window milestones, and compaction send a reminder immediately
- * without triggering an extra agent turn.
+ * session tree rather than trailing it). Mid-turn tool edits and successful
+ * compactions send a passive notice. Milestones use committed occupancy before
+ * the next request or at final settlement, never the turn's draft projection.
  */
 
 const COMMAND = "m-tips";
@@ -147,6 +147,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	const modelKey = (model: ExtensionContext["model"]) => model ? `${model.provider}/${model.id}` : undefined;
 	// Milestones already fired since the last compaction (or session start).
 	const firedMilestones = new Set<number>();
+	let milestonePending = false;
 
 	const templateDirectory = join(getCacheDir(), "tips");
 	const persist = () => pi.appendEntry(ENTRY_TYPE, state);
@@ -186,6 +187,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		currentModel = modelKey(model);
 		cursor.bind(ctx);
 		bridge = undefined;
+		milestonePending = false;
 		firedMilestones.clear();
 		state = emptyState();
 		const entry = ctx.sessionManager.getEntries().findLast(candidate =>
@@ -257,6 +259,9 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	};
 
 	const checkMilestones = (ctx: ExtensionContext) => {
+		if (!milestonePending) return;
+		milestonePending = false;
+		if (!state.tips.length || firedMilestones.size === MILESTONES.length) return;
 		const usage = ctx.getContextUsage();
 		// tokens is null right after a compaction until the next LLM response.
 		if (!usage || usage.tokens === null) return;
@@ -268,12 +273,13 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		const ratio = usage.tokens / effectiveWindow;
 		const crossed = MILESTONES.filter(m => ratio >= m && !firedMilestones.has(m));
 		if (crossed.length === 0) return;
-		for (const m of crossed) firedMilestones.add(m);
 		const percent = Math.round(crossed[crossed.length - 1] * 100);
-		injectReminder(
+		const reminder = injectReminder(
 			`Context usage has reached about ${percent}% of the configured context window ` +
 			`(${usage.tokens.toLocaleString("en-US")} / ${effectiveWindow.toLocaleString("en-US")} tokens)`,
 		);
+		for (const m of crossed) firedMilestones.add(m);
+		return reminder;
 	};
 
 	pi.registerTool({
@@ -425,6 +431,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		ensureBound(ctx);
 		cursor.bind(ctx);
 		bridge = undefined;
+		milestonePending = false;
 		pendingReason = needsReminder(ctx) ? "Session tips were restored for this branch" : null;
 	});
 	pi.on("session_shutdown", () => {
@@ -435,20 +442,23 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		pendingReason = null;
 		bridge = undefined;
 		state = emptyState();
+		milestonePending = false;
 		firedMilestones.clear();
 		notifyPanels();
 	});
 	pi.on("turn_end", (event, ctx) => {
-		// Unlike tool_execution_end, this sees the complete persisted batch and
-		// also covers text-only turns. Never issue milestones for failed attempts.
-		if (!active || event.outcome !== "completed" || event.message.role !== "assistant") return;
+		// Pi commits every handler's drafts *after* turn_end. Only record the
+		// completed turn here; reading usage now would charge omitted messages.
+		if (!active) return;
 		ensureBound(ctx);
-		checkMilestones(ctx);
+		milestonePending = event.outcome === "completed" && event.message.role === "assistant";
 	});
 
 	const observeCompaction = (ctx: ExtensionContext) => {
 		ensureBound(ctx);
 		if (!cursor.take(ctx)) return;
+		// The new cycle's reminder supersedes any outstanding old milestone.
+		milestonePending = false;
 		firedMilestones.clear();
 		pendingReason = null;
 		const withdraw = state.tips.length === 0 && needsReminder(ctx);
@@ -460,9 +470,9 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	pi.on("context", (event, ctx) => {
 		if (!active) return;
 		observeCompaction(ctx);
-		// Both threshold continuation and overflow retry can run before Pi
-		// flushes passive messages. Supply the same notice in projection only,
-		// until the durable copy arrives; never enqueue a second delivery.
+		// During a run Pi defers passive delivery. Bridge the same notice into
+		// this request (and retries) until its durable copy reaches context.
+		bridge = checkMilestones(ctx) ?? bridge;
 		const reminder = bridge;
 		if (!reminder) return;
 		if (event.messages.some(message => message.role === "custom" &&
@@ -475,6 +485,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	pi.on("agent_settled", (_event, ctx) => {
 		if (!active) return;
 		observeCompaction(ctx);
+		checkMilestones(ctx);
 		bridge = undefined;
 	});
 

@@ -73,19 +73,63 @@ test("MPEP lifecycle: milestones observe whole tool batches and text turns; idle
 	assert.equal(h.queue.length, 0);
 	h.usage.tokens = 51_000;
 	h.emit("turn_end", { message: assistant("toolUse"), outcome: "completed", toolResults: [{}] });
+	assert.equal(h.queue.length, 0, "the boundary is not committed yet");
+	const first = h.project();
 	assert.match(String(h.queue[0].content), /50%/);
+	assert.deepEqual(h.project(), first, "bridge the same reminder while delivery is pending");
+	assert.equal(first.filter(m => m.role === "custom" && m.customType === "tips-reminder").length, 1);
+	h.flush();
 	h.usage.tokens = 76_000;
 	h.emit("turn_end", { message: assistant("error"), outcome: "error" });
+	h.emit("agent_settled");
+	assert.equal(h.queue.length, 0);
+	h.emit("turn_end", { message: assistant(), outcome: "completed", toolResults: [] });
+	h.emit("agent_settled");
+	h.emit("turn_end", { message: assistant(), outcome: "completed", toolResults: [] });
+	h.emit("agent_settled");
 	assert.equal(h.queue.length, 1);
-	h.emit("turn_end", { message: assistant(), outcome: "completed", toolResults: [] });
-	h.emit("turn_end", { message: assistant(), outcome: "completed", toolResults: [] });
-	assert.equal(h.queue.length, 2);
-	assert.match(String(h.queue[1].content), /75%/);
+	assert.match(String(h.queue[0].content), /75%/);
 	h.flush();
 	h.manager.appendCompaction("handoff", null, 500);
 	h.emit("agent_settled");
 	h.flush();
 	h.usage.tokens = 26_000;
 	h.emit("turn_end", { message: assistant(), outcome: "completed", toolResults: [] });
+	h.emit("agent_settled");
 	assert.match(String(h.queue[0].content), /25%/);
 });
+
+for (const boundary of ["context", "agent_settled"] as const) {
+	test(`tips: ${boundary} observes committed edits and supersedes pre-compaction milestones`, t => {
+		const h = harness(t, tips);
+		h.manager.appendCustomEntry(tipsEntry, addTip(emptyState(), "note"));
+		h.emit("session_start");
+		const finish = () => h.emit("turn_end", { message: assistant(), outcome: "completed", toolResults: [] });
+		const commit = () => boundary === "context" ? h.project() : h.emit("agent_settled");
+		h.usage.tokens = 26_000;
+		finish();
+		commit();
+		h.flush();
+
+		const id = h.manager.appendMessage(assistant());
+		h.usage.tokens = 51_000;
+		finish();
+		h.manager.appendContextEdit(id, null);
+		h.usage.tokens = 48_000;
+		commit();
+		assert.equal(h.queue.length, 0, "an omitted response did not spend the 50% milestone");
+		h.usage.tokens = 51_000;
+		finish();
+		commit();
+		assert.match(String(h.queue[0].content), /50%/);
+		h.flush();
+
+		h.usage.tokens = 76_000;
+		finish();
+		h.manager.appendCompaction("same boundary", null, 76_000);
+		commit();
+		assert.equal(h.queue.length, 1);
+		assert.match(String(h.queue[0].content), /post-compaction/);
+		assert.deepEqual(h.prompts, []);
+	});
+}
