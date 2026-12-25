@@ -71,7 +71,7 @@ export function setupUserBubble(): () => void {
 		markdown.invalidate();
 
 		this.clear();
-		const bubbleBox = new UserBubbleBox(this.outputPad, formatBorder, () => active);
+		const bubbleBox = new UserBubbleBox(this.outputPad, formatBorder, () => active, () => activeTheme);
 		bubbleBox.addChild(markdown);
 		this.addChild(bubbleBox);
 	};
