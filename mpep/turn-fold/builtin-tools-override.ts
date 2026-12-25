@@ -2,6 +2,7 @@ import type { ExtensionAPI, Theme, ToolRenderers } from "@earendil-works/pi-codi
 import { type Component, Text } from "@earendil-works/pi-tui";
 import { createToolMouseRegion } from "./view/mouse-interaction-handler.ts";
 import { sanitizeCommand, setLatestTheme, shortenPath } from "./view/summary-preview-renderer.ts";
+import { rendererKey } from "./state/tool-instances.ts";
 import { getTurnId, turnStates } from "./state/turn-manager.ts";
 
 const builtInNames = new Set(["read", "bash", "powershell", "write", "edit", "find", "grep", "ls"]);
@@ -57,31 +58,33 @@ export function registerBuiltInToolRenderers(pi: ExtensionAPI): void {
 			...downstream,
 			renderCall: renderCall && ((args, theme, context) => {
 				setLatestTheme(theme);
-				const turnId = getTurnId(context.toolCallId);
-				const expanded = turnId === undefined
+				const key = rendererKey(context.state);
+				const turnId = key === undefined ? undefined : getTurnId(key);
+				const expanded = turnId === undefined || key === undefined
 					? context.expanded
-					: turnStates.get(turnId)?.tools.get(context.toolCallId)?.isExpanded ?? context.expanded;
+					: turnStates.get(turnId)?.tools.get(key)?.isExpanded ?? context.expanded;
 				const lastComponent = nativeCalls.get(context.state);
 				nativeCalls.delete(context.state);
 				const native = renderCall(args, theme, { ...context, expanded, lastComponent });
 				nativeCalls.set(context.state, native);
-				if (turnId === undefined) return native;
-				return createToolMouseRegion(expanded ? native : compactCall(toolName, args, theme), context.toolCallId, turnId);
+				if (turnId === undefined || key === undefined) return native;
+				return createToolMouseRegion(expanded ? native : compactCall(toolName, args, theme), key, turnId);
 			}),
 			renderResult: renderResult && ((result, options, theme, context) => {
 				setLatestTheme(theme);
-				const turnId = getTurnId(context.toolCallId);
-				const expanded = turnId === undefined
+				const key = rendererKey(context.state);
+				const turnId = key === undefined ? undefined : getTurnId(key);
+				const expanded = turnId === undefined || key === undefined
 					? options.expanded
-					: turnStates.get(turnId)?.tools.get(context.toolCallId)?.isExpanded ?? options.expanded;
+					: turnStates.get(turnId)?.tools.get(key)?.isExpanded ?? options.expanded;
 				const lastComponent = nativeResults.get(context.state);
 				nativeResults.delete(context.state);
 				// Run native updates even when hidden: edit can update the call diff from
 				// result.details, and shell renderers must settle their progress timers.
 				const native = renderResult(result, { ...options, expanded }, theme, { ...context, expanded, lastComponent });
 				nativeResults.set(context.state, native);
-				if (turnId === undefined) return native;
-				return expanded ? createToolMouseRegion(native, context.toolCallId, turnId) : new Text("", 0, 0);
+				if (turnId === undefined || key === undefined) return native;
+				return expanded ? createToolMouseRegion(native, key, turnId) : new Text("", 0, 0);
 			}),
 		} satisfies ToolRenderers;
 	});

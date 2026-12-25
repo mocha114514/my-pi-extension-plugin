@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import { type Component, MouseRegion, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
+import type { ToolKey } from "../extension-types.ts";
 import { getTurnId, toggleToolExpanded, toggleTurnExpanded } from "../state/turn-manager.ts";
 
 interface ClickTiming {
@@ -89,7 +90,7 @@ export function createSummaryMouseRegion(component: Component, turnId: number): 
 	});
 }
 
-export function createToolMouseRegion(component: Component, toolCallId: string, turnId: number): MouseRegion {
+export function createToolMouseRegion(component: Component, toolCallId: ToolKey, turnId: number): MouseRegion {
 	return createRenderedMouseRegion(component, (event, line) => {
 		// Do not intercept press/drag: Pi's AltScreen uses them for OSC 8 links
 		// and text selection, and dispatches a click when neither consumed it.

@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { createProcessFoldBody, createProcessFoldHeader, createProcessFoldSeparator } from "./process-fold-components.ts";
 import type { MessageState, ThinkingRecord, ToolView } from "../extension-types.ts";
+import { bindRenderer, rendererKey } from "../state/tool-instances.ts";
 import { transformMarkdown } from "./markdown-transform.ts";
 import {
 	createRenderedMouseRegion,
@@ -56,13 +57,52 @@ class FixedLines implements Component {
 // the metadata and current streaming flag of its source, not the group's first host.
 const thinkingOwners = new WeakMap<ThinkingRecord, AssistantInternals>();
 
-function thinkingMarkdown(activity: ThinkingRecord, owner: AssistantInternals): Markdown {
-	return new Markdown(
+interface ThinkingCache {
+	owner: AssistantInternals;
+	output: string;
+	streaming: boolean;
+	theme: MarkdownTheme;
+	displayTheme: ReturnType<typeof getLatestTheme>;
+	render: Markdown["render"];
+	inline: unknown;
+	markdown: Markdown;
+}
+
+// The activity, not the temporary group component, survives fold refreshes.
+// A weak key also releases the native block cache when the transcript is replaced.
+let thinkingCache = new WeakMap<ThinkingRecord, ThinkingCache>();
+
+function thinkingMarkdown(
+	activity: ThinkingRecord,
+	owner: AssistantInternals,
+	displayTheme: ReturnType<typeof getLatestTheme>,
+): Markdown {
+	const cached = thinkingCache.get(activity);
+	const render = Markdown.prototype.render;
+	const inline = Reflect.get(Markdown.prototype, "renderInlineTokens");
+	if (
+		cached &&
+		cached.owner === owner &&
+		cached.theme === owner.markdownTheme &&
+		cached.displayTheme === displayTheme &&
+		cached.render === render &&
+		cached.inline === inline
+	) {
+		if (cached.output !== activity.output || cached.streaming !== owner.isStreaming) {
+			// Keep Pi's per-block reuse, but re-run the transform on stream end
+			// even if the last delta contained no additional text.
+			cached.markdown.setText(activity.output.trim());
+			cached.output = activity.output;
+			cached.streaming = owner.isStreaming;
+		}
+		return cached.markdown;
+	}
+	const markdown = new Markdown(
 		activity.output.trim(),
 		0,
 		0,
 		owner.markdownTheme,
-		{ color: (text) => getLatestTheme().fg("thinkingText", text), italic: true },
+		{ color: (text) => displayTheme.fg("thinkingText", text), italic: true },
 		{
 			transform: (markdown, availableWidth) => transformMarkdown(owner.markdownTransformers, markdown, {
 				messageType: "assistant-thinking",
@@ -73,6 +113,17 @@ function thinkingMarkdown(activity: ThinkingRecord, owner: AssistantInternals): 
 			}),
 		},
 	);
+	thinkingCache.set(activity, {
+		owner,
+		output: activity.output,
+		streaming: owner.isStreaming,
+		theme: owner.markdownTheme,
+		displayTheme,
+		render,
+		inline,
+		markdown,
+	});
+	return markdown;
 }
 
 class ActivityGroupComponent extends Container {
@@ -100,8 +151,8 @@ class ActivityGroupComponent extends Container {
 		} else {
 			for (const activity of group.activities) {
 				if (activity.type === "tool") {
-					const view = toolViews.get(activity.toolCallId);
-					const tool = group.tools.get(activity.toolCallId);
+					const view = toolViews.get(activity.key);
+					const tool = group.tools.get(activity.key);
 					if (view) this.addChild(view);
 					else if (tool) this.addChild(new Text(toolHeader(tool), 0, 0));
 				} else if (activity.type === "error") {
@@ -124,7 +175,7 @@ class ActivityGroupComponent extends Container {
 				} else {
 					this.addChild(new Spacer(1));
 					const content = activity.isExpanded
-						? thinkingMarkdown(activity, thinkingOwners.get(activity) ?? this.host)
+						? thinkingMarkdown(activity, thinkingOwners.get(activity) ?? this.host, theme)
 						: new Text(theme.italic(theme.fg("thinkingText", t("activity.thinkingPending"))), 0, 0);
 					this.addChild(
 						createRenderedMouseRegion(content, (event, line) => {
@@ -190,6 +241,7 @@ interface AssistantSliceCache {
 }
 
 interface ToolInternals {
+	rendererState: object;
 	toolCallId: string;
 	updateDisplay(): void;
 }
@@ -335,7 +387,13 @@ export function installActivityComponents(): () => void {
 	};
 	assistantPrototype.updateContent = update;
 	const invalidateAssistant = function (this: AssistantMessageComponent): void {
-		for (const slice of sliceCaches.get(this)?.slices.values() ?? []) {
+		const cache = sliceCaches.get(this);
+		// Invalidate at the source, including hidden thoughts and thoughts whose
+		// group is mounted in an earlier assistant message.
+		for (const block of cache?.state.blocks.values() ?? []) {
+			if (block !== "text" && block.type === "thinking") thinkingCache.delete(block);
+		}
+		for (const slice of cache?.slices.values() ?? []) {
 			// Pi only invalidates mounted children; hidden slices still need to
 			// see theme/etc. invalidation before they are shown again.
 			if (!slice.attached) slice.content.invalidate();
@@ -345,8 +403,16 @@ export function installActivityComponents(): () => void {
 	assistantPrototype.invalidate = invalidateAssistant;
 
 	const display = function (this: ToolExecutionComponent): void {
+		// Bind before Pi invokes renderCall/renderResult, including the first
+		// constructor paint. Their context.state is this component's rendererState.
+		const { rendererState, toolCallId } = this as unknown as ToolInternals;
+		// An old component can invalidate asynchronously after a replay reset.
+		// Never rebind its discarded renderer to a new call with the same ID.
+		const id = nativeToolViews.has(this)
+			? rendererKey(rendererState)
+			: bindRenderer(rendererState, toolCallId);
 		originalDisplay.call(this);
-		const id = (this as unknown as ToolInternals).toolCallId;
+		if (id === undefined) return;
 		const turnId = toolCallTurnMap.get(id);
 		if (turnId === undefined) return;
 		let view = nativeToolViews.get(this);
@@ -365,7 +431,7 @@ export function installActivityComponents(): () => void {
 	};
 	toolInternals.updateDisplay = display;
 	const render = function (this: ToolExecutionComponent, width: number): readonly string[] {
-		return toolCallTurnMap.has((this as unknown as ToolInternals).toolCallId) ? [] : originalRender.call(this, width);
+		return nativeToolViews.has(this) ? [] : originalRender.call(this, width);
 	};
 	toolPrototype.render = render;
 
@@ -411,6 +477,7 @@ export function installActivityComponents(): () => void {
 	CustomMessageComponent.prototype.render = customRender;
 
 	return () => {
+		thinkingCache = new WeakMap();
 		if (assistantPrototype.updateContent === update) assistantPrototype.updateContent = originalUpdate;
 		if (assistantPrototype.invalidate === invalidateAssistant) assistantPrototype.invalidate = originalAssistantInvalidate;
 		if (toolPrototype.render === render) toolPrototype.render = originalRender;

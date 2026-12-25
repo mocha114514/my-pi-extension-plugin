@@ -1,8 +1,12 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component } from "@earendil-works/pi-tui";
 
+// Keep the original ID for a first use. A later occurrence gets a collision-free
+// symbol, never a synthetic protocol ID passed to Pi or saved in the session.
+export type ToolKey = string | symbol;
+
 export interface ToolRecord {
-	id: string;
+	id: ToolKey;
 	name: string;
 	args: Record<string, unknown>;
 	output: string;
@@ -65,6 +69,7 @@ export interface ErrorRecord {
 
 export interface ToolActivity {
 	type: "tool";
+	key: ToolKey;
 	toolCallId: string;
 }
 
@@ -78,7 +83,7 @@ export type Activity =
 
 export interface TurnState {
 	id: number;
-	tools: Map<string, ToolRecord>;
+	tools: Map<ToolKey, ToolRecord>;
 	activities: Activity[];
 	expanded: boolean;
 	sealed: boolean;

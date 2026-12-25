@@ -1,10 +1,13 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { InteractiveMode, type AgentSessionEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { InteractiveMode, type AgentSessionEvent, type SessionEntry, type ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { wrapMethod } from "../../shared/method-wrappers.ts";
+import type { ToolKey } from "../extension-types.ts";
+import { endedKey, executingKey, latestCall, rendererKey, stageReplayTools } from "../state/tool-instances.ts";
 import { completeProcessFolds } from "../state/process-fold.ts";
 import {
 	customEntryClaims,
+	getMessageState,
 	observeCustomEntry,
 	observeCustomMessage,
 	observeFinalAssistantText,
@@ -19,6 +22,7 @@ interface EntryComponent extends Component {
 
 interface ChatHost {
 	streamingMessage?: AssistantMessage;
+	pendingTools?: Map<string, ToolExecutionComponent>;
 	chatContainer: { children: Component[] };
 	entriesRenderedByBoundaryCompaction: Set<string>;
 }
@@ -26,9 +30,11 @@ interface ChatHost {
 // Only suppressed instances need tracking. Replayed entries get fresh views and
 // their claims are derived before Pi constructs the new transcript.
 const suppressed = new Map<string, { component: EntryComponent; render: Component["render"] }>();
+const displaced = new Map<ToolKey, ToolExecutionComponent>();
 
 export function resetEntryCapture(): void {
 	suppressed.clear();
+	displaced.clear();
 }
 
 /** Return entries that never found an assistant host to their native position. */
@@ -47,10 +53,50 @@ const patches = globalThis as unknown as Record<symbol, (() => void) | undefined
 export function installEntryCapture(): () => void {
 	patches[patchSlot]?.();
 	const prototype = InteractiveMode.prototype;
+	// A missing result can leave Pi's native component in pendingTools. Detach
+	// only the superseded instance, keeping it reachable for an in-flight reply.
+	function separatePending(host: ChatHost, id: string): void {
+		const component = host.pendingTools?.get(id);
+		if (!component) return;
+		const owner = rendererKey(Reflect.get(component, "rendererState"));
+		const latest = latestCall(id);
+		if (owner === undefined || latest === undefined || owner === latest) return;
+		host.pendingTools!.delete(id);
+		if (owner === executingKey(id)) displaced.set(owner, component);
+	}
 	const disposeEvent = wrapMethod<ChatHost, [AgentSessionEvent], Promise<void>>(
 		prototype,
 		"handleEvent",
 		function (next, event) {
+			if (event.type === "agent_settled" || event.type === "agent_start") displaced.clear();
+			if (event.type === "message_update" && event.message.role === "assistant") {
+				for (const block of event.message.content) {
+					if (block.type === "toolCall") separatePending(this, block.id);
+				}
+			} else if (event.type === "tool_execution_start" && !event.parentToolCallId) {
+				separatePending(this, event.toolCallId);
+			} else if (event.type === "tool_execution_update" || event.type === "tool_execution_end") {
+				const id = event.toolCallId;
+				const finished = event.type === "tool_execution_end";
+				const key = event.parentToolCallId ? undefined : finished ? endedKey(id) : executingKey(id, event.args);
+				const pending = this.pendingTools;
+				const current = pending?.get(id);
+				const owner = current && rendererKey(Reflect.get(current, "rendererState"));
+				if (pending && ((key !== undefined && displaced.has(key)) || (owner !== undefined && owner !== key))) {
+					// Pi consumes the pending row synchronously, deleting it on end.
+					// Never let that deletion or the result reach a newer streamed row.
+					const previous = key === undefined ? undefined : displaced.get(key);
+					if (previous) pending.set(id, previous);
+					else pending.delete(id);
+					try {
+						return next(event);
+					} finally {
+						if (current) pending.set(id, current);
+						else pending.delete(id);
+						if (finished && key !== undefined) displaced.delete(key);
+					}
+				}
+			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				observeFinalAssistantText(event.message, this.streamingMessage);
 			}
@@ -70,6 +116,7 @@ export function installEntryCapture(): () => void {
 		prototype,
 		"addMessageToChat",
 		function (next, message, options) {
+			if (message.role === "assistant") stageReplayTools(getMessageState(message));
 			if (message.role === "custom" && message.display && !options?.messageId && !observeCustomMessage(message)) {
 				sealActiveGroup();
 				completeProcessFolds();

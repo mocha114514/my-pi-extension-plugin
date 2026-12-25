@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { ExtensionAPI, ToolRenderers } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import { resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 
@@ -38,11 +39,11 @@ async function setup(t: TestContext) {
 	const host = Object.create(InteractiveMode.prototype);
 	const session = { isStreaming: false, extensionRunner: { getMessageRenderer: () => undefined } };
 	const history = { entries: [] as unknown[], branch: [] as unknown[] };
-	const sessionManager = { buildContextEntries: () => history.entries, getBranch: () => history.branch };
+	const sessionManager = { getCwd: () => ".", buildContextEntries: () => history.entries, getBranch: () => history.branch };
 	Object.defineProperties(host, {
 		session: { value: session },
 		sessionManager: { value: sessionManager },
-		settingsManager: { value: { getNotices: () => ({ cacheMisses: false }) } },
+		settingsManager: { value: { getNotices: () => ({ cacheMisses: false }), getShowImages: () => false, getImageWidthCells: () => 40 } },
 	});
 	Object.assign(host, {
 		isInitialized: true,
@@ -56,6 +57,9 @@ async function setup(t: TestContext) {
 		programStatus: { handleEvent() {} },
 		getMarkdownThemeWithSettings: getMarkdownTheme,
 		getMarkdownTransformers: () => [],
+		getRegisteredToolDefinition: () => undefined,
+		maybeShowThinkingDropNotice() {},
+		maybeShowCacheMissNotice() {},
 		createExtensionUIContext: () => ({ getToolsExpanded: () => false, theme: getLatestTheme() }),
 	});
 	const output = () => stripTerminalSequences(chat.render(96).join("\n"));
@@ -250,4 +254,165 @@ test("expanded reasoning uses its own message metadata and continues after trans
 		messageId: "two",
 		timestamp,
 	});
+});
+
+const readCall = (path: string, id = "repeat") => ({ type: "toolCall" as const, name: "read", id, arguments: { path } });
+const readResult = (text: string) => ({
+	role: "toolResult" as const,
+	toolCallId: "repeat",
+	toolName: "read",
+	content: [{ type: "text" as const, text }],
+	isError: false,
+	timestamp: 30,
+});
+
+test("replay binds repeated IDs to each native renderer, including a missing reply and independent clicks", async (t) => {
+	const { host, chat, replay, state, output, fauxAssistantMessage } = await setup(t);
+	const { registerBuiltInToolRenderers } = await import("../../mpep/turn-fold/builtin-tools-override.ts");
+	const { Text, stripTerminalSequences } = await import("@earendil-works/pi-tui");
+	let renderer: ToolRenderers | undefined;
+	registerBuiltInToolRenderers({
+		registerToolRenderer(resolve) {
+			renderer = resolve("read", () => ({
+				renderCall: (args) => {
+					assert.ok(args && typeof args === "object" && "path" in args && typeof args.path === "string");
+					return new Text("open " + args.path, 0, 0);
+				},
+				renderResult: (result) => new Text(result.content.map((c) => c.type === "text" ? c.text : "").join(""), 0, 0),
+			}));
+		},
+	} as ExtensionAPI);
+	host.getRegisteredToolDefinition = () => renderer;
+	const call = (path: string, timestamp: number) => entry(path, fauxAssistantMessage(readCall(path), { timestamp, stopReason: "toolUse" }));
+	const entries = [user("first"), call("alpha", 1), entry("a", readResult("result-A")), user("second"),
+		call("missing", 2), call("beta", 3), entry("b", readResult("result-B"))];
+	for (let pass = 0; pass < 2; pass++) {
+		const discarded = state.toolViews.get("repeat");
+		replay(entries);
+		state.setAllGlobalExpanded(true);
+		const currentViews = [...state.toolViews.values()];
+		discarded?.invalidate?.();
+		for (const [index, view] of [...state.toolViews.values()].entries()) {
+			assert.equal(view, currentViews[index], "a discarded renderer must not replace a replayed view");
+		}
+		const records = [...state.turnStates.values()].flatMap((group) => [...group.tools.values()]);
+		assert.deepEqual(records.map((tool) => [tool.args.path, tool.isError]), [["alpha", false], ["missing", true], ["beta", false]]);
+		assert.equal(state.toolViews.size, 3);
+		const click = (path: string) => {
+			const lines = chat.render(96).map(stripTerminalSequences);
+			const y = lines.findIndex((line) => line.includes(path));
+			assert.ok(y >= 0);
+			chat.handleMouse({
+				type: "click", button: "left", x: 3, y, screenX: 3, screenY: y, width: 96, height: lines.length,
+				shift: false, alt: false, ctrl: false,
+			});
+		};
+		click("alpha");
+		chat.invalidate();
+		assert.match(output(), /result-A/);
+		assert.doesNotMatch(output(), /result-B/);
+		click("beta");
+		click("alpha");
+		assert.deepEqual(output().match(/result-[AB]/g), ["result-B"]);
+		assert.deepEqual(records.map((tool) => tool.isExpanded), [false, false, true]);
+	}
+});
+
+test("live reused IDs: streamed slots, a late prior reply and an interrupted call stay separate", async (t) => {
+	const { state, host, output, chat, fauxAssistantMessage } = await setup(t);
+	const routing = await import("../../mpep/turn-fold/state/tool-instances.ts");
+	state.markRunStart();
+	const stream = async (path: string, timestamp: number) => {
+		const message = fauxAssistantMessage(readCall("draft"), { timestamp, stopReason: "toolUse" });
+		state.observeAssistant(message, true);
+		await host.handleEvent({ type: "message_start", message });
+		for (const name of ["draft", path]) {
+			message.content = [readCall(name)];
+			state.observeAssistant(message);
+			await host.handleEvent({ type: "message_update", message });
+		}
+		state.finishAssistant(message);
+		await host.handleEvent({ type: "message_end", message });
+	};
+	const id = "repeat";
+	const begin = async (args: object) => {
+		routing.startExecution(id, args);
+		await host.handleEvent({ type: "tool_execution_start", toolCallId: id });
+	};
+	const finish = async (text: string) => {
+		const result = readResult(text);
+		state.updateToolInstance(routing.finishExecution(id, result), result, false, false);
+		await host.handleEvent({ type: "tool_execution_end", toolCallId: id, result, isError: false });
+		state.updateToolInstance(routing.resultMessageKey(id, result.content), result, false, false);
+	};
+	const firstArgs = { path: "first-call" };
+	await stream("first-call", 1);
+	await begin(firstArgs);
+	await stream("second-call", 2);
+	await finish("result-one");
+	assert.equal(host.pendingTools.size, 1);
+	const secondArgs = { path: "second-call" };
+	await begin(secondArgs);
+	assert.equal(routing.executingKey(id, firstArgs), undefined);
+	state.updateToolInstance(routing.executingKey(id, secondArgs), readResult("partial"), true, false);
+	await finish("result-two");
+	await stream("third-call", 3);
+	state.updateToolInstance(routing.executingKey(id), readResult("late"), true, false);
+	state.endLiveCollection();
+	state.setAllGlobalExpanded(true);
+	chat.invalidate();
+	const records = [...state.turnStates.values()].flatMap((group) => [...group.tools.values()]);
+	assert.deepEqual(records.map((tool) => tool.args.path), ["first-call", "second-call", "third-call"]);
+	assert.deepEqual(records.slice(0, 2).map((tool) => tool.output), ["result-one", "result-two"]);
+	assert.ok(records[2]!.isError && !records[2]!.isPartial);
+	assert.deepEqual(output().match(/first-call|second-call|third-call|result-one|result-two/g),
+		["first-call", "result-one", "second-call", "result-two", "third-call"]);
+});
+
+test("expanded thinking reuses Markdown until the stream, width, owner or theme invalidates it", async (t) => {
+	const { host, chat, state, fauxAssistantMessage } = await setup(t);
+	const calls: Array<[string, boolean, number]> = [];
+	host.getMarkdownTransformers = () => [(text: string, ctx: { isStreaming: boolean; availableWidth: number }) => {
+		calls.push([text, ctx.isStreaming, ctx.availableWidth]);
+		return text;
+	}];
+	state.markRunStart();
+	const message = fauxAssistantMessage({ type: "thinking", thinking: "alpha" });
+	state.observeAssistant(message, true);
+	await host.handleEvent({ type: "message_start", message });
+	state.setAllGlobalExpanded(true);
+	const [group] = state.turnStates.values();
+	const thought = group?.activities[0];
+	assert.ok(thought?.type === "thinking");
+	thought.isExpanded = true;
+	for (let frame = 0; frame < 10; frame++) chat.render(80);
+	assert.deepEqual(calls, [["alpha", true, 80]]);
+	message.content = [{ type: "thinking", thinking: "beta" }];
+	state.observeAssistant(message);
+	host.streamingComponent.updateContent(message, true);
+	chat.render(80);
+	state.finishAssistant(message);
+	host.streamingComponent.updateContent(message, false);
+	chat.render(80);
+	chat.render(60);
+	thought.isExpanded = false;
+	chat.invalidate();
+	chat.render(60);
+	thought.isExpanded = true;
+	chat.render(60);
+	chat.render(60);
+	assert.deepEqual(calls.slice(1), [
+		["beta", true, 80], ["beta", false, 80], ["beta", false, 60], ["beta", false, 60],
+	]);
+
+	const { getLatestTheme, setLatestTheme } = await import("../../mpep/turn-fold/view/summary-preview-renderer.ts");
+	const previous = getLatestTheme();
+	try {
+		setLatestTheme({ fg: (_, text) => text, bold: (text) => text, italic: (text) => text });
+		chat.render(60);
+		chat.render(60);
+		assert.deepEqual(calls.slice(5), [["beta", false, 60]]);
+	} finally {
+		setLatestTheme(previous);
+	}
 });

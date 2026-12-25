@@ -1,4 +1,4 @@
-import type { Activity, MessagePart, MessageState, ThinkingRecord, ToolActivity, TurnState } from "../extension-types.ts";
+import type { Activity, MessagePart, MessageState, ThinkingRecord, ToolActivity, ToolKey, TurnState } from "../extension-types.ts";
 
 type BlockActivity = ThinkingRecord | ToolActivity;
 
@@ -8,7 +8,10 @@ type BlockActivity = ThinkingRecord | ToolActivity;
  * no mandatory ID: reserve unchanged records first, then pair rewritten runs in
  * source order. A text edit must not discard a thought's manual expansion state.
  */
-function matchBlocks(state: MessageState): MessageState["blocks"] {
+function matchBlocks(state: MessageState): {
+	slots: MessageState["blocks"];
+	removed: Set<ThinkingRecord>;
+} {
 	const thoughts: ThinkingRecord[] = [];
 	const calls = new Map<string, ToolActivity>();
 	for (const block of state.blocks.values()) {
@@ -58,7 +61,9 @@ function matchBlocks(state: MessageState): MessageState["blocks"] {
 		thought.output = output;
 		slots.set(index, thought);
 	}
-	return slots;
+	// Only records left over from this message's own slots are obsolete.
+	// Neighbouring messages can share the group and even the same output.
+	return { slots, removed: new Set(remaining) };
 }
 
 /**
@@ -69,7 +74,7 @@ function matchBlocks(state: MessageState): MessageState["blocks"] {
 export function reconcileFinalLayout(
 	state: MessageState,
 	groups: Map<number, TurnState>,
-	toolOwners: Map<string, number>,
+	toolOwners: Map<ToolKey, number>,
 	createGroup: (expanded?: boolean) => TurnState,
 ): TurnState | undefined {
 	const inherited = state.inheritedGroupId === undefined ? undefined : groups.get(state.inheritedGroupId);
@@ -82,7 +87,7 @@ export function reconcileFinalLayout(
 		for (const activity of group.activities) sources.set(activity, group);
 	}
 
-	const slots = matchBlocks(state);
+	const { slots, removed } = matchBlocks(state);
 	const parts: MessagePart[] = [];
 	const runs = new Map<TurnState, BlockActivity[]>();
 	let current = inherited;
@@ -108,7 +113,7 @@ export function reconcileFinalLayout(
 		if (slot.type === "tool" && source && source !== current) {
 			// A result can arrive before or after the replacement. Move the record
 			// itself and retarget future updates, leaving the native view keyed by ID.
-			const id = slot.toolCallId;
+			const id = slot.key;
 			const tool = source.tools.get(id);
 			if (tool) {
 				source.tools.delete(id);
@@ -128,6 +133,9 @@ export function reconcileFinalLayout(
 		let cursor = 0;
 		const activities: Activity[] = [];
 		for (const activity of group.activities) {
+			// A removed slot must not consume the next surviving activity: a
+			// notification between two thoughts stays ahead of the second one.
+			if (activity.type === "thinking" && removed.has(activity)) continue;
 			if (!matched.has(activity)) {
 				activities.push(activity);
 			} else if (cursor < run.length) {

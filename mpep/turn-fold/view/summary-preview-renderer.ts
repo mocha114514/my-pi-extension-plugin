@@ -81,7 +81,7 @@ export function getActivePreview(group: TurnState, hideThinking = false): Active
 			if (hideThinking) return undefined;
 			return { type: "thinking", header: t("activity.thinking"), output: latest.output, isError: false };
 		}
-		const tool = group.tools.get(latest.toolCallId);
+		const tool = group.tools.get(latest.key);
 		if (tool) return { type: "tool", header: toolHeader(tool), output: tool.output, isError: tool.isError };
 		return undefined;
 	}

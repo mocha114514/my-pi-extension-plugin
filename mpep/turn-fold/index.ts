@@ -4,6 +4,7 @@ import { registerBuiltInToolRenderers } from "./builtin-tools-override.ts";
 import { installEntryCapture, releaseUnboundEntryViews } from "./capture/entry.ts";
 import { installErrorCapture } from "./capture/error.ts";
 import { installNotifyCapture, releasePendingNotifications } from "./capture/notify.ts";
+import { executingKey, finishExecution, resultMessageKey, startExecution } from "./state/tool-instances.ts";
 import { completeProcessFolds } from "./state/process-fold.ts";
 import { applyPatches } from "./core-components-patcher.ts";
 // Note: editor/keyboard enhancements were extracted into the standalone
@@ -14,7 +15,7 @@ import {
 	markRunStart,
 	observeAssistant,
 	observeCustomMessage,
-	observeToolResult,
+	updateToolInstance,
 	releaseTrailingCustomMessages,
 	resetTurnState,
 	sealActiveGroup,
@@ -55,11 +56,22 @@ export default function (pi: ExtensionAPI): void {
 	});
 	pi.on("message_end", (event) => {
 		if (event.message.role === "assistant") finishAssistant(event.message);
-		else if (event.message.role === "toolResult")
-			observeToolResult(event.message.toolCallId, event.message, false, event.message.isError);
+		else if (event.message.role === "toolResult") {
+			const key = resultMessageKey(event.message.toolCallId, event.message.content);
+			updateToolInstance(key, event.message, false, event.message.isError);
+		}
 	});
-	pi.on("tool_execution_update", (event) => observeToolResult(event.toolCallId, event.partialResult, true, false));
-	pi.on("tool_execution_end", (event) => observeToolResult(event.toolCallId, event.result, false, event.isError));
+	pi.on("tool_execution_start", (event) => {
+		if (!event.parentToolCallId) startExecution(event.toolCallId, event.args);
+	});
+	pi.on("tool_execution_update", (event) => {
+		if (event.parentToolCallId) return;
+		updateToolInstance(executingKey(event.toolCallId, event.args), event.partialResult, true, false);
+	});
+	pi.on("tool_execution_end", (event) => {
+		if (event.parentToolCallId) return;
+		updateToolInstance(finishExecution(event.toolCallId, event.result), event.result, false, event.isError);
+	});
 	// agent_end also fires between automatic retry attempts. Only the settled
 	// event closes the entire run, after retry/compaction diagnostics are shown.
 	pi.on("agent_settled", () => {

@@ -123,23 +123,30 @@ test("hidden feedback and a follow-up keep the original link inside the process 
 	check([new AssistantMessageComponent(image), new AssistantMessageComponent(answer)]);
 });
 
-test("replacing [thinking, text] with [text] keeps the answer visible through settlement", async (t) => {
-	const { state, finish, fauxAssistantMessage } = await setup(t);
+test("replacing [thinking, text] with [text] leaves no stale summary or empty disclosure", async (t) => {
+	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
 	const message = fauxAssistantMessage([
 		{ type: "thinking", thinking: "draft reasoning" },
 		{ type: "text", text: "draft answer" },
 	]);
 	const view = await finish(message, (final) => {
-		final.content = [{ type: "text", text: link }];
+		final.content = [Object.freeze({ type: "text" as const, text: link })];
+		Object.freeze(final.content);
 	});
+	assert.equal(state.turnStates.size, 0);
+	assert.deepEqual(state.getMessageState(message)?.parts, [{ type: "text", index: 0 }]);
 	state.endLiveCollection();
+	assert.equal(state.getMessageState(message)?.process?.fold, undefined);
 	for (const expanded of [false, true]) {
 		state.setAllGlobalExpanded(expanded);
 		view.invalidate();
 		const output = view.render(80).join("\n");
 		assert.deepEqual(targets(output), [first]);
-		assert.doesNotMatch(output, /draft answer/);
+		assert.doesNotMatch(output, /draft answer|draft reasoning/);
 	}
+	const live = view.render(80);
+	state.syncFromSessionHistory([{ type: "message", message }]);
+	assert.deepEqual(new AssistantMessageComponent(message).render(80), live);
 });
 
 test("late text in an empty slot before a tool is not a trailing answer", async (t) => {
@@ -418,4 +425,94 @@ test("late plain text separates tool groups without reassigning the tool result"
 	assert.deepEqual([...before.tools.keys()], ["a"]);
 	assert.equal(before.tools.get("a")?.output, "result");
 	assert.deepEqual([...after.tools.keys()], ["b"]);
+});
+
+test("final thoughts replace only their own records in shared and local groups, exactly as on replay", async (t) => {
+	const { state, finish, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
+	const prior = fauxAssistantMessage([thought("secret-same"), call("held")], { timestamp: 1, stopReason: "toolUse" });
+	const firstView = await finish(prior);
+	const result = { role: "toolResult", toolCallId: "held", content: [text("done")], isError: false };
+	state.observeToolResult("held", result, false, false);
+	const inherited = state.turnStates.get(state.getTurnId("held")!)!;
+	const original = [...inherited.activities];
+	const tool = inherited.tools.get("held");
+	const message = fauxAssistantMessage([
+		thought("secret-same"), thought("secret-keep"), text("process-only"),
+		thought("secret-drop"), thought("secret-local"), text("final-answer"),
+	], { timestamp: 2 });
+	const secondView = await finish(message, (final) => {
+		const blocks = state.getMessageState(final)!.blocks;
+		assert.notEqual(blocks.get(0), original[0]);
+		final.content = [final.content[1]!, final.content[2]!, final.content[4]!, final.content[5]!];
+		Object.freeze(final.content);
+	});
+	state.observeFinalAssistantText(message);
+	const slots = state.getMessageState(message)!.blocks;
+	assert.deepEqual(inherited.activities, [...original, slots.get(0)]);
+	assert.equal(inherited.activities[0], original[0]);
+	assert.equal(inherited.tools.get("held"), tool);
+	assert.equal(tool?.output, "done");
+	assert.deepEqual([...state.turnStates.values()].map((group) => group.activities.length), [3, 1]);
+	state.endLiveCollection();
+	const live = disclosure(state, [firstView, secondView]);
+	assert.deepEqual(live.expanded.match(/secret-\w+/g), ["secret-same", "secret-keep", "secret-local"]);
+	state.syncFromSessionHistory([prior, result, message].map((entry) => ({ type: "message", message: entry })));
+	assert.deepEqual(live, disclosure(state, [new AssistantMessageComponent(prior), new AssistantMessageComponent(message)]));
+});
+
+test("an early replacement preserves shifted thought identity and independent activities, even on a later blank rewrite", async (t) => {
+	const { state, fauxAssistantMessage, AssistantMessageComponent } = await setup(t);
+	const draft = fauxAssistantMessage(thought("secret-old"), { timestamp: 3 });
+	state.observeAssistant(draft, true);
+	const notice = state.observeNotification({ render: () => ["notice-stays"], invalidate() {} })!;
+	draft.content.push(thought("secret-kept"), call("independent"));
+	state.observeAssistant(draft);
+	const slots = state.getMessageState(draft)!.blocks;
+	const kept = slots.get(1);
+	assert.ok(kept && kept !== "text" && kept.type === "thinking");
+	kept.isExpanded = true;
+	const group = notice.group!;
+	const tool = group.tools.get("independent");
+	Object.freeze(draft.content);
+	const replacement = { ...draft, content: draft.content.slice(1) };
+	Object.freeze(replacement.content);
+	state.finishAssistant(replacement);
+	assert.equal(state.getMessageState(replacement)?.blocks.get(0), kept);
+	assert.equal(kept.isExpanded, true);
+	assert.deepEqual(group.activities, [notice.activity, kept, slots.get(2)]);
+
+	// The UI can receive a further replacement after the extension event.
+	const final = { ...replacement, content: [thought("   "), text("final-answer")] };
+	Object.freeze(final.content);
+	state.observeFinalAssistantText(final, replacement);
+	state.observeFinalAssistantText(final);
+	state.observeToolResult("independent", { content: [text("late-result")] }, false, false);
+	assert.deepEqual(group.activities, [notice.activity, slots.get(2)]);
+	assert.equal(group.tools.get("independent"), tool);
+	assert.equal(tool?.output, "late-result");
+	assert.deepEqual(draft.content[0], thought("secret-old"));
+	assert.deepEqual(replacement.content[0], thought("secret-kept"));
+	state.endLiveCollection();
+	state.setAllGlobalExpanded(true);
+	const output = new AssistantMessageComponent(final).render(96).join("\n");
+	assert.match(output, /notice-stays/);
+	assert.match(output, /final-answer/);
+	assert.doesNotMatch(output, /secret-/);
+});
+
+test("a tool first delivered in place of a streamed thought stays before the answer", async (t) => {
+	const { state, fauxAssistantMessage } = await setup(t);
+	const message = fauxAssistantMessage(thought("secret-transient"));
+	state.observeAssistant(message, true);
+	message.content = [call("first-seen"), text("final-answer")];
+	Object.freeze(message.content);
+	state.finishAssistant(message);
+	const groupId = state.getTurnId("first-seen");
+	assert.ok(groupId);
+	assert.deepEqual(state.getMessageState(message)?.parts, [
+		{ type: "group", groupId },
+		{ type: "text", index: 1 },
+	]);
+	assert.equal(state.turnStates.size, 1);
+	assert.deepEqual(state.turnStates.get(groupId)?.activities.map((activity) => activity.type), ["tool"]);
 });

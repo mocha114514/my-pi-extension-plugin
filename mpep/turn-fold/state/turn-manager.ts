@@ -1,5 +1,6 @@
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Component } from "@earendil-works/pi-tui";
+import { completeStreamId, latestCall, registerCall, resetToolInstances, startExecution } from "./tool-instances.ts";
 import { reconcileFinalLayout } from "./final-message-layout.ts";
 import {
 	completeProcessFolds,
@@ -13,13 +14,14 @@ import type {
 	CustomMessageRecord,
 	MessageState,
 	NotificationRecord,
+	ToolKey,
 	ToolView,
 	TurnState,
 } from "../extension-types.ts";
 
 export const turnStates = new Map<number, TurnState>();
-export const toolCallTurnMap = new Map<string, number>();
-export const toolViews = new Map<string, ToolView>();
+export const toolCallTurnMap = new Map<ToolKey, number>();
+export const toolViews = new Map<ToolKey, ToolView>();
 /** A timestamp is not unique, even for two messages from the very same extension. */
 export const customClaims = new Map<CustomMessageRecord["key"], CustomMessageRecord>();
 /** Claimed custom entries by session entry id; their components render empty in place. */
@@ -89,6 +91,7 @@ export function hasPendingActivities(): boolean {
 
 export function resetTurnState(expanded = false): void {
 	resetProcessFolds();
+	resetToolInstances();
 	turnStates.clear();
 	toolCallTurnMap.clear();
 	toolViews.clear();
@@ -121,7 +124,7 @@ export function getMessageState(message: AssistantMessage): MessageState | undef
 	);
 }
 
-export function getTurnId(toolCallId: string): number | undefined {
+export function getTurnId(toolCallId: ToolKey): number | undefined {
 	return toolCallTurnMap.get(toolCallId);
 }
 
@@ -308,8 +311,11 @@ export function observeFinalAssistantText(message: AssistantMessage, streamingMe
 	if (!state?.finished) return;
 	messages.set(message, state);
 	state.message = message;
-	if (appendFinalText(state)) return;
+	if (!appendFinalText(state)) applyFinalLayout(state);
+}
 
+function applyFinalLayout(state: MessageState): void {
+	const { message } = state;
 	const tail = reconcileFinalLayout(state, turnStates, toolCallTurnMap, createGroup);
 	if (activeGroup !== tail) sealActiveGroup();
 	// As in history replay, only an unbroken trailing activity run can accept
@@ -363,7 +369,7 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 		}
 		if (block.type === "thinking" && !block.thinking.trim()) continue;
 		const existing = state.blocks.get(index);
-		if (existing || (block.type === "toolCall" && toolCallTurnMap.has(block.id))) {
+		if (existing) {
 			if (
 				block.type === "thinking" &&
 				existing !== "text" &&
@@ -372,12 +378,23 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 			) {
 				existing.output = block.thinking;
 				if (activeGroup) changed.add(activeGroup);
-			} else if (block.type === "toolCall") {
-				const groupId = toolCallTurnMap.get(block.id);
+			} else if (block.type === "toolCall" && existing !== "text" && existing.type === "tool") {
+				completeStreamId(existing, block.id);
+				if (existing.toolCallId !== block.id) continue;
+				const groupId = toolCallTurnMap.get(existing.key);
 				const group = groupId === undefined ? undefined : turnStates.get(groupId);
-				const tool = group?.tools.get(block.id);
-				if (tool) tool.args = block.arguments;
+				const tool = group?.tools.get(existing.key);
+				if (tool) {
+					tool.name = block.name;
+					tool.args = block.arguments;
+				}
 			}
+			continue;
+		}
+		// A final replacement may move an existing call into an unused slot.
+		// Reconcile its position later; only a different response can reuse the ID.
+		if (block.type === "toolCall" && latestCall(block.id) !== undefined &&
+			[...state.blocks.values()].some((slot) => slot !== "text" && slot.type === "tool" && slot.toolCallId === block.id)) {
 			continue;
 		}
 		const group = ensureActiveGroup(state);
@@ -391,9 +408,10 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 			group.activities.push(activity);
 			state.blocks.set(index, activity);
 		} else if (block.type === "toolCall") {
-			toolCallTurnMap.set(block.id, group.id);
-			group.tools.set(block.id, {
-				id: block.id,
+			const activity = registerCall(block.id);
+			toolCallTurnMap.set(activity.key, group.id);
+			group.tools.set(activity.key, {
+				id: activity.key,
 				name: block.name,
 				args: block.arguments,
 				output: "",
@@ -401,7 +419,6 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 				isError: false,
 				isExpanded: false,
 			});
-			const activity = { type: "tool" as const, toolCallId: block.id };
 			group.activities.push(activity);
 			state.blocks.set(index, activity);
 		}
@@ -411,9 +428,14 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 }
 
 export function observeToolResult(toolCallId: string, result: unknown, isPartial: boolean, isError: boolean): void {
-	const groupId = toolCallTurnMap.get(toolCallId);
+	updateToolInstance(latestCall(toolCallId), result, isPartial, isError);
+}
+
+export function updateToolInstance(key: ToolKey | undefined, result: unknown, isPartial: boolean, isError: boolean): void {
+	if (key === undefined) return;
+	const groupId = toolCallTurnMap.get(key);
 	const group = groupId === undefined ? undefined : turnStates.get(groupId);
-	const tool = group?.tools.get(toolCallId);
+	const tool = group?.tools.get(key);
 	if (!tool || !group) return;
 	// Late partial output cannot undo a completed (or interrupted) execution.
 	if (!tool.isPartial && isPartial) return;
@@ -460,9 +482,28 @@ export function endLiveCollection(): void {
 export function finishAssistant(message: AssistantMessage): void {
 	// Pi normalizes an extension's replacement only after every message_end handler.
 	if (message.content == null) message = { ...message, content: [] };
+	// An earlier message_end handler can already have replaced the stream.
+	// Match before collecting the final deltas: otherwise a shifted thought
+	// overwrites the deleted one's slot and loses its own expansion state.
+	const stream = messages.get(message) ?? activeMessage;
+	let matchedSlots: number | undefined;
+	if (stream) {
+		for (const [index, slot] of stream.blocks) {
+			if (slot === "text" || slot.type !== "thinking") continue;
+			const block = message.content[index];
+			if (block?.type === "thinking" && block.thinking === slot.output) continue;
+			stream.message = message;
+			applyFinalLayout(stream);
+			matchedSlots = stream.blocks.size;
+			break;
+		}
+	}
 	observeAssistant(message);
 	const state = getMessageState(message);
 	if (state) {
+		// Only the protocol collector above can register a first-seen tool.
+		// Place such a call at its final slot, not after the answer text.
+		if (matchedSlots !== undefined && state.blocks.size > matchedSlots) applyFinalLayout(state);
 		state.finished = true;
 		if (message.stopReason === "error") {
 			const output = message.errorMessage || "Unknown error";
@@ -550,6 +591,16 @@ export function syncFromSessionHistory(
 		}
 	}
 	if (!isRunning) endLiveCollection();
+	else {
+		// A live rebuild may occur after tool_execution_start and before its result.
+		for (const group of turnStates.values()) {
+			for (const item of group.activities) {
+				if (item.type === "tool" && group.tools.get(item.key)?.isPartial && latestCall(item.toolCallId) === item.key) {
+					startExecution(item.toolCallId);
+				}
+			}
+		}
+	}
 	setAllProcessFoldsExpanded(expanded);
 }
 
@@ -644,7 +695,7 @@ export function setAllGlobalExpanded(expanded: boolean): void {
 	setAllProcessFoldsExpanded(expanded);
 }
 
-export function toggleToolExpanded(toolCallId: string): void {
+export function toggleToolExpanded(toolCallId: ToolKey): void {
 	const id = toolCallTurnMap.get(toolCallId);
 	const group = id === undefined ? undefined : turnStates.get(id);
 	const tool = group?.tools.get(toolCallId);
