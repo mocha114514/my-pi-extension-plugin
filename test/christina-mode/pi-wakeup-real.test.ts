@@ -59,7 +59,7 @@ async function offlineWorker(fleet: FleetSession) {
 }
 
 test("real Pi applies Christina policy to an idle wakeup and keeps it when steering a live run", {
-	// This budget includes cold extension imports and all five sequential
+	// This budget includes cold extension imports and all sequential
 	// scenarios sharing the same offline session, not just one provider call.
 	timeout: 20_000,
 }, async t => {
@@ -406,6 +406,37 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		fs.writeFileSync(journal, stagedJournal, { flag: "wx" });
 		assert.equal(fleet.unreadIdsForRecovery()?.has(id), false, "a stale journal cannot revive a consumed ID");
 		assert.equal(fs.readFileSync(journal, "utf8"), stagedJournal, "the read must leave cleanup to C4");
+	});
+
+	await t.test("a user queue head and a hidden completion survive only their own delivery path", scenarioOptions, async () => {
+		for (const cleared of [false, true]) {
+			const summary = cleared ? "lost-behind-user" : "queued-behind-user";
+			const before = requests.length;
+			const priorReads = reads.mock.callCount();
+			holdNext = true;
+			const run = session.prompt("hold for user input");
+			await t.waitFor(() => assert.ok(releaseStream));
+			await session.steer("user head");
+			const sent = steers.mock.callCount();
+			record(finished(summary))();
+			await t.waitFor(() => assert.ok(steers.mock.callCount() > sent));
+			// Public turn_end follows the extension preview but precedes Pi's drain.
+			const stop = session.subscribe(event => {
+				if (!cleared || event.type !== "turn_end") return;
+				const [head] = session.agent.peekQueuedMessages();
+				if (head?.role !== "user") return;
+				session.clearQueue();
+				session.agent.steer(structuredClone(head));
+			});
+			try {
+				releaseStream!();
+				await run;
+			} finally { stop(); }
+			await session.prompt("after user head");
+			const copies = requests.slice(before).map(request => request.text.split(summary).length - 1);
+			assert.deepEqual(copies, cleared ? [0, 1, 0] : [0, 0, 1, 1]);
+			assert.equal(reads.mock.callCount() - priorReads, cleared ? 1 : 0);
+		}
 	});
 
 	await t.test("switching the foreground session abandons a lost steer", scenarioOptions, async () => {

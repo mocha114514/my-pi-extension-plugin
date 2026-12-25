@@ -368,6 +368,24 @@ test("an actual custom queue head protects a hidden steer in one-at-a-time mode"
 	assert.deepEqual(runner.context(), []);
 });
 
+test("a user queue head protects a hidden notice only when Pi starts that exact message", () => {
+	for (const cleared of [false, true]) {
+		const runner = noticeRunner();
+		runner.setIdle(false);
+		const head = { role: "user", content: "same input" };
+		runner.queue("behind the user");
+		runner.emit("agent_before_settle", { context: { pendingMessages: [head] } });
+		runner.emit("turn_start");
+		runner.emit("message_start", { message: cleared ? { ...head } : head });
+		assert.deepEqual(runner.context(), cleared ? ["behind the user"] : []);
+		runner.assistantEnd();
+		if (!cleared) runner.deliver(0);
+		runner.emit("turn_end", { context: { pendingMessages: [] } });
+		assert.deepEqual(runner.context(), []);
+		assert.equal(runner.sent.length, 1);
+	}
+});
+
 test("a new steer after dequeue proves only earlier unacknowledged batches were skipped", () => {
 	const runner = noticeRunner();
 	runner.setIdle(false);

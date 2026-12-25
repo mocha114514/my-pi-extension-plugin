@@ -1116,8 +1116,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("message_start", ({ message }, ctx) => {
-		if (message.role !== "custom" || !fleet || !ownsContext(ctx)) return;
-		fleetSteers.get(fleet)?.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
+		if (!fleet || (message.role !== "user" && message.role !== "custom") || !ownsContext(ctx)) return;
+		const steers = fleetSteers.get(fleet);
+		if (message.role === "user") return steers?.observeStart(message);
+		steers?.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
 	});
 
 	pi.on("message_end", ({ message }, ctx) => {

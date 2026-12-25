@@ -47,9 +47,10 @@ export class SteerReceipts<T> {
 		if (!this.entries.size) return;
 		if (!pending.length) {
 			for (const entry of this.entries.values()) entry.missing = true;
-		} else if (pending[0].role === "custom") {
-			// Pi appends passive messages AFTER the queue preview. A custom head
-			// alone proves nothing; remember only steers already sent at this boundary.
+		} else if (pending[0].role === "user" || pending[0].role === "custom") {
+			// Either head can hide later steers in one-at-a-time mode. A preview
+			// is not delivery: the queue can still be cleared before Pi polls it,
+			// and passive custom appends also appear after the queued messages.
 			this.preview = { head: pending[0], candidates: [...this.entries.values()], started: false };
 		}
 	}

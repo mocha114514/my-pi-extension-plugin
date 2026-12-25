@@ -195,6 +195,45 @@ function question({ bridge }: Awaited<ReturnType<typeof host>>) {
 	return { id: card.questionId, revoke };
 }
 
+for (const cleared of [false, true]) {
+	test(`Ask: a child steer behind a user head follows the original queue (cleared=${cleared})`, async t => {
+		let id = "";
+		let head: object | undefined;
+		let delivered: object | undefined;
+		const h = await host(t, pi => {
+			pi.on("message_end", async ({ message }) => {
+				if (message.role !== "assistant" || id) return;
+				await h.session.steer("same input");
+				id = question(h).id;
+			});
+			// Ask has already observed this boundary, but Pi has not drained it yet.
+			pi.on("turn_end", ({ context }) => {
+				if (head) return;
+				const [first] = context.pendingMessages;
+				assert.equal(first?.role, "user");
+				head = first;
+				if (cleared) {
+					h.session.clearQueue();
+					h.session.agent.steer(structuredClone(first));
+				}
+			});
+			pi.on("message_start", ({ message }) => {
+				if (head && message.role === "user") delivered = message;
+			});
+		});
+		await h.session.prompt("seed");
+		assert.ok(id && head && delivered);
+		assert.equal(delivered === head, !cleared);
+		assert.deepEqual(h.starts, [false]);
+		await h.session.prompt("next natural request");
+		assert.deepEqual(h.errors, []);
+		const copies = h.requests.map(request => request.split(id).length - 1);
+		assert.deepEqual(copies, cleared ? [0, 1, 0] : [0, 0, 1, 1]);
+		const formal = h.manager.getBranch().filter(e => e.type === "custom_message" && e.customType === "mpep-ask-child");
+		assert.equal(formal.length, cleared ? 0 : 1);
+	});
+}
+
 for (const recovery of ["cancelled", "failed", "retry", "retry limit", "output limit"] as const) {
 	test(`Ask: only an omitted length attempt needs its projection again (${recovery})`, async t => {
 		const failures: Array<{ aborted: boolean; willRetry: boolean }> = [];

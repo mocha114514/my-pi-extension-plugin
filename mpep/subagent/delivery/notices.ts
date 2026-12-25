@@ -82,6 +82,7 @@ export function installSubagentNotices(
 	};
 
 	pi.on("message_start", ({ message }) => {
+		if (message.role === "user") return steers.observeStart(message);
 		if (message.role !== "custom") return;
 		steers.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
 	});

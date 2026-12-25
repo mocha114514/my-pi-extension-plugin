@@ -224,6 +224,7 @@ export class AskDelivery {
 	}
 
 	observeStart(message: Message): void {
+		if (message.role === "user") return this.steers.observeStart(message);
 		if (message.role !== "custom") return;
 		const id = childId(message);
 		if (id && this.awaitingStart.get(id) === message.details) this.awaitingStart.delete(id);
