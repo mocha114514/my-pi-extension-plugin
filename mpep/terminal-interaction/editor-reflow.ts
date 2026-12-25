@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { editorPadding, readEditorLayout, type VisualEditor, type VisualLayout } from "../shared/editor/visual-map.ts";
+import { editorPadding, readEditorLayout, type VisualEditor, type VisualLayout, type VisualRow } from "../shared/editor/visual-map.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 
 type Rect = { x: number; y: number; width: number; height: number };
@@ -18,6 +18,15 @@ export interface SelectionPoint {
 }
 
 export type NativeSelection = { start: SelectionPoint; end: SelectionPoint };
+
+// During reflow Pi still exposes the previous frame. Validate against the
+// same layout and box that supplied the prospective screen coordinates.
+export interface VisibleRows {
+	box: EditorBox;
+	layout: VisualLayout;
+	first: VisualRow;
+	last: VisualRow;
+}
 
 type Mouse = { x: number; y: number; button: number; release: boolean };
 type Editor = VisualEditor & {
@@ -66,6 +75,13 @@ function unchanged(a: Frame, b: Frame): boolean {
 		a.top === b.top && a.bottom === b.bottom;
 }
 
+// An exclusive end normally belongs to the preceding cell. An empty
+// hard line has no such cell: its start is also its only valid endpoint.
+function hitColumn(view: Frame, row: VisualRow, col: number, exclusive?: boolean): number {
+	if (!row.length && col === view.x) return col;
+	return exclusive ? col - 1 : col;
+}
+
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 // A screen cell is identified by its hard line, UTF-16 offset within the
@@ -77,8 +93,8 @@ function project(from: Frame, to: Frame, point: SelectionPoint, end: boolean): S
 	const line = old.logicalLine;
 	if (from.source[line] !== to.source[line] || from.layout.lines[line] !== to.layout.lines[line]) return;
 
-	const boundary = point.boundary ? 1 : 0;
-	const cell = point.col - boundary;
+	const cell = hitColumn(from, old, point.col, point.boundary);
+	const boundary = point.col - cell;
 	if (cell < from.left || cell >= from.right) return;
 	let offset = old.startCol;
 	let inset = cell - from.x;
@@ -106,7 +122,7 @@ function project(from: Frame, to: Frame, point: SelectionPoint, end: boolean): S
 		// A padding endpoint can land between two real characters after a
 		// join. An exclusive end keeps a one-cell selection representable.
 		const exclusive = gap ? end : point.boundary;
-		const hit = exclusive ? col - 1 : col;
+		const hit = hitColumn(to, part, col, exclusive);
 		if (hit < to.left || hit >= to.right) return;
 		return { row, col, boundary: exclusive };
 	}
@@ -140,25 +156,64 @@ function remap(host: SelectionHost, from: Frame, to: Frame, anchor: SelectionPoi
 	return true;
 }
 
+function inside(view: Frame, point?: SelectionPoint): point is SelectionPoint {
+	if (!point || point.scrollView || point.row < view.top || point.row >= view.bottom) return false;
+	const row = view.layout.rows[point.row - view.y];
+	if (!row) return false;
+	const col = hitColumn(view, row, point.col, point.boundary);
+	return col >= view.left && col < view.right;
+}
+
 // Native stream selections cover the whole terminal between rows. Even two
 // editor endpoints can therefore include a neighboring pane in a split view.
-function bodySelection(host: SelectionHost, editor: Editor, view: Frame): NativeSelection | undefined {
-	if (!host.selectionDragged || host.selectionPressActive || host.getFocusedComponent?.() !== editor) return;
-	// Dismissal can precede repaint. Pi still reads the composited frame
-	// until both the live and last-painted overlay lists are clear.
-	if (!host.currentLayout || host.hasOverlay?.() !== false || host.renderedOverlayLayouts?.length) return;
+function ownsRows(host: SelectionHost, view: Frame, a: number, b: number): boolean {
+	return a === b || (view.left === 0 && view.right === host.currentLayout?.width);
+}
+
+function bodySelection(host: SelectionHost, view: Frame): NativeSelection | undefined {
+	if (!host.selectionDragged || host.selectionPressActive) return;
 	const selection = host.getSelectionBounds?.();
 	if (!selection) return;
-	const inside = (point?: SelectionPoint) => {
-		if (!point || point.scrollView || point.row < view.top || point.row >= view.bottom) return false;
-		const col = point.col - (point.boundary ? 1 : 0);
-		return col >= view.left && col < view.right;
-	};
 	// Check both raw points and path-snapped bounds after Pi's final mouse-up.
-	if (!inside(host.selectionAnchor) || !inside(host.selectionFocus) ||
-		!inside(selection.start) || !inside(selection.end)) return;
-	if (selection.start.row !== selection.end.row && (view.left !== 0 || view.right !== host.currentLayout.width)) return;
+	if (!inside(view, host.selectionAnchor) || !inside(view, host.selectionFocus) ||
+		!inside(view, selection.start) || !inside(view, selection.end)) return;
+	if (!ownsRows(host, view, selection.start.row, selection.end.row)) return;
 	return selection;
+}
+
+// A clipped edge is not necessarily a border: a short dock can hide either
+// rule, and completion rows can follow the bottom one. Use the painted layout,
+// never the glyphs (which may include a status label or scroll indicator).
+function borderFocus(host: SelectionHost, editor: Editor, view: Frame, box: EditorBox, y: number): SelectionPoint | undefined {
+	const { rect, clip, lineOffset = 0 } = box;
+	if (y < clip.y || y >= clip.y + clip.height) return;
+	const top = rect.y - lineOffset;
+	const upper = y === top;
+	if (!upper && y !== top + editor.renderedVisibleLineCount + 1) return;
+
+	const anchor = host.selectionAnchor;
+	const row = upper ? view.top : view.bottom - 1;
+	if (!inside(view, anchor) || !ownsRows(host, view, anchor.row, row)) return;
+	const part = view.layout.rows[row - view.y];
+	if (!part || view.x < view.left || view.x >= view.right) return;
+	if (!upper) {
+		// The exclusive end preserves typed spaces but excludes display padding.
+		const col = view.x + visibleWidth(part.text);
+		if (col > view.right) return;
+		if (anchor.row === row && anchor.col >= col) return { ...anchor };
+		return { row, col, boundary: true };
+	}
+
+	if (anchor.row !== row || anchor.col > view.x) return { row, col: view.x };
+	// Pi treats identical cells as no selection. When dragging up from the
+	// very first glyph, use its exclusive end to keep the inclusive anchor.
+	if (anchor.col === view.x) {
+		const segments = editor.segment(part.text, "grapheme");
+		const first = segments[Symbol.iterator]().next().value?.segment ?? "";
+		const col = view.x + visibleWidth(first);
+		if (col <= view.right) return { row, col, boundary: true };
+	}
+	return { ...anchor };
 }
 
 /** Observe only one editor gesture on the actual fullscreen renderer. */
@@ -167,6 +222,7 @@ export function watchEditorDrag(
 	editor: Editor,
 	box: EditorBox,
 	findBox: (root: unknown) => EditorBox | undefined,
+	fitsVisibleRows: (selection: NativeSelection, rows: VisibleRows) => boolean,
 	copyText: (selection: NativeSelection) => string,
 	onStop: () => void,
 ): (() => void) | undefined {
@@ -181,10 +237,34 @@ export function watchEditorDrag(
 	let painted = frame(editor, layout, box);
 	let pointer: Mouse | undefined;
 	let moved = false;
+	let onBorder = false;
 	const releases: (() => void)[] = [];
 	function stop() {
 		for (const release of releases) release();
 		onStop();
+	}
+
+	function ownedBox(): EditorBox | undefined {
+		if (reference.valueOf() !== host || host.getFocusedComponent?.() !== editor) return;
+		// Dismissal can precede repaint. Pi still reads the composited frame
+		// until both the live and last-painted overlay lists are clear.
+		if (!host.currentLayout || host.hasOverlay?.() !== false || host.renderedOverlayLayouts?.length) return;
+		const current = findBox(host.currentLayout.root);
+		if (!current || !unchanged(painted, frame(editor, layout, current))) return;
+		const { component } = current;
+		if (component === editor || (component.children?.length === 1 && component.children[0] === editor)) return current;
+	}
+
+	function fitsBorder(view: Frame, current: EditorBox, anchor: SelectionPoint, focus: SelectionPoint): boolean {
+		const { layout } = view;
+		const first = layout.rows[view.top - view.y];
+		const last = layout.rows[view.bottom - 1 - view.y];
+		if (!first || !last) return false;
+		// Only a soft cut can hide part of an atomic item. Ordinary drags
+		// need neither a second buffer lookup nor an extra text conversion.
+		if (!first.startCol && last.startCol + last.length === layout.lines[last.logicalLine]?.length) return true;
+		const bounds = direction(anchor, focus) < 0 ? { start: focus, end: anchor } : { start: anchor, end: focus };
+		return fitsVisibleRows(bounds, { box: current, layout, first, last });
 	}
 
 	// Pi 1.11 calls this private entry only for copy-on-select, after it
@@ -193,12 +273,8 @@ export function watchEditorDrag(
 	if (typeof Reflect.get(host, "copySelectionToClipboard") === "function" &&
 		typeof Reflect.get(host, "getActiveSelectionText") === "function") {
 		releases.push(wrapMethod<SelectionHost, [], Promise<boolean>>(host, "copySelectionToClipboard", next => {
-			const selection = bodySelection(host, editor, painted);
-			if (!selection || reference.valueOf() !== host) return next();
-			const current = host.currentLayout && findBox(host.currentLayout.root);
-			if (!current || !unchanged(painted, frame(editor, layout, current))) return next();
-			const { component } = current;
-			if (component !== editor && !(component.children?.length === 1 && component.children[0] === editor)) return next();
+			const selection = bodySelection(host, painted);
+			if (!selection || !ownedBox()) return next();
 
 			const text = copyText(selection);
 			const restore = wrapMethod(host, "getActiveSelectionText", () => {
@@ -218,6 +294,24 @@ export function watchEditorDrag(
 	releases.push(wrapMethod<Editor, [VisualLayout, ...number[]], unknown>(editor, "layoutRows", (next, view, ...args) => {
 		layout = view;
 		return next(view, ...args);
+	}));
+	// Pi samples the focus on both motion and mouse-up. Change only that
+	// point, not the event routed to controls or the anchor used on reversal.
+	releases.push(wrapMethod<SelectionHost, [SelectionPoint], void>(host, "updateSelectionFocus", (next, point) => {
+		onBorder = false;
+		if (!host.selectionDragged || host.selectionInitialRange || point.scrollView ||
+			pointer?.x !== point.col || pointer.y !== point.row ||
+			point.col < painted.left || point.col >= painted.right ||
+			(point.row !== painted.top - 1 && point.row !== painted.bottom)) return next(point);
+		const current = ownedBox();
+		const anchor = host.selectionAnchor;
+		if (!current || !anchor) return next(point);
+		const edge = borderFocus(host, editor, painted, current, point.row);
+		if (!edge) return next(point);
+		// Collapse an unsafe projection without losing the anchor: the pointer
+		// can still return to the body before release.
+		onBorder = true;
+		next(fitsBorder(painted, current, anchor, edge) ? edge : { ...anchor });
 	}));
 	releases.push(wrapMethod<SelectionHost, [Mouse], void>(host, "handleSelectionMouseEvent", (next, event) => {
 		if ((event.button & 3) !== 0 && !event.release) return next(event);
@@ -254,7 +348,8 @@ export function watchEditorDrag(
 		const current = findBox(scene.root);
 		const incoming = current && frame(editor, layout, current);
 		if (incoming && unchanged(painted, incoming)) return next(screen, scene);
-		if (!incoming || !remap(host, painted, incoming, anchor, focus)) {
+		if (!current || !incoming || !remap(host, painted, incoming, anchor, focus) ||
+			(onBorder && !fitsBorder(incoming, current, anchor, focus))) {
 			stop();
 			host.resetTextSelection();
 			return next(screen, scene);

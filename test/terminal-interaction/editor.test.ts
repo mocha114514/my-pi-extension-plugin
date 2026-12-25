@@ -709,6 +709,203 @@ test("terminal-interaction: automatic copy never claims a drag crossing the edit
 	assert.match(copied[0]!, /OTHER/);
 });
 
+// The pointer's final column on a horizontal rule is irrelevant. Pi's raw
+// character anchor is inclusive, including on an upward (reverse) drag.
+for (const { name, input, width = 48, x, y, border, expected, result } of [
+	{ name: "up", input: "abcd", x: 2, y: 1, border: 0, expected: "ab", result: "Zcd" },
+	{ name: "down", input: "abcd  ", x: 3, y: 1, border: 2, expected: "cd  ", result: "abZ" },
+	{ name: "first wide glyph", input: "中ab", x: 1, y: 1, border: 0, expected: "中", result: "Zab" },
+	{ name: "multiline up", input: "one\nABCD\n尾", x: 2, y: 2, border: 0, expected: "one\nAB", result: "ZCD\n尾" },
+	{ name: "multiline down", input: "one\nABCD\n尾", x: 2, y: 2, border: 4, expected: "BCD\n尾", result: "one\nAZ" },
+	{ name: "narrow wrap", input: "0123456789甲乙end", width: 12, x: 3, y: 2, border: 0, expected: "0123456789甲乙", result: "Zend" },
+]) {
+	test("terminal-interaction: border drag limits copy, replace and undo to text: " + name, async t => {
+		const { editor, terminal, tui, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" }, width);
+		editor.setText(input);
+		draw();
+		tui.setCopyOnSelect(true);
+		const drag = () => terminal.drag(x, y, border ? 0 : width - 2, border);
+		drag();
+		assert.deepEqual(copied, [expected]);
+		assert.equal(highlightedText(draw()[border]!), "", "the rule is never selected");
+		terminal.input!(ctrlC);
+		await tick();
+		assert.deepEqual(copied, [expected, expected]);
+		tui.setCopyOnSelect(false);
+		draw();
+		drag();
+		terminal.input!("Z");
+		assert.equal(editor.getText(), result);
+		terminal.input!("\x1a");
+		assert.equal(editor.getText(), input);
+	});
+}
+
+test("terminal-interaction: border scroll indicators never pull hidden rows into a replacement", t => {
+	const { editor, terminal, draw } = fixture(t);
+	const input = "zero\none\ntwo\nthree\nfour\nfive\nsix";
+	editor.setText(input);
+	assert.match(stripTerminalSequences(draw()[0]!), /↑/);
+	terminal.drag(2, 2, 20, 0);
+	terminal.input!(bracketed("Z"));
+	assert.equal(editor.getText(), "zero\none\nZree\nfour\nfive\nsix");
+	editor.setText(input);
+	draw();
+	for (let i = 0; i < 6; i++) terminal.input!(up);
+	assert.match(stripTerminalSequences(draw()[6]!), /↓/);
+	terminal.drag(2, 5, 20, 6);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "zero\none\ntwo\nthree\nfZ\nfive\nsix");
+});
+
+test("terminal-interaction: border drags preserve the atomic path and wrapped paste marker", t => {
+	const { editor, terminal, draw, copied, tui } = fixture(t);
+	t.after(installEditorPathChips(pathTheme));
+	t.after(patchSelectionCopy());
+	tui.setCopyOnSelect(true);
+	editor.setText("AA " + image + " tail");
+	draw();
+	terminal.drag(6, 1, 4, 0);
+	assert.deepEqual(copied, ["AA " + image]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "Z tail");
+
+	terminal.columns = 14;
+	editor.setText("");
+	const payload = "x".repeat(1001);
+	terminal.input!(bracketed(payload));
+	terminal.input!(bracketed(" tail"));
+	draw();
+	const bottom = readEditorLayout(editor).rows.length + 1;
+	terminal.drag(2, 2, 1, bottom);
+	assert.equal(copied[1], payload + " tail");
+	terminal.input!("Z");
+	assert.equal(editor.getExpandedText(), "Z");
+});
+
+test("terminal-interaction: border projection uses the visible part of a soft-wrapped line", t => {
+	const { editor, terminal, draw, copied, tui } = fixture(t, {}, 12);
+	tui.setCopyOnSelect(true);
+	const hidden = "0123456789";
+	editor.setText(hidden + "abcde".repeat(10));
+	assert.equal(stripTerminalSequences(draw()[1]!).trim(), "abcdeabcde");
+	terminal.drag(2, 1, 5, 0);
+	assert.deepEqual(copied, ["ab"]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), hidden + "Zcde" + "abcde".repeat(9));
+});
+
+for (const kind of ["path", "paste"]) {
+	test("terminal-interaction: border drag cannot expand a clipped " + kind + " beyond the visible rows", t => {
+		const { editor, terminal, draw, copied, tui } = fixture(t, {}, kind === "path" ? 8 : 14);
+		tui.setCopyOnSelect(true);
+		if (kind === "path") {
+			t.after(installEditorPathChips(pathTheme));
+			editor.setText(image);
+		} else {
+			terminal.input!(bracketed("x".repeat(1001)));
+		}
+		terminal.input!(bracketed("\nb\nc\nd\ne"));
+		const rows = draw();
+		assert.match(stripTerminalSequences(rows[1]!), kind === "path" ? /png/ : /chars/);
+		assert.equal(stripTerminalSequences(rows[2]!).trim(), "b");
+		assert.ok(readEditorLayout(editor).rows.length > 5, "the start of the atom is hidden");
+		terminal.drag(1, 2, 3, 0);
+		assert.deepEqual(copied, []);
+		assert.equal(tui.hasActiveSelection(), false);
+
+		// Start on the last fragment while the whole item is visible. A
+		// shorter viewport hides its start, but not the raw anchor or focus.
+		terminal.rows = 24;
+		draw();
+		tui.setCopyOnSelect(false);
+		terminal.drag(1, 2, 3, 7);
+		assert.ok(tui.hasActiveSelection());
+		terminal.rows = 14;
+		draw();
+		assert.equal(tui.hasActiveSelection(), false);
+	});
+}
+
+test("terminal-interaction: border motion can reverse back into the body and finish on either edge", t => {
+	const { editor, terminal, draw, copied, tui } = fixture(t);
+	tui.setCopyOnSelect(true);
+	editor.setText("abcdef");
+	draw();
+	terminal.input!("\x1b[<0;4;2M");
+	terminal.input!("\x1b[<32;9;1M");
+	assert.equal(highlightedText(draw()[1]!), "abc");
+	terminal.input!("\x1b[<32;6;2M");
+	assert.equal(highlightedText(draw()[1]!), "cde");
+	terminal.input!("\x1b[<0;2;3m");
+	assert.deepEqual(copied, ["cdef"]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "abZ");
+});
+
+test("terminal-interaction: border at an empty final line preserves the hard break without padding", t => {
+	const { editor, terminal, draw, copied, tui } = fixture(t);
+	editor.setPaddingX(0);
+	editor.setText("ab  \n");
+	tui.setCopyOnSelect(true);
+	draw();
+	terminal.drag(1, 1, 15, 3);
+	assert.deepEqual(copied, ["b  \n"]);
+	terminal.columns = 24;
+	draw();
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "aZ");
+});
+
+test("terminal-interaction: border endpoint survives reflow and a stationary release", t => {
+	const { editor, terminal, draw, tui, copied } = fixture(t, {}, 12);
+	tui.setCopyOnSelect(true);
+	editor.setText("abcdefghijklm");
+	draw();
+	terminal.input!("\x1b[<0;10;2M");
+	terminal.input!("\x1b[<32;2;4M");
+	assert.equal(highlightedText(draw()[3]!), "");
+	terminal.columns = 24;
+	assert.equal(highlightedText(draw()[1]!), "ijklm");
+	terminal.input!("\x1b[<0;2;4m");
+	assert.deepEqual(copied, ["ijklm"]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "abcdefghZ");
+});
+
+test("terminal-interaction: border ownership excludes a clipped neighbor, popup and a press on the rule", t => {
+	const { editor, tui, terminal, draw, copied } = fixture(t);
+	tui.setCopyOnSelect(true);
+	const dock = new Container();
+	dock.addChild(editor);
+	tui.setLayoutRoot(new VStack([{ component: new Text("answer", 0, 0), basis: 1 }, { component: dock, basis: 3 }]));
+	editor.setText("zero\none\ntwo\nthree\nfour\nfive\nsix");
+	assert.equal(stripTerminalSequences(draw()[1]!).trim(), "four");
+	terminal.drag(2, 2, 0, 0);
+	assert.match(copied[0]!, /^answer/);
+	tui.setLayoutRoot(editor);
+	editor.setText("draft");
+	draw();
+	const cursor = editor.getCursor();
+	terminal.click(3, 0);
+	assert.deepEqual(editor.getCursor(), cursor);
+	terminal.drag(2, 0, 3, 1);
+	assert.match(copied[1]!, /─/);
+	const overlay = tui.showOverlay(new Text("POP", 0, 0), { row: 2, col: 0, width: 3, nonCapturing: true });
+	t.after(() => overlay.hide());
+	draw();
+	terminal.drag(2, 1, 2, 2);
+	assert.match(copied[2]!, /POP/);
+	overlay.hide();
+	tui.setLayoutRoot(new HStack([
+		{ component: editor, basis: 12, shrink: 0 },
+		{ component: new Text("SIDE", 0, 0), grow: 1 },
+	]));
+	draw();
+	terminal.drag(2, 1, 12, 0);
+	assert.match(copied[3]!, /^SIDE/);
+});
+
 test("terminal-interaction: reflow keeps the exact occurrence across a width round trip", async t => {
 	const { editor, terminal, draw, copied } = fixture(t, {}, 18);
 	editor.setText("aaaaaaaaaaXYbbbbCDxx");

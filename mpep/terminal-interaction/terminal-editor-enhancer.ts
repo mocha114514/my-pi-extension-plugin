@@ -1,5 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { watchEditorDrag, type EditorBox, type NativeSelection, type SelectionPoint } from "./editor-reflow.ts";
+import {
+	watchEditorDrag,
+	type EditorBox,
+	type NativeSelection,
+	type SelectionPoint,
+	type VisibleRows,
+} from "./editor-reflow.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
 import {
 	editorPadding,
@@ -243,14 +249,17 @@ export class StylizedDesignEditor extends CustomEditor {
 		return box;
 	}
 
-	private getEditorSelectionRange(selection = this.selectionTui.getSelectionBounds?.()): EditorRange | null {
+	private getEditorSelectionRange(
+		selection = this.selectionTui.getSelectionBounds?.(),
+		painted?: VisibleRows,
+	): EditorRange | null {
 		if (!selection) return null;
-		const box = this.editorBoxFor(selection);
+		const box = painted?.box ?? this.editorBoxFor(selection);
 		if (!box) return null;
 		// Pi clips a short dock around the cursor *after* the editor has scrolled.
 		// Native selection points are screen cells, not offsets into the rendered leaf.
 		const { rect, lineOffset = 0 } = box;
-		const layout = readEditorLayout(this);
+		const layout = painted?.layout ?? readEditorLayout(this);
 		const padding = editorPadding(this.getPaddingX(), rect.width);
 		const convert = (point: SelectionPoint, end: boolean) => this.cellToLogicalPos(
 			layout, point.row - rect.y + lineOffset, point.col - rect.x - padding, end, !!point.boundary,
@@ -265,6 +274,13 @@ export class StylizedDesignEditor extends CustomEditor {
 		// Snap before slicing: deletion, marker cleanup and copying must agree.
 		start.col = this.markerBoundary(start.line, start.col, false);
 		end.col = this.markerBoundary(end.line, end.col, true);
+		// A border drag must not expand a clipped fragment into an unseen
+		// path or paste. Compare the snapped buffer interval, not its label.
+		if (painted) {
+			const { first, last } = painted;
+			if (start.line === first.logicalLine && start.col < logicalColumn(layout, first, 0)) return null;
+			if (end.line === last.logicalLine && end.col > logicalColumn(layout, last, last.length)) return null;
+		}
 		const selected = this.insertionInternals.state.lines.slice(start.line, end.line + 1);
 		selected[selected.length - 1] = selected[selected.length - 1]!.slice(0, end.col);
 		selected[0] = selected[0]!.slice(start.col);
@@ -751,6 +767,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		this.stopDrag = watchEditorDrag(
 			this.tui, this.insertionInternals, box,
 			root => this.findComponentBox(root, this),
+			(selection, rows) => this.getEditorSelectionRange(selection, rows) !== null,
 			selection => this.selectionText(this.getEditorSelectionRange(selection)),
 			() => { this.stopDrag = undefined; },
 		);
