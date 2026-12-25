@@ -9,6 +9,7 @@ import {
 	type Token,
 	type MarkdownTheme,
 	renderLatex,
+	stripTerminalSequences,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
@@ -330,6 +331,32 @@ function maxLineVisibleWidth(text: string): number {
 	return max;
 }
 
+const tableGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function hasWideGrapheme(text: string): boolean {
+	if (!/[^\x00-\x7f]/.test(text)) return false;
+	for (const { segment } of tableGraphemes.segment(stripTerminalSequences(text))) {
+		if (visibleWidth(segment) > 1) return true;
+	}
+	return false;
+}
+
+/** Repair only allocations that would truncate a glyph despite room to wrap other cells. */
+function fitWideColumns(widths: number[], needsTwo: (column: number) => boolean): void {
+	const short = widths.flatMap((width, index) => width === 1 && needsTwo(index) ? [index] : []);
+	if (!short.length) return;
+
+	// Keep Pi's original allocation and ellipsis fallback when not all glyphs can fit.
+	const spare = widths.map((width, index) => width === 1 ? 0 : width - (needsTwo(index) ? 2 : 1));
+	if (spare.reduce((sum, cells) => sum + cells, 0) < short.length) return;
+	for (const index of short) {
+		const donor = spare.indexOf(Math.max(...spare));
+		spare[donor]--;
+		widths[donor]--;
+		widths[index]++;
+	}
+}
+
 /**
  * Patch Markdown.prototype.renderTable at runtime to render tables as classic
  * "three-line" (booktabs-style) tables: a heavy top rule, a thin rule under
@@ -423,6 +450,10 @@ export function applyTablePatch(): () => void {
 						minColumnWidths[i]++;
 						leftover--;
 					}
+
+					fitWideColumns(minColumnWidths, (index) =>
+						hasWideGrapheme(header[index].text) || body.some(row => hasWideGrapheme(row[index].text)),
+					);
 				}
 
 				minCellsWidth = minColumnWidths.reduce((a: number, b: number) => a + b, 0);
@@ -785,8 +816,9 @@ export function cleanLatex(source: string): string {
 	let text = source;
 	// 1. Strip LaTeX comments (% to end of line), keeping escaped \% intact
 	text = text.replace(/(^|[^\\])%.*$/gm, "$1");
-	// 2. Strip \label{...} and \ref{...}
-	text = text.replace(/\\(?:label|ref)\{[^}]*\}/g, "");
+	// 2. Labels are metadata. Keep \ref operands so unsupported references
+	// fall back to the original formula instead of rendering a different one.
+	text = text.replace(/\\label\{[^{}]*\}/g, "");
 	// 3. Convert \tag{...} to parenthesized annotation
 	text = text.replace(/\\tag\{([^}]*)\}/g, "\\quad ($1)");
 	// 4. Unwrap \color{...}{content} and \textcolor{...}{content}
@@ -1173,7 +1205,9 @@ export function setupMarkdownEnhancements(pi: ExtensionAPI): () => void {
 		}
 
 		const lexer = new sourceLexer.Lexer(sourceLexer.defaults);
-		const normalized = markdown.replace(/\r\n?/g, "\n");
+		// Mirror Pi's three-space tab expansion for block boundaries only. The
+		// protected line numbers still address the original tabs and line endings.
+		const normalized = markdown.replace(/\t/g, "   ").replace(/\r\n?/g, "\n");
 		const protectedLines = getProtectedSourceLines(normalized, lexer.lex(normalized));
 		const lines = markdown.split(/(?<=\n)|(?<=\r)(?!\n)/);
 		const transformed: string[] = [];
