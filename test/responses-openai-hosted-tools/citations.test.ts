@@ -174,3 +174,87 @@ test("citations: v1 requires exact links, deduplicated localized footer and clos
         assert.deepEqual(project(legacy(text, invalid)).content, [{ type: "text", text }]);
     }
 });
+
+const target = "https://fixture.invalid/doc";
+
+async function labelFixture() {
+    const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+    const { CitationCollector } = await import("../../mpep/responses-openai-hosted-tools/citations.ts");
+    return (text: string) => {
+        const start = text.indexOf("mark");
+        const annotations = [{
+            type: "url_citation", url: target, text: "mark", start_index: start, end_index: start + 4,
+        }];
+        const source = fauxAssistantMessage([{ type: "text", text, textSignature: "label" }]);
+        const collector = new CitationCollector();
+        collector.observe({
+            type: "response.output_item.done",
+            item: { type: "message", id: "label", content: [{ type: "output_text", text, annotations }] },
+        });
+        const before = performance.now();
+        const displayed = collector.apply(source);
+        const elapsed = performance.now() - before;
+        assert.ok(displayed);
+        const block = displayed.content[0] as MpepWebSearchTextContent;
+        return { block, elapsed };
+    };
+}
+
+test("citations: preserve nested, escaped and incomplete labels and conservative offsets", async () => {
+    const repair = await labelFixture();
+    const cases = {
+        already_linked: [
+            `[outer [mark] tail](${target})`,
+            `[unclosed [mark](${target})`,
+            `[left \\] mark](${target})`,
+            `[left \\[ mark](${target})`,
+            `[mark][key]\n\n[key]: ${target}`,
+            `[mark][]\n\n[mark]: ${target}`,
+            `[mark]\n\n[mark]: ${target}`,
+        ],
+        inline: [
+            `[mark](${target}`,
+            `\\[mark](${target})`,
+            `\\\\[mark](${target})`,
+            `[mark \\\\[child](${target})`,
+            "[mark][missing",
+            "mark😀",
+        ],
+        appended: [
+            "[mark](https://fixture.invalid/other)",
+            "[mark][unknown]",
+            `\`[mark](${target})\``,
+            `~~~\n[mark](${target})`,
+            `[mark]: ${target}`,
+            "😀mark",
+        ],
+    };
+    for (const [placement, inputs] of Object.entries(cases)) {
+        for (const text of inputs) {
+            const { block } = repair(text);
+            assert.equal(block.mpepWebSearch?.citations[0].renderedLocation, placement, text);
+            if (placement === "already_linked") assert.equal(block.text, text);
+            if (placement === "inline") assert.equal(block.text, text.replace("mark", `[mark](${target})`));
+            if (placement === "appended") assert.ok(block.text.startsWith(text) && block.text.includes("Sources:"));
+        }
+    }
+});
+
+test("citations: long unmatched prefixes still allow an intact nested link", async t => {
+    const repair = await labelFixture();
+    const link = `[mark](${target})`;
+    for (let i = 0; i < 10; i++) repair("[".repeat(256) + link);
+    // Compare like-for-like medians without asserting machine-dependent wall times.
+    for (const size of [2048, 4096, 8192]) {
+        const text = "[".repeat(size) + link;
+        const times = [];
+        for (let i = 0; i < 7; i++) {
+            const { block, elapsed } = repair(text);
+            assert.equal(block.text, text);
+            assert.equal(block.mpepWebSearch?.citations[0].renderedLocation, "already_linked");
+            times.push(elapsed);
+        }
+        times.sort((a, b) => a - b);
+        t.diagnostic(`${size} unmatched labels: median apply ${times[3].toFixed(3)} ms`);
+    }
+});

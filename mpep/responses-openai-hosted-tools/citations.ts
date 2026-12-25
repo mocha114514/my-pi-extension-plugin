@@ -304,6 +304,24 @@ function analyzeCodeContext(text: string): CodeContextInfo {
 	return { regions, unclosedFenceDelimiter };
 }
 
+/** Pair label brackets once. An unclosed outer label must not hide a complete
+ * inner one. Inside a label a backslash consumes the next code unit; the
+ * stricter check for starting a link remains in the usage scanner below. */
+function indexLabelEnds(text: string, start: number): Map<number, number> {
+	const ends = new Map<number, number>();
+	const open: number[] = [];
+	for (let i = start; i < text.length; i++) {
+		if (text[i] === "\\") {
+			i++;
+		} else if (text[i] === "[") {
+			open.push(i);
+		} else if (text[i] === "]" && open.length) {
+			ends.set(open.pop()!, i);
+		}
+	}
+	return ends;
+}
+
 /**
  * Locate existing Markdown links within text, recognizing inline links [label](dest),
  * link reference definitions [ref]: dest, full reference links [label][ref],
@@ -347,32 +365,15 @@ function findExistingMarkdownLinks(text: string, codeRegions: CodeRegion[]): Exi
 	}
 
 	// 2. Scan inline and reference link usages
+	let labelEnds: Map<number, number> | undefined;
 	let i = 0;
 	while (i < length) {
 		if (text[i] === "[" && (i === 0 || text[i - 1] !== "\\")) {
 			const labelStart = i;
-			let labelEnd = -1;
-			let depth = 1;
-			let j = i + 1;
+			labelEnds ??= indexLabelEnds(text, labelStart);
+			const labelEnd = labelEnds.get(labelStart);
 
-			while (j < length) {
-				if (text[j] === "\\" && j + 1 < length) {
-					j += 2;
-					continue;
-				}
-				if (text[j] === "[") {
-					depth++;
-				} else if (text[j] === "]") {
-					depth--;
-					if (depth === 0) {
-						labelEnd = j;
-						break;
-					}
-				}
-				j++;
-			}
-
-			if (labelEnd !== -1) {
+			if (labelEnd !== undefined) {
 				const labelText = text.slice(labelStart + 1, labelEnd);
 				const afterLabel = labelEnd + 1;
 
