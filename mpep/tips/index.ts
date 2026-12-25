@@ -30,12 +30,12 @@ import { readTemplate, selectTemplates } from "./templates.ts";
  * snapshots preserve session tips and source provenance across reload, resume,
  * and compaction. Templates are re-matched automatically, never written back.
  *
- * Delivery is passive: session start, model changes, /m-tips edits, and branch
- * switches stage updates locally and flush right before the user's next prompt
- * (on `input` when idle, so the reminder lands before the user entry in the
- * session tree rather than trailing it). Mid-turn tool edits and successful
- * compactions send a passive notice. Milestones use committed occupancy before
- * the next request or at final settlement, never the turn's draft projection.
+ * Delivery is passive. Idle edits flush before the next prompt, placing the
+ * reminder before the user entry in the session tree. Within an existing run,
+ * the next request picks up staged changes without waiting for another prompt.
+ * Tool edits and successful compactions send a passive notice. Milestones use
+ * committed occupancy before the next request or at final settlement, never
+ * the turn's draft projection.
  */
 
 const COMMAND = "m-tips";
@@ -121,21 +121,39 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		binding?.manager === ctx.sessionManager && binding.id === ctx.sessionManager.getSessionId();
 	let state: TipsState = emptyState();
 	let currentModel: string | undefined;
-	// Pending reminder reason for idle-time changes (session start, model switch, /m-tips);
-	// flushed on the next before_agent_start so rapid pre-prompt changes coalesce into one notice.
+	// Coalesce changes until the next input, run start or in-run request.
 	let pendingReason: string | null = null;
 	const cursor = new CompactionCursor();
 	let bridge: TipsReminder | undefined;
 
 	// A retained pre-compaction reminder may still be live; a context_edit can
 	// also remove or replace it. Compare the actual projection, not log offsets.
-	const needsReminder = (ctx: ExtensionContext): boolean => {
-		const latest = ctx.sessionManager.buildSessionProjection().messages.findLast(
+	const needsReminder = (
+		ctx: ExtensionContext,
+		messages = ctx.sessionManager.buildSessionProjection().messages,
+	): boolean => {
+		const latest = messages.findLast(
 			message => message.role === "custom" && message.customType === REMINDER_TYPE,
 		);
 		if (latest?.role !== "custom") return state.tips.length > 0;
 		return extractTipsSection(latest.content) !== renderTipsSection(state);
 	};
+
+	const takePending = (ctx: ExtensionContext, messages?: ContextEvent["messages"]): string | undefined => {
+		if (!pendingReason) return;
+		const reason = pendingReason;
+		pendingReason = null;
+		// A previous passive notice can still be in Pi's queue, even when the
+		// projected log is empty after a cut. Supersede it with an explicit
+		// withdrawal if the last tip disappeared before the queue flushed.
+		if (bridge) {
+			if (extractTipsSection(bridge.content) === renderTipsSection(state)) return;
+			bridge = undefined;
+			return reason;
+		}
+		if (needsReminder(ctx, messages)) return reason;
+	};
+
 	const listeners = new Set<() => void>();
 	const notifyPanels = () => {
 		for (const listener of listeners) listener();
@@ -235,7 +253,6 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	/** Persist a new snapshot and notify open panels before delivering or staging a notice. */
 	const commitState = (next: TipsState) => {
 		pi.appendEntry(ENTRY_TYPE, next);
-		bridge = undefined;
 		state = next;
 		notifyPanels();
 	};
@@ -243,12 +260,13 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	/** Persist and deliver immediately (used by the AI tool mid-turn). */
 	const commit = (next: TipsState, reason: string) => {
 		commitState(next);
+		bridge = undefined;
 		pendingReason = null;
 		// An empty update must explicitly invalidate reminders already present in context.
 		injectReminder(reason, true);
 	};
 
-	/** Persist and defer context injection until the user submits the next prompt. */
+	/** Persist immediately, then coalesce edits until Pi prepares the next request. */
 	const stageCommit = (next: TipsState, reason: string) => {
 		commitState(next);
 		pendingReason = reason;
@@ -274,6 +292,8 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 			`Context usage has reached about ${percent}% of the configured context window ` +
 			`(${usage.tokens.toLocaleString("en-US")} / ${effectiveWindow.toLocaleString("en-US")} tokens)`,
 		);
+		// This notice already contains every staged change.
+		pendingReason = null;
 		for (const m of crossed) firedMilestones.add(m);
 		return reminder;
 	};
@@ -405,19 +425,14 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		// never finds tips-reminder trailing the user message.
 		if (event.streamingBehavior || !ctx.isIdle()) return;
 		ensureBound(ctx);
-		if (!pendingReason) return;
-		const reason = pendingReason;
-		pendingReason = null;
-		if (!needsReminder(ctx)) return;
-		injectReminder(reason, true);
+		const reason = takePending(ctx);
+		if (reason) injectReminder(reason, true);
 	});
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (phase !== "active") return;
 		ensureBound(ctx);
-		if (!pendingReason) return;
-		const reason = pendingReason;
-		pendingReason = null;
-		if (!needsReminder(ctx)) return;
+		const reason = takePending(ctx);
+		if (!reason) return;
 		return {
 			message: {
 				customType: REMINDER_TYPE,
@@ -474,6 +489,9 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		// During a run Pi defers passive delivery. Bridge the same notice into
 		// this request (and retries) until its durable copy reaches context.
 		bridge = checkMilestones(ctx) ?? bridge;
+		// Tool continuations and retries skip input and before_agent_start.
+		const reason = takePending(ctx, event.messages);
+		if (reason) bridge = injectReminder(reason, true);
 		const reminder = bridge;
 		if (!reminder) return;
 		if (event.messages.some(message => message.role === "custom" &&
