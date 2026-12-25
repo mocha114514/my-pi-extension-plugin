@@ -1086,6 +1086,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				currentCtx = ctx;
 				attachForegroundUi(ctx);
 				borderBadge?.sync();
+				// The previous timer may have fired while this manager pointed at another file.
+				if (activeInSession && ownsContext(ctx)) scheduleFlushHeldNotices();
 				return;
 			}
 			sessionStarting = true;

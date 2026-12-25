@@ -200,6 +200,50 @@ test("SDK rebinding uses the exact file identity and returns the claim on UI ini
 		assert.equal(shared.sessionStateFallback.has(first.key), false);
 	}));
 
+test("SDK rebinding A drains a notice held during a temporary switch to B exactly once", { timeout: 30_000 }, t =>
+	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+		const { default: install } = await import("../../mpep/christina-mode/index.ts");
+		const fileA = join(dir, "A.jsonl");
+		const fileB = join(dir, "B.jsonl");
+		const header = { type: "session", version: 3, id: "shared-id", cwd: dir, timestamp: new Date().toISOString() };
+		const state = { type: "custom", customType: christinaStateType, id: "enabled", parentId: null, data: { enabled: true } };
+		const transcript = JSON.stringify(header) + "\n" + JSON.stringify(state) + "\n";
+		writeFileSync(fileA, transcript);
+		writeFileSync(fileB, transcript);
+		const manager = sdk.SessionManager.open(fileA, dir);
+		const deliveries: (string | undefined)[] = [];
+		const session = await create(manager, () => pi => install({
+			...pi,
+			sendMessage(message) {
+				if (String(message.content).includes("held-for-A")) deliveries.push(manager.getSessionFile());
+			},
+		}));
+		const bind = () => session.bindExtensions({ mode: "tui", uiContext: fixtureUI([]) });
+		await bind();
+		const fleet = shared.fleet;
+		assert.ok(fleet);
+		t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+		try {
+			fleet.hold([attachWorkerId("w1", {
+				eventType: "worker_finished", elapsedSeconds: 0, hasTextOutput: false, summary: "held-for-A", nextActions: [],
+			})]);
+			fleet.commitBinding();
+			manager.setSessionFile(fileB);
+			t.mock.timers.tick(100);
+			assert.deepEqual(deliveries, []);
+
+			// No new wakeup or lifecycle event should be needed to resume delivery.
+			manager.setSessionFile(fileA);
+			await bind();
+			assert.equal(shared.fleet, fleet);
+			t.mock.timers.tick(1);
+			assert.deepEqual(deliveries, [fileA]);
+			await bind();
+			t.mock.timers.tick(100);
+			assert.deepEqual(deliveries, [fileA]);
+		} finally { t.mock.timers.reset(); }
+	}));
+
 test("SDK print rebind preserves the ephemeral archive and retries a rolled-back append", { timeout: 30_000 }, t =>
 	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
