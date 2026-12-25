@@ -614,8 +614,8 @@ function christinaResultRenderer(toolName: ChristinaToolName): NonNullable<ToolD
 export interface ChristinaToolsController {
 	readonly approvalDeliveries: ApprovalDeliveries;
 	/**
-	 * Hide inactive tools from the model and tool discovery, and expose them
-	 * directly when Christina is active.
+	 * Hide all five tools when inactive. When enabled, only approval is
+	 * restricted to model-issued calls; the other four stay direct.
 	 */
 	setExposure(exposure: "hidden" | "direct"): void;
 }
@@ -1461,7 +1461,9 @@ export function registerChristinaTools(
 			for (const definition of definitions) {
 				pi.registerTool({
 					...definition,
-					exposure: next,
+					// A nested result goes to the script, not the model. Keep approval
+					// on its own turn-result path even in codemode's "only" mode.
+					exposure: next === "direct" && definition.name === "christina_approval" ? "model-only" : next,
 				} as typeof definition);
 			}
 		},

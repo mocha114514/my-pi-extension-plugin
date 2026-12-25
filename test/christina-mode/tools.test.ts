@@ -168,7 +168,7 @@ async function expectToolError(
 	return parsed;
 }
 
-test("registers five tools and switches Pi 1.8 exposure without duplicate registrations", () => {
+test("only approval is model-only while enabled; repeated exposure switches are idempotent", () => {
 	const { controller, registrations } = fixture();
 	assert.deepEqual(registrations.map(({ name }) => name), TOOL_NAMES);
 	for (const tool of registrations) {
@@ -182,11 +182,113 @@ test("registers five tools and switches Pi 1.8 exposure without duplicate regist
 	controller.setExposure("direct");
 	controller.setExposure("direct");
 	controller.setExposure("hidden");
-	assert.deepEqual(registrations.map(({ exposure }) => exposure), [
-		...TOOL_NAMES.map(() => "hidden"),
-		...TOOL_NAMES.map(() => "direct"),
-		...TOOL_NAMES.map(() => "hidden"),
+	controller.setExposure("hidden");
+	controller.setExposure("direct");
+	const hidden = TOOL_NAMES.map(name => [name, "hidden"]);
+	const enabled = TOOL_NAMES.map(name => [name, name === "christina_approval" ? "model-only" : "direct"]);
+	assert.deepEqual(registrations.map(({ name, exposure }) => [name, exposure]), [
+		...hidden, ...enabled, ...hidden, ...enabled,
 	]);
+});
+
+test("Pi codemode only keeps approval declared to the model but unreachable from scripts and nested calls", { timeout: 30_000 }, async t => {
+	const { contentText, createAssistantMessageEventStream, getCurrentTools } = await import("@earendil-works/pi-ai");
+	const { getModel } = await import("@earendil-works/pi-ai/compat");
+	const { createAgentSession, createCodemodeExtension, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } =
+		await import("@earendil-works/pi-coding-agent");
+	const dir = mkdtempSync(join(tmpdir(), "christina-exposure-"));
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(dir, "auth.json"), modelsPath: null, modelsStorePath: join(dir, "models-store.json"), refreshOnCreate: false,
+	});
+	let dispose: (() => void) | undefined;
+	t.after(async () => {
+		dispose?.();
+		await modelRuntime.dispose();
+		rmSync(dir, { recursive: true, force: true });
+	});
+	await modelRuntime.setRuntimeApiKey("anthropic", "synthetic-offline-test-key");
+	let controller!: ReturnType<typeof registerChristinaTools>;
+	let lists = 0;
+	let leases = 0;
+	const host: Pick<ChristinaToolsHost, "isActive" | "manage" | "useWorker"> = {
+		isActive: () => true,
+		async manage(_ctx, action) {
+			assert.equal(action, "list");
+			lists++;
+			return { workers: [], aliveCount: 0, limit: 3 };
+		},
+		useWorker() { leases++; return assert.fail("Nested approval reached the worker"); },
+	};
+	const settingsManager = SettingsManager.inMemory({ codemode: { mode: "only" } });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: dir, agentDir: dir, settingsManager, noExtensions: true, noSkills: true,
+		noPromptTemplates: true, noThemes: true, noContextFiles: true,
+		extensionFactories: [
+			createCodemodeExtension({ models: false }),
+			pi => { controller = registerChristinaTools(pi, host as ChristinaToolsHost); },
+		],
+	});
+	await resourceLoader.reload();
+	assert.deepEqual(resourceLoader.getExtensions().errors, []);
+	const { session } = await createAgentSession({
+		cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(dir), noTools: "builtin",
+		resourceLoader, settingsManager, modelRuntime, model: getModel("anthropic", "claude-sonnet-4-6"),
+	});
+	dispose = () => session.dispose();
+	await session.bindExtensions({ mode: "print" });
+	session.setActiveToolsByName(["codemode", ...TOOL_NAMES]);
+	assert.deepEqual(session.getActiveToolNames(), ["codemode"]);
+	controller.setExposure("direct");
+
+	// Replace only the model transport. Pi projects the actual request, runs
+	// the codemode sandbox and dispatches its nested roster call itself.
+	const code = `
+		await tools.christina_worker({ action: "list" });
+		if ("christina_approval" in tools) throw new Error("Approval leaked into scripts");
+		return ALL_TOOLS.map(tool => tool.name).sort().join(",");
+	`;
+	const requests: string[][] = [];
+	session.agent.streamFunction = (model, context) => {
+		requests.push(getCurrentTools(context.messages).map(tool => tool.name));
+		const stream = createAssistantMessageEventStream();
+		const first = requests.length === 1;
+		const reason = first ? "toolUse" : "stop";
+		stream.push({
+			type: "done", reason,
+			message: {
+				role: "assistant", api: model.api, provider: model.provider, model: model.id,
+				timestamp: Date.now(), stopReason: reason,
+				usage: {
+					input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				content: first
+					? [{ type: "toolCall", id: "script", name: "codemode", arguments: { code } }]
+					: [{ type: "text", text: "done" }],
+			},
+		});
+		return stream;
+	};
+	await session.prompt("Check the offline tool surface.");
+	assert.deepEqual(requests[0].sort(), ["christina_approval", "codemode"]);
+	const script = session.messages.find(message => message.role === "toolResult" && message.toolCallId === "script");
+	assert.ok(script?.role === "toolResult");
+	const output = contentText(script.content);
+	assert.equal(script.isError, false, output);
+	assert.equal(lists, 1);
+	const callable = TOOL_NAMES.filter(name => name !== "christina_approval").sort();
+	assert.equal(output.trim().endsWith(callable.join(",")), true, output);
+	assert.deepEqual(session.getCallableToolNames().sort(), callable);
+
+	// A tool guessing the name must also fail at Pi's dispatcher, not just discovery.
+	const nested = session.extensionRunner.createToolContext("parent", undefined);
+	const denied = await nested.executeTool("christina_approval", { workerId: "w1", action: "list" });
+	assert.equal(denied.isError, true);
+	assert.match(contentText(denied.result.content), /Tool christina_approval not found/);
+	assert.equal(leases, 0);
+	controller.setExposure("hidden");
+	assert.deepEqual(session.getActiveToolNames(), ["codemode"]);
+	assert.deepEqual(session.getCallableToolNames(), []);
 });
 
 test("lists compact roster status and forwards create/release/wake with the right target", async () => {
