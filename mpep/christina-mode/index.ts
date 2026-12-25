@@ -26,6 +26,7 @@ import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
 import { FleetSession, refreshFleetWorker } from "./foreground/fleet-session.ts";
+import { wakeupReview } from "./foreground/wakeup-validity.ts";
 import {
 	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, clearParkedFleets, departingHandoffs,
 	forgetForegroundArchive, forgetHandoff, foregroundStorageKey, getSharedLifecycle, matchesForeground,
@@ -89,32 +90,71 @@ type WakeupSteer = { issuedAt: string; notices: ChristinaWorkerNoticeEvent[] };
 const STEERS_SLOT = Symbol.for("mpep.christina-mode.steer-receipts.v1");
 const fleetSteers = (globals[STEERS_SLOT] ??= new WeakMap()) as WeakMap<FleetSession, SteerReceipts<WakeupSteer>>;
 
+// Only the empty details object crosses Pi. Its identity survives until
+// message_end, where Pi can still replace a custom message before persistence.
+// Keep the whole ordered batch here, not just the subset eligible for recovery.
+type PendingWakeup = { issuedAt: string; notices: ChristinaNoticeEvent[] };
+type Delivery = {
+	tickets: WeakMap<object, PendingWakeup>;
+	unverified: WakeupSteer[];
+	projected: number;
+};
+const DELIVERY_SLOT = Symbol.for("mpep.christina-mode.pending-wakeups.v1");
+const deliveries = (globals[DELIVERY_SLOT] ??= new WeakMap()) as WeakMap<FleetSession, Delivery>;
+
+function wakeupTicket(fleet: FleetSession, batch: PendingWakeup): object {
+	let delivery = deliveries.get(fleet);
+	if (!delivery) {
+		delivery = { tickets: new WeakMap(), unverified: [], projected: 0 };
+		deliveries.set(fleet, delivery);
+	}
+	const ticket = {};
+	delivery.tickets.set(ticket, batch);
+	return ticket;
+}
+
+function correlated(fleet: FleetSession, notices: ChristinaNoticeEvent[]) {
+	return notices.filter((notice): notice is ChristinaWorkerNoticeEvent =>
+		isChristinaWorkerNoticeEvent(notice) && !!fleet.noticeEventId(notice));
+}
+
+function finalizeWakeup(fleet: FleetSession, ticket: object): string | undefined {
+	const delivery = deliveries.get(fleet);
+	const batch = delivery?.tickets.get(ticket);
+	if (!delivery || !batch) return;
+	delivery.tickets.delete(ticket);
+	const { notices, issuedAt } = batch;
+	const review = wakeupReview(fleet);
+	const live = notices.filter(review.live);
+	if (review.unavailable) {
+		// The turn has already started. Retry only the withheld worker events
+		// in request context, never send a second wakeup or edit history.
+		delivery.unverified.push({ issuedAt, notices: correlated(fleet, notices) });
+	}
+	if (live.length !== notices.length) return formatWakeupBatchJson(live, issuedAt);
+}
+
 function projectMissingWakeups(fleet: FleetSession): string[] {
 	const steers = fleetSteers.get(fleet);
-	if (!steers) return [];
-	const missing = steers.projectMissing();
+	const delivery = deliveries.get(fleet);
+	const missing = steers?.projectMissing() ?? [];
+	if (delivery) {
+		delivery.projected = 0;
+		missing.push(...delivery.unverified);
+	}
 	if (!missing.length) return [];
 
-	// One read for the whole fleet. An unavailable archive is not an empty one:
-	// a successful response to this request must not consume unseen notices.
-	const unread = fleet.unreadIdsForRecovery();
-	if (!unread) {
-		steers.deferProjection();
-		return [];
-	}
-	const isLive = (notice: ChristinaWorkerNoticeEvent) => {
-		const { workerId } = notice;
-		const id = fleet.noticeEventId(notice);
-		if (!id || unread.get(id) !== workerId) return false;
-		// An unread approval is not itself evidence of a live request.
-		if (notice.eventType !== "worker_awaiting_deletion_approval") return true;
-		try { return Boolean(fleet.roster.getWorker(workerId).readApprovalDetail(notice.requestId)); }
-		catch { return false; } // Released or transitioning; never reopen a request.
-	};
-	return missing.flatMap(({ issuedAt, notices }) => {
-		const live = notices.filter(isLive);
+	const review = wakeupReview(fleet);
+	const projected = missing.flatMap(({ issuedAt, notices }) => {
+		const live = notices.filter(notice => fleet.noticeEventId(notice) && review.live(notice));
 		return live.length ? [formatWakeupBatchJson(live, issuedAt)] : [];
 	});
+	if (review.unavailable) {
+		steers?.deferProjection();
+		return [];
+	}
+	if (delivery) delivery.projected = delivery.unverified.length;
+	return projected;
 }
 
 function relatedStorageKeys(key: string, file: string | undefined, legacyWindowsKey: string | undefined): ReadonlySet<string> {
@@ -384,22 +424,28 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			if (!batch.length) { scheduleFlushHeldNotices(); return; }
 			if (includeNormal) normalNoticeDeadline = undefined;
 			try {
+				const current = fleet;
+				const review = current && wakeupReview(current);
+				const live = review ? batch.filter(review.live) : batch;
+				if (review?.unavailable) {
+					heldNotices.unshift(...batch);
+					scheduleFlushHeldNotices(1_000);
+					return;
+				}
+				if (!live.length) { scheduleFlushHeldNotices(); return; }
 				const passive = Boolean(globals[COMPACT_PENDING_SLOT]);
 				const issuedAt = new Date().toISOString();
-				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch, issuedAt) };
-				const current = fleet;
-				// Only a running steer enters Pi's clearable queue. Keep synthetic
-				// roster notices and uncorrelated legacy events out of recovery.
-				const notices = !passive && current && !currentCtx.isIdle()
-					? batch.filter((notice): notice is ChristinaWorkerNoticeEvent =>
-						isChristinaWorkerNoticeEvent(notice) && !!current.noticeEventId(notice))
-					: [];
-				const ticket = notices.length ? {} : undefined;
+				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(live, issuedAt) };
+				// Passive appends bypass extension hooks. Both idle triggers and
+				// steers, however, can wait in Pi before message_end.
+				const ticket = !passive && current && live.some(isChristinaWorkerNoticeEvent)
+					? wakeupTicket(current, { issuedAt, notices: live }) : undefined;
+				const notices = ticket && current && !currentCtx.isIdle() ? correlated(current, live) : [];
 				pi.sendMessage(
 					ticket ? { ...message, details: ticket } : message,
 					passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
 				);
-				if (ticket && current) {
+				if (ticket && current && notices.length) {
 					const steers = fleetSteers.get(current) ?? new SteerReceipts<WakeupSteer>();
 					steers.track(ticket, { issuedAt, notices });
 					fleetSteers.set(current, steers);
@@ -1123,9 +1169,23 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("message_end", ({ message }, ctx) => {
-		if (message.role !== "assistant" || !fleet) return;
+		if (!fleet) return;
+		if (message.role === "custom" && message.customType === NOTICE_TYPE &&
+			message.details && typeof message.details === "object" && ownsContext(ctx)) {
+			const content = finalizeWakeup(fleet, message.details);
+			if (content !== undefined) return { message: { ...message, content } };
+		}
+		if (message.role !== "assistant") return;
 		const steers = fleetSteers.get(fleet);
-		if (steers?.size && ownsContext(ctx)) steers.finishProjection(message.stopReason);
+		const delivery = deliveries.get(fleet);
+		if ((!steers?.size && !delivery?.projected) || !ownsContext(ctx)) return;
+		steers?.finishProjection(message.stopReason);
+		if (delivery?.projected) {
+			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+				delivery.unverified.splice(0, delivery.projected);
+			}
+			delivery.projected = 0;
+		}
 	});
 
 	pi.on("context", (event, ctx) => {
@@ -1155,7 +1215,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			return { ...msg, content: rec.content.replace(LEGACY_WAKE_POLICY_RE, "") } as typeof msg;
 		});
 		// Request-only projection: no new wakeup, transcript entry or unread record.
-		if (fleet && fleetSteers.get(fleet)?.size) {
+		if (fleet && (fleetSteers.get(fleet)?.size || deliveries.get(fleet)?.unverified.length)) {
 			for (const content of projectMissingWakeups(fleet)) {
 				cleaned.push({ role: "custom", customType: NOTICE_TYPE, content, display: false, timestamp: Date.now() });
 				changed = true;

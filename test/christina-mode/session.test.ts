@@ -229,8 +229,8 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		assert.deepEqual(reports.map(id => receivedReport(id)!.name), ["Reporter One", "Reporter Two"]);
 		for (const id of reports) assert.equal(await readReport(id, receivedReport(id)!.outputId), `report-${id}`);
 
-		// A second normal completion must not slide the deadline; an approval
-		// bypasses the window without flushing the low-priority batch early.
+		// A second completion must not slide the deadline. Use an urgent event
+		// that needs no live request; pi-wakeup-real covers approval priority.
 		const manager = getSharedLifecycle().fleet!.roster.getWorker("w2");
 		const { hooks } = manager as unknown as { hooks: import("../../mpep/christina-mode/worker/types.ts").ChristinaWorkerHooks };
 		const noticeStart = notices.length;
@@ -241,8 +241,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			finish("batch-first");
 			t.mock.timers.tick(50);
 			finish("batch-second");
-			hooks.onWakeup({ eventType: "worker_awaiting_deletion_approval", requestId: "test-priority",
-				summary: "urgent-fixture", nextActions: [] });
+			hooks.onWakeup({ eventType: "worker_shutdown_conflict", summary: "urgent-fixture" });
 			t.mock.timers.tick(1);
 			assert.deepEqual(notices.slice(noticeStart).map(raw => parseWakeupBatch(raw).events.map(event => event.summary)), [["urgent-fixture"]]);
 			t.mock.timers.tick(48);

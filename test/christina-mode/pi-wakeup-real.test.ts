@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs, { mkdtempSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAssistantMessageEventStream, getCurrentSystemPrompt, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
+import {
+	createAssistantMessageEventStream, getCurrentSystemPrompt, InMemoryCredentialStore, InMemoryModelsStore,
+	type AssistantMessage, type Message,
+} from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import {
 	createAgentSession, createCodemodeExtension, createMcpExtension,
 	DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
+import type { ChristinaWakeupBatchEnvelope } from "../../mpep/christina-mode/protocol.ts";
 import type { FleetSession } from "../../mpep/christina-mode/foreground/fleet-session.ts";
 import type { ChristinaWorkerHooks, ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 
@@ -28,10 +33,11 @@ function textOf(messages: Message[]): string {
 
 // Replace the manager factory, not the fleet hooks: completion recording,
 // delayed wakeups, unread consumption and the foreground queue are all real.
-async function offlineWorker(fleet: FleetSession) {
+async function offlineWorker(fleet: FleetSession, name = "Offline") {
 	const { TREE_INSTANCE_PROTOCOL } = await import("../../mpep/christina-mode/roster/slots.ts");
 	const { binding } = fleet as unknown as { binding: Parameters<FleetSession["bind"]>[0] };
 	const approvals = new Set<string>();
+	const navigation = new Set<string>();
 	const cleanup = new Set<() => void>();
 	let hooks!: ChristinaWorkerHooks;
 	let live = true;
@@ -43,6 +49,8 @@ async function offlineWorker(fleet: FleetSession) {
 			startReady: async () => {},
 			hasLiveProcess: () => live,
 			getSnapshot: () => ({ alive: live, status: "idle" }),
+			async releaseIdle() { live = false; },
+			readNavigationReceipt: (id: string) => navigation.has(id) ? { editorText: "offline draft" } : undefined,
 			readApprovalDetail: (id: string) => approvals.has(id)
 				? { recordDelivery: () => { deliveryWrites++; } } : undefined,
 			isCleanupCompleted: () => !live,
@@ -53,9 +61,9 @@ async function offlineWorker(fleet: FleetSession) {
 			},
 		} as unknown as ChristinaWorkerManager;
 	};
-	const { workerId } = await fleet.roster.manage("create", undefined, undefined, undefined, "Offline");
+	const { workerId } = await fleet.roster.manage("create", undefined, undefined, undefined, name);
 	assert.ok(workerId && hooks.onRunCompletion);
-	return { workerId, hooks, approvals, deliveryWrites: () => deliveryWrites };
+	return { workerId, hooks, approvals, navigation, deliveryWrites: () => deliveryWrites };
 }
 
 test("real Pi applies Christina policy to an idle wakeup and keeps it when steering a live run", {
@@ -79,6 +87,12 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+	t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected network request"); });
+	for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const) {
+		t.mock.method(childProcess, method, () => { throw new Error(`Unexpected ${method}`); });
+	}
+	syncBuiltinESMExports();
+	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	process.chdir(root);
 	process.env.PI_CODING_AGENT_DIR = root;
 	delete process.env.MPEP_CHRISTINA_WORKER;
@@ -108,12 +122,16 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 			pi => { pi.on("before_agent_start", event => { event.systemPromptOptions.sections.later = LATER; }); },
 		],
 	});
-	await resourceLoader.reload();
-	assert.deepEqual(resourceLoader.getExtensions().errors, []);
+	// Load only the inline factories. No package discovery or external tools.
+	const extensions = resourceLoader.getExtensions();
+	const inline = await resourceLoader["loadExtensionFactories"](extensions.runtime);
+	assert.deepEqual(inline.errors, []);
+	extensions.extensions.push(...inline.extensions);
 	const sessionManager = SessionManager.inMemory(root);
 	sessionManager.appendCustomEntry("mpep-christina-mode-state", { enabled: true });
 	const modelRuntime = await ModelRuntime.create({
-		authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "models-store.json"), refreshOnCreate: false,
+		credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
+		modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
 	});
 	await modelRuntime.setRuntimeApiKey("anthropic", "synthetic-offline-test-key");
 	const { session } = await createAgentSession({
@@ -131,6 +149,7 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
 		finally { session.dispose(); }
 		await Promise.all(shared.retiringFleets.values());
+		await modelRuntime.dispose();
 	};
 
 	const requests: Array<{ prompt: string; text: string }> = [];
@@ -260,7 +279,11 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		return wake;
 	};
 	const unreadIds = () => fleet.listUnread(workerId).map(event => event.id);
-	const duringStream = async (action: "deliver" | "escape" | "dequeue", wake: () => void) => {
+	const duringStream = async (
+		action: "deliver" | "escape" | "dequeue",
+		wake: () => void,
+		afterQueue?: () => void,
+	) => {
 		const before = requests.length;
 		holdNext = true;
 		const run = session.prompt("hold the provider");
@@ -276,12 +299,14 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		const queued = steers.mock.calls.at(-1)?.arguments[0];
 		assert.ok(queued?.role === "custom" && queued.customType === NOTICE_TYPE && typeof queued.content === "string");
 		assert.ok(queued.details);
+		const content = queued.content;
+		afterQueue?.();
 		if (action !== "deliver") assert.deepEqual(session.clearQueue(), { steering: [], followUp: [] });
 		const abort = action === "escape" ? session.abort() : undefined;
 		releaseStream!();
 		await Promise.all([run, abort]);
 		assert.equal(requests.length - before, action === "deliver" ? 3 : 1, "a lost steer must not start another turn");
-		return { content: queued.content, details: queued.details };
+		return { content, details: queued.details };
 	};
 
 	await t.test("a real custom head protects a hidden completion until its own delivery", scenarioOptions, async () => {
@@ -299,11 +324,12 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		assert.equal(requests.at(-1)!.text.match(/regular-completion/g)?.length, 1);
 		await session.prompt("after normal delivery");
 		assert.equal(requests.at(-1)!.text.match(/regular-completion/g)?.length, 1, "only the history copy remains");
-		assert.equal(reads.mock.callCount(), 0);
+		assert.equal(reads.mock.callCount(), 2, "one send check and one finalization, never a history scan");
 	});
 
 	await t.test("Esc with a passive reminder recovers only the unconsumed ID of equal completions", scenarioOptions, async () => {
 		const previous = new Set(unreadIds());
+		const priorReads = reads.mock.callCount();
 		const payload = finished("twin-completion");
 		const first = record(payload);
 		const consumed = unreadIds().find(id => !previous.has(id));
@@ -325,7 +351,7 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		assert.doesNotMatch(requests.at(-1)!.text, /twin-completion/);
 		assert.doesNotMatch(JSON.stringify(sessionManager.getEntries()), /twin-completion/);
 		assert.deepEqual(unreadIds(), remaining);
-		assert.equal(reads.mock.callCount(), 1);
+		assert.equal(reads.mock.callCount() - priorReads, 2, "one send check and one recovery");
 	});
 
 	await t.test("dequeued approvals survive Pi's 429 retry unless withdrawn before the rebuilt context", scenarioOptions, async () => {
@@ -337,6 +363,7 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 			fleet.hold([buildRosterReadyEvent(["synthetic-only"])]);
 			fleet.commitBinding();
 		});
+		const priorReads = reads.mock.callCount();
 		worker.approvals.delete("approval-decided");
 		const remaining = unreadIds();
 		const before = requests.length;
@@ -356,7 +383,7 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		assert.deepEqual(unreadIds(), remaining);
 		await session.prompt("after approval recovery");
 		assert.doesNotMatch(requests.at(-1)!.text, /approval-live/);
-		assert.equal(reads.mock.callCount(), 3, "recheck once per attempt, not per event or after success");
+		assert.equal(reads.mock.callCount() - priorReads, 2, "recheck once per attempt, not per event or after success");
 	});
 
 	await t.test("a failed publication stays recoverable after an inconclusive read without another journal write", scenarioOptions, async t => {
@@ -435,13 +462,210 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 			await session.prompt("after user head");
 			const copies = requests.slice(before).map(request => request.text.split(summary).length - 1);
 			assert.deepEqual(copies, cleared ? [0, 1, 0] : [0, 0, 1, 1]);
-			assert.equal(reads.mock.callCount() - priorReads, cleared ? 1 : 0);
+			assert.equal(reads.mock.callCount() - priorReads, 2, "after send, only finalization or recovery reads again");
 		}
 	});
 
+	const approval = (requestId: string) => {
+		worker.approvals.add(requestId);
+		hooks.onWakeup({ eventType: "worker_awaiting_deletion_approval", requestId, summary: "review", nextActions: [] });
+	};
+	const navigation = (receiptId: string) => {
+		worker.navigation.add(receiptId);
+		hooks.onWakeup({
+			eventType: "worker_late_navigation_receipt", outcome: "navigated", summary: "late receipt",
+			nextActions: [{ tool: "christina_status", args: { workerId, view: "navigation_receipt", receiptId, part: "draft" } }],
+		});
+	};
+	const lastBatch = () => {
+		const entry = sessionManager.getEntries().findLast(e => e.type === "custom_message" && e.customType === NOTICE_TYPE);
+		assert.ok(entry?.type === "custom_message" && typeof entry.content === "string");
+		return JSON.parse(entry.content) as ChristinaWakeupBatchEnvelope;
+	};
+	const waitForWake = async (wake: () => void | Promise<unknown>) => {
+		const before = requests.length;
+		await wake();
+		await t.waitFor(() => assert.ok(requests.length > before && session.isIdle));
+		assert.equal(requests.length, before + 1);
+	};
+
+	await t.test("a fully stale held batch never reaches Pi, even after a transient unread failure", scenarioOptions, async t => {
+		const sent = t.mock.method(session, "sendCustomMessage");
+		const before = requests.length;
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+		try {
+			approval("no-turn");
+			const storage = fleet["unreadEvents"]!;
+			const priorReads = reads.mock.callCount();
+			t.mock.method(storage, "unreadIdsForRecovery", () => { throw new Error("offline"); }, { times: 1 });
+			t.mock.timers.tick(1);
+			assert.equal(sent.mock.callCount(), 0);
+			worker.approvals.delete("no-turn");
+			t.mock.timers.tick(1_000);
+			assert.equal(reads.mock.callCount() - priorReads, 2, "retry rather than treating the unknown ID as consumed");
+			assert.equal(sent.mock.callCount(), 0);
+			assert.equal(requests.length, before);
+		} finally { t.mock.timers.reset(); }
+	});
+
+	await t.test("unverifiable queued notices recover only on a readable request, with no duplicate wake", scenarioOptions, async t => {
+		const valid = record(finished("unknown-valid"));
+		const stale = record(finished("unknown-consumed"));
+		const consumed = fleet.listUnread(workerId).find(event => event.message.includes("unknown-consumed"))!;
+		await duringStream("deliver", () => { valid(); stale(); }, () => {
+			// Both the message_end check and this turn's request projection fail.
+			t.mock.method(fleet["unreadEvents"]!, "unreadIdsForRecovery", () => { throw new Error("offline"); }, { times: 2 });
+		});
+		assert.deepEqual(lastBatch().events, []);
+		assert.doesNotMatch(requests.at(-1)!.text, /unknown-valid|unknown-consumed/);
+		fleet.consumeUnread(workerId, [consumed.id]);
+		await session.prompt("retry verification");
+		assert.equal(requests.at(-1)!.text.match(/unknown-valid/g)?.length, 1);
+		assert.doesNotMatch(requests.at(-1)!.text, /unknown-consumed/);
+		await session.prompt("already verified");
+		assert.doesNotMatch(requests.at(-1)!.text, /unknown-valid|unknown-consumed/);
+		assert.doesNotMatch(JSON.stringify(sessionManager.getEntries()), /unknown-valid|unknown-consumed/);
+	});
+
+	await t.test("consumption before the delayed callback and during coalescing leaves ordered live twins", scenarioOptions, async () => {
+		const duplicate = finished("held-twin");
+		const previous = new Set(unreadIds());
+		const first = record(duplicate);
+		const id = unreadIds().find(key => !previous.has(key))!;
+		fleet.consumeUnread(workerId, [id]);
+		first();
+		record(finished("held-middle"))();
+		record(duplicate)();
+		record(finished("held-consumed"))();
+		const consumed = fleet.listUnread(workerId).find(event => event.message.includes("held-consumed"))!;
+		fleet.consumeUnread(workerId, [consumed.id]);
+		const last = record(finished("held-last"));
+		const remaining = unreadIds();
+		await waitForWake(last);
+		assert.deepEqual(lastBatch().events.map(event => event.summary), ["held-middle", "held-twin", "held-last"]);
+		assert.equal(requests.at(-1)!.text.match(/held-twin/g)?.length, 1);
+		assert.doesNotMatch(requests.at(-1)!.text, /held-consumed/);
+		assert.deepEqual(unreadIds(), remaining);
+	});
+
+	await t.test("a live approval bypasses the normal deadline without advancing the held batch", scenarioOptions, async t => {
+		// Observe the two real sends at the Pi boundary without starting a turn on a virtual clock.
+		const batches: ChristinaWakeupBatchEnvelope[] = [];
+		t.mock.method(session, "sendCustomMessage", async (message: Parameters<typeof session.sendCustomMessage>[0]) => {
+			batches.push(JSON.parse(String(message.content)));
+		});
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+		try {
+			record(finished("normal-first"))();
+			t.mock.timers.tick(50);
+			record(finished("normal-second"))();
+			approval("live-urgent");
+			t.mock.timers.tick(1);
+			assert.equal(batches.length, 1);
+			assert.deepEqual(batches[0].events.map(event => event.eventType), ["worker_awaiting_deletion_approval"]);
+			t.mock.timers.tick(48);
+			assert.equal(batches.length, 1);
+			t.mock.timers.tick(1);
+			assert.deepEqual(batches[1].events.map(event => event.summary), ["normal-first", "normal-second"]);
+		} finally { t.mock.timers.reset(); }
+	});
+
+	await t.test("withdrawal before send drops only the stale approval, without crediting delivery", scenarioOptions, async () => {
+		await waitForWake(() => {
+			approval("held-revoked");
+			approval("held-valid");
+			worker.approvals.delete("held-revoked");
+		});
+		assert.doesNotMatch(requests.at(-1)!.text, /held-revoked/);
+		assert.match(requests.at(-1)!.text, /held-valid/);
+		assert.equal(worker.deliveryWrites(), 0);
+		worker.approvals.delete("held-valid");
+		await session.prompt("history after withdrawal");
+		assert.equal(requests.at(-1)!.text.match(/held-valid/g)?.length, 1);
+	});
+
+	await t.test("normal steer rechecks consumption and reset receipt IDs before persistence", scenarioOptions, async () => {
+		const payload = finished("queue-twin");
+		const previous = new Set(unreadIds());
+		const first = record(payload);
+		const id = unreadIds().find(key => !previous.has(key))!;
+		const queued = await duringStream("deliver", () => {
+			first();
+			navigation("queue-reset");
+			record(finished("queue-middle"))();
+			record(payload)();
+			navigation("queue-valid");
+		}, () => {
+			fleet.consumeUnread(workerId, [id]);
+			worker.navigation.delete("queue-reset");
+		});
+		const original = JSON.parse(queued.content) as ChristinaWakeupBatchEnvelope;
+		assert.equal(original.events.length, 5);
+		assert.deepEqual(lastBatch(), { ...original, events: original.events.slice(2) });
+		assert.equal(requests.at(-1)!.text.match(/queue-twin/g)?.length, 1);
+		assert.doesNotMatch(requests.at(-1)!.text, /queue-reset/);
+		assert.match(requests.at(-1)!.text, /queue-valid/);
+		assert.equal(unreadIds().length, previous.size + 4);
+	});
+
+	await t.test("a queued approval can expire without erasing a roster sibling or rewriting history", scenarioOptions, async () => {
+		const queued = await duringStream("deliver", () => {
+			approval("queue-revoked");
+			fleet.hold([buildRosterReadyEvent(["queue-roster"])]);
+			fleet.commitBinding();
+		}, () => { worker.approvals.delete("queue-revoked"); });
+		const original = JSON.parse(queued.content) as ChristinaWakeupBatchEnvelope;
+		assert.equal(original.events.length, 2);
+		assert.deepEqual(lastBatch(), { ...original, events: original.events.slice(1) });
+		assert.doesNotMatch(requests.at(-1)!.text, /queue-revoked/);
+		assert.match(requests.at(-1)!.text, /queue-roster/);
+		assert.equal(worker.deliveryWrites(), 0);
+	});
+
+	await t.test("expiry after an idle trigger starts leaves no actionable event in the committed batch", scenarioOptions, async () => {
+		const stop = session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "custom" && event.message.customType === NOTICE_TYPE) {
+				worker.approvals.delete("idle-revoked");
+			}
+		});
+		try { await waitForWake(() => approval("idle-revoked")); }
+		finally { stop(); }
+		assert.deepEqual(lastBatch().events, []);
+		assert.doesNotMatch(requests.at(-1)!.text, /idle-revoked/);
+		assert.equal(worker.deliveryWrites(), 0);
+	});
+
+	await t.test("reset removes report references, but release preserves even an older exact output", scenarioOptions, async () => {
+		const { workerId, hooks } = await offlineWorker(fleet, "Reports");
+		const output = (summary: string) => {
+			const wake = hooks.onRunCompletion!({ ...finished(summary), hasTextOutput: true }, {
+				text: `body:${summary}`, completedAt: Date.now(),
+			});
+			assert.ok(wake);
+			wake();
+			return fleet.getLatestOutput(workerId)!.outputId;
+		};
+		const expired = output("report-reset");
+		// Model just the observable reset boundary without a control command,
+		// process or deletion: the old files leave the slot; unread IDs stay.
+		fs.renameSync(join(fleet.store.archiveDirectory, "workers", workerId, "outputs"), join(root, "previous-outputs"));
+		const older = output("report-older");
+		const newer = output("report-newer");
+		const saved = fleet.listUnread(workerId);
+		await waitForWake(() => fleet.roster.manage("release", workerId));
+		assert.equal(fleet.roster.row(workerId).state, "released");
+		assert.equal(fleet.getOutput(workerId, expired), undefined);
+		assert.equal(fleet.getOutput(workerId, older)?.text, "body:report-older");
+		assert.equal(fleet.getOutput(workerId, newer)?.text, "body:report-newer");
+		assert.deepEqual(fleet.listUnread(workerId), saved);
+		assert.ok(saved.some(event => event.message.includes(expired)));
+		assert.equal(requests.at(-1)!.text.includes(expired), false);
+		assert.deepEqual(lastBatch().events.map(event => event.summary), ["report-older", "report-newer"]);
+	});
+
 	await t.test("switching the foreground session abandons a lost steer", scenarioOptions, async () => {
-		const priorReads = reads.mock.callCount();
 		await duringStream("dequeue", record(finished("previous-session-only")));
+		const priorReads = reads.mock.callCount();
 		await session.extensionRunner.emit({ type: "session_shutdown", reason: "new" });
 		await Promise.all(shared.retiringFleets.values());
 		sessionManager.newSession();
