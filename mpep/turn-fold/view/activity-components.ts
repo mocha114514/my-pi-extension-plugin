@@ -19,6 +19,9 @@ import {
 import { createProcessFoldBody, createProcessFoldHeader, createProcessFoldSeparator } from "./process-fold-components.ts";
 import type { MessageState, ThinkingRecord } from "../extension-types.ts";
 import { bindRenderer } from "../state/tool-instances.ts";
+import { exposeRows, identifyRows } from "../selection/painted-range.ts";
+import { disclosureHit } from "../selection/gestures.ts";
+import { markFoldChange } from "../state/fold-change.ts";
 import { transformMarkdown } from "./markdown-transform.ts";
 import {
 	createRenderedMouseRegion,
@@ -126,12 +129,17 @@ function thinkingMarkdown(
 	return markdown;
 }
 
+// The preview is a rolling tail, not the full tool/thought. Even unchanged
+// visible rows can be a later occurrence after more output arrives.
+const previews = new WeakMap<object, { output: string }>();
+
 class ActivityGroupComponent extends Container {
 	private groupId: number;
 	private host: AssistantInternals;
 	private lastLines: readonly string[] = [];
 	constructor(groupId: number, host: AssistantInternals) {
 		super();
+		exposeRows(this, this);
 		this.groupId = groupId;
 		this.host = host;
 	}
@@ -144,10 +152,18 @@ class ActivityGroupComponent extends Container {
 		const group = turnStates.get(this.groupId);
 		if (!group) return [];
 		const theme = getLatestTheme();
-		this.addChild(createSummaryMouseRegion(new FixedLines(renderSummaryLines(group, theme, width)), group.id));
+		const summary = createSummaryMouseRegion(new FixedLines(renderSummaryLines(group, theme, width)), group.id);
+		this.addChild(identifyRows(summary, group));
 		if (!group.expanded) {
 			const preview = getActivePreview(group, this.host.hideThinkingBlock);
-			if (preview) this.addChild(new FixedLines(formatPreview(preview, theme, width)));
+			if (preview) {
+				let owner = previews.get(preview.source);
+				if (!owner || owner.output !== preview.output) {
+					owner = { output: preview.output };
+					previews.set(preview.source, owner);
+				}
+				this.addChild(identifyRows(new FixedLines(formatPreview(preview, theme, width)), owner));
+			}
 		} else {
 			for (const activity of group.activities) {
 				if (activity.type === "tool") {
@@ -158,7 +174,7 @@ class ActivityGroupComponent extends Container {
 				} else if (activity.type === "error") {
 					this.addChild(new Spacer(1));
 					// Text wraps the complete diagnostic; only the summary is folded.
-					this.addChild(new Text(theme.fg("error", `Error: ${activity.output}`), 0, 0));
+					this.addChild(identifyRows(new Text(theme.fg("error", `Error: ${activity.output}`), 0, 0), activity));
 				} else if (activity.type === "custom") {
 					// The captured view carries the component's own leading spacer and box.
 					if (activity.view) this.addChild(activity.view);
@@ -177,16 +193,17 @@ class ActivityGroupComponent extends Container {
 					const content = activity.isExpanded
 						? thinkingMarkdown(activity, thinkingOwners.get(activity) ?? this.host, theme)
 						: new Text(theme.italic(theme.fg("thinkingText", t("activity.thinkingPending"))), 0, 0);
-					this.addChild(
-						createRenderedMouseRegion(content, (event, line) => {
-							if (event.button !== "left" || event.type !== "click") return;
-							const blank = handleBlankTurnClick(event, line, group.id);
-							if (blank) return blank;
-							activity.isExpanded = !activity.isExpanded;
-							group.refresh?.();
-							return { handled: true };
-						}),
-					);
+					const region = createRenderedMouseRegion(content, (event, line) => {
+						if (event.button !== "left" || event.type !== "click") return;
+						const blank = handleBlankTurnClick(event, line, group.id);
+						if (blank) return blank;
+						activity.isExpanded = !activity.isExpanded;
+						markFoldChange();
+						group.refresh?.();
+						return disclosureHit();
+					});
+					// A placeholder is not the thought, even if its label happens to match.
+					this.addChild(identifyRows(region, activity.isExpanded ? activity : content));
 				}
 			}
 		}
@@ -322,7 +339,9 @@ export function installActivityComponents(): () => void {
 			internals.contentContainer.addChild(createProcessFoldHeader(process));
 		}
 		const body = new Container();
-		if (process && fold && process.expanded) internals.contentContainer.addChild(createProcessFoldBody(body, process));
+		if (process && fold && process.expanded) {
+			internals.contentContainer.addChild(exposeRows(createProcessFoldBody(body, process), body));
+		}
 		for (let index = 0; index < state.parts.length; index++) {
 			const part = state.parts[index];
 			const isFinal = fold?.finalMessageId === state.id && index >= fold.finalPartIndex;

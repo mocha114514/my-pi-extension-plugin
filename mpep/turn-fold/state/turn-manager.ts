@@ -9,6 +9,7 @@ import {
 	retireCall,
 	startExecution,
 } from "./tool-instances.ts";
+import { markFoldChange } from "./fold-change.ts";
 import { reconcileFinalLayout } from "./final-message-layout.ts";
 import {
 	completeProcessFolds,
@@ -669,6 +670,7 @@ function claimHistoryCustomEntry(
 export function toggleTurnExpanded(turnId: number): void {
 	const group = turnStates.get(turnId);
 	if (!group) return;
+	markFoldChange();
 	group.expanded = !group.expanded;
 	for (const tool of group.tools.values()) {
 		tool.isExpanded = false;
@@ -680,6 +682,7 @@ export function toggleTurnExpanded(turnId: number): void {
 
 export function setAllGlobalExpanded(expanded: boolean): void {
 	if (liveState.globalExpanded === expanded) return;
+	markFoldChange();
 	liveState.globalExpanded = expanded;
 	const refreshes = new Set<() => void>();
 	for (const group of turnStates.values()) {
@@ -698,6 +701,7 @@ export function toggleToolExpanded(toolCallId: ToolKey): void {
 	const group = id === undefined ? undefined : turnStates.get(id);
 	const tool = group?.tools.get(toolCallId);
 	if (!tool) return;
+	markFoldChange();
 	tool.isExpanded = !tool.isExpanded;
 	toolViews.get(toolCallId)?.setExpanded(tool.isExpanded);
 	group?.refresh?.();

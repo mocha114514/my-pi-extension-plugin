@@ -1,3 +1,4 @@
+import { disclosureHit } from "../selection/gestures.ts";
 import { t } from "../../shared/i18n/index.ts";
 import { type Component, MouseRegion, type TuiMouseEvent, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { isPaddedLineBlank } from "./mouse-interaction-handler.ts";
@@ -30,10 +31,10 @@ export function createProcessFoldHeader(process: ProcessFoldState): Component {
 		},
 		(event) => {
 			if (event.button !== "left") return;
-			if (event.type === "press") return { handled: true };
+			if (event.type === "press") return disclosureHit();
 			if (event.type === "click") {
 				if (doubleClick(process, event, "header")) toggleProcessFold(process);
-				return { handled: true };
+				return disclosureHit();
 			}
 		},
 	);
@@ -44,10 +45,10 @@ export function createProcessFoldBody(component: Component, process: ProcessFold
 		if (!process.expanded || event.button !== "left") return;
 		const line = component.render(event.width)[event.y] ?? "";
 		if (!isPaddedLineBlank(line, event.x)) return;
-		if (event.type === "press") return { handled: true };
+		if (event.type === "press") return disclosureHit();
 		if (event.type === "click") {
 			if (doubleClick(process, event, "blank")) toggleProcessFold(process);
-			return { handled: true };
+			return disclosureHit();
 		}
 	});
 }

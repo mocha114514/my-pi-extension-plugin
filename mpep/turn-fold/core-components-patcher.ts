@@ -14,6 +14,9 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { transformMarkdown } from "./view/markdown-transform.ts";
+import { installFoldSelection } from "./selection/adapter.ts";
+import { disclosureHit } from "./selection/gestures.ts";
+import { markFoldChange } from "./state/fold-change.ts";
 import { installActivityComponents } from "./view/activity-components.ts";
 import { installLiveSettings } from "./view/live-settings.ts";
 import { installCompactionPlacement } from "./compaction/placement.ts";
@@ -53,9 +56,11 @@ export function applyPatches(): () => void {
 	const disposeActivity = installActivityComponents();
 	const disposePlacement = installCompactionPlacement();
 	const disposeSettings = installLiveSettings();
+	const disposeSelection = installFoldSelection();
 	const compactionPrototype = CompactionSummaryMessageComponent.prototype as unknown as CompactionInternals;
 	const originalCompaction = compactionPrototype.updateDisplay;
 	const originalMouse = compactionPrototype.handleMouse;
+	const previousExpansion = new WeakMap<CompactionInternals, boolean>();
 	// ── Hook into CompactionSummaryMessageComponent: colorless single-line collapse/expand for compaction events ──
 	compactionPrototype.updateDisplay = function () {
 		this.paddingX = 0;
@@ -72,13 +77,15 @@ export function applyPatches(): () => void {
 		const summaryLine = `${title} • ${count}${hint}`;
 
 		const isExpanded = this.expanded;
+		if (previousExpansion.has(this) && previousExpansion.get(this) !== isExpanded) markFoldChange();
+		previousExpansion.set(this, isExpanded);
 
 		const headerRegion = new MouseRegion(new Text(summaryLine, 0, 0), (event) => {
 			if (event?.button === "left") {
-				if (event.type === "press") return { handled: true };
+				if (event.type === "press") return disclosureHit();
 				if (event.type === "click") {
 					if (isCompactionDoubleClick(this, event)) this.setExpanded(!isExpanded);
-					return { handled: true };
+					return disclosureHit();
 				}
 			}
 			return undefined;
@@ -102,10 +109,10 @@ export function applyPatches(): () => void {
 				if (event?.button !== "left") return undefined;
 				const line = mdComp.render(event.width || 80)[event.y] ?? "";
 				if (!isPaddedLineBlank(line, event.x)) return undefined;
-				if (event.type === "press") return { handled: true };
+				if (event.type === "press") return disclosureHit();
 				if (event.type === "click") {
 					if (isCompactionDoubleClick(this, event)) this.setExpanded(false);
-					return { handled: true };
+					return disclosureHit();
 				}
 				return undefined;
 			});
@@ -125,7 +132,7 @@ export function applyPatches(): () => void {
 			width: event.width,
 			height: event.height,
 		};
-		if (event.type === "press") return { handled: true, target };
+		if (event.type === "press") return { ...disclosureHit(), target };
 		if (event.type === "click") {
 			if (isCompactionDoubleClick(this, event)) this.setExpanded(false);
 			return { handled: true, target };
@@ -135,6 +142,7 @@ export function applyPatches(): () => void {
 	const installedCompaction = compactionPrototype.updateDisplay;
 	const installedMouse = compactionPrototype.handleMouse;
 	const dispose = () => {
+		disposeSelection();
 		disposeSettings();
 		disposeActivity();
 		disposePlacement();

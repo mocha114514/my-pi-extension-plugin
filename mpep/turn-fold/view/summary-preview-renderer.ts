@@ -68,7 +68,7 @@ export function formatPreview(preview: ActivePreview, theme: DisplayTheme, width
 	return lines;
 }
 
-export function getActivePreview(group: TurnState, hideThinking = false): ActivePreview | undefined {
+export function getActivePreview(group: TurnState, hideThinking = false): (ActivePreview & { source: object }) | undefined {
 	if (group.sealed || group.expanded) return;
 	// Folded custom notes and notifications carry no stream of their own; preview the latest real work.
 	for (let i = group.activities.length - 1; i >= 0; i--) {
@@ -79,10 +79,10 @@ export function getActivePreview(group: TurnState, hideThinking = false): Active
 		if (latest.type === "thinking") {
 			// Do not fall back to an older tool while hidden reasoning is the current activity.
 			if (hideThinking) return undefined;
-			return { type: "thinking", header: t("activity.thinking"), output: latest.output, isError: false };
+			return { source: latest, type: "thinking", header: t("activity.thinking"), output: latest.output, isError: false };
 		}
 		const tool = group.tools.get(latest.key);
-		if (tool) return { type: "tool", header: toolHeader(tool), output: tool.output, isError: tool.isError };
+		if (tool) return { source: tool, type: "tool", header: toolHeader(tool), output: tool.output, isError: tool.isError };
 		return undefined;
 	}
 }

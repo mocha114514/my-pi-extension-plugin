@@ -1,3 +1,4 @@
+import { disclosureHit } from "../selection/gestures.ts";
 import { stripVTControlCharacters } from "node:util";
 import { type Component, MouseRegion, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
 import type { ToolKey } from "../extension-types.ts";
@@ -47,7 +48,7 @@ export function isPaddedLineBlank(line: string | undefined, x: number): boolean 
 export function handleBlankTurnClick(event: TuiMouseEvent, line: string | undefined, turnId: number) {
 	if (event.button !== "left" || event.type !== "click" || !isPaddedLineBlank(line, event.x)) return undefined;
 	if (isBlankDoubleClick(event, turnId)) toggleTurnExpanded(turnId);
-	return { handled: true };
+	return disclosureHit();
 }
 
 /** Observe the last painted row without re-rendering or replacing the child's mouse target. */
@@ -77,13 +78,13 @@ export function createSummaryMouseRegion(component: Component, turnId: number): 
 	return new MouseRegion(component, (event) => {
 		if (event?.button === "left") {
 			if (event.type === "press") {
-				return { handled: true };
+				return disclosureHit();
 			}
 			if (event.type === "click") {
 				if (isSummaryDoubleClick(event, turnId)) {
 					toggleTurnExpanded(turnId);
 				}
-				return { handled: true };
+				return disclosureHit();
 			}
 		}
 		return undefined;
@@ -100,6 +101,6 @@ export function createToolMouseRegion(component: Component, toolCallId: ToolKey,
 		if (blank) return blank;
 		// Mirror Pi's click-to-expand while keeping the captured tool state in sync.
 		toggleToolExpanded(toolCallId);
-		return { handled: true };
+		return disclosureHit();
 	});
 }

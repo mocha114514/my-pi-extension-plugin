@@ -1,3 +1,4 @@
+import { markFoldChange } from "./fold-change.ts";
 import type { ProcessFoldState, MessageState } from "../extension-types.ts";
 
 const processes = new Set<ProcessFoldState>();
@@ -59,6 +60,7 @@ export function completeProcessFolds(): void {
 		const anchor = foldAnchor(process, last, finalPartIndex);
 		// Direct answers with no preceding work do not need an empty disclosure.
 		if (!anchor) continue;
+		markFoldChange();
 		process.fold = { anchorMessageId: anchor.id, finalMessageId: last.id, finalPartIndex };
 		process.expanded = false;
 		for (const message of process.messages) message.refresh?.();
@@ -68,6 +70,7 @@ export function completeProcessFolds(): void {
 
 export function toggleProcessFold(process: ProcessFoldState): void {
 	if (!process.fold) return;
+	markFoldChange();
 	process.expanded = !process.expanded;
 	for (const message of process.messages) message.refresh?.();
 }
@@ -75,6 +78,7 @@ export function toggleProcessFold(process: ProcessFoldState): void {
 export function setAllProcessFoldsExpanded(expanded: boolean): void {
 	for (const process of processes) {
 		if (!process.fold || process.expanded === expanded) continue;
+		markFoldChange();
 		process.expanded = expanded;
 		for (const message of process.messages) message.refresh?.();
 	}

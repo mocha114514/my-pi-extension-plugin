@@ -1,3 +1,5 @@
+import { markFoldChange } from "../state/fold-change.ts";
+import { disclosureHit } from "../selection/gestures.ts";
 import { CompactionSummaryMessageComponent } from "@earendil-works/pi-coding-agent";
 import { type Component, type Container, MouseRegion, type TuiMouseEvent, truncateToWidth } from "@earendil-works/pi-tui";
 import { t } from "../../shared/i18n/index.ts";
@@ -63,16 +65,17 @@ function createRegionHeader(region: RegionState, refresh: () => void): Component
 		},
 		(event: TuiMouseEvent) => {
 			if (event.button !== "left") return;
-			if (event.type === "press") return { handled: true };
+			if (event.type === "press") return disclosureHit();
 			if (event.type === "click") {
 				const now = Date.now();
 				const twice = (event.clickCount ?? 0) >= 2 || now - lastClick < 450;
 				lastClick = twice ? 0 : now;
 				if (twice) {
+					markFoldChange();
 					region.expanded = !region.expanded;
 					refresh();
 				}
-				return { handled: true };
+				return disclosureHit();
 			}
 			return;
 		},
@@ -84,6 +87,7 @@ function createRegionHeader(region: RegionState, refresh: () => void): Component
 		// Pi broadcasts ctrl+o by calling setExpanded on every chat child that has one.
 		setExpanded(expanded: boolean) {
 			if (region.expanded === expanded) return;
+			markFoldChange();
 			region.expanded = expanded;
 			refresh();
 		},
