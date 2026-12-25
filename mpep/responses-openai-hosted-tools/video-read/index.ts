@@ -13,6 +13,7 @@ import {
 import {
     alignmentError,
     clientPayload,
+    guardVideoPayload,
     piEffortMode,
     planContinuation,
     prepareVideoRequest,
@@ -59,6 +60,7 @@ interface Run {
 export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDependencies): HostedVideoBridge {
     const { media, enabled } = dependencies;
     const registry = new VideoRegistry();
+    const imagesBlocked = () => pi.getSettings().images?.blockImages === true;
     let run: Run | undefined;
     let retry: Retry | undefined;
     let sessionId: string | undefined;
@@ -283,16 +285,21 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
                         retry = undefined;
                     } else {
                         const effortMode = mode && mode === piEffortMode(requested, finalized) ? mode : undefined;
-                        prepared = await prepareVideoRequest(finalized, current.pending, sources, media, signal, effortMode);
+                        prepared = await prepareVideoRequest(
+                            finalized, current.pending, sources, media, signal, effortMode, imagesBlocked,
+                        );
                     }
                     signal.throwIfAborted();
                     if (!owns(current, current.ctx) || !enabled(requested)) throw alignmentError();
+                    // Both newly decoded media and a previously assembled retry must
+                    // still be allowed after all asynchronous work has finished.
+                    const outgoing = guardVideoPayload(prepared.payload, imagesBlocked);
                     current.request = {
                         token, model: { api: model.api, provider: model.provider, id: model.id },
                         signal, staged: [], sent: prepared.sent, payload: prepared.payload, stream: new VideoStream(),
                     };
                     current.pending = undefined;
-                    return prepared.payload;
+                    return outgoing;
                 } catch (error) {
                     if (run === current) reset();
                     throw error;

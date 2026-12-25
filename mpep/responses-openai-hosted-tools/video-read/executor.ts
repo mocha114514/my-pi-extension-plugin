@@ -171,6 +171,7 @@ export async function executeVideoCall(
     sources: AuthorizedVideos,
     reader: MediaReader,
     signal?: AbortSignal,
+    imagesBlocked?: () => boolean,
 ): Promise<VideoCallOutput> {
     signal?.throwIfAborted();
     const call = parseVideoCall(item);
@@ -192,11 +193,17 @@ export async function executeVideoCall(
             if (call.type === "video_read_call") return readResult(unavailable);
             throw new Error(unavailable);
         }
+        // A read may return a diagnostic, but never substitute audio for a mixed
+        // request. The effective setting can also change while probing the file.
+        const denyFrames = () => call.type === "video_read_call" && call.frames && imagesBlocked?.();
+        const blocked = "Video frames disabled by images.blockImages.";
+        if (denyFrames()) return readResult(blocked);
         const info = videoMetadata(await reader.probe(path, signal));
         signal?.throwIfAborted();
         if (call.type === "video_metadata_call") {
             return { type: "video_metadata_call_output", execution: "client", call_id: call.call_id, output: info };
         }
+        if (denyFrames()) return readResult(blocked);
         const output = await readInterval(call, path, info, reader, signal);
         signal?.throwIfAborted();
         return readResult(output);

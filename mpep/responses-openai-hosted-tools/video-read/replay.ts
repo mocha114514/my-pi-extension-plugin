@@ -23,6 +23,48 @@ export function clientPayload(value: unknown): value is VideoPayload {
         !value.tools.some(tool => tool.type === "video_read" && tool.execution !== "client");
 }
 
+// Inspect wire slots, not arbitrary text, tool arguments or frame request options.
+function imagePart(value: unknown): boolean {
+    return record(value) && (value.type === "input_image" || value.type === "output_image" ||
+        value.type === "computer_screenshot" || value.image_url != null);
+}
+
+function carriesImage(item: Item): boolean {
+    if (item.type === "image_generation_call" && item.result != null) return true;
+    if (item.type === "video_read_call_output" && record(item.output) && Array.isArray(item.output.frames)) {
+        return item.output.frames.length > 0;
+    }
+    return imagePart(item) || (Array.isArray(item.content) && item.content.some(imagePart)) ||
+        (Array.isArray(item.output) ? item.output.some(imagePart) : imagePart(item.output));
+}
+
+function requireImagesAllowed(imagesBlocked: () => boolean): void {
+    if (imagesBlocked()) throw new Error("Video continuation stopped by images.blockImages.");
+}
+
+/** Pi retries the same params without rerunning onPayload. Recheck at each SDK JSON encoding. */
+export function guardVideoPayload(payload: VideoPayload, imagesBlocked: () => boolean): VideoPayload {
+    const index = payload.input.findIndex(carriesImage);
+    if (index < 0) return payload;
+    requireImagesAllowed(imagesBlocked);
+
+    // One check covers the entire request. Keep it off Pi's source objects and
+    // the stored retry snapshot. The audio overlay may copy tool result arrays
+    // and their parent items, but retains the individual image parts.
+    const item = payload.input[index];
+    const output = Array.isArray(item.output) ? item.output : undefined;
+    const part = output?.findIndex(imagePart) ?? -1;
+    const guarded = { ...(output && part >= 0 ? output[part] : item) };
+    Object.defineProperty(guarded, "toJSON", {
+        value() {
+            requireImagesAllowed(imagesBlocked);
+            return this;
+        },
+    });
+    const copy = output && part >= 0 ? { ...item, output: output.with(part, guarded) } : guarded;
+    return { ...payload, input: payload.input.with(index, copy) };
+}
+
 export function alignmentError(): Error {
     return new Error("Video continuation stopped: the Responses history no longer matches this request.");
 }
@@ -395,6 +437,7 @@ export async function prepareVideoRequest(
     reader: MediaReader,
     signal: AbortSignal,
     effortMode?: EffortMode,
+    imagesBlocked?: () => boolean,
 ): Promise<{ sent: SentRequest; payload: VideoPayload }> {
     signal.throwIfAborted();
     if (!previous && !sources.size) {
@@ -403,6 +446,12 @@ export async function prepareVideoRequest(
         return { sent: { baseline: payload, effortMode, input: payload.input, ids: new Set(), rounds: 0 }, payload };
     }
     requireStateless(payload);
+    // Pi filters its own projection before onPayload. Never splice an older
+    // image back in, or remove one side of an already completed call pair.
+    if (previous && imagesBlocked && (previous.input.some(carriesImage) ||
+        previous.output.some(carriesImage) || payload.input.some(carriesImage))) {
+        requireImagesAllowed(imagesBlocked);
+    }
     let input: Item[];
     let rounds = 0;
     if (!previous) {
@@ -420,7 +469,7 @@ export async function prepareVideoRequest(
         input = [...wire, ...previous.output];
         for (const call of previous.calls) {
             if ("video_id" in call) {
-                input.push({ ...await executeVideoCall(call, sources, reader, signal) });
+                input.push({ ...await executeVideoCall(call, sources, reader, signal, imagesBlocked) });
                 signal.throwIfAborted();
                 checkBudget(input);
             } else {

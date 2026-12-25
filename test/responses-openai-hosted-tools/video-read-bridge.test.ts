@@ -47,7 +47,9 @@ async function fixture() {
     const handlers = new Map<string, ((event: Wire, ctx: Wire) => any)[]>();
     let tool: Wire;
     const selection = new Set([active, "lookup"]);
+    const images = { blockImages: false };
     const pi = {
+        getSettings: () => ({ images }),
         on(name: string, handler: (event: Wire, ctx: Wire) => any) {
             const list = handlers.get(name) ?? [];
             list.push(handler);
@@ -195,7 +197,7 @@ async function fixture() {
     }
     await emit("session_start");
     await start();
-    return { request, reply, finish, fail, register, invoke, emit, start, bridge, original, flags, ctx, reads, events, history, branch, selection, media };
+    return { images, request, reply, finish, fail, register, invoke, emit, start, bridge, original, flags, ctx, reads, events, history, branch, selection, media };
 }
 
 test("video: real Pi serialization from attachment through metadata, frames and final answer", async () => {
@@ -411,8 +413,149 @@ async function preparedRead() {
     }]);
     const sent = await f.request();
     assert.equal(sent.input.at(-1).type, "video_read_call_output");
-    return { f, sent };
+    return { f, sent, id };
 }
+
+test("video blockImages: deny complete frame calls, keep metadata and independent audio paired", async () => {
+    const f = await fixture();
+    f.images.blockImages = true;
+    const id = await f.register();
+    await f.request();
+    const probe = f.media.probe;
+    f.media.probe = async (...args) => ({ ...await probe(...args), hasAudio: true });
+    const { wavFromPcm } = await import("../../mpep/shared/media/audio/read.ts");
+    let audioReads = 0;
+    f.media.readAudio = async () => {
+        audioReads++;
+        return { startSeconds: 1, mimeType: "audio/wav", data: wavFromPcm(Buffer.alloc(200), 8000, 1) };
+    };
+    const mixed = { ...read(id), id: "vr_2", call_id: "mixed", modalities: ["audio", "frames"] };
+    const audio = { ...read(id), id: "vr_3", call_id: "audio", modalities: ["audio"], frames: null };
+    const calls = [read(id), mixed, metadata(id), audio];
+    await f.finish(await f.reply(calls));
+    const next = await f.request();
+    assert.deepEqual(next.input.slice(-8, -4), calls);
+    const results = next.input.slice(-4);
+    assert.deepEqual(results.map((item: Wire) => item.call_id), calls.map(call => call.call_id));
+    assert.ok(!f.reads.some(entry => entry.startsWith("frames:")));
+    for (const result of results.slice(0, 2)) {
+        assert.equal(result.type, "video_read_call_output");
+        assert.equal(result.status, "completed");
+        assert.match(result.output, /blockImages/);
+    }
+    assert.equal(results[2].output.has_audio, true);
+    assert.match(results[3].output.audio.audio_url, /^data:audio\/wav;base64,/);
+    assert.equal(audioReads, 1);
+    assert.doesNotMatch(JSON.stringify(next), /image_url/);
+});
+
+for (const source of ["generated", "user", "ordinary tool"]) {
+    test(`video blockImages: reject ${source} image history before reading any attachment`, async () => {
+        const f = await fixture();
+        const part = { type: "image", mimeType: "image/png", data: "AQID" };
+        if (source === "user") f.history[0].content = [part];
+        const id = await f.register();
+        const sent = await f.request();
+        const before = structuredClone(sent);
+        if (source === "ordinary tool") {
+            await f.finish(await f.reply([read(id), ordinary]), [{
+                role: "toolResult", toolName: "lookup", toolCallId: "lookup|fc_lookup", content: [part],
+            }]);
+        } else {
+            await f.finish(await f.reply(source === "generated" ? [image, read(id)] : [read(id)]));
+        }
+        f.images.blockImages = true;
+        await assert.rejects(f.request(), /blockImages/);
+        assert.deepEqual(f.reads, [`probe:${path}`]);
+        assert.deepEqual(sent, before);
+    });
+}
+
+for (const continuation of ["next round", "agent retry"]) {
+    test(`video blockImages: never reuse earlier frames on ${continuation}`, async () => {
+        const { f, id } = await preparedRead();
+        const reads = [...f.reads];
+        if (continuation === "agent retry") {
+            await f.fail();
+            await f.start();
+        } else {
+            await f.finish(await f.reply([metadata(id)]));
+        }
+        f.images.blockImages = true;
+        await assert.rejects(f.request(), /blockImages/);
+        assert.deepEqual(f.reads, reads);
+    });
+}
+
+test("video blockImages: recheck after asynchronous probe and before returning decoded data", async () => {
+    for (const phase of ["probe", "decode"]) {
+        const f = await fixture();
+        const id = await f.register();
+        await f.request();
+        await f.finish(await f.reply([read(id)]));
+        if (phase === "probe") {
+            const probe = f.media.probe;
+            f.media.probe = async (...args) => {
+                const info = await probe(...args);
+                f.images.blockImages = true;
+                return info;
+            };
+            const next = await f.request();
+            assert.ok(!f.reads.some(entry => entry.startsWith("frames:")));
+            assert.match(next.input.at(-1).output, /blockImages/);
+        } else {
+            const decode = f.media.readFrames;
+            f.media.readFrames = async (...args) => {
+                const frames = await decode(...args);
+                f.images.blockImages = true;
+                return frames;
+            };
+            await assert.rejects(f.request(), /blockImages/);
+        }
+    }
+});
+
+test("video blockImages: copied tool outputs still check policy at serialization", async () => {
+    const f = await fixture();
+    const id = await f.register();
+    await f.request();
+    await f.finish(await f.reply([ordinary, metadata(id)]), [{
+        role: "toolResult", toolName: "lookup", toolCallId: "lookup|fc_lookup",
+        content: [{ type: "image", mimeType: "image/png", data: "AQID" }],
+    }]);
+    const next = await f.request();
+    const input = next.input.map((item: Wire) => Array.isArray(item.output)
+        ? { ...item, output: [...item.output, { type: "input_audio", audio_url: "mock" }] }
+        : item);
+    assert.match(JSON.stringify(input), /input_image/);
+    f.images.blockImages = true;
+    assert.throws(() => JSON.stringify({ ...next, input }), /blockImages/);
+});
+
+test("video blockImages: Pi provider retry reserializes without another payload hook", async () => {
+    const { normalizeContext, isRetryableAssistantError } = await import("@earendil-works/pi-ai");
+    const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
+    const { f, sent } = await preparedRead();
+    const route: Model<"openai-responses"> = {
+        ...model, api: "openai-responses", baseUrl: "https://fixture.invalid/v1", contextWindow: 32000, maxTokens: 1024,
+    };
+    let attempts = 0;
+    let hooks = 0;
+    const reply = await streamSimple(route, normalizeContext({ messages: [] }), {
+        apiKey: "offline", maxRetries: 1,
+        onPayload() { hooks++; return sent; },
+        async fetch(input, init) {
+            attempts++;
+            assert.match(await new Request(input, init).text(), /data:image\/jpeg/);
+            f.images.blockImages = true;
+            return new Response("busy", { status: 503, headers: { "retry-after-ms": "1" } });
+        },
+    }).result();
+    assert.equal(hooks, 1);
+    assert.equal(attempts, 1);
+    assert.match(reply.errorMessage ?? "", /blockImages/);
+    assert.equal(isRetryableAssistantError(reply), false);
+});
 
 test("video: Pi session retries reuse the exact mixed request without repeating tools or media reads", async () => {
     const { f, sent } = await preparedRead();
