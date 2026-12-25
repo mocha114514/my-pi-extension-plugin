@@ -47,6 +47,18 @@ export class WarningCycles {
 		return { forewarnVersion: 1, compactionId: this.current };
 	}
 
+	/** A display marker proves only that we tried to send. Recover from a
+	 * visible v1 message in the selected cycle, never matching prose alone. */
+	hasCurrent(ctx: ExtensionContext): boolean {
+		return ctx.sessionManager.buildSessionProjection().messages.some(message => {
+			if (message.role !== "custom" || message.customType !== WARNING_TYPE ||
+				message.display !== false || !isWarning(message.content)) return false;
+			const details = message.details;
+			return !!details && typeof details === "object" && "forewarnVersion" in details &&
+				details.forewarnVersion === 1 && "compactionId" in details && details.compactionId === this.current;
+		});
+	}
+
 	obsolete(message: ContextEvent["messages"][number]): boolean {
 		if (!this.previous.size || message.role !== "custom" || message.customType !== WARNING_TYPE ||
 			message.display !== false || !isWarning(message.content)) return false;

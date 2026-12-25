@@ -1,8 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import forewarn from "../../mpep/compact-forewarn/index.ts";
-import { WARNING_TYPE } from "../../mpep/compact-forewarn/warnings.ts";
+import { WARNING_HEADER, WARNING_TYPE } from "../../mpep/compact-forewarn/warnings.ts";
 import { assistant, harness } from "../shared/compaction-fixture.ts";
+
+test("forewarn: a marker, matching prose or a different cycle is not proof of delivery on reload", t => {
+	const h = harness(t, forewarn);
+	const content = `<system-reminder>\n${WARNING_HEADER}\nfixture\n</system-reminder>`;
+	h.manager.appendCustomEntry("compact-forewarn", { tokens: 80_000, contextWindow: 100_000 });
+	h.manager.appendMessage({ role: "user", content, timestamp: 1 });
+	h.manager.appendCustomMessageEntry(WARNING_TYPE, content, false);
+	h.manager.appendCustomMessageEntry(WARNING_TYPE, content, false, { forewarnVersion: 1, compactionId: "other" });
+	h.manager.appendCustomMessageEntry("other", content, false, { forewarnVersion: 1, compactionId: null });
+	h.emit("session_start", { reason: "reload" });
+	h.usage.tokens = 80_000;
+	h.emit("turn_end", { message: assistant(), toolResults: [] });
+	h.emit("agent_end");
+	assert.equal(h.queue.length, 1);
+	assert.deepEqual(h.queue[0].details, { forewarnVersion: 1, compactionId: null });
+	assert.deepEqual(h.prompts, []);
+});
 
 for (const reason of ["manual", "threshold", "overflow", "boundary"] as const) {
 	test(`forewarn: ${reason} expires only provably older warnings without rewriting the log`, t => {

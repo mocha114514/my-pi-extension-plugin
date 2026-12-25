@@ -11,6 +11,7 @@ import {
 	type CompactionSignal,
 } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
+import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildCompactionCompletedNotice, NativeCompactionContinuation } from "./continuation.ts";
 import { WARNING_HEADER, WARNING_TYPE, WarningCycles } from "./warnings.ts";
 
@@ -80,6 +81,13 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	// current run must stop. `compactionStarted` means ctx.compact() was issued
 	// and has not settled yet, so a later agent_settled cannot start a second one.
 	let armed = false;
+	let binding: CompactionRequest | undefined;
+	const steers = new SteerReceipts<{
+		customType: string;
+		details: ReturnType<WarningCycles["details"]>;
+		content: string;
+		display: boolean;
+	}>();
 	let pending = false;
 	let compactionStarted = false;
 	let pendingInstructions: string | undefined;
@@ -282,23 +290,46 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		},
 	});
 
-	const bindBranch = (ctx: ExtensionContext) => {
+	const bindBranch = (ctx: ExtensionContext, rebind = false) => {
 		cursor.bind(ctx);
+		const previousCycle = warnings.details().compactionId;
 		warnings.bind(ctx);
-		armed = false;
-		checkFinalText = false;
+		// bindExtensions re-emits startup even during a run. Keep the live
+		// receipt on that UI-only path; a new runner must use the journal.
+		if (!rebind || previousCycle !== warnings.details().compactionId) {
+			steers.clear();
+			armed = warnings.hasCurrent(ctx);
+			checkFinalText = false;
+		}
 		cancel("aborted");
 		nativeContinuation.reset();
 	};
-	pi.on("session_start", (_event, ctx) => bindBranch(ctx));
+	pi.on("session_start", (_event, ctx) => {
+		const sessionManager = ctx.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		bindBranch(ctx, binding?.sessionManager === sessionManager && binding.sessionId === sessionId);
+		binding = { sessionManager, sessionId };
+	});
 	pi.on("session_tree", (_event, ctx) => bindBranch(ctx));
 
-	pi.on("session_shutdown", () => cancel("aborted"));
+	pi.on("session_shutdown", () => {
+		binding = undefined;
+		steers.clear();
+		cancel("aborted");
+	});
 	pi.on("agent_start", () => {
 		if (nativeOutcome) cancel("continued");
 		nativeContinuation.cancel();
 	});
+	pi.on("turn_start", () => steers.startTurn());
 	pi.on("message_start", (event) => {
+		const { message } = event;
+		if (steers.size && (message.role === "user" || message.role === "custom")) {
+			// Only the original details object acknowledges this enqueue.
+			steers.observeStart(message, message.role === "custom" && message.customType === WARNING_TYPE
+				? message.details : undefined);
+			if (!steers.size) armed = true;
+		}
 		if (event.message.role === "user" || event.message.role === "assistant") {
 			if (nativeOutcome) cancel("continued");
 			nativeContinuation.cancel();
@@ -323,6 +354,14 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			!event.message.content.some(block => block.type === "toolCall");
 		if (event.toolResults.length > 0) checkForewarning(ctx, true);
 	});
+	// Pi refreshes its preview between boundary handlers. The earlier handler
+	// only saw the queue *before* our steer, not the head Pi will actually poll.
+	pi.on("turn_end", event => {
+		if (steers.size) steers.observeQueue(event.context.pendingMessages);
+	});
+	pi.on("agent_before_settle", event => {
+		if (steers.size) steers.observeQueue(event.context.pendingMessages);
+	});
 	pi.on("agent_end", (_event, ctx) => {
 		observeCompaction(ctx, "boundary", false);
 		if (checkFinalText) checkForewarning(ctx, false);
@@ -330,8 +369,21 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	});
 	pi.on("context", ({ messages }, ctx) => {
 		observeCompaction(ctx, "boundary", false);
-		if (!messages.some(message => warnings.obsolete(message))) return;
-		return { messages: messages.filter(message => !warnings.obsolete(message)) };
+		const missing = !pending && steers.size ? steers.projectMissing()[0] : undefined;
+		if (!missing && !messages.some(message => warnings.obsolete(message))) return;
+		const visible = messages.filter(message => !warnings.obsolete(message));
+		if (missing) {
+			// A passive append survives reload but only flushes after this turn.
+			// Bridge the exact notice into this natural request without re-queuing
+			// or displacing a new user prompt from the end of the request.
+			pi.sendMessage(missing, { triggerTurn: false });
+			steers.clear();
+			armed = true;
+			let index = visible.length;
+			while (index && visible[index - 1].role === "user") index--;
+			visible.splice(index, 0, { ...missing, role: "custom", timestamp: Date.now() });
+		}
+		return { messages: visible };
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
@@ -361,7 +413,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	});
 
 	function checkForewarning(ctx: ExtensionContext, steer: boolean): void {
-		if (armed || pending) return;
+		if (armed || steers.size || pending) return;
 		const usage = ctx.getContextUsage();
 		// tokens is null right after a compaction, before the next LLM response.
 		if (!usage || usage.tokens === null) return;
@@ -375,17 +427,16 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		const warningThreshold = autoThreshold - marginTokens;
 		if (warningThreshold <= 0 || usage.tokens <= warningThreshold || usage.tokens > autoThreshold) return;
 
-		armed = true;
+		const notice = {
+			customType: WARNING_TYPE,
+			details: warnings.details(),
+			content: buildReminder(marginTokens, new Date().toISOString()),
+			display: false,
+		};
 		pi.appendEntry(ENTRY_TYPE, { tokens: usage.tokens, contextWindow: usage.contextWindow });
-		pi.sendMessage(
-			{
-				customType: WARNING_TYPE,
-				details: warnings.details(),
-				content: buildReminder(marginTokens, new Date().toISOString()),
-				display: false,
-			},
-			steer ? { deliverAs: "steer" } : { triggerTurn: false },
-		);
+		pi.sendMessage(notice, steer ? { deliverAs: "steer" } : { triggerTurn: false });
+		if (steer) steers.track(notice.details, notice);
+		else armed = true;
 	}
 
 	// A draft committed by turn_end/agent_before_settle has no session_compact
@@ -401,6 +452,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			nativeOutcome = "completed";
 			if (!held) hold(ctx);
 		}
+		steers.clear();
 		armed = false;
 		checkFinalText = false;
 		resetCompactionRequest();
