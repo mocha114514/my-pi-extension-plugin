@@ -1,3 +1,4 @@
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { formatElapsed } from "./history.ts";
@@ -19,8 +20,14 @@ const mounts = shared[SLOT] ??= new WeakMap<TUI, CookedWidget>();
 export default function (pi: ExtensionAPI) {
 	if (!isPluginEnabled("cooking-timer")) return;
 	let timer: ReturnType<typeof setInterval> | null = null;
-	let startTime = 0;
-	let working = false;
+	// A round survives a UI rebind and the quiet interval between retry attempts.
+	// Only the visible animation belongs to the mounted widget.
+	let round: {
+		manager: ExtensionContext["sessionManager"];
+		id: string;
+		startTime: number;
+		active: boolean;
+	} | undefined;
 	let mounted: { ui: ExtensionContext["ui"]; widget: CookedWidget } | undefined;
 
 	function stopCooking() {
@@ -31,26 +38,44 @@ export default function (pi: ExtensionAPI) {
 		mounted?.ui.setWorkingMessage();
 	}
 
-	function dispose() {
+	function unmount() {
 		if (!mounted) return;
 		const { ui, widget } = mounted;
 		widget.dispose();
 		ui.setWidget(WIDGET_KEY, undefined);
 	}
 
+	function dispose() {
+		round = undefined;
+		unmount();
+	}
+
 	function mount(ctx: ExtensionContext) {
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
-		const ui = ctx.ui;
+		const { ui, sessionManager } = ctx;
 		ui.setWidget(WIDGET_KEY, (tui) => {
 			mounts.get(tui)?.dispose();
-			const widget = createCookedWidget(tui, ctx, () => working, () => {
+			const widget = createCookedWidget(tui, ctx, () => round !== undefined, () => {
+				unregister();
 				// Pi can remove the widget before session_shutdown. A late shutdown
 				// must never clear the replacement's widget or working indicator.
 				if (mounts.get(tui) !== widget) return;
 				mounts.delete(tui);
 				stopCooking();
-				working = false;
 				mounted = undefined;
+			});
+			// Direct AgentSession.dispose() skips session_shutdown. Pi 1.11 invalidates
+			// the runner before broadcasting cleanup, possibly to live namesakes.
+			const unregister = registerSessionResourceCleanup(id => {
+				if (id !== undefined && id !== sessionManager.getSessionId()) return;
+				try {
+					// This getter only asserts runner liveness and returns its registry.
+					void ctx.modelRegistry;
+					return;
+				} catch {
+					// The owning runner is stale. Never access its context again.
+				}
+				dispose();
 			});
 			mounted = { ui, widget };
 			mounts.set(tui, widget);
@@ -58,14 +83,12 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	function startCooking() {
-		if (!mounted) return;
+	function animate() {
+		if (!mounted || !round?.active) return;
+		const current = round;
 		stopCooking();
 		const { ui, widget } = mounted;
 
-		// Retries can emit another agent_start before agent_settled. Keep that round's clock.
-		if (!working) startTime = Date.now();
-		working = true;
 		widget.refresh();
 
 		ui.setWorkingIndicator({
@@ -75,7 +98,7 @@ export default function (pi: ExtensionAPI) {
 
 		const updateMessage = () => {
 			const cookingLabel = t("timer.cooking");
-			const elapsedMs = Math.max(0, Date.now() - startTime);
+			const elapsedMs = Math.max(0, Date.now() - current.startTime);
 			// Let the highlight enter and leave the word before starting the next sweep.
 			const highlight = Math.floor(elapsedMs / SHIMMER_INTERVAL_MS) % (cookingLabel.length + 5) - 2;
 			const theme = ui.theme;
@@ -95,19 +118,35 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		dispose();
+		// bindExtensions can replay the original session_start reason. Compare
+		// the manager and its captured ID instead of inferring a switch from it.
+		if (round && (round.manager !== ctx.sessionManager || round.id !== ctx.sessionManager.getSessionId())) {
+			round = undefined;
+		}
+		unmount();
 		mount(ctx);
+		animate();
 	});
 
 	pi.on("message_start", (event) => {
 		// Queued follow-ups/steering become a new user round when consumed, not when typed.
-		if (working && event.message.role === "user") startTime = Date.now();
+		if (round && event.message.role === "user") round.startTime = Date.now();
 	});
 
-	pi.on("agent_start", startCooking);
-	pi.on("agent_end", stopCooking);
+	pi.on("agent_start", (_event, ctx) => {
+		if (round) round.active = true;
+		else {
+			const manager = ctx.sessionManager;
+			round = { manager, id: manager.getSessionId(), startTime: Date.now(), active: true };
+		}
+		animate();
+	});
+	pi.on("agent_end", () => {
+		if (round) round.active = false;
+		stopCooking();
+	});
 	pi.on("agent_settled", () => {
-		working = false;
+		round = undefined;
 		stopCooking();
 		mounted?.widget.refresh();
 	});

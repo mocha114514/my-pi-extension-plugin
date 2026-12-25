@@ -28,7 +28,10 @@ test("cooking clocks belong to a TUI, not the process or an obsolete extension",
 				widget = create?.(tui);
 			},
 		};
-		const ctx = { ui, hasUI: !!tui, mode: tui ? "tui" : "rpc" };
+		const ctx = {
+			ui, hasUI: !!tui, mode: tui ? "tui" : "rpc",
+			sessionManager: { getSessionId: () => "fixture" },
+		};
 		install({
 			on(name: string, handler: (event: object, context: object) => void) {
 				handlers.set(name, handler);
