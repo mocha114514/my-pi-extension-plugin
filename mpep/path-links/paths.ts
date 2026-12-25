@@ -23,7 +23,7 @@ const MAX_HREF_LENGTH = 8192;
 
 const INLINE_MARKER = /`+|\$\$|\\(?:\(|\[)|\$/g;
 const PENDING_MATH = /\\[A-Za-z]+|[_^=+*/<>()[\]|±≤≥≠≈∈→⇒∞∫∑√-]/;
-const MD_LINK = /!?\[(?:[^\[\]\\]|\\.)*\]\((?:<[^>]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g;
+const EDITOR_LINK = /!?\[(?:[^\[\]\\]|\\.)*\]\((?:<[^>]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g;
 const ANGLE_AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*>/g;
 const REFERENCE_LINK = /!?\[[^\[\]]*\]\[[^\[\]]*\]/g;
 const OSC8 = /\x1b\]8;([^;]*);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
@@ -120,14 +120,109 @@ export function toWebMarkdownLink(url: string): string {
 	return `[${name || href}](<${href}>)`;
 }
 
-function existingLinkRanges(line: string): Array<{ start: number; end: number }> {
-	const ranges: Array<{ start: number; end: number }> = [];
+type Range = { start: number; end: number };
+
+// For each possible start of a bare destination, remember the first space or
+// unmatched ')'. An opening '(' jumps over its entire balanced group. Working
+// backwards keeps a long stream of unfinished '[x](' candidates linear.
+function destinationStops(line: string): Int32Array {
+	const stop = new Int32Array(line.length + 1);
+	stop[line.length] = line.length;
+	for (let i = line.length - 1; i >= 0; i--) {
+		const char = line[i]!;
+		if (char === "\\" && /[()\\]/.test(line[i + 1] ?? "")) {
+			stop[i] = stop[i + 2]!;
+		} else if (char === "(") {
+			const close = stop[i + 1]!;
+			stop[i] = line[close] === ")" ? stop[close + 1]! : line.length;
+		} else {
+			stop[i] = char === ")" || char <= " " ? i : stop[i + 1]!;
+		}
+	}
+	return stop;
+}
+
+// Recognize complete single-line inline links, not arbitrary bracketed prose.
+// Keep the source offsets; Pi still owns decoding, rendering and resolution.
+function inlineLinkRanges(line: string): Range[] {
+	if (!line.includes("](") || !line.includes("[")) return [];
+	const stops = destinationStops(line);
+	const angle = /<(?:\\.|[^<>\\])*>/y;
+	// Pi and the old flat matcher accept a literal '(' when the only ')'
+	// ends the word. Never look past another label on a failed candidate.
+	const flat = /[^)\s\[\]\\<>]+\)(?=\s|$)/y;
+	const title = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)/y;
+	const spaces = /[ \t]*/y;
+	function skipSpaces(index: number): number {
+		spaces.lastIndex = index;
+		spaces.test(line);
+		return spaces.lastIndex;
+	}
+
+	function linkEnd(index: number): number | undefined {
+		const start = skipSpaces(index);
+		let end = stops[start]!;
+		if (line[start] === "<") {
+			angle.lastIndex = start;
+			if (!angle.test(line)) return;
+			end = angle.lastIndex;
+		} else if (end === line.length) {
+			flat.lastIndex = start;
+			return flat.test(line) ? flat.lastIndex : undefined;
+		}
+		let close = skipSpaces(end);
+		if (close > end && line[close] !== ")") {
+			title.lastIndex = close;
+			if (!title.test(line)) return;
+			close = skipSpaces(title.lastIndex);
+		}
+		if (line[close] === ")") return close + 1;
+	}
+
+	const ranges: Range[] = [];
+	const labels: number[] = [];
+	const code = line.includes("`") ? splitInline(line).filter(s => s.kind === "code") : [];
+	let span = 0;
+	for (let i = 0; i < line.length; i++) {
+		if (code[span]?.start === i) {
+			i += code[span++]!.raw.length - 1;
+		} else if (line[i] === "\\") {
+			i++;
+		} else if (line[i] === "`") {
+			// Paired codespans were skipped above; a stray backtick breaks a label.
+			labels.length = 0;
+		} else if (line[i] === "[") {
+			// Pi 1.11 allows one level of bracket groups in a label (including
+			// a linked image). Do not promote deeper unmatched outer brackets.
+			if (labels.length === 2) labels.shift();
+			labels.push(i);
+		} else if (line[i] === "]") {
+			const start = labels.pop();
+			if (start === undefined || line[i + 1] !== "(") continue;
+			const end = linkEnd(i + 2);
+			if (end === undefined) continue;
+			const image = line[start - 1] === "!" && !isEscaped(line, start - 1);
+			ranges.push({ start: image ? start - 1 : start, end });
+		}
+	}
+	// A complete outer link owns any embedded image. An invalid outer
+	// candidate has no range, so its valid children remain protected.
+	let covered = 0;
+	return ranges.sort((a, b) => a.start - b.start).filter(({ start, end }) => {
+		if (start < covered) return false;
+		covered = end;
+		return true;
+	});
+}
+
+function existingLinkRanges(line: string, mode: CollapseMode, inline: Range[]): Range[] {
+	const ranges = [...inline];
 	function collect(pattern: RegExp): void {
 		for (const match of line.matchAll(pattern)) {
 			ranges.push({ start: match.index, end: match.index + match[0].length });
 		}
 	}
-	if (line.includes("](")) collect(MD_LINK);
+	if (mode === "absolute-images" && line.includes("](")) collect(EDITOR_LINK);
 	if (line.includes("][")) collect(REFERENCE_LINK);
 	if (line.includes("<")) collect(ANGLE_AUTOLINK);
 	return ranges.sort((a, b) => a.start - b.start);
@@ -148,7 +243,15 @@ function visitTokens(
 ): void {
 	// A reference definition owns its destination even if it resembles a bare path.
 	if (/^ {0,3}\[[^\[\]]+\]:[ \t]/.test(line)) return;
-	const links = existingLinkRanges(line);
+	// Editor chips retain their original lightweight filter. For Markdown,
+	// hide delimiters inside confirmed links from both inline splitting and
+	// path scanning. Otherwise an escaped quote or \[ can swallow later prose.
+	// Keep the brackets as word boundaries and preserve every UTF-16 offset.
+	const inline = mode === "all" ? inlineLinkRanges(line) : [];
+	const links = existingLinkRanges(line, mode, inline);
+	const view = inline.length ? applyLineEdits(line, inline.map(({ start, end }) => ({
+		start, end, text: "[" + " ".repeat(end - start - 2) + "]",
+	}))) : line;
 	let link = 0;
 	function emit(token: CollapsibleToken, start: number, end: number): void {
 		while (link < links.length && links[link]!.end <= start) link++;
@@ -156,12 +259,14 @@ function visitTokens(
 		if (displayForToken(token) !== token.text) visit(token, start, end);
 	}
 
-	for (const segment of splitInline(line)) {
+	for (const segment of splitInline(view)) {
 		const { raw, start } = segment;
 		if (segment.kind === "math") continue;
 		if (segment.kind === "code") {
 			const ticks = raw.match(/^`+/)![0].length;
 			const text = raw.slice(ticks, -ticks);
+			// Literal link examples are code, not a single path containing slashes.
+			if (mode === "all" && inlineLinkRanges(text).length) continue;
 			const kind = classifyToken(text, mode, "code");
 			if (!kind) continue;
 			const token = { text, kind, start: start + ticks, end: start + raw.length - ticks };
@@ -312,8 +417,9 @@ function applyLineEdits(line: string, edits: Array<{ start: number; end: number;
 	return out + line.slice(cursor);
 }
 
-/** Explicit markdown links, capturing image bang, label, destination, title. */
-const EXPLICIT_LINK = /(!?)\[((?:[^\[\]\\]|\\.)*)\]\((<[^>]+>|[^)\s]+)((?:\s+"[^"]*")?)\)/g;
+// Only repair the previously supported simple www form, never a prefix of a
+// more complex link (e.g. the first ')' of a balanced destination).
+const SIMPLE_WWW_LINK = /^\[((?:[^\[\]\\]|\\.)*)\]\((<www\.[^>]+>|www\.[^)\s]*)((?:\s+"[^"]*")?)\)$/i;
 const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 // Private links are strictly local paths, not arbitrary schemes or network
 // shares. Keep this check at both the renderer and the actual activation sink.
@@ -367,22 +473,17 @@ export function encodePathHref(source: string, mode: PathMarkdownMode): string |
 export function normalizeExplicitLinks(line: string): string {
 	if (!line || !line.includes("](")) return line;
 	const edits: Array<{ start: number; end: number; text: string }> = [];
-	for (const segment of splitInline(line)) {
-		if (segment.kind !== "text") continue;
-		for (const match of segment.raw.matchAll(EXPLICIT_LINK)) {
-			const start = segment.start + (match.index ?? 0);
-			if (match[1] === "!" || isEscaped(line, start)) continue;
-			const raw = match[3]!.replace(/^<(.+)>$/, "$1");
-			if (!/^www\./i.test(raw)) continue;
-			const href = normalizeWebUrl(raw);
-			if (href.length > MAX_HREF_LENGTH) continue;
-			const dest = markdownDestination(href);
-			edits.push({
-				start,
-				end: start + match[0].length,
-				text: `[${match[2] ?? ""}](${dest}${match[4] ?? ""})`,
-			});
-		}
+	const segments = splitInline(line);
+	let part = 0;
+	for (const { start, end } of inlineLinkRanges(line)) {
+		while (part < segments.length && segments[part]!.start + segments[part]!.raw.length <= start) part++;
+		const segment = segments[part];
+		if (segment?.kind !== "text" || end > segment.start + segment.raw.length) continue;
+		const match = SIMPLE_WWW_LINK.exec(line.slice(start, end));
+		if (!match) continue;
+		const href = normalizeWebUrl(match[2]!.replace(/^<(.+)>$/, "$1"));
+		if (href.length > MAX_HREF_LENGTH) continue;
+		edits.push({ start, end, text: `[${match[1]}](${markdownDestination(href)}${match[3]})` });
 	}
 	return applyLineEdits(line, edits);
 }

@@ -31,6 +31,12 @@ const shortImage = windows ? "C:\\图.png" : "/图/图.png";
 const spaced = windows ? "C:\\My Project\\封面 图.png" : "/My Project/封面 图.png";
 const source = "src/页面.ts";
 
+const theme = {
+	heading: plain, link: plain, linkUrl: plain, code: plain, codeBlock: plain,
+	codeBlockBorder: plain, quote: plain, quoteBorder: plain, hr: plain, listBullet: plain,
+	bold: plain, italic: plain, strikethrough: plain, underline: plain,
+};
+
 function spans(line: string, mode: CollapseMode = "all"): string[] {
 	return findCollapsibleTokens(line, mode).map(({ start, end, text }) => {
 		assert.equal(line.slice(start, end), text);
@@ -115,11 +121,6 @@ test("recognition: retain each location spelling and strip it only from the open
 	t.after(resetCapabilitiesCache);
 	t.after(installMarkdownLinkColor({ fullscreen: () => true }));
 	// No filesystem resolver: production must provide its own private transport.
-	const theme = {
-		heading: plain, link: plain, linkUrl: plain, code: plain, codeBlock: plain,
-		codeBlockBorder: plain, quote: plain, quoteBorder: plain, hr: plain, listBullet: plain,
-		bold: plain, italic: plain, strikethrough: plain, underline: plain,
-	};
 	const cwd = windows ? "D:\\fixture" : "/fixture";
 	for (const suffix of [":12", ":12:7", "#L12", "#L12-L20", "#L12-20"]) {
 		const raw = source + suffix;
@@ -158,6 +159,93 @@ test("recognition: URL queries and punctuation stay separate from files and prot
 	for (const block of [`\`\`\`ts\n${source}\n\`\`\``, `    ${source}`, `$$\n${source}\n$$`]) {
 		assert.equal(transformPathMarkdown(block), block);
 	}
+});
+
+// Inspect Pi's actual inline tokens: images can render as plain alt text and
+// a broken destination can look identical to a good link. No file resolver.
+function firstInline(text: string, transform?: (source: string) => string) {
+	const md = new Markdown(text, 0, 0, theme, undefined, { transform });
+	md.render(180);
+	const inline = Reflect.get(md, "cachedTokens").deref().tokens[0]?.tokens?.[0];
+	assert.ok(inline, "expected an inline token from Pi");
+	return { type: inline.type, raw: inline.raw, href: inline.href, title: inline.title };
+}
+
+for (const [name, raw] of [
+	["brackets inside the label", "[指南 [src/页面.ts]](docs/readme.md)"],
+	["single-quoted title", "[src/页面.ts](docs/file.md 'src/title.ts')"],
+	["angle destination and parenthesized title", "[图](<assets/My File.png> (src/title.ts))"],
+	["balanced destination and title", '[图](https://example.org/v(2)/intro.md "src/title.ts")'],
+	["escaped double quotes", String.raw`[src/页面.ts](docs/file.md "say \"hello\" src/title.ts")`],
+	["escaped label, parenthesis and single quote", String.raw`[文\] src/页面.ts](docs/a\)/b.md 'it\'s src/title.ts')`],
+	["image with nested alt text", "![预览 [src/icon.ts]](img/pic(1).png 'src/title.ts')"],
+	["image inside a link", '[![图](img/banner.png "src/thumb.ts")](docs/guide.md)'],
+	["whitespace around destination", '[src/页面.ts](  docs/file.md  "ok"  )'],
+	["escaped opening bracket", String.raw`[文\[ src/页面.ts](docs/file.md)`],
+	["quoted title after balanced www destination", '[web](www.example.org/a(b)/c "src/title.ts")'],
+	["closing bracket inside code label", "[`]` src/页面.ts](docs/page.md)"],
+	["one escaped quote cannot swallow prose", String.raw`[文](docs/file.md "a\" src/title.ts")`],
+] as const) {
+	test("recognition: Pi inline protection — " + name, t => {
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		t.after(resetCapabilitiesCache);
+		const tail = " 后文：src/after.ts 以及 https://example.org/after";
+		const input = raw + tail;
+		const original = firstInline(input);
+		assert.equal(original.type, raw.startsWith("!") ? "image" : "link", "native Pi must recognize the example");
+		assert.equal(original.raw, raw, "native Pi must consume the complete link");
+		for (const mode of ["fullscreen", "regular"] as const) {
+			const transform = (line: string) => transformPathMarkdown(line, mode);
+			assert.equal(transform(input), raw + transform(tail));
+			assert.deepEqual(firstInline(input, transform), original);
+		}
+		assert.deepEqual(spans(input), ["src/after.ts", "https://example.org/after"]);
+	});
+}
+
+test("recognition: a broken outer link cannot consume valid inner links or following prose", t => {
+	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+	t.after(resetCapabilitiesCache);
+	const inner = "[src/icon.ts](img/file.png)";
+	for (const text of [
+		"[lost [title]](docs/old(2.md",
+		"[lost](docs/name.md bad-title)",
+		"[lost](docs/name.md (name)",
+		"[lost](<docs/file.md)",
+	]) {
+		const line = text + " 另见 src/out.ts";
+		assert.notEqual(firstInline(line).type, "link");
+		assert.ok(spans(line).includes("src/out.ts"));
+	}
+	const unfinished = "[see " + inner + "](bad( src/out.ts";
+	assert.deepEqual(spans(unfinished), ["src/out.ts"]);
+	assert.equal(transformPathMarkdown("`print(" + inner + ")`"), "`print(" + inner + ")`");
+	for (const prose of [
+		"[src/out.ts](bad destination)",
+		"[outer [inner [src/out.ts]]](docs/file.md)",
+		"[src/out.ts `unclosed](docs/file.md)",
+	]) {
+		assert.notEqual(firstInline(prose).type, "link", prose);
+		assert.ok(spans(prose).includes("src/out.ts"), prose);
+	}
+});
+
+test("recognition: retain a flat destination accepted by Pi even with a literal opening parenthesis", t => {
+	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+	t.after(resetCapabilitiesCache);
+	const raw = "[src/out.ts](docs/part(1.md)";
+	const parsed = firstInline(raw);
+	assert.equal(parsed.type, "link");
+	assert.equal(parsed.raw, raw);
+	assert.equal(parsed.href, "docs/part(1.md");
+	assert.equal(transformPathMarkdown(raw), raw);
+});
+
+test("recognition: repeated unclosed destinations do not consume subsequent paths", () => {
+	// Stress only the protection pass, not the host Markdown lexer.
+	const pending = "[x](".repeat(12000);
+	const tail = " 另见 src/out.ts 和 www.example.org/docs";
+	assert.equal(transformPathMarkdown(pending + tail), pending + transformPathMarkdown(tail));
 });
 
 test("recognition: wide editor labels map to the exact source and preserve copy, cursor and submission", (t) => {
