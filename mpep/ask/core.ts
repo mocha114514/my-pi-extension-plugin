@@ -38,7 +38,8 @@ export class AskInbox {
 	}
 
 	add(callId: string, card: AskCard, signal?: AbortSignal): void {
-		this.live.set(card.questionId, { callId, card, signal });
+		// Keep the original question independent of mutable tool-result details.
+		this.live.set(card.questionId, { callId, card: structuredClone(card), signal });
 	}
 
 	/** An execution event can disqualify a card, but cannot prove persistence. */
@@ -61,17 +62,21 @@ export class AskInbox {
 		if (!this.live.size) return false;
 		this.history.sync();
 		const before = this.pending();
-		const pending = [...this.live.values()].filter(item => !item.signal?.aborted);
+		// Pi shares the run signal across siblings. A late abort does not revoke
+		// a successful, persisted top-level result. Nested calls have no such
+		// independent receipt, so keep their existing cancellation fence.
+		const pending = [...this.live.values()].filter(item => !item.parentCallId || !item.signal?.aborted);
 		this.live.clear();
 		for (const { card, callId, parentCallId } of pending) {
 			if (!parentCallId) continue;
 			for (const parentId of resultIds) this.history.saveNested(parentId, parentCallId, callId, card);
 		}
-		for (const { card, callId, parentCallId, intent } of pending) {
+		for (const { card, callId, parentCallId, intent, signal } of pending) {
 			if (!intent) continue;
 			const saved = this.history.waiting.get(card.questionId);
 			if (!saved || saved.callId !== callId || !isDeepStrictEqual(saved.card, card)) continue;
-			if (parentCallId || resultIds.includes(saved.sourceId)) this.save(card.questionId, intent);
+			if (!parentCallId && !resultIds.includes(saved.sourceId)) continue;
+			this.save(card.questionId, intent, signal);
 		}
 		return !isDeepStrictEqual(before, this.pending());
 	}
@@ -98,9 +103,11 @@ export class AskInbox {
 		return true;
 	}
 
-	private save(questionId: string, answer: string): void {
+	private save(questionId: string, answer: string, signal?: AbortSignal): void {
 		const batch = this.history.confirm(questionId, answer, this.live.keys());
-		if (batch) this.delivery.sendBatch(batch);
+		// An aborted run must not create a steer or an idle wake. A completed
+		// batch stays in history for the next request; partial answers stay private.
+		if (batch && !signal?.aborted) this.delivery.sendBatch(batch);
 	}
 
 	bindLocal(active: boolean, navigated = false): void {
