@@ -222,9 +222,12 @@ export class ResponsesWsPool {
 			}
 		}
 
-		const entry = this.openEntry(wsUrl, handshakeHeaders, proxyUrl, key, context);
+		// Pi maps both 0 and "disabled" to zero. Only an unset budget should
+		// inherit the default; the physical handshake and open wait must agree.
+		const connectTimeoutMs = nonNegative(context.websocketConnectTimeoutMs) ?? DEFAULT_CONNECT_TIMEOUT_MS;
+		const entry = this.openEntry(wsUrl, handshakeHeaders, proxyUrl, key, context.sessionId, connectTimeoutMs);
 		try {
-			await this.waitUntilOpen(entry, { ...context, signal: requestSignal });
+			await this.waitUntilOpen(entry, requestSignal, connectTimeoutMs);
 		} catch (error) {
 			this.destroy(entry);
 			throw error;
@@ -262,9 +265,9 @@ export class ResponsesWsPool {
 		handshakeHeaders: Headers,
 		proxyUrl: URL | undefined,
 		key: string,
-		context: WsRequestContext,
+		sessionId: string | undefined,
+		connectTimeoutMs: number,
 	): PoolEntry {
-		const connectTimeoutMs = positive(context.websocketConnectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
 		const secrets = collectSecrets(handshakeHeaders, proxyUrl);
 		let agent: HttpsProxyAgent<string> | undefined;
 		if (proxyUrl) {
@@ -279,7 +282,7 @@ export class ResponsesWsPool {
 		let initialRaw: PlatformSocket | undefined;
 		const options: ResponsesWSClientOptions = {
 			headers: headersToRecord(handshakeHeaders),
-			handshakeTimeout: connectTimeoutMs,
+			...(connectTimeoutMs > 0 ? { handshakeTimeout: connectTimeoutMs } : {}),
 			followRedirects: false,
 			reconnect: {
 				...this.reconnectOptions,
@@ -309,7 +312,7 @@ export class ResponsesWsPool {
 
 		const owned: PoolEntry = {
 			key,
-			sessionId: context.sessionId,
+			sessionId,
 			socket,
 			agent,
 			secrets,
@@ -444,30 +447,32 @@ export class ResponsesWsPool {
 		if (signal.aborted) onAbort();
 	}
 
-	private async waitUntilOpen(entry: PoolEntry, context: WsRequestContext): Promise<void> {
-		const connectTimeoutMs = positive(
-			context.websocketConnectTimeoutMs,
-			DEFAULT_CONNECT_TIMEOUT_MS,
-		);
+	private async waitUntilOpen(
+		entry: PoolEntry,
+		signal: AbortSignal | undefined,
+		connectTimeoutMs: number,
+	): Promise<void> {
 		const events = entry.socket.stream();
 		entry.iterator = events;
 		let opened = false;
 		const cancelWait = raceLabels([
-			{ signal: context.signal, label: "abort" },
+			{ signal, label: "abort" },
 			{ signal: this.lifetime.signal, label: "disposed" },
 		]);
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<"timeout">((resolve) => {
-			timer = setTimeout(() => resolve("timeout"), connectTimeoutMs);
-			timer.unref?.();
-		});
+		const timeout = connectTimeoutMs > 0
+			? new Promise<{ kind: "timeout" }>((resolve) => {
+				timer = setTimeout(() => resolve({ kind: "timeout" }), connectTimeoutMs);
+				timer.unref?.();
+			})
+			: undefined;
 
 		try {
 			while (true) {
 				if (this.disposed) {
 					throw new ResponsesWsError("Responses WebSocket pool is disposed.");
 				}
-				if (context.signal?.aborted) {
+				if (signal?.aborted) {
 					throw new ResponsesWsError("Request was aborted");
 				}
 
@@ -482,10 +487,10 @@ export class ResponsesWsPool {
 							? { kind: "disposed" as const }
 							: { kind: "abort" as const },
 					),
-					timeout.then(() => ({ kind: "timeout" as const })),
+					...(timeout ? [timeout] : []),
 				]);
 
-				if (winner.kind === "abort" || context.signal?.aborted) {
+				if (winner.kind === "abort" || signal?.aborted) {
 					throw new ResponsesWsError("Request was aborted");
 				}
 				if (winner.kind === "disposed" || this.disposed) {
@@ -1049,13 +1054,6 @@ function raceLabels(
 			remove.length = 0;
 		},
 	};
-}
-
-function positive(value: number | undefined, fallback: number): number {
-	if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-		return value;
-	}
-	return fallback;
 }
 
 function nonNegative(value: number | undefined): number | undefined {

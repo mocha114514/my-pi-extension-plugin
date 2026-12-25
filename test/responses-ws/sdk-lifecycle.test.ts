@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+
+import type { WsRequestContext } from "../../mpep/responses-ws/ws-client.ts" with { "resolution-mode": "import" };
 
 const model = {
     api: "openai-responses", provider: "fixture", id: "fixture", name: "Fixture",
@@ -27,11 +29,23 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
     const counts = { sockets: 0, sends: 0, http: 0 };
     const events: unknown[] = [];
     t.after(() => pool.dispose());
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const context: WsRequestContext = {
+        provider: model.provider, sessionId: "fixture", signal: owner.signal, env: { no_proxy: "*" },
+    };
+    const transport = { autoOpen: true, sockets: [] as Socket[] };
 
     class Socket extends EventEmitter {
         readonly platformSocket = this;
         readyState = 0;
+
+        constructor(readonly handshakeTimeout?: number) { super(); }
+
+        open() {
+            if (this.readyState !== 0) return;
+            this.readyState = 1;
+            this.emit("open");
+        }
 
         send() {
             counts.sends++;
@@ -52,31 +66,152 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
 
     // ExactUrlResponsesWS delegates to this protected SDK factory, never to a network socket.
     const prototype = ResponsesWS.prototype as unknown as { _createSocket(): Socket };
-    t.mock.method(prototype, "_createSocket", () => {
+    t.mock.method(prototype, "_createSocket", function (this: { _wsOptions: { handshakeTimeout?: number } }) {
         counts.sockets++;
-        const socket = new Socket();
-        queueMicrotask(() => {
-            socket.readyState = 1;
-            socket.emit("open");
-        });
+        const socket = new Socket(this._wsOptions.handshakeTimeout);
+        transport.sockets.push(socket);
+        if (transport.autoOpen) queueMicrotask(() => socket.open());
         return socket;
     });
 
     function request(apiKey = "offline-test-token") {
-        const fetch = createWsFetch(pool, {
-            provider: model.provider, sessionId: "fixture", signal: owner.signal, env: { no_proxy: "*" },
-        }, async () => {
+        const fetch = createWsFetch(pool, context, async () => {
             counts.http++;
             throw new Error("Unexpected HTTP fallback");
         });
         return streamSimple(model, normalizeContext({ messages: [] }), {
-            apiKey, signal: owner.signal, maxRetries: 0, fetch,
+            apiKey, signal: owner.signal, timeoutMs: context.timeoutMs, maxRetries: 0, fetch,
             onProviderStreamEvent: event => { events.push(event); },
         }).result();
     }
 
-    return { owner, pool, request, counts, frames, events, isRetryableAssistantError };
+    function connect(websocketConnectTimeoutMs?: number) {
+        transport.autoOpen = false;
+        return pool.acquire(new URL("responses", model.baseUrl + "/"), new Headers(), { ...context, websocketConnectTimeoutMs });
+    }
+
+    return { owner, pool, request, counts, frames, events, isRetryableAssistantError, transport, context, connect };
 }
+
+for (const setting of [0, "disabled"] as const) {
+    test(`WS connect: Pi ${setting} installs neither handshake nor open deadline`, async t => {
+        const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+        const settings = SettingsManager.inMemory({ websocketConnectTimeoutMs: setting });
+        const budget = settings.getWebSocketConnectTimeoutMs();
+        assert.equal(budget, 0);
+        const f = await fixture(t);
+        const schedule = t.mock.method(globalThis, "setTimeout");
+        const result = Promise.allSettled([f.connect(budget)]);
+        await setImmediate();
+        const [socket] = f.transport.sockets;
+        const timers = schedule.mock.calls.map(call => call.arguments[1]);
+        schedule.mock.restore();
+        t.mock.timers.tick(60_001);
+        await setImmediate();
+        const state = socket.readyState;
+        socket.open();
+        const [outcome] = await result;
+        assert.deepEqual({ handshake: socket.handshakeTimeout, timers, state, result: outcome.status }, {
+            handshake: undefined, timers: [], state: 0, result: "fulfilled",
+        });
+        assert.equal(getEventListeners(f.owner.signal, "abort").length, 0);
+        if (outcome.status === "fulfilled") outcome.value.release(false);
+        assert.equal(socket.readyState, 3);
+    });
+}
+
+for (const setting of [undefined, 37]) {
+    test(`WS connect: ${setting ?? "unset"} keeps matching physical and open deadlines`, async t => {
+        const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+        const settings = SettingsManager.inMemory({ websocketConnectTimeoutMs: setting });
+        const budget = settings.getWebSocketConnectTimeoutMs();
+        assert.equal(budget, setting);
+        const f = await fixture(t);
+        const failed = assert.rejects(f.connect(budget), /connection timed out/);
+        await setImmediate();
+        const [socket] = f.transport.sockets;
+        const expected = setting ?? 60_000;
+        assert.equal(socket.handshakeTimeout, expected);
+        t.mock.timers.tick(expected - 1);
+        await setImmediate();
+        assert.equal(socket.readyState, 0);
+        t.mock.timers.tick(1);
+        await failed;
+        assert.equal(socket.readyState, 3);
+        assert.equal(getEventListeners(f.owner.signal, "abort").length, 0);
+    });
+}
+
+for (const action of ["abort", "dispose", "close"] as const) {
+    test(`WS connect: ${action} ends a disabled wait without advancing the clock or reconnecting`, async t => {
+        const f = await fixture(t);
+        const errors = { abort: /aborted/, dispose: /disposed/, close: /closed before it opened/ };
+        const failed = assert.rejects(f.connect(0), errors[action]);
+        await setImmediate();
+        const [socket] = f.transport.sockets;
+        assert.equal(socket.readyState, 0);
+        if (action === "abort") f.owner.abort();
+        if (action === "dispose") f.pool.dispose();
+        if (action === "close") socket.close(1006);
+        await failed;
+        assert.equal(socket.readyState, 3);
+        assert.equal(getEventListeners(f.owner.signal, "abort").length, 0);
+        t.mock.timers.tick(60_001);
+        await setImmediate();
+        assert.deepEqual(f.counts, { sockets: 1, sends: 0, http: 0 });
+    });
+}
+
+test("WS connect: disabling open timeout does not disable Pi's outer SDK request budget", async t => {
+    const f = await fixture(t);
+    f.transport.autoOpen = false;
+    f.context.websocketConnectTimeoutMs = 0;
+    f.context.timeoutMs = 25;
+    const pending = f.request();
+    await setImmediate();
+    assert.equal(f.transport.sockets[0].readyState, 0);
+    t.mock.timers.tick(25);
+    assert.equal((await pending).stopReason, "error");
+    assert.equal(f.transport.sockets[0].readyState, 3);
+    assert.equal(f.owner.signal.aborted, false);
+    assert.deepEqual(f.counts, { sockets: 1, sends: 0, http: 0 });
+});
+
+for (const accepted of [false, true]) {
+    test(`WS connect: disabled handshake keeps the ${accepted ? "stream idle" : "first response"} budget`, async t => {
+        const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
+        const f = await fixture(t, ...accepted ? [created] : []);
+        const fetch = createWsFetch(f.pool, {
+            ...f.context, websocketConnectTimeoutMs: 0, timeoutMs: 25,
+        }, async () => {
+            f.counts.http++;
+            return new Response("fallback", { status: 429 });
+        });
+        const pending = fetch(`${model.baseUrl}/responses`, {
+            method: "POST", body: JSON.stringify({ model: model.id, stream: true, input: [] }),
+        }).then(response => response.text());
+        const check = accepted ? assert.rejects(pending, /server accepted/i) : pending;
+        await setImmediate();
+        t.mock.timers.tick(24);
+        await setImmediate();
+        assert.equal(f.transport.sockets[0].readyState, 1);
+        assert.equal(f.counts.http, 0);
+        t.mock.timers.tick(1);
+        const result = await check;
+        if (!accepted) assert.equal(result, "fallback");
+        assert.deepEqual(f.counts, { sockets: 1, sends: 1, http: accepted ? 0 : 1 });
+    });
+}
+
+test("WS connect: recovered physical socket inherits disabled handshake without replaying the create", async t => {
+    const f = await fixture(t, created, disconnect);
+    f.context.websocketConnectTimeoutMs = 0;
+    assert.match((await f.request()).errorMessage ?? "", /server accepted/i);
+    t.mock.timers.tick(2000);
+    await setImmediate();
+    assert.deepEqual(f.transport.sockets.map(socket => socket.handshakeTimeout), [undefined, undefined]);
+    assert.deepEqual(f.counts, { sockets: 2, sends: 1, http: 0 });
+});
 
 for (const action of ["recover", "abort", "dispose"] as const) {
     test(`WS SDK: ${action} after accepted disconnect without resubmitting`, async t => {
