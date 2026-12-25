@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
-import { listOpened } from "../shared/editor/ask-list.ts";
+import { canUsePanels, hasBtw, panelPress, sidePanelOpened } from "../shared/editor/ask-list.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import type { ListState } from "./model.ts";
@@ -63,7 +63,7 @@ export function installListWidget(
 	};
 
 	const toggle = () => {
-		if (disposed || !tui || !panel) return;
+		if (disposed || !tui || !panel || !canUsePanels(tui)) return;
 		if (tui.mode !== "fullscreen") {
 			ctx.ui.notify(t("list.fullscreenRequired"), "warning");
 			return;
@@ -72,15 +72,28 @@ export function installListWidget(
 			close();
 			return;
 		}
-		panel.resetNavigation();
+		// A switch between the three panels is a suspension, not a new visit.
+		if (!hasBtw(tui)) panel.resetNavigation();
 		options = { margin: 0, minWidth: 1, nonCapturing: true };
 		if (!position()) {
 			options = undefined;
 			ctx.ui.notify(t("list.noRoom"), "warning");
 			return;
 		}
-		overlay = tui.showOverlay(panel, options);
-		releaseList = listOpened(tui, close);
+		releaseList = sidePanelOpened(tui, close);
+		const current = panel;
+		const visit = options;
+		let press: (() => boolean) | undefined;
+		overlay = tui.showOverlay({
+			render: width => current.render(width),
+			invalidate: () => current.invalidate(),
+			handleMouse(event) {
+				if (!tui || visit !== options || !canUsePanels(tui)) return { handled: true };
+				if (event.type === "press") press = panelPress(tui);
+				if (event.type === "click" && hasBtw(tui) && !press?.()) return { handled: true };
+				return current.handleMouse(event);
+			},
+		}, options);
 	};
 
 	const onResize = () => {

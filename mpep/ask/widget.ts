@@ -13,7 +13,7 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { AskCard } from "../shared/ask.ts";
-import { watchList } from "../shared/editor/ask-list.ts";
+import { canUsePanels, hasBtw, panelPress, watchSidePanel } from "../shared/editor/ask-list.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import { AskPanel } from "./panel.ts";
@@ -46,18 +46,27 @@ function pendingLabel(theme: Theme, count: number, elapsed: number): string {
 // overlay was removed and remounted between press and release. The draft
 // belongs to the card, but the press belongs to a single mount.
 class WidgetPanel extends AskPanel {
-	private pressedHere = false;
+	private pressedHere?: () => boolean;
+
+	constructor(host: ConstructorParameters<typeof AskPanel>[0], private readonly currentTui: () => TUI | undefined) {
+		super(host);
+	}
 
 	detach(): void {
-		this.pressedHere = false;
+		this.pressedHere = undefined;
 		this.invalidate();
 	}
 
 	override handleMouse(event: TuiMouseEvent) {
-		if (event.type === "click" && !this.pressedHere) return;
+		// Pi can still dispatch to the uncovered part of a card below a modal.
+		const tui = this.currentTui();
+		if (!tui || !canUsePanels(tui) || (event.type === "click" && !this.pressedHere?.())) {
+			this.pressedHere = undefined;
+			return { handled: true };
+		}
 		const result = super.handleMouse(event);
-		if (event.type === "press") this.pressedHere = !!result?.handled;
-		if (event.type === "click") this.pressedHere = false;
+		if (event.type === "press") this.pressedHere = result?.handled ? panelPress(tui) : undefined;
+		if (event.type === "click") this.pressedHere = undefined;
 		return result;
 	}
 }
@@ -76,8 +85,8 @@ export function installAskWidget(
 	let overlay: OverlayHandle | undefined;
 	let placement: OverlayOptions | undefined;
 	let unsubscribe: (() => void) | undefined;
-	let unwatchList: (() => void) | undefined;
-	let closeList: (() => void) | undefined;
+	let unwatchSide: (() => void) | undefined;
+	let closeSide: (() => void) | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let started = 0;
 	let count = 0;
@@ -87,7 +96,8 @@ export function installAskWidget(
 
 	// Temporary suspension must not overwrite the user's expansion choice or
 	// freeze the queue: changed() still handles arrivals and withdrawals.
-	const shouldShow = () => expanded && !closeList;
+	const shouldShow = () => expanded && !closeSide;
+	const canInteract = () => !disposed && !!tui && canUsePanels(tui);
 
 	const panel = new WidgetPanel({
 		theme: () => ui.theme,
@@ -96,7 +106,7 @@ export function installAskWidget(
 		confirm(id, answer) {
 			// A click may have been dispatched from the previous frame. Do not
 			// answer a replacement card, or call the core after teardown.
-			if (disposed || !shouldShow() || readPending()[0]?.questionId !== id) return false;
+			if (!canInteract() || !shouldShow() || readPending()[0]?.questionId !== id) return false;
 			try {
 				confirm(id, answer);
 				return true;
@@ -106,7 +116,7 @@ export function installAskWidget(
 				return false;
 			}
 		},
-	});
+	}, () => shouldShow() && !disposed ? tui : undefined);
 
 	function releasePanel(): void {
 		// Only remove our handle, even if another extension has a dialog above it.
@@ -156,9 +166,9 @@ export function installAskWidget(
 	}
 
 	function toggle(click: EditorAnchor): void {
-		if (disposed) return;
+		if (!canInteract()) return;
 		if (shouldShow()) return collapse();
-		closeList?.();
+		closeSide?.();
 		expanded = true;
 		position(click);
 		tui?.requestRender();
@@ -166,14 +176,14 @@ export function installAskWidget(
 
 	function onKey(data: string) {
 		if (disposed || !tui || !key || !matchesKey(data, key)) return;
-		if (isKeyRelease(data) || isKeyRepeat(data)) return;
+		if (isKeyRelease(data) || isKeyRepeat(data) || !canInteract()) return;
 		if (panel.focused) {
 			collapse();
 			return { consume: true };
 		}
 		// Do not steal focus from a selector, an approval dialog or another overlay.
-		if (!border?.getEditor()?.focused) return;
-		closeList?.();
+		if (!border?.getEditor()?.focused && !(closeSide && hasBtw(tui))) return;
+		closeSide?.();
 		expanded = true;
 		if (tui.mode === "fullscreen") {
 			position();
@@ -213,7 +223,7 @@ export function installAskWidget(
 		disposed = true;
 		clearInterval(timer);
 		unsubscribe?.();
-		unwatchList?.();
+		unwatchSide?.();
 		releasePanel();
 		panel.update(undefined, 0);
 		border?.dispose();
@@ -235,8 +245,8 @@ export function installAskWidget(
 			},
 		});
 		border.sync();
-		unwatchList = watchList(host, close => {
-			closeList = close;
+		unwatchSide = watchSidePanel(host, panel, close => {
+			closeSide = close;
 			// Removing our own handle lets Pi restore the editor or keep a dialog
 			// focused. Remounting is non-capturing; only an explicit key takes focus.
 			if (close) releasePanel();
