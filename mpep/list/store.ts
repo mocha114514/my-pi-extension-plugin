@@ -1,13 +1,33 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isComplete, parseListState, type ListState } from "./model.ts";
 
 // Keep the session entry tag stable so historical and modern payloads share
 // one authoritative stream. ListState.schemaVersion distinguishes their shape.
 export const LIST_STATE_ENTRY = "mpep.list.state.v1";
-type SessionReader = Pick<ExtensionContext["sessionManager"], "getEntries">;
+type SessionReader = Pick<ExtensionContext["sessionManager"], "getEntries" | "getBranch" | "getSessionId">;
+
+// Replaying a fork uses the same rule as replaying the whole session: the
+// first occurrence assigns the number, the last occurrence supplies the state.
+function latestRecords(entries: readonly SessionEntry[]): Map<string, unknown> {
+	const records = new Map<string, unknown>();
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== LIST_STATE_ENTRY) continue;
+		const data: unknown = entry.data;
+		if (
+			typeof data !== "object" || data === null ||
+			!("id" in data) || typeof data.id !== "string" || data.id.length === 0
+		) {
+			throw new Error("A saved checklist is missing its identity.");
+		}
+		records.set(data.id, data);
+	}
+	return records;
+}
 
 /** The session log is authoritative; the UI is only a projection of this state. */
 export class ListStore {
+	private binding?: { session: SessionReader; id: string };
 	private lists: ListState[] = [];
 	private numbers = new Map<string, number>();
 	private problem: Error | undefined;
@@ -29,25 +49,12 @@ export class ListStore {
 		this.lists = [];
 		this.numbers.clear();
 		this.problem = undefined;
+		this.binding = undefined;
 		try {
 			// The whole session owns the lists, not the current /tree branch.
-			// Map preserves first-seen order while replacing each ID's payload with
-			// its final snapshot. Updates therefore never consume a list number.
-			// Only final snapshots need parsing; old sessions require no migration
-			// or extra writes, and replay produces the same numbers after restart.
-			const records = new Map<string, unknown>();
-			for (const entry of session.getEntries()) {
-				if (entry.type !== "custom" || entry.customType !== LIST_STATE_ENTRY) continue;
-				const data: unknown = entry.data;
-				if (
-					typeof data !== "object" || data === null ||
-					!("id" in data) || typeof data.id !== "string" || data.id.length === 0
-				) {
-					throw new Error("A saved checklist is missing its identity.");
-				}
-				records.set(data.id, data);
-			}
+			const records = latestRecords(session.getEntries());
 			this.lists = [...records.values()].map(parseListState);
+			this.binding = { session, id: session.getSessionId() };
 			this.numbers = new Map(this.lists.map((state, index) => [state.id, index + 1]));
 		} catch (error) {
 			this.problem = new Error(`The saved checklist is invalid: ${error instanceof Error ? error.message : String(error)}`);
@@ -77,24 +84,70 @@ export class ListStore {
 		}));
 	}
 
+	private persistChange(next: ListState, replacing?: ListState): void {
+		const binding = this.binding;
+		if (!binding) return this.persist(next);
+
+		const { session, id } = binding;
+		const assertBound = () => {
+			if (this.binding !== binding || session.getSessionId() !== id) {
+				throw new Error("The checklist session changed. Restore it before writing.");
+			}
+		};
+		assertBound();
+		if (replacing) {
+			// /fork copies only the live path. Carry the immediate predecessor and
+			// repair stale lists already on that path, never unrelated sibling history.
+			const path = latestRecords(session.getBranch());
+			for (const state of this.lists) {
+				if (state !== replacing && !path.has(state.id)) continue;
+				if (isDeepStrictEqual(path.get(state.id), state) || !isComplete(state)) continue;
+
+				// Each append is independently replayable. If a later write fails,
+				// retrying sees this final state and consumes no extra list number.
+				this.persist(state);
+				assertBound();
+			}
+		}
+
+		try {
+			this.persist(next);
+		} catch (error) {
+			// Pi rolls back failed writes, but an entry_appended listener can
+			// throw *after* persistence. Never let a retry bypass a durable list.
+			assertBound();
+			if (isDeepStrictEqual(latestRecords(session.getEntries()).get(next.id), next)) {
+				this.restore(session);
+			}
+			throw error;
+		}
+		assertBound();
+	}
+
 	commit(next: ListState): void {
 		const previous = this.read();
 		if (next === previous) return;
-		if (previous && next.id !== previous.id) {
+		const creating = !previous || next.id !== previous.id;
+		if (creating) {
 			if (this.numbers.has(next.id)) {
 				throw new Error("Historical checklists are read-only and cannot become the current checklist again.");
 			}
-			if (!isComplete(previous)) {
+			if (previous && !isComplete(previous)) {
 				throw new Error("Cannot replace the checklist while it still contains unfinished items.");
 			}
-		}
-		if (previous && next.id === previous.id && next.goal !== previous.goal) {
+			// Validate before even the first history append. Legacy snapshots are
+			// valid on replay but cannot be used to start a new checklist.
+			const initial = parseListState(next);
+			if (initial.schemaVersion !== 2 || initial.revision !== 1 || initial.items.some(item => item.done)) {
+				throw new Error("A new checklist requires a goal, revision 1 and unfinished items.");
+			}
+		} else if (next.goal !== previous.goal) {
 			throw new Error("The checklist goal is fixed at creation and cannot be changed.");
 		}
 		// Persist before publishing state or assigning a new number. A failed
 		// append must neither replace a list nor leave gaps in the sequence.
-		this.persist(next);
-		if (previous?.id === next.id) {
+		this.persistChange(next, creating ? previous : undefined);
+		if (!creating) {
 			this.lists[this.lists.length - 1] = next;
 		} else {
 			this.lists.push(next);
