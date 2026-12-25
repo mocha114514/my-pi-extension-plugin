@@ -24,6 +24,7 @@ interface Question {
 	sourceId: string;
 	callId: string;
 	position: number;
+	withdrawn: boolean;
 	answer?: string;
 }
 
@@ -85,7 +86,7 @@ export class AskHistory {
 	private readonly questions = new Set<string>();
 	// Positions in the raw path, not timestamps: parallel results and forked
 	// entries can share timestamps. An earlier reply cannot acknowledge a later batch.
-	private readonly batches = new Map<string, number>();
+	private readonly batches = new Map<string, { position: number; batch: AnswerBatch }>();
 	private readonly messages = new Map<string, number>();
 	private leaf: string | null | undefined;
 	private joining?: { confirmationId: string; expected: string[]; earlier: Question[] };
@@ -163,9 +164,9 @@ export class AskHistory {
 	private applyPath(path: SessionEntry[]): void {
 		// A recovery omission often follows its attempt in the same delta.
 		// Only edits reaching behind the cursor require replaying older entries.
-		const edits = new Map<string, boolean>();
-		for (const entry of path) {
-			if (entry.type === "context_edit") edits.set(entry.targetId, entry.replacement === null);
+		const edits = new Map<string, number>();
+		for (const [index, entry] of path.entries()) {
+			if (entry.type === "context_edit") edits.set(entry.targetId, entry.replacement === null ? index : -1);
 		}
 		if (edits.size && this.active) {
 			const fresh = new Set(path.map(entry => entry.id));
@@ -173,8 +174,26 @@ export class AskHistory {
 				if (!fresh.has(target)) return this.restore();
 			}
 		}
+		// A later omission revokes the answer, not its place in the original
+		// confirmation sequence. Otherwise removing the last click would move
+		// the survivors to a different batch and lose their delivery receipt.
+		const withdrawn = new Map<string, string>();
+		if (edits.size) {
+			for (const [index, entry] of path.entries()) {
+				if (entry.type !== "custom" || entry.customType !== CONFIRM || !record(entry.data)) continue;
+				const { sourceId, questionId, answer } = entry.data;
+				if (!text(sourceId) || !text(questionId) || !text(answer)) continue;
+				const source = this.manager.getEntry(sourceId);
+				const receipt = source?.type === "custom" && source.customType === NESTED && record(source.data)
+					? source.data.parentEntryId : sourceId;
+				if (text(receipt) && (edits.get(receipt) ?? -1) > index) withdrawn.set(sourceId, questionId);
+			}
+		}
 		for (const entry of path) {
-			if (!edits.get(entry.id)) this.apply(entry);
+			const revoked = withdrawn.get(entry.id);
+			// Hiding a formal answer from context cannot make it unsent.
+			const receipt = entry.type === "custom_message" && entry.customType === ANSWERS && confirmationId(entry.details);
+			if ((edits.get(entry.id) ?? -1) < 0 || revoked || receipt) this.apply(entry, revoked);
 		}
 	}
 
@@ -200,8 +219,8 @@ export class AskHistory {
 		return false;
 	}
 
-	private add(card: AskCard, sourceId: string, callId: string, receiptId = sourceId): void {
-		if (this.questions.has(card.questionId)) return;
+	private add(card: AskCard, sourceId: string, callId: string, receiptId: string, revoked?: string): void {
+		if (this.questions.has(card.questionId) || (revoked && revoked !== card.questionId)) return;
 		// The user can confirm the last proven card while another one is on
 		// screen but not yet persisted. Only that specific successful arrival
 		// extends the batch. A failed call or a fork before it does not.
@@ -214,8 +233,8 @@ export class AskHistory {
 			this.joining = undefined;
 		}
 		this.questions.add(card.questionId);
-		const position = this.messages.get(receiptId)!;
-		this.waiting.set(card.questionId, { card, sourceId, callId, position });
+		const position = this.messages.get(receiptId) ?? this.messages.size;
+		this.waiting.set(card.questionId, { card, sourceId, callId, position, withdrawn: !!revoked });
 		if (receiptId !== sourceId) {
 			// A nested proof is appended after the whole tool batch, but the
 			// question belongs at the parent's original result position.
@@ -225,14 +244,14 @@ export class AskHistory {
 		}
 	}
 
-	private apply(entry: SessionEntry): void {
+	private apply(entry: SessionEntry, revoked?: string): void {
 		if (entry.type === "message") {
-			this.messages.set(entry.id, this.messages.size + 1);
+			if (!revoked) this.messages.set(entry.id, this.messages.size + 1);
 			const message = entry.message;
 			if (message.role !== "toolResult" || message.toolName !== "ask" ||
 				message.isError !== false || !text(message.toolCallId)) return;
 			const card = localCard(message.details);
-			if (card) this.add(card, entry.id, message.toolCallId);
+			if (card) this.add(card, entry.id, message.toolCallId, entry.id, revoked);
 			return;
 		}
 		if (entry.type === "custom_message" && entry.customType === ANSWERS && entry.display === false) {
@@ -244,9 +263,9 @@ export class AskHistory {
 		if (entry.customType === NESTED) {
 			const { parentEntryId, callId } = data;
 			const card = localCard(data);
-			if (card && text(parentEntryId) && text(callId) && this.messages.has(parentEntryId) &&
+			if (card && text(parentEntryId) && text(callId) && (this.messages.has(parentEntryId) || revoked) &&
 				successfulChild(this.manager.getEntry(parentEntryId), callId)) {
-				this.add(card, entry.id, callId, parentEntryId);
+				this.add(card, entry.id, callId, parentEntryId, revoked);
 			}
 		} else if (entry.customType === CONFIRM) {
 			if (!text(data.questionId) || !text(data.answer)) return;
@@ -254,16 +273,18 @@ export class AskHistory {
 			if (!question || question.sourceId !== data.sourceId || question.answer !== undefined) return;
 			question.answer = data.answer;
 			const answers: Answer[] = [];
-			for (const { card, answer } of this.waiting.values()) {
+			for (const { card, answer, withdrawn } of this.waiting.values()) {
 				if (answer === undefined) return;
-				answers.push({ questionId: card.questionId, question: card.question, answer });
+				if (!withdrawn) answers.push({ questionId: card.questionId, question: card.question, answer });
 			}
 			if (Array.isArray(data.awaiting) && data.awaiting.every(text)) {
 				this.joining = { confirmationId: entry.id, expected: data.awaiting, earlier: [...this.waiting.values()] };
 			}
 			this.waiting.clear();
-			this.batches.set(entry.id, this.messages.size);
-			this.undelivered.set(entry.id, { confirmationId: entry.id, answers });
+			if (!answers.length) return;
+			const batch = { confirmationId: entry.id, answers };
+			this.batches.set(entry.id, { position: this.messages.size, batch });
+			this.undelivered.set(entry.id, batch);
 		} else if (entry.customType === PROJECTED && text(data.assistantId) && Array.isArray(data.confirmations)) {
 			for (const id of data.confirmations) {
 				if (this.successfulReply(data.assistantId, id)) this.undelivered.delete(id);
@@ -274,9 +295,8 @@ export class AskHistory {
 	private readAnswers(details: unknown): void {
 		if (!record(details) || details.source !== "user" || !Array.isArray(details.answers)) return;
 		if ("confirmationId" in details) {
-			const id = confirmationId(details);
-			const batch = id && this.undelivered.get(id);
-			if (batch && isDeepStrictEqual(batch.answers, details.answers)) this.undelivered.delete(batch.confirmationId);
+			const match = this.match(details);
+			if (match?.complete) this.undelivered.delete(match.batch.confirmationId);
 			return;
 		}
 		// Before private confirmations, only the actual structured answer
@@ -288,7 +308,30 @@ export class AskHistory {
 		}
 	}
 
-	owns(id: string): boolean { return this.batches.has(id); }
+	/** The closing ID locates the confirmations; it never authenticates a row.
+	 * Only filter the supplied rows. Do not fill gaps or substitute another
+	 * answer for the same question. A partial match is not a batch receipt. */
+	match(details: unknown) {
+		if (!record(details) || details.source !== "user" || !Array.isArray(details.answers)) return;
+		const id = confirmationId(details);
+		const batch = id && this.batches.get(id)?.batch;
+		if (!batch) return;
+		const original = details.answers;
+		if (isDeepStrictEqual(batch.answers, original)) return { batch, original, complete: true };
+
+		const remaining = new Map(batch.answers.map(row => [row.questionId, row]));
+		const answers: Answer[] = [];
+		for (const row of original) {
+			if (!record(row) || !text(row.questionId)) continue;
+			const expected = remaining.get(row.questionId);
+			if (!expected || !isDeepStrictEqual(row, expected)) continue;
+			answers.push(expected);
+			remaining.delete(row.questionId);
+		}
+		if (!answers.length) return;
+		const complete = isDeepStrictEqual(batch.answers, answers);
+		return { batch: { confirmationId: batch.confirmationId, answers }, original, complete };
+	}
 
 	saveNested(parentEntryId: string, parentCallId: string, callId: string, card: AskCard): void {
 		if (!this.messages.has(parentEntryId) || this.questions.has(card.questionId)) return;
@@ -313,7 +356,7 @@ export class AskHistory {
 
 	private successfulReply(id: string, batchId: string): boolean {
 		const position = this.messages.get(id);
-		const confirmed = this.batches.get(batchId);
+		const confirmed = this.batches.get(batchId)?.position;
 		if (position === undefined || confirmed === undefined || position <= confirmed) return false;
 		const entry = this.manager.getEntry(id);
 		if (entry?.type !== "message" || entry.message.role !== "assistant") return false;

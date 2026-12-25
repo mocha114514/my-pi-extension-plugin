@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ChildAsk } from "../shared/ask.ts";
 import type { CompactionHandoff, CompactionRequest } from "../shared/compaction-request.ts";
@@ -10,14 +11,17 @@ type Message = ContextEvent["messages"][number];
 
 const DISCARDED = "mpep.ask.discarded";
 
+function answerContent(answers: readonly unknown[]): string {
+	return `Answers from the local user to your Ask questions:\n${JSON.stringify({ source: "user", answers })}`;
+}
+
 function answerNotice({ confirmationId, answers }: AnswerBatch): Notice {
-	const payload = { source: "user", answers };
 	return {
 		customType: ANSWERS,
-		content: `Answers from the local user to your Ask questions:\n${JSON.stringify(payload)}`,
+		content: answerContent(answers),
 		display: false,
-		// Private Pi metadata only. The model and the public tools keep their existing payloads.
-		details: { ...payload, confirmationId },
+		// Pi shares these mutable details with the FIFO. Keep the evidence private.
+		details: { source: "user", answers: answers.map(row => ({ ...row })), confirmationId },
 	};
 }
 
@@ -79,6 +83,18 @@ export class AskDelivery {
 		if (!this.held.size) this.stopProbe();
 	}
 
+	/** Only prune our own rendered payload. A content edit must never be
+	 * undone by regenerating the saved answers from private metadata. */
+	private checkedAnswer<T extends { content: unknown; details?: unknown }>(message: T) {
+		const match = this.history.match(message.details);
+		if (!match || message.content !== answerContent(match.original)) return;
+		const pruned = match.original.length !== match.batch.answers.length;
+		return {
+			message: pruned ? { ...message, ...answerNotice(match.batch) } : message,
+			complete: match.complete,
+		};
+	}
+
 	/** A stale steer cannot be removed individually from Pi's FIFO. Redact
 	 * before Pi persists it on the wrong branch, and omit the empty marker. */
 	guardAnswer(message: Message) {
@@ -90,15 +106,25 @@ export class AskDelivery {
 			// Until message_end the FIFO still owns this delivery. The next
 			// context will see the formal record or recover a failed append.
 			this.live.delete(id);
-			return;
+			const checked = this.checkedAnswer(message)?.message;
+			if (checked === message) return;
+			if (checked) return { message: checked };
 		}
 		return { message: { ...message, customType: DISCARDED, content: [], details: undefined } };
 	}
 
 	private syncLocal(): void {
 		if (this.history.sync()) this.resetLocal();
-		for (const id of this.live.keys()) {
-			if (!this.history.undelivered.has(id)) this.forget(id);
+		for (const [id, key] of this.live) {
+			if (!this.history.undelivered.has(id)) {
+				this.forget(id);
+				continue;
+			}
+			const held = this.held.get(key);
+			if (!held) continue;
+			const checked = this.checkedAnswer(held);
+			if (checked) this.held.set(key, checked.message);
+			else this.forget(id);
 		}
 	}
 
@@ -210,6 +236,7 @@ export class AskDelivery {
 		}
 
 		this.stopProbe();
+		if (this.live.size) this.syncLocal();
 		for (const [key, notice] of this.held) {
 			// An idle send starts a run synchronously; later sends can be queued
 			// steers even when the first one was not.
@@ -255,7 +282,9 @@ export class AskDelivery {
 			const id = confirmationId(message.details);
 			if (!id || !absent.has(id)) continue;
 			const batch = this.history.undelivered.get(id);
-			if (batch && message.content === answerNotice(batch).content) absent.delete(id);
+			if (!batch) continue;
+			const expected = answerNotice(batch);
+			if (message.content === expected.content && isDeepStrictEqual(message.details, expected.details)) absent.delete(id);
 		}
 		for (const id of absent) {
 			this.projected.delete(id);
@@ -352,17 +381,29 @@ export class AskDelivery {
 		this.projectedRun = undefined;
 		this.syncLocal();
 		this.settleProjection();
-		const present = new Set<string>();
-		const visible = messages.filter(message => {
-			if (message.role !== "custom") return true;
-			if (message.customType === DISCARDED || this.isWithdrawn(message)) return false;
-			if (message.customType !== ANSWERS || !this.history.active) return true;
-			const id = confirmationId(message.details);
-			if (!id) return true; // Legacy formal messages have no private routing metadata.
-			if (!this.history.owns(id) || present.has(id)) return false;
-			present.add(id);
-			return true;
-		});
+		const present = new Map<string, { index: number; complete: boolean }>();
+		const visible: (Message | undefined)[] = [];
+		let pruned = false;
+		for (const message of messages) {
+			if (message.role === "custom" && (message.customType === DISCARDED || this.isWithdrawn(message))) continue;
+			// Legacy formal messages have no private routing metadata.
+			const id = message.role === "custom" && message.customType === ANSWERS &&
+				this.history.active && confirmationId(message.details);
+			if (!id) {
+				visible.push(message);
+				continue;
+			}
+			const prior = present.get(id);
+			if (prior?.complete) continue;
+			const checked = this.checkedAnswer(message);
+			if (!checked || (prior && !checked.complete)) continue;
+			// Keep the complete record at its own position, not the position of
+			// an earlier partial copy with the same closing ID.
+			if (prior) visible[prior.index] = undefined;
+			present.set(id, { index: visible.length, complete: checked.complete });
+			pruned ||= !!prior || checked.message !== message;
+			visible.push(checked.message);
+		}
 		const missing = this.steers.projectMissing();
 		const bridged = this.bridgeCompaction();
 		// Recovered batches bypass sendMessage entirely. Live batches still
@@ -371,21 +412,23 @@ export class AskDelivery {
 			if (!this.live.has(id) && !present.has(id)) missing.push(answerNotice(batch));
 		}
 		this.projected.clear();
-		const notices = [...missing, ...bridged].filter(notice => {
+		const recovered: Message[] = [];
+		for (const notice of [...missing, ...bridged]) {
 			const id = confirmationId(notice.details);
-			if (!id) return true;
-			if (!this.history.undelivered.has(id) || present.has(id)) return false;
-			this.projected.add(id);
-			return true;
-		});
-		if (!notices.length && visible.length === messages.length) return;
-		const recovered = notices.map(notice => {
-			const message = { ...notice, role: "custom" as const, timestamp: Date.now() };
-			const id = childId(message);
-			if (id) this.awaitingStart.delete(id);
-			return message;
-		});
-		return { messages: [...visible, ...recovered] };
+			if (id && (!this.history.undelivered.has(id) || present.has(id) || this.projected.has(id))) continue;
+			const checked = id ? this.checkedAnswer(notice)?.message : notice;
+			if (!checked) {
+				if (id) this.forget(id);
+				continue;
+			}
+			if (id) this.projected.add(id);
+			const message = { ...checked, role: "custom" as const, timestamp: Date.now() };
+			const child = childId(message);
+			if (child) this.awaitingStart.delete(child);
+			recovered.push(message);
+		}
+		if (!pruned && !recovered.length && visible.length === messages.length) return;
+		return { messages: visible.filter(message => message !== undefined).concat(recovered) };
 	}
 
 	clear(): void {
