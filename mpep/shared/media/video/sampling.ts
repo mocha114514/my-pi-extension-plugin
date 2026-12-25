@@ -27,13 +27,37 @@ function checkCount(count: number): void {
 	}
 }
 
-/** Count half-open slots on the same microsecond clock as trim and setpts.
- * Quantize endpoints before subtracting: a long seek can dwarf the interval.
- * A fractional FPS can still round an integral product just above its boundary. */
+function microseconds(time: number): number {
+	return Math.round(time * 1e6);
+}
+
+function sampleTime(start: number, step: number, index: number): number {
+	return index === 0 ? start : start + index * step;
+}
+
+/** The first excluded slot is the count. Compare absolute sample timestamps
+ * on the filter clock: rounding a duration before multiplying by FPS can add
+ * a slot whose own timestamp rounds to the exclusive end. */
 export function frameSlotCount({ startSeconds, endSeconds }: MediaInterval, fps: number): number {
-	const durationUs = Math.round(endSeconds * 1e6) - Math.round(startSeconds * 1e6);
-	const total = durationUs * fps / 1e6;
-	return Math.ceil(total - 8 * Number.EPSILON * total);
+	const end = microseconds(endSeconds);
+	const step = 1 / fps;
+	const included = (index: number) => microseconds(sampleTime(startSeconds, step, index)) < end;
+
+	// Valid plans take at most eight bisections. Keep the public count accurate
+	// for oversized requests too, without walking or allocating their slots.
+	let low = 0;
+	let high = MAX_FRAMES;
+	if (included(high)) {
+		low = high + 1;
+		high = Number.MAX_SAFE_INTEGER;
+		if (included(high)) return Infinity;
+	}
+	while (low < high) {
+		const mid = low + Math.floor((high - low) / 2);
+		if (included(mid)) low = mid + 1;
+		else high = mid;
+	}
+	return low;
 }
 
 /** Validate and snapshot all filter inputs before queuing or opening a file. */
@@ -82,7 +106,7 @@ export function planFrames(options: ReadFramesOptions): FramePlan {
 		step = duration / count;
 	}
 	checkCount(count);
-	const points = Array.from({ length: count }, (_, i) => i ? startSeconds + i * step : startSeconds);
+	const points = Array.from({ length: count }, (_, i) => sampleTime(startSeconds, step, i));
 	return { ...geometry, mode: "time", points, interval };
 }
 
@@ -113,16 +137,16 @@ export function frameBatches(plan: FramePlan): number[][] {
 }
 
 function timeFilters(points: number[], interval?: MediaInterval): string[] {
-	const start = Math.round((interval?.startSeconds ?? 0) * 1e6);
-	const last = Math.round(points[points.length - 1] * 1e6);
-	const end = Math.min(last + 1_000_000, interval ? Math.round(interval.endSeconds * 1e6) : Infinity);
+	const start = microseconds(interval?.startSeconds ?? 0);
+	const last = microseconds(points[points.length - 1]);
+	const end = Math.min(last + 1_000_000, interval ? microseconds(interval.endSeconds) : Infinity);
 
 	// Map each decoded frame to the first sample slot at or after its PTS.
 	// Example: requests [0, .4, .9], frames [0, .1, .3, .7] -> slots [0, 1, 1, 2].
 	// fps keeps the last frame in each slot (the displayed frame at that instant)
 	// and holds it across empty slots. Only the sampling clock changes; the image
 	// packets carry the decoder's original ptsi/tbi for the returned timestamps.
-	const slot = points.map((time) => `gt(PTS,${Math.round(time * 1e6)})`).join("+");
+	const slot = points.map((time) => `gt(PTS,${microseconds(time)})`).join("+");
 	return [
 		"settb=AVTB",
 		`trim=start_pts=${start}:end_pts=${end}`,

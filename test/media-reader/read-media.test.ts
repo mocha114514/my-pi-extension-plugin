@@ -335,6 +335,14 @@ test("read_media: the frame cap uses the playback clock even after a long seek",
 	assert.deepEqual(reads, [{ ...range, fps: 20 }, { ...range, fps: 19.5 }]);
 });
 
+test("read_media: exactly 16 slots at 24 FPS pass, one more microsecond exceeds the cap", async () => {
+	const { execute, reads } = fixture({ readFrames: async () => [image(0)] });
+	const range = { startSeconds: 0, endSeconds: 16 / 24, fps: 24 };
+	await execute(range);
+	await assert.rejects(execute({ ...range, endSeconds: range.endSeconds + 1e-6 }), /16 frames/);
+	assert.deepEqual(reads, [range]);
+});
+
 test("read_media: the default output cap uses cropped dimensions, never the whole source by mistake", async () => {
 	const { execute, reads } = fixture({ probe: async () => ({ ...source, width: 4096, height: 2160 }) });
 	const crop = { x: 32, y: 48, width: 3072, height: 1536 };

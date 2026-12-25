@@ -57,9 +57,14 @@ export async function decodeAudio(
 	const maxSamples = Math.floor((MAX_OUTPUT_BYTES - HEADER_BYTES) / blockAlign);
 	// A short track can end well before the video. Count from the requested
 	// start (including any leading silence), not from the first audio packet.
-	const estimatedEnd = Math.min(endSeconds, audio.endSeconds ?? endSeconds);
-	const estimatedSamples = Math.ceil(Math.max(0, estimatedEnd - startSeconds) * rate);
-	if (estimatedSamples > maxSamples) {
+	const trackEnd = audio.endSeconds ?? probe.durationSeconds;
+	const estimatedEnd = Math.min(endSeconds, trackEnd);
+	const capacityEnd = startSeconds + maxSamples / rate;
+	// A six-decimal probe endpoint can round up by half a microsecond.
+	// Compare endpoints instead of rounding a fractional sample up to a whole
+	// block. Only a metadata boundary gets this allowance, never a user cut.
+	const rounding = estimatedEnd === trackEnd ? 0.5e-6 : 0;
+	if (estimatedEnd > capacityEnd + rounding) {
 		throw new RangeError("Audio output limit exceeded");
 	}
 

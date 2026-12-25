@@ -7,7 +7,9 @@ import { decodeAudio, wavFromPcm } from "../../../mpep/shared/media/audio/read.t
 import { parseProbe } from "../../../mpep/shared/media/ffmpeg/probe.ts";
 import { runMediaProcess } from "../../../mpep/shared/media/ffmpeg/process.ts";
 import { collectFrames, frameArgs } from "../../../mpep/shared/media/video/read.ts";
-import { checkFrameSource, frameBatches, planFrames } from "../../../mpep/shared/media/video/sampling.ts";
+import {
+	checkFrameSource, frameBatches, frameFilters, frameSlotCount, planFrames,
+} from "../../../mpep/shared/media/video/sampling.ts";
 
 const phone = parseProbe(Buffer.from(JSON.stringify({
 	format: { start_time: "7.5", duration: "11.5" },
@@ -58,7 +60,7 @@ test("sampling uses half-open slots and rational source PTS, not nominal FPS", (
 	assert.throws(() => collectFrames({ data: image, stats: Buffer.from("1010 1/1000 6") }, plan, frames));
 });
 
-test("FPS sampling counts microsecond endpoints before multiplying by fractional rates", () => {
+test("FPS sampling respects the microsecond end after a long seek with fractional rates", () => {
 	const range = { startSeconds: 3600, endSeconds: 3600.8 };
 	const exact = planFrames({ ...range, fps: 20 });
 	assert.equal(exact.points.length, 16);
@@ -66,6 +68,39 @@ test("FPS sampling counts microsecond endpoints before multiplying by fractional
 	assert.equal(planFrames({ ...range, endSeconds: 3600.800001, fps: 20 }).points.length, 17);
 	assert.equal(planFrames({ ...range, fps: 2.5 }).points.length, 2);
 	assert.equal(planFrames({ ...range, fps: 2.51 }).points.length, 3);
+});
+
+for (const [fps, slots, startSeconds] of [
+	[24, 16, 0],
+	[30, 128, 0],
+	[30, 128, 3600.125],
+	[24000 / 1001, 16, 3600.0000004],
+	[30000 / 1001, 128, 7.0000006],
+]) {
+	test(`FPS ${fps} at ${startSeconds}s: slot ${slots} is excluded on the filter clock`, () => {
+		const boundary = startSeconds + slots / fps;
+		for (const delta of [-1, 0, 1]) {
+			const range = { startSeconds, endSeconds: boundary + delta / 1e6, fps };
+			const expected = delta > 0 ? slots + 1 : slots;
+			assert.equal(frameSlotCount(range, fps), expected, `offset ${delta}us`);
+			if (expected > 128) {
+				assert.throws(() => planFrames(range), /128 frames/);
+				continue;
+			}
+			const plan = planFrames(range);
+			assert.equal(plan.points.length, expected);
+			const filters = frameFilters(plan, plan.points);
+			const ticks = [...filters.matchAll(/gt\(PTS,(\d+)\)/g)].map(match => Number(match[1]));
+			assert.deepEqual(ticks, plan.points.map(time => Math.round(time * 1e6)));
+			assert.ok(ticks.at(-1)! < Math.round(range.endSeconds * 1e6));
+		}
+	});
+}
+
+test("FPS sampling rejects oversized plans before allocating sample points", () => {
+	for (const fps of [129, 1e12, Number.MAX_VALUE]) {
+		assert.throws(() => planFrames({ startSeconds: 0, endSeconds: 1, fps }), /128 frames/);
+	}
 });
 
 test("different exact ordinals with identical source PTS remain different frames", () => {
@@ -101,6 +136,46 @@ test("PCM WAV reports actual RIFF size, sample layout and data length", () => {
 	assert.equal(wav.readUInt32LE(40), pcm.length);
 	assert.deepEqual(wav.subarray(44), pcm);
 	assert.throws(() => wavFromPcm(Buffer.alloc(3), 16000, 1));
+});
+
+test("WAV preflight: rounded metadata at capacity delegates to the exact PCM byte budget", async t => {
+	// Inspect the pipe budget without constructing a 64 MiB recording.
+	const mediaProcess = await import("../../../mpep/shared/media/ffmpeg/process.ts");
+	const budgets: number[] = [];
+	t.mock.method(mediaProcess, "runMediaProcess", async (_binary: string, _args: string[], limit: number) => {
+		budgets.push(limit);
+		return { data: Buffer.alloc(4), stats: Buffer.alloc(0) };
+	});
+	const pcmBytes = 64 * 1024 * 1024 - 44;
+	for (const [rate, channels, startSeconds] of [
+		[44100, 2, 0],         // The last microsecond rounds up by about 0.472 us.
+		[16000, 2, 3600.125],  // Half a microsecond at a nonzero offset.
+		[16000, 1, 0],         // Exact decimal time, inexact binary product.
+		[24000, 1, 5.25],
+		[48000, 2, 0],         // Rounds down; the next tick is already too large.
+	]) {
+		const samples = pcmBytes / (2 * channels);
+		const end = startSeconds + samples / rate;
+		function decode(duration: string, endSeconds = Number(duration)) {
+			// A standalone WAV can have a duration but no stream time origin.
+			// The separate short-track test covers an explicit audio end.
+			const info = parseProbe(Buffer.from(JSON.stringify({
+				format: { duration },
+				streams: [{ index: 0, codec_type: "audio", duration, sample_rate: String(rate), channels }],
+			})));
+			assert.equal(info.audio?.endSeconds, undefined);
+			return decodeAudio("unused", "sample", info, { startSeconds, endSeconds });
+		}
+		const before = budgets.length;
+		const rounded = end.toFixed(6);
+		assert.equal((await decode(rounded)).data.length, 48);
+		assert.equal(budgets.at(-1), pcmBytes);
+		await assert.rejects(decode((end + 1e-6).toFixed(6)), /Audio output limit/);
+		await assert.rejects(decode((end + 1 / rate).toFixed(6)), /Audio output limit/);
+		// A user-selected end inside a longer source is not rounded probe metadata.
+		await assert.rejects(decode((end + 1).toFixed(6), end + 0.25e-6), /Audio output limit/);
+		assert.equal(budgets.length, before + 1);
+	}
 });
 
 test("short audio uses its playback end for preflight only; silence and the WAV limit still count", async t => {
@@ -145,8 +220,15 @@ test("short audio uses its playback end for preflight only; silence and the WAV 
 	assert.match(filters[0], /first_pts=0,atrim=end_sample=28800000$/);
 	const understated = source("7", "0.000020", "7");
 	assert.equal((await decode(understated)).data.length, 44 + 8);
+	// A shorter stream may round up at capacity. Never truncate a longer
+	// request to the estimate to make oversize output appear successful.
+	const rounded = source("7", "380.435488", "7");
+	const atCapacity = () => decodeAudio(process.execPath, "sample", rounded, { ...range, sampleRate: 44100 });
+	assert.equal((await atCapacity()).data.length, 44 + 8);
+	assert.match(filters.at(-1)!, /atrim=end_sample=26460000$/);
 	overflow = true;
 	await assert.rejects(decode(understated), /Media output limit/);
+	await assert.rejects(atCapacity(), /Media output limit/);
 });
 
 test("reject non-local input, bad samples and absent audio before decoding", async () => {
