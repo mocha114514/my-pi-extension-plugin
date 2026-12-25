@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { installAsk } from "../../mpep/ask/runtime.ts";
 import { createAskCard, getAskBridge, type AskCard } from "../../mpep/shared/ask.ts";
-import { COMPACTION_HANDOFF } from "../../mpep/shared/compaction-request.ts";
+import { COMPACTION_HANDOFF, compactionIdentity } from "../../mpep/shared/compaction-request.ts";
 import { assistant } from "../shared/compaction-fixture.ts";
 
 // Real Pi run controller, queues, compaction and request transforms; no network or child process.
@@ -230,6 +230,19 @@ function question({ bridge }: Awaited<ReturnType<typeof host>>) {
 	assert.ok(revoke);
 	return { id: card.questionId, revoke };
 }
+
+test("C12: a foreign runner or replaced header cannot hold a live child question", async t => {
+	const h = await host(t, () => {});
+	const request = compactionIdentity(h.session.extensionRunner.createContext());
+	for (const owner of [{ ...request.owner, runner: {} }, { ...request.owner, header: {} }]) {
+		h.api.events.emit(COMPACTION_HANDOFF, { kind: "hold", request: { ...request, owner } });
+	}
+	const child = question(h);
+	await h.session.waitForIdle();
+	assert.deepEqual(h.errors, []);
+	assert.equal(h.requests.length, 1);
+	assert.ok(h.requests[0].includes(child.id));
+});
 
 for (const cleared of [false, true]) {
 	test(`Ask: a child steer behind a user head follows the original queue (cleared=${cleared})`, async t => {

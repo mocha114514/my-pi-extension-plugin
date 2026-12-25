@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionCompactFailedEvent } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../shared/compaction-request.ts";
+import { COMPACTION_HANDOFF, matchesCompaction, type CompactionHandoff, type CompactionRequest } from "../shared/compaction-request.ts";
 import { formatCompactDuration } from "../shared/duration.ts";
 import { listenForAttention, type AttentionKind } from "../shared/human-attention.ts";
 import { t } from "../shared/i18n/index.ts";
@@ -178,7 +178,8 @@ export function registerTurnNotifications(pi: ExtensionAPI, notify: Notifier, no
 		const handler = createTurnNotify(notify, now);
 		const offHandoff = pi.events.on(COMPACTION_HANDOFF, value => {
 			const signal = value as CompactionHandoff;
-			if (signal?.request?.sessionManager !== manager || signal.request.sessionId !== id || manager.getSessionId() !== id) return;
+			if (signal?.request?.sessionManager !== manager || signal.request.sessionId !== id) return;
+			if (signal.kind === "hold" && !matchesCompaction(signal.request, ctx)) return;
 			handler.handoff(signal);
 		});
 		const offAttention = listenForAttention(key, handler.attention);

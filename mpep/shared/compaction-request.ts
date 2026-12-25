@@ -45,6 +45,68 @@ export const COMPACTION_REQUEST = "mpep:compaction-request:v1";
 export interface CompactionRequest {
 	readonly sessionManager: ExtensionContext["sessionManager"];
 	readonly sessionId: string;
+	/** Absent on legacy v1 notifications. This is an in-process identity, not wire data. */
+	readonly owner?: { readonly runner: object; readonly header: object | null };
+}
+
+type CompactionContext = Partial<Pick<ExtensionContext, "sessionManager" | "modelRegistry">>;
+
+/** Pi 1.11 creates a registry facade per runner, even for a shared model runtime.
+ * A manager can also be repointed to another archive with the very same ID. */
+export function compactionIdentity(ctx: ExtensionContext) {
+	const manager = ctx.sessionManager;
+	return {
+		sessionManager: manager,
+		sessionId: manager.getSessionId(),
+		owner: { runner: ctx.modelRegistry ?? manager, header: manager.getHeader?.() ?? null },
+	};
+}
+
+/** Direct SDK disposal invalidates context getters and the bus without a shutdown event. */
+export function compactionRunner(ctx: CompactionContext): object | undefined {
+	try {
+		return ctx.modelRegistry ?? ctx.sessionManager;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Compare the binding, not the request generation. A terminal event must also
+ * carry the original request object; equal bindings alone never authorize it. */
+export function matchesCompaction(request: CompactionRequest | undefined, ctx: CompactionContext | undefined): boolean {
+	if (!request || !ctx) return false;
+	const runner = compactionRunner(ctx);
+	if (!runner || (request.owner && request.owner.runner !== runner)) return false;
+	const manager = ctx.sessionManager;
+	return request.sessionManager === manager && request.sessionId === manager.getSessionId() &&
+		(!request.owner || request.owner.header === (manager.getHeader?.() ?? null));
+}
+
+// Pi may load a separate copy of this module per extension. Only the legacy
+// read-only indicator is aggregate; never use that boolean to route a notice.
+export const PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
+const PENDING_RUNNERS = Symbol.for("mpep.compact-forewarn.pending-runners.v1");
+const shared = globalThis as typeof globalThis & {
+	[PENDING_SLOT]?: boolean;
+	[PENDING_RUNNERS]?: { byRunner: WeakMap<object, CompactionRequest>; count: number };
+};
+const pending = shared[PENDING_RUNNERS] ??= { byRunner: new WeakMap<object, CompactionRequest>(), count: 0 };
+
+export function publishCompaction(request: ReturnType<typeof compactionIdentity>): () => void {
+	const { runner } = request.owner;
+	if (!pending.byRunner.has(runner)) pending.count++;
+	pending.byRunner.set(runner, request);
+	shared[PENDING_SLOT] = true;
+	return () => {
+		if (pending.byRunner.get(runner) !== request) return;
+		pending.byRunner.delete(runner);
+		shared[PENDING_SLOT] = --pending.count > 0;
+	};
+}
+
+export function hasPendingCompaction(ctx: ExtensionContext): boolean {
+	const runner = compactionRunner(ctx);
+	return !!runner && matchesCompaction(pending.byRunner.get(runner), ctx);
 }
 
 export interface CompactionClaim {

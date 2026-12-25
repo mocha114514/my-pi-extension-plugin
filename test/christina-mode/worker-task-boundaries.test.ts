@@ -92,7 +92,7 @@ type Outcome = "success" | "failure" | "cancel" | "handled" | "native" | "abort-
 /** Run the real tool, Pi's settlement/compaction hooks and both queues. Only
  * model output and the summary are synthetic. Short history exercises Pi's
  * non-cancellation error path without contacting a summarization provider. */
-async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
+async function compactionRun(t: TestContext, outcome: Outcome, worker = true, rebind = false) {
 	const cwd = mkdtempSync(join(tmpdir(), "christina-compact-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = cwd;
@@ -119,6 +119,13 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 			pi => registerTurnNotifications(pi, (_title, body) => notifications.push(body)),
 			...(worker ? [registerWorkerTaskBoundaries] : []), compactForewarn,
 			pi => {
+				// Exercise both sides of the commit and the worker's asynchronous input preflight.
+				if (rebind) {
+					pi.on("tool_execution_end", () => bind());
+					pi.on("session_before_compact", () => bind());
+					pi.on("session_compact", () => bind());
+					pi.on("input", async event => { if (event.source === "extension") await bind(); });
+				}
 				let starts = 0;
 				pi.on("before_agent_start", async () => {
 					if (++starts === 2 && abortStart) {
@@ -190,7 +197,7 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 	let noticeId = 0;
 	const phases: string[] = [];
 	const errors: string[] = [];
-	await session.bindExtensions({
+	const bind = () => session.bindExtensions({
 		mode: "rpc",
 		uiContext: { notify(message: string) {
 			inject({ type: "extension_ui_request", id: String(++noticeId), method: "notify", message });
@@ -199,6 +206,7 @@ async function compactionRun(t: TestContext, outcome: Outcome, worker = true) {
 		} } as ExtensionUIContext,
 		onError: err => errors.push(err.error),
 	});
+	await bind();
 	assert.ok(session.getActiveToolNames().includes("request_compaction"));
 	assert.ok(!session.getCallableToolNames().includes("request_compaction"), "codemode must not swallow terminate");
 	const inputs: string[] = [];
@@ -383,6 +391,24 @@ test("C14: rejected preparation after withdrawal still terminates the handoff on
 	assert.deepEqual(phases, ["start", "accepted", "aborted"]);
 	assert.equal(settlements, 1);
 });
+
+for (const worker of [false, true]) {
+	for (const outcome of ["success", "failure", "native", "boundary", "cancel"] as const) {
+		test(`J05: UI rebind preserves the original ${outcome} outcome (worker=${worker})`, { timeout: 10_000 }, async t => {
+			const { inputs, phases } = await compactionRun(t, outcome, worker, true);
+			const cancelled = outcome === "cancel";
+			const after = !worker || cancelled || outcome === "boundary" ? []
+				: outcome === "success" ? ["B", "C", "D"] : ["B", "C"];
+			if (cancelled) assert.deepEqual(inputs, ["A"]);
+			else {
+				assert.match(inputs[1], outcome === "failure" ? /compaction failed/ : /completed successfully/);
+				assert.deepEqual([inputs[0], ...inputs.slice(2)], ["A", ...after]);
+			}
+			assert.deepEqual(phases, !worker ? [] : cancelled ? ["start", "accepted", "aborted"]
+				: ["start", "accepted", "resume", "start", ...after.map(() => "followUp")]);
+		});
+	}
+}
 
 for (const outcome of ["success", "failure", "native"] as const) {
 	test(`C5: ${outcome} resumes exactly once before FIFO follow-ups`, { timeout: 10_000 }, async t => {

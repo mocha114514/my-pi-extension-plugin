@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { askResultDetails, createAskCard, provideAskBridge, readAskChannel } from "../shared/ask.ts";
-import { COMPACTION_HANDOFF, type CompactionHandoff } from "../shared/compaction-request.ts";
+import { COMPACTION_HANDOFF, matchesCompaction, type CompactionHandoff } from "../shared/compaction-request.ts";
 import { reportAttention } from "../shared/human-attention.ts";
 import { AskInbox } from "./core.ts";
 import { AskDelivery } from "./delivery.ts";
@@ -46,6 +46,7 @@ function syncAttention(session: Binding, ctx: ExtensionContext, phase: "commit" 
 /** Keep the transport and UI local to this extension runtime, not the shared import. */
 export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env: NodeJS.ProcessEnv): () => void {
 	let current: Binding | undefined;
+	let handoffContext: ExtensionContext | undefined;
 
 	function matches(session: Binding, ctx: ExtensionContext): boolean {
 		return session.manager === ctx.sessionManager && session.sessionId === ctx.sessionManager.getSessionId();
@@ -59,6 +60,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 	function retire(): void {
 		const previous = current;
 		current = undefined;
+		handoffContext = undefined;
 		if (!previous) return;
 		previous.unpublish();
 		previous.inbox.clear();
@@ -84,6 +86,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			current = { manager, sessionId, inbox, unpublish, attention: new Map() };
 		}
 
+		handoffContext = ctx;
 		// SDK UI rebinding can emit session_start again for the same session.
 		// Keep its questions and host bindings, but retire the old UI callbacks.
 		const session = current;
@@ -178,6 +181,8 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			const signal = value as CompactionHandoff;
 			if (!current || signal?.request?.sessionManager !== current.manager ||
 				signal.request.sessionId !== current.sessionId) return;
+			// Delivery closes only the exact hold, even if its header was replaced.
+			if (signal.kind === "hold" && !matchesCompaction(signal.request, handoffContext)) return;
 			current.inbox.delivery.observeHandoff(signal);
 		}),
 		pi.on("session_before_tree", (_event, ctx) => delivery(ctx)?.beforeTree()),

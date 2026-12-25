@@ -22,6 +22,7 @@ import type { TUI } from "@earendil-works/pi-tui";
 import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
+import { hasPendingCompaction } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
@@ -79,7 +80,6 @@ const WORKER_APIS_SLOT = Symbol.for("mpep.christina-mode.worker-apis.v1");
 const globals = globalThis as unknown as Record<symbol, unknown>;
 const registeredWorkerApis = (globals[WORKER_APIS_SLOT] ??= new WeakSet<object>()) as WeakSet<object>;
 
-const COMPACT_PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
 const REMIND_TYPE = "mpep-christina-remind";
 const NOTICE_TYPE = "mpep-christina-notice";
 const CHRISTINA_TOOL_NAMES = CHRISTINA_TOOL_NAME_SET;
@@ -434,7 +434,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				if (!live.length) { scheduleFlushHeldNotices(); return; }
-				const passive = Boolean(globals[COMPACT_PENDING_SLOT]);
+				const passive = hasPendingCompaction(currentCtx);
 				const issuedAt = new Date().toISOString();
 				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(live, issuedAt) };
 				// Passive appends bypass extension hooks. Both idle triggers and

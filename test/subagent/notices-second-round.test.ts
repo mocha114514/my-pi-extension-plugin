@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { COMPACTION_HANDOFF, type CompactionHandoff } from "../../mpep/shared/compaction-request.ts";
+import { COMPACTION_HANDOFF, compactionIdentity, type CompactionHandoff } from "../../mpep/shared/compaction-request.ts";
 import { DELETE_CANCEL_PREFIX, encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
 import { DeleteApprovalBroker, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approval/broker.ts";
@@ -63,8 +63,8 @@ function noticeBus() {
 	};
 }
 
-function noticeRunner(events = noticeBus()) {
-	const sessionManager = { getSessionId: () => "shared-id" } as ExtensionContext["sessionManager"];
+function noticeRunner(events = noticeBus(), owner?: ExtensionContext) {
+	const sessionManager = owner?.sessionManager ?? { getSessionId: () => "shared-id" } as ExtensionContext["sessionManager"];
 	let idle = true;
 	const listeners = new Map<string, (event: object) => unknown>();
 	const messages: Array<{ content: string; details?: unknown }> = [];
@@ -79,7 +79,7 @@ function noticeRunner(events = noticeBus()) {
 	};
 	const emit = (type: string, fields = {}) => listeners.get(type)?.({ type, ...fields });
 	return {
-		...installSubagentNotices(pi as unknown as ExtensionAPI, () => ({ isIdle: () => idle, sessionManager })),
+		...installSubagentNotices(pi as unknown as ExtensionAPI, () => ({ isIdle: () => idle, sessionManager, modelRegistry: owner?.modelRegistry })),
 		request: () => ({ sessionManager, sessionId: sessionManager.getSessionId() }),
 		sent,
 		emit,
@@ -187,6 +187,29 @@ test("only the runner that requested compaction suppresses wakes, including the 
 	a.setIdle(true);
 	t.mock.timers.tick(250);
 	assert.deepEqual(a.sent.at(-1), { content: "during compaction", triggerTurn: true });
+});
+
+test("C12: another runner's first hold or cancellation cannot release our notice guard", () => {
+	const bus = noticeBus();
+	let header = {};
+	const manager = { getSessionId: () => "shared-id", getHeader: () => header };
+	const context = () => ({ sessionManager: manager, modelRegistry: {} }) as ExtensionContext;
+	const local = context();
+	const runner = noticeRunner(bus, local);
+	const own = compactionIdentity(local);
+	const peer = compactionIdentity(context());
+	runner.startRequest();
+	bus.handoff({ kind: "hold", request: peer });
+	bus.handoff({ kind: "hold", request: own });
+	runner.endRequest();
+	bus.handoff({ kind: "cancelled", request: peer });
+	bus.handoff({ kind: "cancelled", request: { ...own } });
+	runner.queue("still waiting");
+	header = {}; // Replacement can precede the original cancellation.
+	bus.handoff({ kind: "cancelled", request: own });
+	runner.queue("ready");
+	assert.deepEqual(runner.sent.map(message => message.triggerTurn), [false, true]);
+	assert.equal(bus.count(), 0);
 });
 
 test("boundary handoff releases only its own queued request without a session_compact event", () => {

@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	COMPACTION_REQUEST, type CompactionClaim, type CompactionRequest, type CompactionSignal,
+	COMPACTION_REQUEST, compactionIdentity, matchesCompaction,
+	type CompactionClaim, type CompactionRequest, type CompactionSignal,
 } from "../../../shared/compaction-request.ts";
 import { registerQueueWithdrawal } from "./withdrawal.ts";
 import { installWorkerTaskQueue } from "./runtime.ts";
@@ -35,6 +36,7 @@ type Binding = NonNullable<ReturnType<ReturnType<typeof installWorkerTaskQueue>[
 /** Only the live worker may reserve the original notice. The other end of the
  * RPC pipe needs a serial and outcome, never the notice or a session object. */
 function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding) {
+	const owner = compactionIdentity(ctx);
 	let active: {
 		request: CompactionRequest;
 		claim: CompactionClaim;
@@ -50,8 +52,11 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
 	const detach = pi.events.on(COMPACTION_REQUEST, value => {
 		const signal = value as CompactionSignal;
 		const request = signal?.request;
-		if (!request || request.sessionManager !== ctx.sessionManager ||
-			request.sessionId !== ctx.sessionManager.getSessionId()) return;
+		if (!request) return;
+		// A manager can change headers before the next bind. Only the exact
+		// original request may release that reservation, never start a new run.
+		if (signal.kind === "cancelled") return finish(request, signal.reason);
+		if (!matchesCompaction(owner, ctx) || !matchesCompaction(request, ctx)) return;
 		if (signal.kind === "accepted") {
 			if (active || typeof signal.claim !== "function") return;
 			const hold = binding.hold();
@@ -61,7 +66,6 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
 			active = { request, hold, claim };
 			notify(ctx, { kind: "compaction", sessionId: request.sessionId, requestId: hold.requestId, phase: "accepted" });
 		} else if (active?.request === request) {
-			if (signal.kind === "cancelled") return finish(request, signal.reason);
 			if (signal.kind !== "resume") return;
 			const text = active.claim.take();
 			if (text !== undefined) active.hold.resume(text, result => finish(request, result));
@@ -75,6 +79,9 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
 		finish(request, "aborted");
 	};
 	return {
+		// After take(), only this exact hold owns the asynchronous preflight.
+		retains: (next: ExtensionContext) => !!active && matchesCompaction(owner, next),
+		cancel,
 		withdrawn(nonce: string) {
 			if (active?.hold.starting) active.hold.markWithdrawal(nonce);
 			else cancel();
@@ -93,10 +100,14 @@ export function registerWorkerTaskBoundaries(pi: ExtensionAPI): void {
 	const queue = installWorkerTaskQueue();
 	let requests: ReturnType<typeof bindRequests> | undefined;
 	pi.on("session_start", (_event, ctx) => {
+		// Rebinding the UI does not replace a live reservation. Pi resolves
+		// ctx.ui lazily; the separate withdrawal listener still renews its token.
+		if (requests?.retains(ctx)) return;
 		requests?.dispose();
 		const binding = queue.configure(ctx) && pi.events && queue.bindCompactionQueue(ctx);
 		requests = binding ? bindRequests(pi, ctx, binding) : undefined;
 	});
+	pi.on("session_tree", () => requests?.cancel());
 	pi.on("session_shutdown", () => {
 		requests?.dispose();
 		requests = undefined;

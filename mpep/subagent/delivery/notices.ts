@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../../shared/compaction-request.ts";
+import { COMPACTION_HANDOFF, matchesCompaction, type CompactionHandoff, type CompactionRequest } from "../../shared/compaction-request.ts";
 import { SteerReceipts } from "../../shared/steer-receipts.ts";
 import { NOTICE_TYPE, QueuedNotices, type Notice, type SubagentNoticeGuard } from "./queued-notices.ts";
 
@@ -23,7 +23,7 @@ function omittedAfterRun(manager: ExtensionContext["sessionManager"], entryId: s
 /** One notice queue per extension runner; no process-wide compaction state. */
 export function installSubagentNotices(
 	pi: Pick<ExtensionAPI, "on" | "sendMessage"> & Partial<Pick<ExtensionAPI, "events">>,
-	getContext: () => Pick<ExtensionContext, "isIdle"> & Partial<Pick<ExtensionContext, "sessionManager">> | undefined,
+	getContext: () => Pick<ExtensionContext, "isIdle"> & Partial<Pick<ExtensionContext, "sessionManager" | "modelRegistry">> | undefined,
 	finishRecoveryProjection?: (context: ExtensionContext, accepted: boolean) => void,
 ) {
 	const checkingCalls = new Set<string>();
@@ -145,10 +145,9 @@ export function installSubagentNotices(
 	};
 	const observeHandoff = (value: unknown) => {
 		const signal = value as CompactionHandoff;
-		const manager = getContext()?.sessionManager;
-		if (!manager || signal?.request?.sessionManager !== manager || signal.request.sessionId !== manager.getSessionId()) return;
+		if (!signal?.request) return;
 		if (signal.kind === "hold") {
-			if (checkingCalls.size && !request) request = signal.request;
+			if (checkingCalls.size && !request && matchesCompaction(signal.request, getContext())) request = signal.request;
 			return;
 		}
 		if (signal.request !== request || !["continued", "cancelled", "resume"].includes(signal.kind)) return;

@@ -9,7 +9,7 @@ import {
 	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
 	type AgentSession, type EventBus, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { COMPACTION_HANDOFF, type CompactionHandoff } from "../../mpep/shared/compaction-request.ts";
+import { COMPACTION_HANDOFF, compactionIdentity, type CompactionHandoff } from "../../mpep/shared/compaction-request.ts";
 import { t as translate } from "../../mpep/shared/i18n/index.ts";
 import { registerTurnNotifications } from "../../mpep/turn-notify/index.ts";
 import { assistant } from "./compaction-fixture.ts";
@@ -127,6 +127,25 @@ test("notify SDK: hold, resume and matching extension input survive same-runner 
 	await a.end();
 	await a.settle();
 	assert.deepEqual(a.bodies, [completed("8s")]);
+});
+
+test("C12: a hold on a shared manager only silences the requesting runner", async t => {
+	const { create, advance, handoff } = await fixture(t);
+	const a = await create();
+	const b = await create(1, a.manager);
+	await a.bind();
+	await b.bind();
+	await a.start();
+	await b.start();
+	advance(1);
+	const request = compactionIdentity(a.runner.createContext());
+	handoff({ kind: "hold", request });
+	await a.end();
+	await b.end();
+	await a.settle();
+	await b.settle();
+	assert.deepEqual(a.bodies, []);
+	assert.deepEqual(b.bodies, [completed("1s")]);
 });
 
 test("notify SDK: two factories on one runner settle once and retire the single listener", async t => {

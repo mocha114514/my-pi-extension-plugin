@@ -6,6 +6,10 @@ import {
 	COMPACTION_HANDOFF,
 	COMPACTION_REQUEST,
 	CompactionCursor,
+	compactionIdentity,
+	compactionRunner,
+	matchesCompaction,
+	publishCompaction,
 	type CompactionHandoff,
 	type CompactionRequest,
 	type CompactionSignal,
@@ -41,16 +45,8 @@ const TOOL_NAME = "request_compaction";
 const ENTRY_TYPE = "compact-forewarn";
 const DEFAULT_MARGIN_TOKENS = 30_000;
 
-/**
- * Cross-plugin slot: while a compaction request is queued and waiting for the
- * session to go idle, this flag is true. The subagent plugin reads it to
- * switch its completion notices to silent delivery (no triggerTurn), so a
- * doorbell cannot keep postponing the settle the queued compaction waits for.
- * (Plugins cannot import each other; a globalThis symbol is the established
- * channel in this suite.)
- */
-export const PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
-const sharedState = globalThis as unknown as Record<symbol, boolean | undefined>;
+// Keep the v1 boolean export for existing read-only observers.
+export { PENDING_SLOT } from "../shared/compaction-request.ts";
 
 /**
  * The reminder is always English: it is an instruction for the model, not UI
@@ -93,6 +89,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	let pendingInstructions: string | undefined;
 	let marginTokens = DEFAULT_MARGIN_TOKENS;
 	let current: CompactionRequest | undefined;
+	let unpublish: (() => void) | undefined;
+	let detachAbort: (() => void) | undefined;
 	let deferredOnly: (() => boolean) | undefined;
 	let nativeOutcome: "completed" | "aborted" | undefined;
 	const nativeContinuation = new NativeCompactionContinuation();
@@ -105,11 +103,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	// notification observer never has to take Christina's one-shot claim.
 	let held: CompactionRequest | undefined;
 	const signalHandoff = (signal: CompactionHandoff) => pi.events.emit(COMPACTION_HANDOFF, signal);
-	const hold = (ctx: ExtensionContext) => {
-		const request = { sessionManager: ctx.sessionManager, sessionId: ctx.sessionManager.getSessionId() };
+	const hold = (request: CompactionRequest) => {
 		held = request;
 		signalHandoff({ kind: "hold", request });
-		return request;
 	};
 	const release = (kind: "cancelled" | "continued" | "resume", text?: string) => {
 		const request = held;
@@ -123,16 +119,25 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		pending = false;
 		compactionStarted = false;
 		pendingInstructions = undefined;
-		sharedState[PENDING_SLOT] = false;
+		unpublish?.();
+		unpublish = undefined;
 	};
 
 	const emit = (signal: CompactionSignal) => pi.events?.emit(COMPACTION_REQUEST, signal);
-	const cancel = (reason: "aborted" | "failed" | "continued") => {
+	const cancel = (reason: "aborted" | "failed" | "continued", source?: ExtensionContext) => {
 		const request = current;
+		detachAbort?.();
+		detachAbort = undefined;
 		current = undefined;
 		deferredOnly = undefined;
 		nativeOutcome = undefined;
 		resetCompactionRequest();
+		// A delayed callback may outlive the runner. Retire locally in that
+		// case; a live runner with a replaced header still owns its old holds.
+		if (source && !compactionRunner(source)) {
+			held = undefined;
+			return;
+		}
 		release(reason === "continued" ? "continued" : "cancelled");
 		if (request) emit({ kind: "cancelled", request, reason });
 	};
@@ -140,9 +145,24 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	// Pi delivers event-bus listeners synchronously up to their first await. Only
 	// the first claimant can take this notice, and only while resume is emitted.
 	let offered: string | undefined;
-	const accept = (ctx: ExtensionContext) => {
-		const request = hold(ctx);
+	const accept = (ctx: ExtensionContext, signal: AbortSignal | undefined) => {
+		const request = compactionIdentity(ctx);
+		// SDK prompts can precede the first UI bind. A cut already in the
+		// journal at acceptance cannot fulfill a newly authorized request.
+		binding ??= request;
+		cursor.bind(ctx);
 		current = request;
+		unpublish = publishCompaction(request);
+		hold(request);
+		if (current !== request) return;
+		// A normal settlement clears ctx.signal. Only an explicit abort of
+		// this call revokes it; never sample a later run's signal instead.
+		const abort = () => { if (current === request) cancel("aborted", ctx); };
+		if (signal) {
+			if (signal.aborted) return abort();
+			signal.addEventListener("abort", abort, { once: true });
+			detachAbort = () => signal.removeEventListener("abort", abort);
+		}
 		let open = true;
 		emit({
 			kind: "accepted", request,
@@ -156,16 +176,16 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 						offered = undefined;
 						return text;
 					},
-					cancel() { if (current === request) cancel("aborted"); },
+					cancel: abort,
 				};
 			},
 		});
 		open = false;
 	};
 
-	const resume = (request: CompactionRequest, text: string) => {
+	const resume = (ctx: ExtensionContext, request: CompactionRequest, text: string) => {
 		if (current !== request) return;
-		if (request.sessionManager.getSessionId() !== request.sessionId) return cancel("aborted");
+		if (!matchesCompaction(request, ctx)) return cancel("aborted", ctx);
 		resetCompactionRequest();
 		nativeOutcome = undefined;
 		offered = text;
@@ -175,6 +195,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (current !== request) return;
 		// A detached claimant is not permission to send into a different binding.
 		if (deferredOnly && !taken) return cancel("failed");
+		detachAbort?.();
+		detachAbort = undefined;
 		current = undefined;
 		deferredOnly = undefined;
 		release("resume", text);
@@ -195,10 +217,10 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		try {
 			ctx.compact({
 				customInstructions: pendingInstructions,
-				onComplete: () => resume(request, buildCompactionCompletedNotice(new Date().toISOString())),
+				onComplete: () => resume(ctx, request, buildCompactionCompletedNotice(new Date().toISOString())),
 				// A failed compaction still needs the original continuation. An abort
 				// invalidates this request in session_compact_failed before onError.
-				onError: () => resume(request,
+				onError: () => resume(ctx, request,
 					"[System Notice: The requested context compaction failed or was aborted, so no compaction took " +
 						"place. Continue your work normally; you may call request_compaction again at the next clean " +
 						"boundary if the forewarning is still relevant.]",
@@ -257,7 +279,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 				}),
 			),
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if (pending || current) {
 				// Same-batch duplicates must also terminate. One non-terminating
 				// result keeps the whole batch alive and the run continues.
@@ -268,15 +290,11 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 				};
 			}
 			pending = true;
-			// Published for the subagent plugin: from here until the compaction
-			// settles, notices must not ring the doorbell (see PENDING_SLOT).
-			sharedState[PENDING_SLOT] = true;
-			accept(ctx);
-
 			const nextSteps = (params as { next_steps?: string }).next_steps?.trim();
 			pendingInstructions = nextSteps
 				? `Prioritize preserving the current progress and these remaining tasks: ${nextSteps}`
 				: undefined;
+			accept(ctx, signal ?? ctx.signal);
 
 			return {
 				content: [{
@@ -291,7 +309,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	});
 
 	const bindBranch = (ctx: ExtensionContext, rebind = false) => {
-		cursor.bind(ctx);
+		// A UI bind may fall between a boundary commit and its observation.
+		// Do not consume that cut or retire the original callback/claim.
+		if (!rebind) cursor.bind(ctx);
 		const previousCycle = warnings.details().compactionId;
 		warnings.bind(ctx);
 		// bindExtensions re-emits startup even during a run. Keep the live
@@ -301,14 +321,14 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			armed = warnings.hasCurrent(ctx);
 			checkFinalText = false;
 		}
-		cancel("aborted");
-		nativeContinuation.reset();
+		if (!rebind) {
+			cancel("aborted");
+			nativeContinuation.reset();
+		}
 	};
 	pi.on("session_start", (_event, ctx) => {
-		const sessionManager = ctx.sessionManager;
-		const sessionId = sessionManager.getSessionId();
-		bindBranch(ctx, binding?.sessionManager === sessionManager && binding.sessionId === sessionId);
-		binding = { sessionManager, sessionId };
+		bindBranch(ctx, matchesCompaction(binding, ctx));
+		binding = compactionIdentity(ctx);
 	});
 	pi.on("session_tree", (_event, ctx) => bindBranch(ctx));
 
@@ -403,7 +423,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			hasPendingMessages: ctx.hasPendingMessages() && !deferredOnly?.(),
 		}, new Date().toISOString());
 		if (nativeOutcome === "completed" && current) {
-			if (notice) resume(current, notice);
+			if (notice) resume(ctx, current, notice);
 			else cancel("continued");
 		} else if (notice) {
 			nativeOutcome = undefined;
@@ -443,6 +463,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	// event in Pi 1.11. It fulfils a queued request but does not itself imply
 	// a recovery retry. If Pi continues, message_start cancels the extra wake.
 	function observeCompaction(ctx: ExtensionContext, reason: string, willRetry: boolean): void {
+		if (held && !matchesCompaction(held, ctx)) return cancel("aborted");
 		const id = cursor.take(ctx);
 		if (!id) return;
 		warnings.bind(ctx);
@@ -450,7 +471,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		const supplement = nativeContinuation.observeCompaction({ id, reason, willRetry }, requestQueued);
 		if (requestQueued || supplement) {
 			nativeOutcome = "completed";
-			if (!held) hold(ctx);
+			if (!held) hold(compactionIdentity(ctx));
 		}
 		steers.clear();
 		armed = false;
