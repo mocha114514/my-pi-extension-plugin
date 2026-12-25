@@ -7,6 +7,7 @@ import {
 	type VisibleRows,
 } from "./editor-reflow.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 import {
 	editorPadding,
 	logicalColumn,
@@ -70,6 +71,7 @@ interface SelectionSnapshot {
 }
 
 interface ClipboardRequest {
+	source: "keyboard" | "right";
 	editor: StylizedDesignEditor;
 	id: symbol;
 	selection: SelectionSnapshot;
@@ -108,6 +110,9 @@ export class StylizedDesignEditor extends CustomEditor {
 	private ctrlCPending: { timer: NodeJS.Timeout } | null = null;
 	private internalSelection: InternalSelection | null = null;
 	private latestClipboardRequest: symbol | undefined;
+	private pasteRenderer?: object;
+	private releasePasteHooks?: () => void;
+	private rightPress?: { clear?: InternalSelection };
 	private pasteReplacement?: { range: EditorRange; previousCounter: number };
 	private drag?: ReturnType<typeof watchEditorDrag>;
 	private version = 0;
@@ -158,6 +163,91 @@ export class StylizedDesignEditor extends CustomEditor {
 			}
 			insertText(text);
 		};
+		this.bindWindowsPaste();
+	}
+
+	private startClipboardPaste(source: ClipboardRequest["source"], start: () => void): void {
+		const request: ClipboardRequest = {
+			source,
+			editor: this,
+			id: Symbol(),
+			selection: this.snapshotSelection(this.getActiveEditorRange()),
+		};
+		this.latestClipboardRequest = request.id;
+		// Pi starts its async read synchronously. The continuation inherits
+		// this request, independent of the order in which reads complete.
+		return clipboardContext.run(request, start);
+	}
+
+	private takeClipboardPaste(request: ClipboardRequest): boolean {
+		if (request.editor !== this || request.id !== this.latestClipboardRequest) return false;
+		this.latestClipboardRequest = undefined;
+		return this.isCurrentSelection(request.selection);
+	}
+
+	private bindWindowsPaste(): void {
+		if (process.platform !== "win32" || this.disposed) return;
+		// Pi's stable TUI reference follows mode switches. Only decorate the
+		// concrete fullscreen instance, never the shared prototype or the proxy.
+		const host = this.tui.valueOf() as TuiAltScreen;
+		if (this.pasteRenderer === host) return;
+		this.releasePasteHooks?.();
+		this.releasePasteHooks = undefined;
+		this.pasteRenderer = host;
+		const required = [
+			"onRightClickPaste", "getFocusedComponent", "setFocusInternal", "handleViewportInput", "beforeTerminalStop",
+		];
+		if (host.mode !== "fullscreen" || !required.every(key => typeof Reflect.get(host, key) === "function")) return;
+
+		const invalidate = () => { this.latestClipboardRequest = undefined; };
+		const releaseInput = wrapMethod<TuiAltScreen, [string], unknown>(host, "handleViewportInput", (next, data) => {
+			// Pi consumes terminal focus reports before later input listeners.
+			if (data === "\x1b[O") invalidate();
+			const pending = this.latestClipboardRequest;
+			if ((!this.internalSelection && !pending) || !data.startsWith("\x1b[<")) return next(data);
+			const tui = this.selectionTui;
+			const { selectionAnchor, selectionFocus } = tui;
+
+			// Component dispatch precedes Pi's paste decision. Defer only the
+			// right press's Ctrl+A cleanup until that synchronous decision is known.
+			const previous = this.rightPress;
+			const press: { clear?: InternalSelection } = {};
+			this.rightPress = press;
+			try {
+				return next(data);
+			} finally {
+				this.rightPress = previous;
+				if (press.clear && this.internalSelection === press.clear) this.clearInternalSelection();
+				// A transcript gesture can start and disappear before delivery without
+				// ever reaching the editor. Reflow, in contrast, retains both points.
+				if (pending && pending === this.latestClipboardRequest &&
+					(selectionAnchor !== tui.selectionAnchor || selectionFocus !== tui.selectionFocus)) invalidate();
+			}
+		});
+		const releasePaste = wrapMethod<TuiAltScreen, [], void>(host, "onRightClickPaste", next => {
+			// Only Pi decides whether a click starts a read and which component
+			// receives it. This includes clicks outside the editor's own box.
+			if (host.getFocusedComponent() !== this || this.tui.valueOf() !== host) return next();
+			if (this.rightPress) this.rightPress.clear = undefined;
+			this.version++;
+			return this.startClipboardPaste("right", next);
+		});
+		const releaseFocus = wrapMethod<TuiAltScreen, [unknown], void>(host, "setFocusInternal", (next, options) => {
+			// Checking only at delivery misses an overlay that opened and closed.
+			next(options);
+			if (host.getFocusedComponent() !== this) invalidate();
+		});
+		const releaseStop = wrapMethod<TuiAltScreen, [unknown], void>(host, "beforeTerminalStop", (next, options) => {
+			invalidate();
+			return next(options);
+		});
+		this.releasePasteHooks = () => {
+			invalidate();
+			releaseStop();
+			releaseFocus();
+			releasePaste();
+			releaseInput();
+		};
 	}
 
 	private removePasteSeparator(text: string, previousCounter: number): string {
@@ -196,11 +286,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	override insertTextAtCursor(text: string): void {
 		if (!text || this.disposed) return;
 		const request = clipboardContext.getStore();
-		if (request) {
-			if (request.editor !== this || request.id !== this.latestClipboardRequest ||
-				!this.isCurrentSelection(request.selection)) return;
-			this.latestClipboardRequest = undefined;
-		}
+		if (request && (request.source !== "keyboard" || !this.takeClipboardPaste(request))) return;
 		if (!request) this.resetEditorSelection();
 		this.version++;
 		super.insertTextAtCursor(text);
@@ -208,6 +294,9 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	dispose(): void {
 		this.disposed = true;
+		this.releasePasteHooks?.();
+		this.releasePasteHooks = undefined;
+		this.pasteRenderer = undefined;
 		if (this.drag) this.resetNativeEditorSelection();
 		this.cancelExit();
 		this.internalSelection = null;
@@ -677,23 +766,31 @@ export class StylizedDesignEditor extends CustomEditor {
 		}
 	}
 
+	private receiveBracketedPaste(data: string, range: EditorRange | null): void {
+		this.cancelExit();
+		this.version++;
+		// Only Pi's decoder sees the payload. Resolve the old selection before
+		// registering a paste ID that could also occur literally in the draft.
+		const previous = this.pasteReplacement;
+		this.pasteReplacement = range ? { range, previousCounter: this.insertionInternals.pasteCounter } : undefined;
+		try {
+			Editor.prototype.handleInput.call(this, data);
+		} finally {
+			this.pasteReplacement = previous;
+		}
+	}
+
 	override handleInput(data: string): void {
 		if (this.disposed) return;
 		if (this.insertionInternals.isInPaste || data.includes(PASTE_START)) {
-			this.cancelExit();
-			this.version++;
-			// A paste chunk can itself look like a shortcut. Only the Editor's
-			// bracketed-paste decoder should see it, not CustomEditor's shortcuts.
-			// Pi registers a large paste before insertion. Resolve the old selection
-			// while a literal matching the incoming ID is still ordinary text.
-			const previous = this.pasteReplacement;
-			const range = this.getActiveEditorRange();
-			this.pasteReplacement = range ? { range, previousCounter: this.insertionInternals.pasteCounter } : undefined;
-			try {
-				return Editor.prototype.handleInput.call(this, data);
-			} finally {
-				this.pasteReplacement = previous;
+			const request = clipboardContext.getStore();
+			if (request?.source === "right") {
+				// Reject stale packets before touching Pi's decoder, undo stack or
+				// the current selection. Do not tag callbacks triggered by insertion.
+				if (!this.takeClipboardPaste(request)) return;
+				return clipboardContext.exit(() => this.receiveBracketedPaste(data, request.selection.range));
 			}
+			return this.receiveBracketedPaste(data, this.getActiveEditorRange());
 		}
 		if (data.startsWith("\x1b") && isKeyRelease(data)) return;
 		const tui = this.selectionTui;
@@ -713,9 +810,7 @@ export class StylizedDesignEditor extends CustomEditor {
 			// using this key must not inherit selection replacement privileges.
 			this.version++;
 			if (this.onExtensionShortcut?.(data)) return;
-			const request = { editor: this, id: Symbol(), selection: this.snapshotSelection(this.getActiveEditorRange()) };
-			this.latestClipboardRequest = request.id;
-			return clipboardContext.run(request, () => this.onPasteImage?.());
+			return this.startClipboardPaste("keyboard", () => this.onPasteImage?.());
 		}
 		if (matches("tui.editor.historyPrevious") || matches("tui.editor.historyNext")) return this.dispatchNative(data);
 		if (!clearing && !matches("app.message.copy") && !interrupt) {
@@ -808,6 +903,10 @@ export class StylizedDesignEditor extends CustomEditor {
 		}
 		if (event.type === "wheel" && event.wheelDelta) return this.scrollByWheel(event.wheelDelta);
 		if (event.type !== "press") return;
+		if (event.button === "right" && this.rightPress && this.internalSelection) {
+			this.rightPress.clear = this.internalSelection;
+			return;
+		}
 		this.clearInternalSelection();
 		if (event.button !== "left") return;
 
@@ -972,6 +1071,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	}
 
 	render(width: number): string[] {
+		this.bindWindowsPaste();
 		// Pi reapplies thinking colors; keep normal input neutral and preserve command-mode colors.
 		if (!this.getText().trimStart().startsWith("!")) {
 			this.borderColor = this.normalBorderColor;

@@ -59,6 +59,7 @@ function fixture(
 	width = 48,
 	height = 14,
 	copyResult?: (text: string) => Promise<boolean | string>,
+	onRightClickPaste?: () => void,
 ) {
 	// The coding agent exports its manager only as a type. Use the actual TUI
 	// key matcher with the relevant app defaults, without loading user settings.
@@ -77,6 +78,7 @@ function fixture(
 	const copied: string[] = [];
 	const tui = new TuiAltScreen(terminal, true, undefined, {
 		copyOnSelect: false,
+		onRightClickPaste,
 		copySelection: async (text) => {
 			copied.push(text);
 			return copyResult ? copyResult(text) : true;
@@ -329,6 +331,200 @@ test("terminal-interaction: setText clears stale internal and drag selections; l
 	editor.dispose();
 	await tick();
 	assert.equal(editor.getText(), "pasted");
+});
+
+// The real Windows viewport decides whether to call onRightClickPaste. Only
+// substitute the host's clipboard I/O: capture the focused receiver before
+// awaiting a controlled read, then deliver the same single bracketed packet.
+function rightPasteFixture(t: TestContext) {
+	const program = process.env.TERM_PROGRAM;
+	delete process.env.TERM_PROGRAM;
+	t.after(() => {
+		if (program === undefined) delete process.env.TERM_PROGRAM;
+		else process.env.TERM_PROGRAM = program;
+	});
+	const reads: Array<(text: string) => void> = [];
+	const read = () => new Promise<string>(resolve => reads.push(resolve));
+	const ui = fixture(t, { "tui.editor.undo": "ctrl+z" }, 48, 14, undefined, () => { void paste(); });
+	const { editor, terminal, tui } = ui;
+	async function paste() {
+		const target = tui.getFocusedComponent();
+		const receive = target?.handleInput;
+		if (!target || !receive) return;
+		const text = await read();
+		if (!text || tui.getFocusedComponent() !== target) return;
+		receive.call(target, bracketed(text));
+		tui.requestRender();
+	}
+	editor.onPasteImage = async () => { editor.insertTextAtCursor(await read()); };
+	const right = (y = 1, button = 2) => {
+		terminal.input!(`\x1b[<${button};3;${y + 1}M`);
+		terminal.input!(`\x1b[<${button};3;${y + 1}m`);
+	};
+	const finish = async (index: number, text: string) => {
+		reads[index]!(text);
+		await tick();
+	};
+	return { ...ui, reads, right, finish };
+}
+
+const windowsOnly = { skip: process.platform !== "win32" };
+for (const selection of ["Ctrl+A", "drag", "none"]) {
+	test("terminal-interaction: right paste applies once to " + selection + " and undoes once", windowsOnly, async t => {
+		const { editor, terminal, draw, copied, reads, right, finish } = rightPasteFixture(t);
+		editor.setText("abc def");
+		draw();
+		if (selection === "Ctrl+A") terminal.input!(ctrlA);
+		if (selection === "drag") terminal.drag(7, 1, 5);
+		right();
+		assert.equal(reads.length, 1);
+		assert.deepEqual(copied, [], "right press is not a copy command");
+		await finish(0, "new");
+		assert.equal(editor.getText(), selection === "Ctrl+A" ? "new" : selection === "drag" ? "abc new" : "abc defnew");
+		terminal.input!("\x1a");
+		assert.equal(editor.getText(), "abc def");
+	});
+}
+
+for (const change of ["draft", "cursor round trip", "new selection", "focus round trip", "terminal blur"]) {
+	test("terminal-interaction: right paste drops a stale result after " + change, windowsOnly, async t => {
+		const { editor, terminal, tui, draw, right, finish } = rightPasteFixture(t);
+		editor.setText("abc def");
+		draw();
+		if (change === "new selection") terminal.drag(1, 1, 3);
+		right();
+		if (change === "draft") terminal.input!("!");
+		if (change === "cursor round trip") {
+			terminal.input!("\x1b[D");
+			terminal.input!("\x1b[C");
+			assert.equal(editor.getCursor().col, 7);
+		}
+		if (change === "new selection") terminal.drag(5, 1, 7);
+		if (change === "focus round trip") {
+			const menu = tui.showOverlay(new Text("menu", 0, 0));
+			assert.notEqual(tui.getFocusedComponent(), editor);
+			menu.hide();
+			assert.equal(tui.getFocusedComponent(), editor);
+		}
+		if (change === "terminal blur") {
+			terminal.input!("\x1b[O");
+			terminal.input!("\x1b[I");
+		}
+		await finish(0, "late");
+		assert.equal(editor.getText(), change === "draft" ? "abc def!" : "abc def");
+		if (change === "new selection") {
+			terminal.input!("Z");
+			assert.equal(editor.getText(), "abc Z");
+		}
+	});
+}
+
+for (const order of ["right/right", "right/keyboard", "keyboard/right"]) {
+	test("terminal-interaction: right paste and keyboard share one latest request: " + order, windowsOnly, async t => {
+		const { editor, terminal, draw, right, reads, finish } = rightPasteFixture(t);
+		editor.setText("abc def");
+		draw();
+		terminal.drag(1, 1, 3);
+		for (const source of order.split("/")) {
+			if (source === "right") right();
+			else terminal.input!(ctrlV);
+		}
+		assert.equal(reads.length, 2);
+		await finish(1, "NEW");
+		terminal.drag(5, 1, 7);
+		await finish(0, "OLD");
+		assert.equal(editor.getText(), "NEW def");
+		terminal.input!("!");
+		assert.equal(editor.getText(), "NEW !");
+	});
+}
+
+test("terminal-interaction: right paste outside the editor follows Pi and rejects the older read even if it finishes first", windowsOnly, async t => {
+	const { editor, terminal, tui, draw, right, reads, finish } = rightPasteFixture(t);
+	mountMovingDock(tui, editor);
+	editor.setText("draft");
+	draw();
+	terminal.input!(ctrlA);
+	right(0);
+	right(0);
+	assert.equal(reads.length, 2);
+	await finish(0, "old");
+	assert.equal(editor.getText(), "draft");
+	await finish(1, "new");
+	assert.equal(editor.getText(), "new");
+});
+
+test("terminal-interaction: right paste cannot capture an independent terminal paste or its undo", windowsOnly, async t => {
+	const { editor, terminal, draw, right, finish } = rightPasteFixture(t);
+	editor.setText("abc def");
+	draw();
+	terminal.input!(ctrlA);
+	right();
+	terminal.input!(bracketed("external"));
+	await finish(0, "late");
+	assert.equal(editor.getText(), "external");
+	terminal.input!("\x1a");
+	assert.equal(editor.getText(), "abc def");
+});
+
+test("terminal-interaction: right paste keeps a reflowed border selection and releases hooks on disposal", windowsOnly, async t => {
+	const { editor, terminal, tui, draw, right, finish } = rightPasteFixture(t);
+	editor.setText("abcdefghijklm");
+	draw();
+	terminal.drag(9, 1, 4, 2);
+	right();
+	terminal.columns = 12;
+	draw();
+	await finish(0, "Z");
+	assert.equal(editor.getText(), "abcdefghZ");
+	draw();
+	right();
+	editor.dispose();
+	await finish(1, "late");
+	assert.equal(editor.getText(), "abcdefghZ");
+	for (const method of ["handleViewportInput", "setFocusInternal", "beforeTerminalStop"]) {
+		assert.equal(Object.hasOwn(tui, method), false, method);
+	}
+});
+
+test("terminal-interaction: right paste expires when an intervening transcript selection is cleared", windowsOnly, async t => {
+	const { editor, terminal, tui, draw, right, finish } = rightPasteFixture(t);
+	mountMovingDock(tui, editor);
+	editor.setText("draft");
+	draw();
+	right(0);
+	terminal.drag(0, 0, 5);
+	assert.ok(tui.hasActiveSelection());
+	terminal.click(0, 0);
+	assert.equal(tui.hasActiveSelection(), false);
+	await finish(0, "late");
+	assert.equal(editor.getText(), "draft");
+});
+
+test("terminal-interaction: right paste leaves terminal exclusions and overlay dispatch to Pi", windowsOnly, async t => {
+	const { editor, tui, draw, right, reads, finish } = rightPasteFixture(t);
+	editor.setText("draft");
+	draw();
+	for (const program of ["vscode", "Tabby"]) {
+		process.env.TERM_PROGRAM = program;
+		right();
+	}
+	delete process.env.TERM_PROGRAM;
+	right(1, 6); // Shift + right
+	assert.equal(reads.length, 0);
+	const received: string[] = [];
+	const overlay = tui.showOverlay({
+		render: () => ["prompt"],
+		invalidate() {},
+		handleInput(data: string) { received.push(data); },
+	}, { row: 1, col: 0, width: 8 });
+	t.after(() => overlay.hide());
+	draw();
+	right();
+	assert.equal(reads.length, 1);
+	await finish(0, "popup");
+	assert.deepEqual(received, [bracketed("popup")]);
+	assert.equal(editor.getText(), "draft");
 });
 
 test("terminal-interaction: selection paste is atomic, including paths and large-paste markers", async (t) => {
