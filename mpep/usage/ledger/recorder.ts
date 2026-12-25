@@ -45,6 +45,15 @@ async function writeRow(handle: FileHandle, data: Buffer, offset: number): Promi
 	}
 }
 
+// The source name advertises the publication rule even when there is no
+// quarantine file. It stays inside the legacy source ID grammar and directory.
+const syncedPrefix = "lf1-";
+const newline = Buffer.from("\n");
+
+export function usesSyncedRows(id: string): boolean {
+	return id.startsWith(syncedPrefix);
+}
+
 export class Recorder {
 	readonly id: string;
 	readonly path: string;
@@ -58,7 +67,7 @@ export class Recorder {
 	constructor(
 		root: string,
 		owner: Owner,
-		id = `${Date.now()}-${randomUUID()}`,
+		id = `${syncedPrefix}${Date.now()}-${randomUUID()}`,
 		notify?: PriceEndpoint,
 	) {
 		if (!sourceIdPattern.test(id)) throw new Error("Invalid source ID");
@@ -91,6 +100,18 @@ export class Recorder {
 		this.offset = data.length;
 	}
 
+	private async quarantine(...failures: unknown[]): Promise<never> {
+		try {
+			// Never rewind an ambiguous tail. The sidecar still names the last
+			// fully acknowledged boundary for inspection and dead-owner cleanup.
+			await writeFile(quarantinePath(this.path), String(this.offset), { flag: "wx" });
+		} catch (markerError) {
+			failures.push(markerError);
+		}
+		this.failure = new UncertainUsageWrite(this.id, failures);
+		throw this.failure;
+	}
+
 	append(row: UsageRow): Promise<void> {
 		if (this.ended) return Promise.reject(new Error("Recorder is closed"));
 		if (!validTotals(row) || !Number.isFinite(row.timestamp))
@@ -100,30 +121,32 @@ export class Recorder {
 			// They have not been attempted, so do not classify them as uncertain too.
 			if (this.failure) throw new Error("Usage recorder is quarantined", { cause: this.failure });
 			if (!this.handle) throw new Error("Recorder not started");
-			const data = Buffer.from(`${JSON.stringify(row)}\n`);
+			// A single writer owns this source. JSON.stringify escapes embedded LFs,
+			// so even old readers cannot accept this row while it is still retryable.
+			const body = Buffer.from(JSON.stringify(row));
 			try {
-				await writeRow(this.handle, data, this.offset);
+				await writeRow(this.handle, body, this.offset);
 				await this.handle.sync();
-				this.offset += data.length;
 			} catch (error) {
 				try {
 					await this.handle.truncate(this.offset);
 					await this.handle.sync();
 				} catch (rollbackError) {
-					const failures = [error, rollbackError];
-					try {
-						// Do not modify the suspect tail again. Record the last trusted byte
-						// separately so dead-owner cleanup cannot discard the evidence.
-						await writeFile(quarantinePath(this.path), String(this.offset), { flag: "wx" });
-					} catch (markerError) {
-						failures.push(markerError);
-					}
-					this.failure = new UncertainUsageWrite(this.id, failures);
-					throw this.failure;
+					return this.quarantine(error, rollbackError);
 				}
-				// Only a durable rollback makes retrying the original failure safe.
 				throw error;
 			}
+
+			// Publish the confirmed body with one byte. From this point on a peer
+			// may have billed it, even if writing the LF or syncing it reports an
+			// error. Never truncate or replay across this boundary.
+			try {
+				await writeRow(this.handle, newline, this.offset + body.length);
+				await this.handle.sync();
+			} catch (error) {
+				return this.quarantine(error);
+			}
+			this.offset += body.length + newline.length;
 		});
 		this.queue = operation.catch(() => {});
 		return operation;
@@ -144,6 +167,25 @@ export class Recorder {
 
 export class InvalidSource extends Error {}
 
+const maxLineBytes = 1048576;
+
+/** Locate a published LF before parsing. A concurrent rollback only changes
+ * bytes beyond that position. A short read can mean the unconfirmed tail
+ * disappeared after stat; defer instead of permanently invalidating the source. */
+async function publishedEnd(handle: FileHandle, size: number): Promise<number | undefined> {
+	const tail = Buffer.alloc(Math.min(4096, size));
+	let end = size;
+	while (end > 0 && size - end <= maxLineBytes) {
+		const length = Math.min(tail.length, end);
+		end -= length;
+		const { bytesRead } = await handle.read(tail, 0, length, end);
+		if (bytesRead !== length) return undefined;
+		const last = tail.subarray(0, length).lastIndexOf(10);
+		if (last !== -1) return end + last + 1;
+	}
+	return undefined;
+}
+
 export async function readSnapshot(
 	root: string,
 	id: string,
@@ -161,7 +203,9 @@ export async function readSnapshot(
 		throw error;
 	}
 	try {
-		const size = readThrough ?? (await handle.stat()).size;
+		const limit = readThrough ?? (await handle.stat()).size;
+		const size = usesSyncedRows(id) ? await publishedEnd(handle, limit) : limit;
+		if (size === undefined) return undefined;
 		const formatter = dateFormatter(timeZone);
 		const decoder = new TextDecoder("utf-8", { fatal: true });
 		const totals = new Map<string, Bucket>();
@@ -226,7 +270,7 @@ export async function readSnapshot(
 				start = newline + 1;
 			}
 			pending = Buffer.from(pending.subarray(start));
-			if (pending.length > 1048576)
+			if (pending.length > maxLineBytes)
 				throw new InvalidSource("Source line exceeds 1 MiB");
 			await setImmediate();
 		}

@@ -5,7 +5,13 @@ import { cleanup, sweep } from "./cleanup.ts";
 import { combine, difference, newLedger } from "../data.ts";
 import { withLedgerLock } from "./lock.ts";
 import { probeOwner } from "../process/index.ts";
-import { InvalidSource, quarantinePath, readSnapshot, sourceExists } from "./recorder.ts";
+import {
+	InvalidSource,
+	quarantinePath,
+	readSnapshot,
+	sourceExists,
+	usesSyncedRows,
+} from "./recorder.ts";
 import {
 	atomicWrite,
 	decodeJournal,
@@ -270,7 +276,7 @@ export class UsageLedger {
 			const file = join(this.root, "now", `${id}.jsonl`);
 			const size = (await stat(file)).size;
 			// Read the fence after capturing the size, regardless of the owner's liveness.
-			// A newline alone does not prove that the writer synced the last row.
+			// Explicit quarantine takes precedence over any visible publication byte.
 			const marker = await optionalRead(quarantinePath(file));
 			let limit = size;
 			if (marker !== undefined) {
@@ -288,6 +294,10 @@ export class UsageLedger {
 			if (previous && size < previous.endOffset)
 				return { ...previous, invalid: "截止位置缩小" };
 			const current = await readSnapshot(this.root, id, this.ledger.timeZone, limit);
+			if (usesSyncedRows(id) && current?.endOffset !== limit) {
+				// Use only the confirmed prefix, never the length of an open write.
+				this.progress.incomplete = true;
+			}
 			if (marker !== undefined && current?.endOffset !== limit) return previous;
 			if (!current) return undefined;
 			if (

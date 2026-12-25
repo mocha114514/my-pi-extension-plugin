@@ -243,12 +243,129 @@ async function peerReport(root: string, state: OwnerState) {
 	return job;
 }
 
+test("an unconfirmed body stays invisible to peer scans; retry publishes the row once", async t => {
+	const root = await isolatedRoot(t);
+	const { Recorder, readSnapshot, usesSyncedRows } = await import("../../mpep/usage/ledger/recorder.ts");
+	const { makeUsageRow } = await import("../../mpep/usage/session-usage.ts");
+	const writer = new Recorder(root, owner);
+	assert.ok(usesSyncedRows(writer.id));
+	await writer.start();
+	t.after(() => writer.close());
+	const row = (input: number) => makeUsageRow(
+		{ input }, "assistant", "p", "line\nbreak", Date.UTC(2026, 3, 1),
+	)!;
+	await writer.append(row(100));
+	const prefix = await readFile(writer.path);
+	const handle = Reflect.get(writer, "handle") as FileHandle;
+	const sync = handle.sync.bind(handle);
+	let syncs = 0;
+	let capturedSize = 0;
+	t.mock.method(handle, "sync", async () => {
+		if (++syncs !== 1) return sync();
+		const pending = await readFile(writer.path);
+		capturedSize = pending.length;
+		const body = pending.subarray(prefix.length);
+		assert.equal(JSON.parse(body.toString()).input, 25);
+		assert.equal(body.includes(10), false, "even a legacy line scanner must stop at the previous LF");
+		const first = await peerReport(root, "alive");
+		assert.equal(first.state.ledger?.daily[0].input, 100);
+		assert.equal(first.state.incomplete, true);
+		throw new Error("body sync failed");
+	});
+	await assert.rejects(writer.append(row(25)), /body sync failed/);
+	assert.deepEqual(await readFile(writer.path), prefix);
+	// A stat taken before rollback must not turn a disappearing tail into permanent damage.
+	assert.equal(await readSnapshot(root, writer.id, "UTC", capturedSize), undefined);
+	await writer.append(row(25));
+	for (const state of ["alive", "gone"] as const) {
+		const next = await peerReport(root, state);
+		assert.equal(next.state.ledger?.daily[0].input, 125);
+		assert.ok(!next.state.incomplete);
+		assert.equal(next.state.removed, state === "gone" ? 1 : 0);
+	}
+});
+
+test("lost publication acknowledgement never rolls back a peer's committed row or retries it", async t => {
+	const root = await isolatedRoot(t);
+	const { Recorder, UncertainUsageWrite } = await import("../../mpep/usage/ledger/recorder.ts");
+	const { SessionUsageRecorder } = await import("../../mpep/usage/session-usage.ts");
+	const writer = new Recorder(root, owner);
+	await writer.start();
+	t.after(() => writer.close());
+	const handle = Reflect.get(writer, "handle") as FileHandle;
+	const sync = handle.sync.bind(handle);
+	const truncate = t.mock.method(handle, "truncate");
+	let syncs = 0;
+	let observed = 0;
+	t.mock.method(handle, "sync", async () => {
+		if (++syncs === 1) return sync();
+		const during = await peerReport(root, "alive");
+		observed = during.state.ledger?.daily[0]?.input ?? 0;
+		throw new Error("publication acknowledgement lost");
+	});
+	const entry = {
+		type: "usage", id: "one", timestamp: "2026-04-01T00:00:00Z",
+		kind: "warm", provider: "p", model: "m", usage: { input: 25 },
+	};
+	const samples = new SessionUsageRecorder();
+	const manager = {
+		getSessionId: () => "fixture", getSessionFile: () => undefined,
+		getEntries: () => [entry], getLeafEntry: () => entry,
+	} as unknown as Parameters<typeof samples.record>[0];
+	const append = t.mock.fn(writer.append.bind(writer));
+	await assert.rejects(samples.record(manager, append, true), UncertainUsageWrite);
+	assert.equal(observed, 25);
+	assert.equal(truncate.mock.callCount(), 0);
+	const next = new SessionUsageRecorder();
+	next.observe(manager);
+	await next.record(manager, append);
+	assert.equal(append.mock.callCount(), 1);
+	assert.throws(() => next.assertComplete(manager), UncertainUsageWrite);
+	await rm(join(root, "record", "fail_delete.jsonl"));
+	const recovered = await peerReport(root, "gone");
+	assert.equal(recovered.state.ledger?.daily[0].input, 25);
+	assert.equal(recovered.state.incomplete, true);
+	assert.equal(recovered.state.removed, 0);
+});
+
+test("a dead source without a final LF keeps its prefix and evidence across recovery and sweep", async t => {
+	const root = await isolatedRoot(t);
+	const { Recorder } = await import("../../mpep/usage/ledger/recorder.ts");
+	const { UsageLedger } = await import("../../mpep/usage/ledger/manager.ts");
+	const { sweep } = await import("../../mpep/usage/ledger/cleanup.ts");
+	const { makeUsageRow } = await import("../../mpep/usage/session-usage.ts");
+	const writer = new Recorder(root, owner);
+	const row = makeUsageRow({ input: 100 }, "assistant", "p", "m", Date.UTC(2026, 3, 1))!;
+	await writer.start();
+	try {
+		await writer.append(row);
+	} finally {
+		await writer.close();
+	}
+	const offset = (await readFile(writer.path)).length;
+	// Crash image: a parseable body spanning more than one tail-read block, but no LF or sidecar.
+	await appendFile(writer.path, JSON.stringify({ ...row, input: 25, model: "x".repeat(5000) }));
+	const original = await readFile(writer.path);
+	const first = await peerReport(root, "gone");
+	assert.equal(first.state.ledger?.daily[0].input, 100);
+	assert.equal(first.state.incomplete, true);
+	assert.equal(first.state.removed, 0);
+	await rm(join(root, "record", "fail_delete.jsonl"));
+	const reader = new UsageLedger(root, { probe: async () => "gone" });
+	await reader.scan(await reader.initialize());
+	await sweep(reader);
+	assert.equal(reader.pending.get(writer.id)?.endOffset, offset);
+	assert.equal(reader.ledger.lastLogId, 1);
+	assert.deepEqual(reader.ledger.daily.map(row => row.input), [100]);
+	assert.deepEqual(await readFile(writer.path), original);
+});
+
 for (const tail of ["absent", "partial", "complete"]) {
 	test(`a peer respects the last confirmed boundary: uncertain tail ${tail}`, async t => {
 		const root = await isolatedRoot(t);
 		const { Recorder, UncertainUsageWrite, quarantinePath } = await import("../../mpep/usage/ledger/recorder.ts");
 		const { makeUsageRow } = await import("../../mpep/usage/session-usage.ts");
-		const writer = new Recorder(root, owner, "writer");
+		const writer = new Recorder(root, owner);
 		const row = (input: number) => makeUsageRow(
 			{ input }, "assistant:chat:openai-completions", "p", "m", Date.UTC(2026, 3, 1),
 		)!;
@@ -257,17 +374,26 @@ for (const tail of ["absent", "partial", "complete"]) {
 		await writer.append(row(100));
 		const prefix = await readFile(writer.path);
 		const handle = Reflect.get(writer, "handle") as FileHandle;
-		t.mock.method(handle, "sync", async () => { throw new Error("synthetic sync failure"); });
-		if (tail !== "absent") {
+		// A complete ambiguous row now requires failing the publication sync,
+		// not the body sync. Exercise both sides of that boundary.
+		const sync = handle.sync.bind(handle);
+		let syncs = 0;
+		t.mock.method(handle, "sync", async () => {
+			if (++syncs === 1 && tail === "complete") return sync();
+			throw new Error("synthetic sync failure");
+		});
+		if (tail === "partial") {
 			const truncate = handle.truncate.bind(handle);
 			t.mock.method(handle, "truncate", async () => {
-				if (tail === "partial") await truncate(prefix.length + 9);
+				await truncate(prefix.length + 9);
 				throw new Error("synthetic rollback failure");
 			});
 		}
 		await assert.rejects(writer.append(row(25)), UncertainUsageWrite);
 		await assert.rejects(writer.flush(), UncertainUsageWrite);
 		const original = await readFile(writer.path);
+		assert.equal(original.length === prefix.length, tail === "absent");
+		assert.equal(original.subarray(prefix.length).includes(10), tail === "complete");
 		const marker = quarantinePath(writer.path);
 		assert.equal(await readFile(marker, "utf8"), String(prefix.length));
 

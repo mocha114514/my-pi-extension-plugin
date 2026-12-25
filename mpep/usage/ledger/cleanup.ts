@@ -1,9 +1,9 @@
 import { t } from "../../shared/i18n/index.ts";
-import { readdir, unlink } from "node:fs/promises";
+import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { combine, difference } from "../data.ts";
 import type { UsageLedger } from "./manager.ts";
-import { quarantinePath, sourceExists } from "./recorder.ts";
+import { quarantinePath, sourceExists, usesSyncedRows } from "./recorder.ts";
 import { atomicWrite, errorCode, optionalRead } from "../storage.ts";
 import type { Bucket, Journal, OwnerState, SourceSnapshot } from "../types.ts";
 
@@ -67,6 +67,13 @@ export async function cleanup(store: UsageLedger): Promise<void> {
 					delta,
 					difference(current.totals, previous.totals) ?? [],
 				);
+			}
+			// A crash before publication can leave a complete JSON body without
+			// its LF and without a quarantine file. Retain it and its baseline.
+			if (usesSyncedRows(id) && (await stat(source)).size !== current.endOffset) {
+				store.progress.incomplete = true;
+				pending.reason = "incomplete";
+				continue;
 			}
 			deletions.push(id);
 		} catch (error) {
