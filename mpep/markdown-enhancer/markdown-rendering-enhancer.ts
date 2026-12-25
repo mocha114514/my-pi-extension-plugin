@@ -1204,6 +1204,11 @@ export function setupMarkdownEnhancements(pi: ExtensionAPI): () => void {
 			return markdown;
 		}
 
+		// Every source rewrite needs # (headings), * (bold), > (callouts), or
+		// one of < > = (operators). Check the whole message: even a single
+		// candidate needs the original multiline fence and reference analysis.
+		if (!/[#*<>=]/.test(markdown)) return markdown;
+
 		const lexer = new sourceLexer.Lexer(sourceLexer.defaults);
 		// Mirror Pi's three-space tab expansion for block boundaries only. The
 		// protected line numbers still address the original tabs and line endings.
