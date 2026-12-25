@@ -1,6 +1,11 @@
 import type { en } from "./en.ts";
 
 export const zhCN = {
+  "audio.command": "暂停或恢复当前会话已读音频的历史重放",
+  "audio.usage": "用法：/m-audio pause 或 /m-audio resume",
+  "audio.paused": "已暂停重放当前会话此前读过的音频，新读取仍可用。可用 /m-audio resume 恢复重放。",
+  "audio.resumed": "已恢复重放当前上下文中仍有缓存且允许使用的音频。",
+  "audio.capacity": "WAV 音频编码总量超出本地请求字符串容量。请用 /m-audio pause 暂停历史音频重放后再继续。",
   "ffmpeg.command": "检查或补齐 FFmpeg 和 ffprobe。下载中可用 /m-ffmpeg cancel 取消。",
   "ffmpeg.retry": "随时可用 /m-ffmpeg 重新尝试。",
   "ffmpeg.download": "是否一键下载 {tools}（约 {size} MiB）并校验 SHA-256？来源：GitHub 上的 Shaka 项目。\n下载中可用 /m-ffmpeg cancel 取消。",

@@ -1,5 +1,10 @@
 // The English dictionary defines the typed message keys and interpolation fields.
 export const en = {
+  "audio.command": "Pause or resume replay of previously read audio in this session",
+  "audio.usage": "Usage: /m-audio pause or /m-audio resume",
+  "audio.paused": "Replay paused for audio already read in this session. New reads still work. Use /m-audio resume to restore replay.",
+  "audio.resumed": "Replay enabled for cached audio still available in the current context.",
+  "audio.capacity": "Encoded WAV audio cannot fit in a local request string. Run /m-audio pause to pause replay, then continue.",
   "ffmpeg.command": "Check or repair FFmpeg and ffprobe. Use /m-ffmpeg cancel to stop a download.",
   "ffmpeg.retry": "To try again at any time, run /m-ffmpeg.",
   "ffmpeg.download": "Download {tools} from Shaka on GitHub (about {size} MiB) and verify SHA-256?\nTo stop the download, run /m-ffmpeg cancel.",

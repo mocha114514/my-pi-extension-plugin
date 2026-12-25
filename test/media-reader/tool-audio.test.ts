@@ -459,6 +459,47 @@ test("tool audio: LRU uses WAV view bytes, promotes only real hits and leaves in
 	assert.deepEqual([...inFlight[0].data], [7, 7, 7]);
 });
 
+test("tool audio: pause covers pending reads, not future receipts, and resume cannot bypass eviction or permissions", () => {
+	const { store, bind, observe, finish, replay, emit, profile } = fixture(6);
+	emit("session_start");
+	const first = bind("first");
+	const before = replay(first);
+	const waiting = result("same", store.register("same", soundtrack, "video"));
+	observe(waiting);
+	store.setReplayPaused(true);
+	finish(waiting);
+	const recent = bind("same", soundtrack, "video");
+	assert.equal(before[0], audio);
+	assert.deepEqual(replay(first), []);
+	assert.deepEqual(replay(waiting), []);
+	assert.deepEqual(replay(recent), [soundtrack]);
+	store.setReplayPaused(true);
+	assert.deepEqual(replay(recent), []);
+	// Looking at paused receipts must not promote them in the bound LRU.
+	assert.deepEqual(replay(first), []);
+	const newest = bind("new");
+	store.setReplayPaused(false);
+	assert.deepEqual(replay(first), []);
+	assert.deepEqual(replay(waiting, { ...full, mode: "audio-only" }), []);
+	assert.deepEqual(replay(waiting), [soundtrack]);
+	assert.deepEqual(replay(recent), [soundtrack]);
+	assert.deepEqual(replay(newest), [audio]);
+
+	store.setReplayPaused(true);
+	profile.messages = [assistant(call("new")), newest];
+	emit("session_compact");
+	store.setReplayPaused(false);
+	assert.deepEqual(replay(recent), []);
+	assert.deepEqual(replay(newest), [audio]);
+	store.setReplayPaused(true);
+	profile.id = "another";
+	emit("session_start");
+	const fresh = bind("new");
+	assert.deepEqual(replay(fresh), [audio]);
+	store.setReplayPaused(false);
+	assert.deepEqual(replay(newest), []);
+});
+
 test("tool audio: prune only committed projected receipts after compaction, tree changes and boundary drafts", () => {
 	for (const [boundary, reason] of [
 		["session_compact", "manual"], ["session_compact", "threshold"], ["session_tree"], ["agent_settled"],

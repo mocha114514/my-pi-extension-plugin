@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { resolve as resolveModule } from "import-meta-resolve";
 import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { TrackReader } from "../../mpep/shared/media/types.ts";
@@ -23,11 +23,11 @@ function replayed(body: RequestBody) {
 	});
 }
 
-test("media lifecycle: disposing a Pi namesake preserves the live runner's grant, WAV and replay", async t => {
+async function fixture(t: TestContext) {
 	const previous = process.env;
 	const root = join(process.cwd(), "vb-test");
 	await mkdir(root, { recursive: true });
-	const dir = await mkdtemp(join(root, "media-reader-c2-"));
+	const dir = await mkdtemp(join(root, "media-reader-session-"));
 	const sessions = new Set<AgentSession>();
 	const network = t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected network request"));
 	let disposeRuntime: (() => Promise<void>) | undefined;
@@ -117,12 +117,13 @@ test("media lifecycle: disposing a Pi namesake preserves the live runner's grant
 
 	const errors: string[] = [];
 	const bind = (session: AgentSession) => session.bindExtensions({ mode: "print", onError: e => errors.push(e.error) });
-	const create = async (onGrant?: () => void) => {
-		const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+	const create = async (onGrant?: () => void, beforePayload?: () => Promise<void>) => {
+		const settingsManager = sdk.SettingsManager.inMemory();
 		const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager });
 		const loaded = loader.getExtensions();
 		const factory: ExtensionFactory = pi => {
 			mediaReader(pi);
+			if (beforePayload) pi.on("before_provider_request", beforePayload);
 			// This listener runs after the grant, before the tool consumes it.
 			pi.on("tool_call", event => {
 				if (event.toolName === "read_media") onGrant?.();
@@ -146,6 +147,15 @@ test("media lifecycle: disposing a Pi namesake preserves the live runner's grant
 		return requests.at(-1)!;
 	};
 
+	return {
+		create, prompt, stores, sessions, runtime, original, ai, requests, errors, url,
+		decoded: () => decoded,
+		requestRead: (id: string) => { nextCall = id; },
+	};
+}
+
+test("media lifecycle: disposing a Pi namesake preserves the live runner's grant, WAV and replay", async t => {
+	const { create, prompt, stores, sessions, runtime, original, ai, url, decoded } = await fixture(t);
 	const a = await create();
 	let releaseA = false;
 	const b = await create(() => {
@@ -168,7 +178,7 @@ test("media lifecycle: disposing a Pi namesake preserves the live runner's grant
 	assert.equal(sessions.has(a), false);
 	assert.equal(stores[0].hasClips(), false);
 	assert.equal(stores[1].hasClips(), true, "A's dispose must not clear B's audio");
-	assert.equal(decoded, 3, "B's already granted call must still execute");
+	assert.equal(decoded(), 3, "B's already granted call must still execute");
 	const expected = [["b1", url(2)], ["b2", url(3)]];
 	assert.deepEqual(replayed(result), expected);
 	const later = await prompt(b);
@@ -188,4 +198,97 @@ test("media lifecycle: disposing a Pi namesake preserves the live runner's grant
 	ai.cleanupSessionResources();
 	assert.equal(stores[2].hasClips(), false);
 	assert.equal(Reflect.get(runtime, "prepareRequest"), original);
+});
+
+test("media lifecycle: /m-audio controls future replay after a blocked Pi request, without submitting the draft", async t => {
+	const { create, prompt, ai, errors, requests, requestRead, url, decoded, stores, sessions } = await fixture(t);
+	const encoding = await import("../../mpep/media-reader/adapters/wav-encoding.ts");
+	const makeEncoding = encoding.createWavEncoding;
+	// Allow exactly one real encoded URL. Leave Pi's own retry policy enabled.
+	let limit = url(1).length;
+	t.mock.method(encoding, "createWavEncoding", () => makeEncoding(limit));
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let hold = false;
+	const a = await create(undefined, async () => {
+		if (!hold) return;
+		entered.resolve();
+		await release.promise;
+	});
+	const b = await create();
+	assert.equal(a.sessionId, b.sessionId);
+	assert.notEqual(a.sessionManager, b.sessionManager);
+	assert.equal(a.autoRetryEnabled, true);
+	const notices: string[] = [];
+	let draft = "draft with /m-audio pause inside it";
+	const bindUI = () => a.bindExtensions({
+		mode: "tui",
+		uiContext: {
+			...a.extensionRunner.getUIContext(),
+			notify: text => { notices.push(text); },
+			getEditorText: () => draft,
+			setEditorText: text => { draft = text; },
+		},
+	});
+	await bindUI();
+	const command = async (args: string) => {
+		const before = structuredClone({ messages: a.messages, history: a.sessionManager.getBranch() });
+		const count = [requests.length, decoded(), notices.length];
+		await a.prompt(`/m-audio ${args}`);
+		assert.equal(draft, "draft with /m-audio pause inside it");
+		assert.deepEqual({ messages: a.messages, history: a.sessionManager.getBranch() }, before);
+		assert.deepEqual([requests.length, decoded(), notices.length], [count[0], count[1], count[2] + 1]);
+		assert.deepEqual(errors, []);
+	};
+	const blocked = async (read?: string) => {
+		const start = requests.length;
+		if (read) requestRead(read);
+		await a.prompt(read ?? "continue");
+		// A new tool call needs one request to issue it. The following request
+		// containing the resulting WAVs must not reach the fake HTTP transport.
+		assert.equal(requests.length - start, read ? 1 : 0);
+		const last = a.messages.at(-1);
+		assert.ok(last?.role === "assistant" && last.stopReason === "error");
+		assert.match(last.errorMessage ?? "", /MPEP_AUDIO_REPLAY_BLOCKED: .*\/m-audio pause/);
+		assert.equal(ai.isRetryableAssistantError(last), false);
+		assert.equal(ai.isContextOverflow(last, a.model!.contextWindow), false);
+		assert.deepEqual(errors, []);
+	};
+
+	assert.deepEqual(replayed(await prompt(a, "a1")), [["a1", url(1)]]);
+	await blocked("a2");
+	await command("pause");
+	await command("pause");
+	assert.equal(stores[0].hasClips(), true);
+	await bindUI();
+	assert.deepEqual(replayed(await prompt(a)), []);
+	assert.deepEqual(replayed(await prompt(b, "b1")), [["b1", url(3)]]);
+	assert.deepEqual(replayed(await prompt(a, "a3")), [["a3", url(4)]]);
+	await command("resume extra");
+	assert.deepEqual(replayed(await prompt(a)), [["a3", url(4)]]);
+
+	// The real previous onPayload hook waits after routing captured its plan.
+	// Pause is immediate, but cannot revoke that plan or queue a continuation.
+	hold = true;
+	const inFlight = prompt(a);
+	await entered.promise;
+	try {
+		await command("pause");
+	} finally {
+		hold = false;
+		release.resolve();
+	}
+	assert.deepEqual(replayed(await inFlight), [["a3", url(4)]]);
+	assert.deepEqual(replayed(await prompt(a)), []);
+	assert.deepEqual(replayed(await prompt(b)), [["b1", url(3)]]);
+	b.dispose();
+	sessions.delete(b);
+	assert.deepEqual(replayed(await prompt(a)), []);
+	await command("resume");
+	await command("resume");
+	await blocked();
+	limit *= 3;
+	assert.deepEqual(replayed(await prompt(a)), [["a1", url(1)], ["a2", url(2)], ["a3", url(4)]]);
+	assert.equal(decoded(), 4);
+	assert.equal(a.autoRetryEnabled, true);
 });

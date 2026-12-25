@@ -1,4 +1,5 @@
 import type { ApplyToolAudio, ToolAudioPlan, ToolAudioSlot } from "../../shared/tool-audio.ts";
+import { createWavEncoding, matchesWav, type WavEncoding } from "./wav-encoding.ts";
 
 type WireObject = Record<string, unknown>;
 const WAV = "audio/wav";
@@ -69,33 +70,34 @@ function matchBatch(
 }
 
 /** Deduplicate within one result only, never across separate tool calls. */
-function missingWavs(slot: ToolAudioSlot, existing: Set<unknown>): string[] {
-	const added: string[] = [];
+function missingWavs(slot: ToolAudioSlot, existing: unknown[], encoding: WavEncoding): Buffer[] {
+	const added: Buffer[] = [];
+	for (const value of existing) if (typeof value === "string") encoding.existing(value);
 	for (const clip of slot.clips) {
-		if (clip.mimeType !== WAV) continue;
-		const data = clip.data.toString("base64");
-		if (existing.has(data)) continue;
-		existing.add(data);
-		added.push(data);
+		if (clip.mimeType !== WAV || added.some(data => data.equals(clip.data))) continue;
+		if (existing.some(value => matchesWav(value, clip.data))) continue;
+		added.push(clip.data);
 	}
 	return added;
 }
 
-function withInlineAudio(response: WireObject, slot: ToolAudioSlot): WireObject {
+function withInlineAudio(response: WireObject, slot: ToolAudioSlot, encoding: WavEncoding): WireObject {
 	if (!slot.clips.length || !isObject(response.response) || "error" in response.response) return response;
 	const parts = response.parts === undefined ? [] : response.parts;
 	if (!isObjectList(parts)) return response;
 
-	const existing = new Set<unknown>();
+	const existing: unknown[] = [];
 	for (const { inlineData } of parts) {
-		if (isObject(inlineData) && inlineData.mimeType === WAV) existing.add(inlineData.data);
+		if (isObject(inlineData) && inlineData.mimeType === WAV) existing.push(inlineData.data);
 	}
-	const added = missingWavs(slot, existing);
+	const added = missingWavs(slot, existing, encoding);
 	if (!added.length) return response;
-	return {
-		...response,
-		parts: [...parts, ...added.map(data => ({ inlineData: { mimeType: WAV, data } }))],
-	};
+	const audio = added.map(data => {
+		const inlineData = { mimeType: WAV, data: "" };
+		encoding.append(data, value => { inlineData.data = value; });
+		return { inlineData };
+	});
+	return { ...response, parts: [...parts, ...audio] };
 }
 
 /** Only Pi's detached tool images can separate two groups of parallel results. */
@@ -143,6 +145,7 @@ export function captureGenerateContentAudio(payload: unknown): ApplyToolAudio {
 export function applyGenerateContentAudio(payload: unknown, plan: ToolAudioPlan, origins?: BatchOrigin[]): unknown {
 	if (!plan.length || !isObject(payload) || !isObjectList(payload.contents)) return payload;
 	const { contents } = payload;
+	const encoding = createWavEncoding();
 	let updated: WireObject[] | undefined;
 	let batch = 0;
 
@@ -185,7 +188,7 @@ export function applyGenerateContentAudio(payload: unknown, plan: ToolAudioPlan,
 		for (const group of groups) {
 			const nextParts = group.parts.map(part => {
 				if (part.functionResponse === undefined) return part;
-				const response = withInlineAudio(results[position], slots[position]);
+				const response = withInlineAudio(results[position], slots[position], encoding);
 				position++;
 				return response === part.functionResponse ? part : { ...part, functionResponse: response };
 			});
@@ -196,11 +199,12 @@ export function applyGenerateContentAudio(payload: unknown, plan: ToolAudioPlan,
 		}
 	}
 
-	if (!updated || batch !== plan.length) return payload;
-	return { ...payload, contents: updated };
+	if (batch !== plan.length) return payload;
+	encoding.finish();
+	return updated ? { ...payload, contents: updated } : payload;
 }
 
-function withResultAudio(step: WireObject, slot: ToolAudioSlot): WireObject {
+function withResultAudio(step: WireObject, slot: ToolAudioSlot, encoding: WavEncoding): WireObject {
 	if (!slot.clips.length || step.is_error) return step;
 	// Pi sends a bare string until a result has media. Preserve the original
 	// text as a content block when promoting that string to an array.
@@ -208,21 +212,24 @@ function withResultAudio(step: WireObject, slot: ToolAudioSlot): WireObject {
 	if (typeof blocks === "string") blocks = blocks ? [{ type: "text", text: blocks }] : [];
 	if (!isObjectList(blocks)) return step;
 
-	const existing = new Set(blocks
+	const existing = blocks
 		.filter(block => block.type === "audio" && block.mime_type === WAV)
-		.map(block => block.data));
-	const added = missingWavs(slot, existing);
+		.map(block => block.data);
+	const added = missingWavs(slot, existing, encoding);
 	if (!added.length) return step;
-	return {
-		...step,
-		result: [...blocks, ...added.map(data => ({ type: "audio", mime_type: WAV, data }))],
-	};
+	const audio = added.map(data => {
+		const block = { type: "audio", mime_type: WAV, data: "" };
+		encoding.append(data, value => { block.data = value; });
+		return block;
+	});
+	return { ...step, result: [...blocks, ...audio] };
 }
 
 /** Pi JSON-serializes the top-level Interactions steps directly, without SDK field conversion. */
 export const applyInteractionsAudio: ApplyToolAudio = (payload, plan) => {
 	if (!plan.length || !isObject(payload) || !isObjectList(payload.input)) return payload;
 	const { input } = payload;
+	const encoding = createWavEncoding();
 	let updated: WireObject[] | undefined;
 	let calls: WireObject[] = [];
 	let batch = 0;
@@ -246,13 +253,14 @@ export const applyInteractionsAudio: ApplyToolAudio = (payload, plan) => {
 		calls = [];
 
 		for (const [offset, result] of results.entries()) {
-			const next = withResultAudio(result, slots[offset]);
+			const next = withResultAudio(result, slots[offset], encoding);
 			if (next === result) continue;
 			updated ??= input.slice();
 			updated[start + offset] = next;
 		}
 	}
 
-	if (!updated || calls.length || batch !== plan.length) return payload;
-	return { ...payload, input: updated };
+	if (calls.length || batch !== plan.length) return payload;
+	encoding.finish();
+	return updated ? { ...payload, input: updated } : payload;
 };

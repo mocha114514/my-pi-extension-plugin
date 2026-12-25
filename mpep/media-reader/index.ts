@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { t } from "../shared/i18n/index.ts";
 import { createMediaReader } from "../shared/media/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
 import { captureAudioSession, createToolAudioStore } from "../shared/tool-audio.ts";
@@ -27,6 +28,20 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		registry: ExtensionContext["modelRegistry"];
 		dispose: () => void;
 	} | undefined;
+	pi.registerCommand("m-audio", {
+		description: t("audio.command"),
+		async handler(args, ctx) {
+			if (!active || active.registry !== ctx.modelRegistry || !active.owner.matches(ctx.sessionManager)) return;
+			const action = args.trim();
+			if (action !== "pause" && action !== "resume") {
+				ctx.ui.notify(t("audio.usage"), "info");
+				return;
+			}
+			audio.setReplayPaused(action === "pause");
+			ctx.ui.notify(t(action === "pause" ? "audio.paused" : "audio.resumed"), "info");
+		},
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		// bindExtensions can fire session_start again for the same live UI.
 		// Keep both the store and the routing snapshot of an in-flight request.

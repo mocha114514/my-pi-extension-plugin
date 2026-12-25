@@ -56,11 +56,14 @@ export interface ToolAudioStore {
 	register(toolCallId: string, audio: MediaAudio, source: "audio" | "video", execution?: AudioExecution): ToolAudioRef;
 	/** Pending registrations are not replayable until bound to a successful result. */
 	hasClips(): boolean;
+	/** Affect future plans only, including clips read but not yet bound. */
+	setReplayPaused(paused: boolean): void;
 	plan(context: TranscriptContext, access: MediaAccess): ToolAudioPlan;
 	clear(): void;
 }
 
 interface StoredClip {
+	paused?: boolean;
 	toolCallId: string;
 	audio: MediaAudio;
 	source: "audio" | "video";
@@ -279,7 +282,7 @@ export function createToolAudioStore(
 		}
 		// Retain only the original buffer and receipt identity, not the run or signal.
 		clips.set(key, {
-			toolCallId, audio, source,
+			toolCallId, audio, source, paused: clip.paused,
 			owner: result.toolCallId, tool: result.toolName, timestamp: result.timestamp,
 		});
 		bytes += size;
@@ -539,6 +542,13 @@ export function createToolAudioStore(
 
 		hasClips: () => clips.size > 0,
 
+		setReplayPaused(paused) {
+			// Mark receipts, not buffers or call IDs: a later read can reuse both.
+			// Existing plans hold the original audio, never this mutable flag.
+			for (const clip of pending.values()) clip.paused = paused;
+			for (const clip of clips.values()) clip.paused = paused;
+		},
+
 		plan(context, access) {
 			const batches: ToolAudioSlot[][] = [];
 			const replay = clips.size > 0 && (access.mode === "full" || access.mode === "audio-only");
@@ -555,7 +565,7 @@ export function createToolAudioStore(
 					}
 					const allowed: BoundClip[] = [];
 					visitClips(call, results.get(call.id), (key, clip) => {
-						if (access.mode !== "full" && clip.source !== "audio") return;
+						if (clip.paused || (access.mode !== "full" && clip.source !== "audio")) return;
 						clips.delete(key);
 						clips.set(key, clip);
 						allowed.push(clip);
