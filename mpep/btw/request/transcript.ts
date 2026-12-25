@@ -1,0 +1,177 @@
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { convertToLlm, type ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
+
+export type Transcript = ContextWithSystemEvent["messages"];
+
+/** Never interpolate rejected data or provider diagnostics into a failure. */
+export function requireEvidence(value: unknown): asserts value {
+    if (!value) throw new Error("Unverified BTW context");
+}
+
+// Defense in depth, NOT a credential detector for arbitrary prose. The owner
+// must positively authorize the exact candidate before it can leave this layer.
+const sensitiveName = /^(?:authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|password|secret|(?:access|refresh|session)[-_]?token|token|private[-_]?key|encrypted_content|thinkingSignature|thoughtSignature|audio_url|image_url|video_id|file_id)$/i;
+const sensitiveText = /(?:\b(?:bearer|basic)\s+[\w+/.=-]+|\b(?:api[-_]?key|authorization|password|secret|token|cookie)\s*["']?\s*[:=]\s*\S|\bsk-[\w-]{6,}|-----BEGIN [\w ]*PRIVATE KEY-----|\w+:\/\/[^\s/]+@|data:[^\s,]*;base64,)/i;
+
+export function requirePublicString(value: unknown): asserts value is string {
+    requireEvidence(typeof value === "string" && value.trim() && !sensitiveText.test(value));
+}
+
+/** Copy only inert JSON data. In particular, structuredClone and JSON.stringify
+ * alone can invoke getters or serializers owned by another extension. */
+export function copyData(value: unknown): unknown {
+    if (typeof value === "string") {
+        requireEvidence(!sensitiveText.test(value));
+        return value;
+    }
+    if (value === null || typeof value === "boolean" || Number.isFinite(value)) return value;
+    requireEvidence(value && typeof value === "object");
+    const array = Array.isArray(value);
+    const prototype = Object.getPrototypeOf(value);
+    requireEvidence(array ? prototype === Array.prototype : prototype === Object.prototype || prototype === null);
+    const entries: [string, unknown][] = [];
+    for (const key of Object.keys(value)) {
+        const field = Object.getOwnPropertyDescriptor(value, key);
+        requireEvidence(field && "value" in field && key !== "__proto__" && key !== "toJSON");
+        if (field.value === undefined) continue;
+        requireEvidence(!sensitiveName.test(key) && !sensitiveText.test(key));
+        if (array) requireEvidence(key === String(entries.length));
+        entries.push([key, copyData(field.value)]);
+    }
+    if (!array) return Object.fromEntries(entries);
+    requireEvidence(entries.length === value.length);
+    return entries.map(([, item]) => item);
+}
+
+function keysOnly(value: object, allowed: string[]): void {
+    requireEvidence(Object.keys(value).every(key => allowed.includes(key)));
+}
+
+function validateText(block: { type: string; text?: string; textSignature?: string }, signed: boolean): void {
+    requireEvidence(block.type === "text" && typeof block.text === "string");
+    keysOnly(block, signed ? ["type", "text", "textSignature"] : ["type", "text"]);
+    if (block.textSignature === undefined) return;
+    const signature = block.textSignature;
+    requireEvidence(typeof signature === "string");
+    if (/^[\w-]{1,64}$/.test(signature)) return;
+    const parsed = JSON.parse(signature);
+    keysOnly(parsed, ["v", "id", "phase"]);
+    requireEvidence(parsed.v === 1 && typeof parsed.id === "string" && /^[\w-]{1,64}$/.test(parsed.id));
+    requireEvidence(parsed.phase === undefined || parsed.phase === "commentary" || parsed.phase === "final_answer");
+}
+
+// Pi synthesizes "No result provided" for orphaned calls. Validate real pairs
+// before encoding instead of treating that placeholder (or its text) as proof.
+function validate(messages: Message[]): void {
+    const pending = new Map<string, string>();
+    const used = new Set<string>();
+    let conversation = false;
+    for (const message of messages) {
+        requireEvidence(Number.isFinite(message.timestamp));
+        if (message.role === "toolResult") {
+            requireEvidence(pending.has(message.toolCallId) && pending.get(message.toolCallId) === message.toolName);
+            requireEvidence(typeof message.isError === "boolean" && Array.isArray(message.content));
+            pending.delete(message.toolCallId);
+            for (const block of message.content) validateText(block, false);
+            continue;
+        }
+        requireEvidence(!pending.size);
+        if (message.role === "system") {
+            for (const tool of message.toolsAdded ?? []) {
+                keysOnly(tool, ["name", "description", "parameters", "constrainedSampling"]);
+                requireEvidence(typeof tool.name === "string" && tool.name && typeof tool.description === "string");
+                requireEvidence(tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters));
+            }
+            for (const tool of message.toolsRemoved ?? []) {
+                keysOnly(tool, ["name"]);
+                requirePublicString(tool.name);
+            }
+            for (const value of Object.values(message.sections ?? {})) requireEvidence(value === null || typeof value === "string");
+        } else {
+            conversation = true;
+        }
+        if (message.role !== "assistant") {
+            if (typeof message.content !== "string") {
+                requireEvidence(Array.isArray(message.content));
+                for (const block of message.content) validateText(block, false);
+            }
+            continue;
+        }
+        requireEvidence(message.stopReason === "stop" || message.stopReason === "toolUse");
+        requireEvidence(Array.isArray(message.content) && message.content.length > 0);
+        requirePublicString(message.api);
+        requirePublicString(message.provider);
+        requirePublicString(message.model);
+        for (const block of message.content) {
+            if (block.type !== "toolCall") {
+                validateText(block, true);
+                continue;
+            }
+            keysOnly(block, ["type", "id", "name", "arguments", "namespace"]);
+            requireEvidence(typeof block.id === "string" && block.id && typeof block.name === "string" && block.name);
+            requireEvidence(block.arguments && typeof block.arguments === "object" && !Array.isArray(block.arguments));
+            const [id] = block.id.split("|");
+            requireEvidence(id && !used.has(id));
+            used.add(id);
+            pending.set(block.id, block.name);
+        }
+    }
+    requireEvidence(conversation && !pending.size);
+}
+
+// Preserve the existing messages and let Pi convert its own summary entries.
+// Do not retain storage-only details, nested calls, response handles or errors.
+const fields = {
+    system: ["content", "sections", "toolsAdded", "toolsRemoved"],
+    user: ["content"],
+    assistant: ["content", "api", "provider", "model", "providerThinkingLevel", "stopReason"],
+    toolResult: ["content", "toolCallId", "toolName", "isError"],
+    compactionSummary: ["summary"],
+    branchSummary: ["summary"],
+};
+
+export function project(source: Transcript): Message[] {
+    const data = source.map(message => {
+        const role = Object.getOwnPropertyDescriptor(message, "role")?.value;
+        requireEvidence(typeof role === "string" && Object.hasOwn(fields, role));
+        const item: Record<string, unknown> = { role };
+        // Keep the native role/content/timestamp order for summary-to-user conversions.
+        for (const key of [...fields[role as keyof typeof fields], "timestamp"]) {
+            const field = Object.getOwnPropertyDescriptor(message, key);
+            if (!field) continue;
+            requireEvidence("value" in field);
+            if (field.value !== undefined) item[key] = copyData(field.value);
+        }
+        if (role === "assistant") {
+            // Usage is required by Pi but is not prompt data. Never copy accounting metadata.
+            item.usage = emptyUsage();
+        }
+        if (role === "compactionSummary" || role === "branchSummary") requireEvidence(typeof item.summary === "string");
+        return item;
+    });
+    const messages = convertToLlm(data as Transcript);
+    requireEvidence(messages.length === source.length);
+    validate(messages);
+    return messages;
+}
+
+function emptyUsage(): AssistantMessage["usage"] {
+    return {
+        input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+}
+
+/** A render witness must cover the exact public text, not a partial tool or
+ * thinking block. Only model-visible text is copied from the in-flight reply. */
+export function publicTail(message: AssistantMessage, displayed: string): AssistantMessage {
+    requirePublicString(displayed);
+    requireEvidence(Number.isFinite(message.timestamp));
+    const visible = message.content.filter(block => Object.getOwnPropertyDescriptor(block, "type")?.value === "text");
+    requireEvidence(visible.length === 1 && displayed === Object.getOwnPropertyDescriptor(visible[0], "text")?.value);
+    return {
+        role: "assistant", api: message.api, provider: message.provider, model: message.model,
+        content: [{ type: "text", text: displayed }], timestamp: message.timestamp,
+        stopReason: "stop", usage: emptyUsage(),
+    };
+}
