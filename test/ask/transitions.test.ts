@@ -2,96 +2,109 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { Type } from "typebox";
 import { createAssistantMessageEventStream, getModel } from "@earendil-works/pi-ai/compat";
 import {
 	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { installAsk } from "../../mpep/ask/runtime.ts";
 import { createAskCard, getAskBridge } from "../../mpep/shared/ask.ts";
+import { COMPACTION_HANDOFF } from "../../mpep/shared/compaction-request.ts";
 import { assistant } from "../shared/compaction-fixture.ts";
 
-// Use Pi's actual controller and custom-turn path. Only the stream, summary,
-// and child are synthetic. Neither transition is an ordinary streaming run.
+// Real Pi run controller, queues, compaction and request transforms; no network or child process.
+async function host(t: TestContext, configure: (pi: ExtensionAPI) => void, auto = true) {
+	const cwd = mkdtempSync(join(tmpdir(), "ask-transition-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = cwd;
+	let disposeAsk: (() => void) | undefined;
+	let cleanup: (() => Promise<void>) | undefined;
+	t.after(async () => {
+		try {
+			disposeAsk?.();
+			await cleanup?.();
+		} finally {
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: auto, keepRecentTokens: 1, reserveTokens: 1024 } });
+	const manager = SessionManager.inMemory(cwd);
+	manager.appendMessage({ role: "user", content: "initial request", timestamp: 1 });
+	const target = manager.appendMessage(assistant());
+	manager.appendMessage({ role: "user", content: "a second request", timestamp: 2 });
+	let api!: ExtensionAPI;
+	const loader = new DefaultResourceLoader({
+		cwd, agentDir: cwd, settingsManager, noExtensions: true, noContextFiles: true,
+		noSkills: true, noPromptTemplates: true, noThemes: true,
+		extensionFactories: [pi => {
+			api = pi;
+			disposeAsk = installAsk(pi, () => assert.fail("unexpected UI"), {});
+			configure(pi);
+		}],
+	});
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(cwd, "auth.json"), modelsPath: null,
+		modelsStorePath: join(cwd, "store.json"), refreshOnCreate: false,
+	});
+	cleanup = () => modelRuntime.dispose();
+	await modelRuntime.setRuntimeApiKey("openai", "offline-only");
+	const { session } = await createAgentSession({
+		cwd, agentDir: cwd, settingsManager, sessionManager: manager, resourceLoader: loader,
+		modelRuntime, model: getModel("openai", "gpt-4o"), noTools: "builtin",
+	});
+	cleanup = async () => { session.dispose(); await modelRuntime.dispose(); };
+	const errors: string[] = [];
+	await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
+	const bridge = getAskBridge(api);
+	assert.ok(bridge);
+	const settled = Promise.withResolvers<void>();
+	const starts: boolean[] = [];
+	session.subscribe(event => {
+		if (event.type === "agent_start") starts.push(session.isCompacting);
+		if (event.type === "agent_settled") settled.resolve();
+	});
+	const requests: string[] = [];
+	const replies: ReturnType<typeof assistant>[] = [];
+	session.agent.streamFunction = (model, context) => {
+		requests.push(JSON.stringify(context.messages));
+		const stream = createAssistantMessageEventStream();
+		const message = replies.shift() ?? { ...assistant(), content: [{ type: "text" as const, text: "done" }] };
+		const reason = message.stopReason === "length" || message.stopReason === "toolUse" ? message.stopReason : "stop";
+		stream.push({ type: "done", reason, message: {
+			...message, api: model.api, provider: model.provider, model: model.id,
+			// Keep synthetic retries newer than a compaction committed in the same millisecond.
+			timestamp: Date.now() + requests.length,
+		} });
+		stream.end();
+		return stream;
+	};
+
+	return { session, manager, api, target, bridge, settled, starts, requests, replies, errors };
+}
+
 for (const phase of ["manual", "navigation", "cancelled navigation"] as const) {
 	test(`Ask: no nested run during ${phase}, then exactly one live notice`, { timeout: 10_000 }, async t => {
-		const cwd = mkdtempSync(join(tmpdir(), "ask-transition-"));
-		const previous = process.env.PI_CODING_AGENT_DIR;
-		process.env.PI_CODING_AGENT_DIR = cwd;
-		let disposeAsk: (() => void) | undefined;
-		let cleanup: (() => Promise<void>) | undefined;
-		t.after(async () => {
-			try {
-				disposeAsk?.();
-				await cleanup?.();
-			} finally {
-				if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-				else process.env.PI_CODING_AGENT_DIR = previous;
-				rmSync(cwd, { recursive: true, force: true });
-			}
-		});
-
-		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } });
-		const manager = SessionManager.inMemory(cwd);
-		manager.appendMessage({ role: "user", content: "initial request", timestamp: 1 });
-		const target = manager.appendMessage(assistant());
-		manager.appendMessage({ role: "user", content: "a second request", timestamp: 2 });
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		let api!: ExtensionAPI;
-		const loader = new DefaultResourceLoader({
-			cwd, agentDir: cwd, settingsManager, noExtensions: true, noContextFiles: true,
-			noSkills: true, noPromptTemplates: true, noThemes: true,
-			extensionFactories: [pi => {
-				api = pi;
-				disposeAsk = installAsk(pi, () => assert.fail("unexpected UI"), {});
-				pi.on("session_before_compact", async ({ preparation }) => {
-					entered.resolve();
-					await release.promise;
-					const { firstKeptEntryId, tokensBefore } = preparation;
-					return { compaction: { firstKeptEntryId, tokensBefore, summary: "offline" } };
-				});
-				pi.on("session_before_tree", async () => {
-					entered.resolve();
-					await release.promise;
-					return { cancel: phase === "cancelled navigation" };
-				});
-			}],
-		});
-		await loader.reload();
-		assert.deepEqual(loader.getExtensions().errors, []);
-		const modelRuntime = await ModelRuntime.create({
-			authPath: join(cwd, "auth.json"), modelsPath: null,
-			modelsStorePath: join(cwd, "store.json"), refreshOnCreate: false,
-		});
-		cleanup = () => modelRuntime.dispose();
-		await modelRuntime.setRuntimeApiKey("openai", "offline-only");
-		const { session } = await createAgentSession({
-			cwd, agentDir: cwd, settingsManager, sessionManager: manager, resourceLoader: loader,
-			modelRuntime, model: getModel("openai", "gpt-4o"), noTools: "builtin",
-		});
-		cleanup = async () => { session.dispose(); await modelRuntime.dispose(); };
-		const errors: string[] = [];
-		await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
-		const bridge = getAskBridge(api);
-		assert.ok(bridge);
-		const settled = Promise.withResolvers<void>();
-		const starts: boolean[] = [];
-		session.subscribe(event => {
-			if (event.type === "agent_start") starts.push(session.isCompacting);
-			if (event.type === "agent_settled") settled.resolve();
-		});
-		const requests: string[] = [];
-		session.agent.streamFunction = (model, context) => {
-			requests.push(JSON.stringify(context.messages));
-			const stream = createAssistantMessageEventStream();
-			stream.push({ type: "done", reason: "stop", message: {
-				...assistant(), api: model.api, provider: model.provider, model: model.id,
-				content: [{ type: "text", text: "done" }], timestamp: Date.now(),
-			} });
-			stream.end();
-			return stream;
-		};
+		const { session, manager, target, bridge, settled, starts, requests, errors } = await host(t, pi => {
+			pi.on("session_before_compact", async ({ preparation }) => {
+				entered.resolve();
+				await release.promise;
+				const { firstKeptEntryId, tokensBefore } = preparation;
+				return { compaction: { firstKeptEntryId, tokensBefore, summary: "offline" } };
+			});
+			pi.on("session_before_tree", async () => {
+				entered.resolve();
+				await release.promise;
+				return { cancel: phase === "cancelled navigation" };
+			});
+		}, false);
 
 		const transition = phase === "manual" ? session.compact() : session.navigateTree(target);
 		void transition.catch(entered.reject);
@@ -114,5 +127,158 @@ for (const phase of ["manual", "navigation", "cancelled navigation"] as const) {
 		assert.equal(requests.length, 1);
 		assert.ok(requests[0].includes(card.questionId));
 		assert.equal(manager.getBranch().filter(e => e.type === "custom_message" && e.customType === "mpep-ask-child").length, 1);
+	});
+}
+
+function question({ bridge }: Awaited<ReturnType<typeof host>>) {
+	const card = createAskCard("Choose a branch?");
+	const revoke = bridge.register({ card, source: "fixture", taskId: "one", deliver: async () => "queued" });
+	assert.ok(revoke);
+	return { id: card.questionId, revoke };
+}
+
+for (const recovery of ["cancelled", "failed", "retry", "retry limit", "output limit"] as const) {
+	test(`Ask: only an omitted length attempt needs its projection again (${recovery})`, async t => {
+		const failures: Array<{ aborted: boolean; willRetry: boolean }> = [];
+		const attempts: boolean[] = [];
+		const h = await host(t, pi => {
+			pi.on("session_before_compact", ({ preparation, willRetry }) => {
+				attempts.push(willRetry);
+				if (recovery === "cancelled") return { cancel: true };
+				return { compaction: {
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					// Throw inside Pi's compaction path, not in the hook (the runner
+					// catches hook errors and would fall back to a real model call).
+					get summary() {
+						if (recovery === "failed") throw new Error("offline summary failed");
+						return "offline";
+					},
+				} };
+			});
+			pi.on("session_compact_failed", ({ aborted, willRetry }) => { failures.push({ aborted, willRetry }); });
+		});
+
+		// Lose a real queued ticket. Only the next request-time projection can
+		// contain it; neither the raw session nor its summary has the notice.
+		let id = "";
+		const detach = h.session.subscribe(event => {
+			if (event.type !== "agent_start") return;
+			id = question(h).id;
+			h.session.clearQueue();
+		});
+		await h.session.prompt("seed");
+		detach();
+		assert.ok(id);
+		const truncated = assistant("length");
+		truncated.content = [{ type: "text", text: "partial" }];
+		if (recovery === "output limit") {
+			truncated.usage.output = h.session.model!.maxTokens;
+			truncated.usage.totalTokens = truncated.usage.input + truncated.usage.output;
+		}
+		h.replies.push(truncated);
+		if (recovery === "retry limit") h.replies.push(truncated);
+		await h.session.prompt("project");
+
+		const omitted = recovery !== "output limit";
+		assert.deepEqual(attempts, omitted ? [true] : []);
+		const failed = recovery === "cancelled" || recovery === "failed" || recovery === "retry limit";
+		assert.deepEqual(failures, failed ? [{ aborted: recovery === "cancelled", willRetry: false }] : []);
+		const branch = h.manager.getBranch();
+		const edits = branch.filter(e => e.type === "context_edit" && e.replacement === null);
+		assert.equal(edits.length, omitted ? 1 : 0);
+		if (omitted) {
+			const first = branch.find(e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "length");
+			assert.ok(first && edits[0].type === "context_edit" && edits[0].targetId === first.id);
+		}
+		assert.equal(h.requests.length, recovery === "retry" || recovery === "retry limit" ? 3 : 2);
+		if (recovery === "cancelled" || recovery === "failed") await h.session.prompt("next real request");
+		await h.session.prompt("already consumed");
+		assert.deepEqual(h.requests.map(request => request.split(id).length - 1), omitted ? [0, 1, 1, 0] : [0, 1, 0]);
+		assert.deepEqual(h.errors, []);
+	});
+}
+
+for (const phase of ["ordinary", "threshold", "threshold with prior steer", "cancelled threshold"] as const) {
+	test(`Ask: the first tool continuation sees one notice without a late wake (${phase})`, async t => {
+		let id = "";
+		const compactions: string[] = [];
+		const h = await host(t, pi => {
+			pi.registerTool({
+				name: "offline_step", label: "Step", description: "Offline fixture", parameters: Type.Object({}),
+				async execute() {
+					if (phase === "ordinary") id = question(h).id;
+					if (phase === "threshold with prior steer") {
+						pi.sendMessage({ customType: "fixture", content: "prior steer", display: false }, { deliverAs: "steer" });
+					}
+					return { content: [{ type: "text", text: "ok" }], details: {} };
+				},
+			});
+			pi.on("session_before_compact", ({ reason, preparation }) => {
+				compactions.push(reason);
+				id = question(h).id;
+				question(h).revoke();
+				if (phase === "cancelled threshold") return { cancel: true };
+				const { firstKeptEntryId, tokensBefore } = preparation;
+				return { compaction: { firstKeptEntryId, tokensBefore, summary: "offline" } };
+			});
+		});
+		const call = assistant("toolUse");
+		call.content = [{ type: "toolCall", id: "call", name: "offline_step", arguments: {} }];
+		if (phase !== "ordinary") {
+			call.usage.input = h.session.model!.contextWindow - 32;
+			call.usage.totalTokens = call.usage.input + call.usage.output;
+		}
+		h.replies.push(call);
+		await h.session.prompt("use the step");
+		assert.deepEqual(h.errors, []);
+		assert.deepEqual(compactions, phase === "ordinary" ? [] : ["threshold"]);
+		assert.ok(id);
+		assert.equal(h.requests.length, 2);
+		assert.equal(h.requests[1].split(id).length - 1, 1);
+		if (phase === "threshold with prior steer") assert.match(h.requests[1], /prior steer/);
+		assert.deepEqual(h.starts, [false]);
+		assert.equal(h.manager.getBranch().filter(e => e.type === "custom_message" && e.customType === "mpep-ask-child").length, 1);
+	});
+}
+
+for (const intercepted of [false, true]) {
+	test(`Ask: reserve an idle resume through Pi input preflight (intercepted=${intercepted})`, async t => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const h = await host(t, pi => {
+			pi.on("input", async event => {
+				if (event.text !== "resume") return;
+				entered.resolve();
+				await release.promise;
+				if (intercepted) return { action: "handled" };
+			});
+		});
+		const request = { sessionManager: h.manager, sessionId: h.manager.getSessionId() };
+		h.api.events.emit(COMPACTION_HANDOFF, { kind: "hold", request });
+		const first = question(h);
+		h.api.events.emit(COMPACTION_HANDOFF, { kind: "resume", request, text: "resume" });
+		const resume = h.session.sendUserMessage("resume", { deliverAs: "followUp" });
+		let live = first;
+		try {
+			await entered.promise;
+			assert.equal(h.session.isIdle, true, "preflight is invisible to isIdle");
+			first.revoke();
+			live = question(h);
+			assert.equal(h.session.isStreaming, false, "no custom run may overtake input");
+		} finally {
+			release.resolve();
+		}
+		await resume;
+		if (intercepted) {
+			assert.deepEqual(h.starts, []);
+			await h.session.prompt("real request");
+		}
+		assert.deepEqual(h.errors, []);
+		assert.deepEqual(h.starts, [false]);
+		assert.equal(h.requests.length, 1);
+		assert.ok(h.requests[0].includes(intercepted ? "real request" : "resume"));
+		assert.ok(!h.requests[0].includes(first.id));
+		assert.equal(h.requests[0].split(live.id).length - 1, 1);
 	});
 }

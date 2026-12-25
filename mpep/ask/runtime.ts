@@ -142,26 +142,26 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		pi.on("session_before_tree", (_event, ctx) => delivery(ctx)?.beforeTree()),
 		pi.on("session_tree", (_event, ctx) => delivery(ctx)?.treeReady()),
 		pi.on("session_before_compact", (_event, ctx) => delivery(ctx)?.beforeCompact()),
-		pi.on("session_compact", (event, ctx) => delivery(ctx)?.compactEnded(event.willRetry)),
-		pi.on("session_compact_failed", (_event, ctx) => delivery(ctx)?.compactEnded(false)),
+		pi.on("session_compact", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, event.willRetry)),
+		pi.on("session_compact_failed", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, false)),
 		pi.on("before_agent_start", (event, ctx) => {
 			// An admitted user prompt also proves a cancelled navigation has ended.
 			if (event.messageType === "user") delivery(ctx)?.treeReady();
 		}),
-		pi.on("agent_start", (_event, ctx) => delivery(ctx)?.resume()),
-		pi.on("turn_start", (_event, ctx) => {
-			const outbox = delivery(ctx);
-			outbox?.steers.startTurn();
-			outbox?.resume();
-		}),
+		pi.on("agent_start", (_event, ctx) => delivery(ctx)?.agentStarted()),
+		pi.on("turn_start", (_event, ctx) => delivery(ctx)?.steers.startTurn()),
 		pi.on("message_start", ({ message }, ctx) => delivery(ctx)?.observeStart(message)),
-		pi.on("turn_end", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
+		pi.on("turn_end", (event, ctx) => {
+			const outbox = delivery(ctx);
+			if (event.message?.role === "assistant") outbox?.observeReply(event.message.stopReason, event.messageEntryId);
+			outbox?.steers.observeQueue(event.context.pendingMessages);
+		}),
 		pi.on("agent_before_settle", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
 		pi.on("context", ({ messages }, ctx) => delivery(ctx)?.project(messages)),
 		pi.on("message_end", ({ message }, ctx) => {
-			if (message.role === "assistant") delivery(ctx)?.finishProjection(message.stopReason);
+			if (message.role === "assistant") delivery(ctx)?.observeReply(message.stopReason);
 		}),
-		pi.on("agent_settled", (_event, ctx) => delivery(ctx)?.settleLength()),
+		pi.on("agent_settled", (_event, ctx) => delivery(ctx)?.agentSettled()),
 	];
 	return () => {
 		for (const unsubscribe of subscriptions) unsubscribe();

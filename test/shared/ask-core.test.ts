@@ -335,6 +335,10 @@ test("Ask: a queued compaction holds a whole answer batch and only live question
 	pi.events.emit(COMPACTION_HANDOFF, { kind: "resume", request, text: "continue" });
 	t.mock.timers.tick(200);
 	assert.equal(notices.length, 0, "terminal event is not controller teardown");
+	setIdle(true);
+	t.mock.timers.tick(60_000);
+	assert.equal(notices.length, 0, "idle during resume preflight is not permission to wake");
+	setIdle(false);
 	emit("agent_start");
 	emit("turn_start");
 	assert.deepEqual(notices.map(n => n.customType), ["mpep-ask-answers", "mpep-ask-child"]);
@@ -366,7 +370,7 @@ test("Ask: cancelled navigation and failed compaction release held answers only 
 	}
 });
 
-test("Ask: only Pi's actual length recovery replays a temporarily projected answer", async t => {
+test("Ask: explicit recovery replays a projected batch; failure without omission does not", async t => {
 	for (const path of ["retry", "settled", "continued", "failed"] as const) {
 		const { ask, views: [view], notices, emit, context, setIdle } = setup(t);
 		setIdle(false);
@@ -387,6 +391,41 @@ test("Ask: only Pi's actual length recovery replays a temporarily projected answ
 		assert.deepEqual(context(), []);
 		assert.equal(notices.length, 1);
 	}
+});
+
+test("Ask: recover only the omitted answer batch before another request in the same run", async t => {
+	const { ask, views: [view], notices, emit, context, setIdle, ctx } = setup(t);
+	setIdle(false);
+	await ask("A?");
+	await ask("B?");
+	for (const card of view.read()) view.confirm(card.questionId, card.question);
+	const boundary = { context: { pendingMessages: [] } };
+	emit("turn_end", boundary);
+	assert.deepEqual(context().map(n => n.content), [notices[0].content]);
+
+	// A later message_end handler replaced the provisional reply. Pi records
+	// the actual entry in turn_end and omits it before the failed summary.
+	const message = { role: "assistant", stopReason: "length" };
+	emit("message_end", { message: { ...message, stopReason: "stop" } });
+	emit("turn_end", { ...boundary, message, messageEntryId: "truncated" });
+	Object.assign(ctx.sessionManager, {
+		getLeafEntry: () => ({ type: "context_edit", id: "tail", targetId: "other", replacement: null, parentId: "omit" }),
+		getEntry: (id: string) => id === "omit" ? {
+			type: "context_edit", id, targetId: "truncated", replacement: null, parentId: "truncated",
+		} : undefined,
+	});
+	emit("session_compact_failed", { reason: "overflow", willRetry: false });
+	emit("agent_start");
+	emit("turn_start");
+	assert.deepEqual(context().map(n => n.content), [notices[0].content]);
+	assert.match(String(notices[0].content), /A[?].*B[?]/);
+	// The retry limit also reports failure but does not omit this attempt.
+	emit("message_end", { message });
+	emit("turn_end", { ...boundary, message, messageEntryId: "kept" });
+	emit("session_compact_failed", { reason: "overflow", willRetry: false });
+	emit("agent_settled", { aborted: false });
+	assert.deepEqual(context(), []);
+	assert.equal(notices.length, 1);
 });
 
 test("Ask: a withdrawn FIFO notice is hidden by route, not by text or by ID alone", t => {
