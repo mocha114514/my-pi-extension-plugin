@@ -143,6 +143,8 @@ class ViewportAttachment {
 		});
 		// The timer can observe the same renderer with or without the rail installed.
 		this.restorers.push(wrapMethod<TuiAltScreen, [], void>(tui, "doRender", (next) => {
+			// Movement before layout is a scroll, even if the resize clamps it back to the chosen turn.
+			if (this.selection && this.selection.top !== this.scrollView.scrollTop) this.selection = undefined;
 			syncScrollbar();
 			next();
 			if (!this.disposed) this.sync();
@@ -219,14 +221,16 @@ class ViewportAttachment {
 			this.internals.requestViewRender();
 		}
 		const { scrollTop, viewportHeight, isFollowingEnd } = this.scrollView;
-		if (this.selection && (this.selection.top !== scrollTop || isFollowingEnd)) this.selection = undefined;
+		if (isFollowingEnd) this.selection = undefined;
 		const panelBox = findBox(layout.root, this.panel);
 		if (!panelBox?.clip.width || !railHasRoom) {
+			if (this.selection && this.selection.top !== scrollTop) this.selection = undefined;
 			this.panelRect = undefined;
 			this.panel.leave();
 			this.hidePreview();
 			return;
 		}
+		const previous = this.indexedOutput;
 		const lines = scrollBox.scrollContentLines;
 		const width = this.scrollView.getContentWidth(scrollBox.rect.width);
 		const document = this.scrollView.children[0];
@@ -235,10 +239,7 @@ class ViewportAttachment {
 			this.previousPosition = undefined;
 			this.anchors = [];
 			this.selection = undefined;
-		} else if (
-			!this.indexedOutput || lines !== this.indexedOutput.lines ||
-			width !== this.indexedOutput.width || document !== this.indexedOutput.document
-		) {
+		} else if (!previous || lines !== previous.lines || width !== previous.width || document !== previous.document) {
 			// The viewport reuses this exact transcript array on scroll-only frames. A new
 			// array can also signal changed turn boundaries at the same total line count.
 			this.anchors = this.indexTurns(document, width, lines);
@@ -254,7 +255,18 @@ class ViewportAttachment {
 		// changing scrollTop. Do not pin the rail to a now distant turn.
 		if (this.selection) {
 			const anchor = this.anchors[this.selection.index];
-			if (!anchor || Math.min(anchor.row, maxTop) !== scrollTop) this.selection = undefined;
+			if (!anchor || !previous || previous.document !== document || Math.min(anchor.row, maxTop) !== scrollTop) {
+				this.selection = undefined;
+			} else if (this.selection.top !== scrollTop) {
+				// Pi 1.11 keeps the resize anchor only if its component path resolved at the new width.
+				// A shared clamped landing alone doesn't tell us which turn Pi kept in view.
+				const resizeAnchor = Reflect.get(this.scrollView, "resizeAnchor") as ReadingPosition["anchor"] | undefined;
+				if (width !== previous.width && resizeAnchor?.component === anchor.component) {
+					this.selection.top = scrollTop;
+				} else {
+					this.selection = undefined;
+				}
+			}
 		}
 		// Without an explicit selection, the last turn owns the end, even if its header
 		// is too short to cross the focus line.
