@@ -24,6 +24,15 @@ function replyOutcome(message: AssistantMessage): ReplyOutcome | undefined {
 	}
 }
 
+// Pi does not persist triggerTurn. Only exclude types our producers use solely
+// for context. Forewarnings, worker notices and Ask deliveries can also steer
+// or wake a run, even when hidden, so they remain possible starts.
+const PASSIVE_CONTEXT_TYPES = new Set([
+	"tips-reminder",
+	"mpep-list-compaction-snapshot",
+	"mpep-christina-remind",
+]);
+
 /** Derive rounds from the active branch, without storing another history or duration cache. */
 export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 	const turns: CookedTurn[] = [];
@@ -31,7 +40,7 @@ export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 	let pendingCustom: CustomMessageEntry | undefined;
 	for (const entry of entries) {
 		if (entry.type === "custom_message") {
-			// Pi persists custom triggers and context injections in the same shape.
+			if (entry.display === false && PASSIVE_CONTEXT_TYPES.has(entry.customType)) continue;
 			// After a completed reply, hold the next custom message as a possible
 			// start until an assistant reply confirms it. Before the initial reply
 			// or between tool calls and replies, keep it in the existing round.
