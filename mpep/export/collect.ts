@@ -59,6 +59,12 @@ export interface ExportUserBlock {
 	context?: ContextEdit;
 	text: string;
 	timestamp: string;
+	/** A Bash entry is still a user turn, but its transcript is literal even on success. */
+	bash?: {
+		exitCode?: number;
+		cancelled: boolean;
+		truncated: boolean;
+	};
 }
 
 export interface ExportCompactionBlock {
@@ -422,15 +428,25 @@ export function collectSession(entries: readonly SessionEntry[], mode: ExportMod
 				flush();
 				const bash = message.role === "bashExecution";
 				const text = bash
-					? [`$ ${message.command ?? ""}`, textOfContent(message.output)].filter(line => line.trim()).join("\n")
+					? [`$ ${message.command ?? ""}`, textOfContent(message.output)].filter(Boolean).join("\n")
 					: textOfContent(message.content);
-				if (text.trim()) {
-					blocks.push({
-						kind: "user", id: entry.id, text, timestamp: entry.timestamp,
-						context: archive && bash && message.excludeFromContext ? "omitted" : context,
-					});
-					stats.messages += 1;
+				if (!bash && !text.trim()) break;
+
+				const block: ExportUserBlock = {
+					kind: "user", id: entry.id, text, timestamp: entry.timestamp,
+					context: archive && bash && message.excludeFromContext ? "omitted" : context,
+				};
+				if (bash) {
+					// Only project explicit status fields, never the full-output path or save error.
+					const { exitCode, cancelled, truncated } = message;
+					block.bash = {
+						exitCode: Number.isInteger(exitCode) && exitCode !== 0 ? exitCode : undefined,
+						cancelled: cancelled === true,
+						truncated: truncated === true,
+					};
 				}
+				blocks.push(block);
+				stats.messages += 1;
 				break;
 			}
 			case "usage": {

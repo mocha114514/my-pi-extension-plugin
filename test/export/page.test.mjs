@@ -150,6 +150,31 @@ test("timeline search caps marks, counts blocks independently, and never searche
 	assert.equal(hidden.hidden, true);
 });
 
+test("Bash timeline search locates literal command and output without taking over manual folds", () => {
+	// The pre's text node contains decoded HTML characters, not markup.
+	const command = "`literal`  <tag> &";
+	const output = "# **heading**";
+	const original = `$   ${command}\n\t${output}  \n`;
+	const pre = block(original);
+	const bash = group("user", group("meta", block("user")), pre);
+	const other = conversation();
+	const page = viewer(bash, other.root);
+	page.click(other.root);
+	page.click(other.second);
+	for (const query of [command, output]) {
+		assert.equal(page.search(query), "1 blocks");
+		assert.equal(bash.hidden, false);
+		assert.equal(other.root.hidden, true);
+		assert.deepEqual(pre.nodes.filter(node => node.tag === "mark").map(node => node.textContent), [query]);
+	}
+	assert.equal(page.search("raw-only"), "no matches");
+	page.search("");
+	assert.equal(pre.textContent, original);
+	assert.equal(other.state(), "10010");
+	assert.equal(page.archive["data-open"], "0");
+	assert.equal(page.reads(), 0);
+});
+
 // State order: run, first tool, its nested call, second tool, third tool.
 test("search opens only bodies hiding matches, never the visible heading or final answer", () => {
 	const { root, state } = conversation();

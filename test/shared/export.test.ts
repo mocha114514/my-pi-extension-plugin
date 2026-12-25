@@ -221,6 +221,102 @@ test("export never promotes process text across real boundaries or an unsuccessf
 	}
 });
 
+// Decode only the text entities emitted by the exporter. Compare the archive
+// separately so its JSON and the page's label dictionary cannot mask missing UI.
+function preText(source: string): string {
+	assert.doesNotMatch(source, /[<>\r]/);
+	return source
+		.replaceAll("&#13;", "\r")
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&quot;", '"')
+		.replaceAll("&#39;", "'")
+		.replaceAll("&amp;", "&");
+}
+
+function bashTimeline(entries: SessionEntry[], mode: "share" | "archive") {
+	const original = JSON.stringify(entries, null, 2);
+	const model = collectSession(entries, mode);
+	const html = render(model);
+	const transcript = html.split('<div id="transcript">')[1].split("<footer")[0];
+	const [timeline, archive] = transcript.split('<section class="block archive"');
+	assert.equal(JSON.stringify(entries, null, 2), original);
+	assert.doesNotMatch(timeline, /INTERNAL_BASH/);
+	if (mode === "archive") {
+		assert.equal(model.archive, original);
+		const raw = archive.match(/<pre><code>([\s\S]*?)<\/code><\/pre>/);
+		assert.ok(raw);
+		assert.equal(preText(raw[1]), original);
+	} else {
+		assert.equal(archive, undefined);
+		assert.doesNotMatch(JSON.stringify(model), /INTERNAL_BASH/);
+		assert.doesNotMatch(html, /INTERNAL_BASH/);
+	}
+	return timeline;
+}
+
+for (const mode of ["share", "archive"] as const) {
+	test(`${mode}: Bash stays literal in the timeline without changing normal Markdown or tool results`, () => {
+		const command = "  `literal`  <tag> & \"quotes\" 'single'\n\t$& $` $'  ";
+		const output = "\n# **heading**\r\n\t```html\n</pre><script>inert()</script>\n```\n" +
+			"[link](javascript:inert) ![image](https://invalid.example/fake) <img onerror='inert()'> &lt;  \n";
+		const whitespace = "  \t\n  \n";
+		const entries = branch(
+			message("bashExecution", { command, output, exitCode: 0, cancelled: false, truncated: false }),
+			message("bashExecution", { command: "blank", output: whitespace }),
+			message("bashExecution", { command: "empty  ", output: "" }),
+			message("user", { content: "$ **user**" }),
+			assistant(call("tool", "bash")), result("tool", "**tool** <tag>", "bash"),
+			assistant(text("**answer**")),
+		);
+		const timeline = bashTimeline(entries, mode);
+		const users = Array.from(timeline.matchAll(/<section class="block user"[\s\S]*?<\/section>/g), match => match[0]);
+		assert.equal(users.length, 4);
+		for (const [index, expected] of [`$ ${command}\n${output}`, `$ blank\n${whitespace}`, "$ empty  "].entries()) {
+			const section = users[index];
+			assert.ok(section.includes(`id="b-${index}" data-user="1"`));
+			assert.doesNotMatch(section, /data-md|<script|<img|<a\b/);
+			const literal = section.match(/<\/time><\/div><pre>([\s\S]*)<\/pre><\/section>$/);
+			assert.ok(literal);
+			assert.equal(preText(literal[1]), expected);
+		}
+		assert.ok(users[3].includes('<div class="md" data-md>$ **user**</div>'));
+		assert.ok(timeline.includes('<div class="md" data-md>**answer**</div>'));
+		assert.ok(timeline.includes('<pre class="out">**tool** &lt;tag&gt;</pre>'));
+	});
+
+	test(`${mode}: Bash statuses come only from explicit metadata and never displace each other`, () => {
+		const base = {
+			command: "same", output: "cancelled, truncated, exit 7",
+			fullOutputPath: "INTERNAL_BASH_PATH", fullOutputError: "INTERNAL_BASH_ERROR",
+		};
+		const exit = (code: number) => labels.bashExitCode.replace("{code}", String(code));
+		assert.match(exit(7), /7/);
+		const cases = [
+			[{ exitCode: 0, cancelled: false, truncated: false }, ""],
+			[{ exitCode: 7 }, exit(7)],
+			[{ cancelled: true }, labels.bashCancelled],
+			[{ truncated: true }, labels.bashTruncated],
+			[
+				{ exitCode: 130, cancelled: true, truncated: true },
+				[exit(130), labels.bashCancelled, labels.bashTruncated].join(" · "),
+			],
+			[{}, ""],
+			[{ exitCode: "7", cancelled: "false", truncated: 1 }, ""],
+			[{ exitCode: 0.5 }, ""],
+		] as const;
+		const entries = branch(...cases.map(([fields]) => message("bashExecution", { ...base, ...fields })));
+		const timeline = bashTimeline(entries, mode);
+		const rows = Array.from(timeline.matchAll(/<\/time>(.*?)<\/div><pre>(.*?)<\/pre>/gs));
+		assert.equal(rows.length, cases.length);
+		for (const [index, [, expected]] of cases.entries()) {
+			const [, status, literal] = rows[index];
+			assert.equal(status, expected ? `<span class="tag">${expected}</span>` : "");
+			assert.equal(literal, `$ ${base.command}\n${base.output}`);
+		}
+	});
+}
+
 function tools(model: ExportModel) {
 	return model.blocks.flatMap(block => block.kind === "run" ? block.items : []).filter(item => item.kind === "tool");
 }

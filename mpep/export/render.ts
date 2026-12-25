@@ -123,12 +123,29 @@ function runHtml(block: Extract<ExportBlock, { kind: "run" }>, labels: ExportLab
 	return `<section class="block run" data-fold="1" data-open="0" data-kept="${block.kept ? 1 : 0}">${head(labels.cookingProcess, runCounts(block, labels), labels, tag)}<div class="body">${items}</div>${tail}</section>`;
 }
 
+function userHtml(block: Extract<ExportBlock, { kind: "user" }>, labels: ExportLabels): string {
+	const { bash } = block;
+	const status: string[] = [];
+	if (bash?.exitCode !== undefined) status.push(labels.bashExitCode.replace("{code}", String(bash.exitCode)));
+	if (bash?.cancelled) status.push(labels.bashCancelled);
+	if (bash?.truncated) status.push(labels.bashTruncated);
+	const tag = status.length ? `<span class="tag">${escapeHtml(status.join(" · "))}</span>` : "";
+
+	// Keep status out of the copied text. Encode CR after escaping so the HTML
+	// parser doesn't normalize literal CR or CRLF in the transcript to LF.
+	const body = bash ? code(block.text).replace(/\r/g, "&#13;") : markdown(block.text);
+	return `<section class="block user" id="b-${escapeHtml(block.id)}" data-user="1">` +
+		`<div class="meta"><span class="who">${escapeHtml(labels.user)}</span>` +
+		`<time>${escapeHtml(timestampText(block.timestamp))}</time>${contextHtml(block.context, labels)}${tag}</div>` +
+		`${body}</section>`;
+}
+
 function blockHtml(block: ExportBlock, labels: ExportLabels): string {
 	switch (block.kind) {
 		case "run":
 			return runHtml(block, labels);
 		case "user":
-			return `<section class="block user" id="b-${escapeHtml(block.id)}" data-user="1"><div class="meta"><span class="who">${escapeHtml(labels.user)}</span><time>${escapeHtml(timestampText(block.timestamp))}</time>${contextHtml(block.context, labels)}</div>${markdown(block.text)}</section>`;
+			return userHtml(block, labels);
 		case "compaction":
 			return `<section class="block compaction" data-fold="1" data-open="0">${head(labels.compaction, labels.tokens.replace("{count}", block.tokensBefore.toLocaleString()), labels)}<div class="body">${markdown(block.summary)}</div></section>`;
 		case "branchSummary":
