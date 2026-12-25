@@ -16,6 +16,11 @@ import { finalizeOutcome, HANDLED_NOTICE, readSubmission, TOKEN_LIMIT_NOTICE, wi
 
 export { TOKEN_LIMIT_NOTICE } from "./outcome.ts";
 
+export function startUnconfirmedNotice(id: string): string {
+	return `Subagent "${id}" [start_unconfirmed]: startup is still unconfirmed after 120s without progress. ` +
+		"The original request is still monitored. Do not dispatch it again. Use subagent_abort to interrupt it.";
+}
+
 type ProgressUpdate = (partial: {
 	content: Array<{ type: "text"; text: string }>;
 	details: SubagentRenderDetails;
@@ -45,16 +50,30 @@ export function createRunDispatcher(controls: DeliveryControls) {
 		instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool, onUpdate?: ProgressUpdate,
 	): void {
 		const generation = generations.get(instance);
+		const { id, sessionId } = instance.meta;
 		const client = instance.client;
 		const delivery: NonNullable<Instance["delivery"]> = { dispatchId: instance.meta.dispatchId, cancel: new AbortController() };
 		instance.delivery = delivery;
 		// Drop revokes publication before it stops the client. That stop can still
 		// settle this exact prompt: keep its timestamp, never its write authority.
 		const sameDispatch = () => instance.delivery === delivery && instance.meta.dispatchId === delivery.dispatchId &&
-			instance.client === client;
+			instance.client === client && instance.meta.id === id && instance.meta.sessionId === sessionId;
 		const current = () => activePool() === currentPool && generations.get(instance) === generation && sameDispatch() &&
 			!instance.abortInitiated && !delivery.cancel.signal.aborted;
-		const noticeKey = `delivery:${instance.meta.sessionId}:${delivery.dispatchId}`;
+		const running = () => current() && instance.meta.status === "running";
+		const noticeKey = `delivery:${sessionId}:${delivery.dispatchId}`;
+		const onStartUnconfirmed = (until: AbortSignal) => {
+			if (!running() || currentPool.ownershipState(instance) === "lost") return;
+			// Revoking a warning is not cancellation of a prompt. The RPC receipt
+			// and pendingPrompts still belong to the original abort/retirement path.
+			const lifetime = AbortSignal.any([until, delivery.cancel.signal]);
+			lifetime.addEventListener("abort", () => currentPool.setStartUnconfirmed(instance, delivery, false), { once: true });
+			currentPool.setStartUnconfirmed(instance, delivery, true);
+			queueNotice(startUnconfirmedNotice(id), {
+				key: noticeKey,
+				isLive: () => !lifetime.aborted && running() && currentPool.ownershipState(instance) === "owned",
+			});
+		};
 		let warned = false;
 		const onDelayed = () => {
 			if (warned) return;
@@ -97,7 +116,8 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					await runPrompt(instance, message, undefined, onUpdate, {
 						dispatchSignal: delivery.cancel.signal,
 						taskId: delivery.dispatchId,
-						isCurrent: () => current() && instance.meta.status === "running",
+						isCurrent: running,
+						onStartUnconfirmed: followUp ? undefined : onStartUnconfirmed,
 						ownership: () => currentPool.ownershipState(instance),
 						setWaiting: waiting => currentPool.setWaitingAnswer(instance, delivery, waiting),
 						onCandidate: next => {
@@ -179,6 +199,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			dispatchSignal: AbortSignal;
 			taskId: string | undefined;
 			isCurrent(): boolean;
+			onStartUnconfirmed?: (until: AbortSignal) => void;
 			ownership(): ReturnType<InstancePool["ownershipState"]>;
 			setWaiting(waiting: boolean): void;
 			onSent(): void;
@@ -574,6 +595,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				promptId,
 				onSent: () => { if (!done && !preflightRejected) hooks.onSent(); },
 				onPreflightRejected: () => { preflightRejected = true; },
+				onStartUnconfirmed: hooks.onStartUnconfirmed,
 			}).then(
 				reply => {
 					pendingPrompts.delete(client);
@@ -591,8 +613,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					} else {
 						done = true;
 						cleanup();
-						// A responsive but unconfirmed preflight may still write its session. Leave
-						// it alive for inspection, but require a confirmed stop before an explicit retry.
+						// Only a bounded follow-up can expire here. It may still write its session.
 						if (error instanceof RpcPromptUnconfirmedError) needsReap.add(client);
 						// An explicit business rejection needs no such quarantine.
 						if (commandError) {

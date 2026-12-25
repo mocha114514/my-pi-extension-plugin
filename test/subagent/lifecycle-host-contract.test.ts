@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test, { type TestContext } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import { createFauxCore, fauxAssistantMessage, fauxToolCall, getCurrentTools, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import {
+	createAgentSession, createCodemodeExtension, DefaultResourceLoader, ModelRuntime, SessionManager,
+	SettingsManager, type AgentSession, type ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
+import { installAsk } from "../../mpep/ask/runtime.ts";
+import { askChildEnv, createAskChannel, getAskBridge, type AskBridge } from "../../mpep/shared/ask.ts";
+import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
+import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
+import type { SubagentNoticeGuard } from "../../mpep/subagent/delivery/notices.ts";
+import { renderSubagentResult } from "../../mpep/subagent/ui/render.ts";
+import extension from "../../mpep/subagent/index.ts";
+import { terminalResultMeta, type TerminalResult } from "../../mpep/subagent/mailbox/result.ts";
+import { memoryRpc } from "./helpers/memory-rpc.ts";
+import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
+import { canonicalId } from "../../mpep/subagent/storage/paths.ts";
+import { sandbox } from "./helpers/lifecycle-runner.ts";
+
+/** Use Pi's actual prompt, tool loop and settlement events without provider discovery or disk sessions. */
+async function memoryPi(t: TestContext, cwd: string, extensionFactories: ExtensionFactory[]) {
+	const agentDir = process.env.PI_CODING_AGENT_DIR!;
+	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd, agentDir, extensionFactories, settingsManager,
+		noExtensions: true, noContextFiles: true, noPromptTemplates: true, noSkills: true, noThemes: true,
+	});
+	// Load only the inline factories. A full reload would also resolve installed packages.
+	const extensions = resourceLoader.getExtensions();
+	const inline = await resourceLoader["loadExtensionFactories"](extensions.runtime);
+	assert.deepEqual(inline.errors, []);
+	extensions.extensions.push(...inline.extensions);
+
+	const modelRuntime = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
+	});
+	const faux = createFauxCore({});
+	t.mock.method(modelRuntime, "hasConfiguredAuth", (provider: string) => provider === faux.provider);
+	t.mock.method(modelRuntime, "streamSimple", faux.streamSimple);
+	const { session } = await createAgentSession({
+		cwd, agentDir, resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(cwd),
+		noTools: "builtin", model: faux.getModel(), modelRuntime,
+	});
+	t.after(async () => {
+		session.dispose();
+		await modelRuntime.dispose();
+	});
+	await session.bindExtensions({ mode: "rpc" });
+	return { session, faux };
+}
+
+/** Keep the real lookup, read transition and sweep filter. Stop before acquiring leases or admitting drops. */
+function capturePool(t: TestContext) {
+	const recover = t.mock.method(InstancePool.prototype, "recoverFromDisk", () => []);
+	return () => {
+		const pool = recover.mock.calls.at(-1)?.this as InstancePool;
+		assert.ok(pool, "session_start initialized the extension pool");
+		const storage = pool as unknown as {
+			requireLease(): object;
+			persistMeta(item: Instance, lease: object, meta: Instance["meta"]): Instance["meta"];
+			admitDrop(item: Instance): Promise<boolean>;
+			probeIdentity(): undefined;
+			probeLegacy(): never[];
+			discoverKey(): undefined;
+		};
+		t.mock.method(storage, "requireLease", () => ({}));
+		t.mock.method(storage, "persistMeta", (_item: Instance, _lease: object, meta: Instance["meta"]) => meta);
+		t.mock.method(storage, "discoverKey", () => undefined);
+		t.mock.method(storage, "probeLegacy", () => []);
+		t.mock.method(storage, "probeIdentity", () => undefined);
+		// The sandbox has no mailbox directories. Keep the real enumeration completeness check.
+		const candidates = t.mock.method(storage, "admitDrop", async () => false);
+		const instances = pool["instances"];
+		t.mock.method(pool, "retire", () => instances.clear());
+		function insert(id: string, sessionId: string = randomUUID()): Instance {
+			const item: Instance = {
+				meta: {
+					id, sessionId, dispatchId: randomUUID(), agent: "worker", task: "fixture",
+					status: "running", createdAt: 1, updatedAt: 1, runStartedAt: 1,
+				},
+				dir: pool.directoryFor(id), displayItems: [], finalOutput: "", usage: emptyUsage(),
+			};
+			instances.set(canonicalId(id), item);
+			return item;
+		}
+		return { pool, candidates, instances, insert };
+	};
+}
+
+test("host lookup prefers exact IDs, accepts unique hyphenated suffixes and refuses ambiguous ones", async t => {
+	const host = sandbox(t).runner();
+	const opened = capturePool(t);
+	await host.emit("session_start");
+	const { pool, instances, insert } = opened();
+	const read = t.mock.method(pool, "markRead");
+	const check = async (instance: string) => {
+		await host.call("subagent_check", { instance });
+		return read.mock.calls.at(-1)!.arguments[0];
+	};
+	const first = insert("worker-build");
+	const longer = insert("worker-doc-worker-build");
+	assert.equal(await check(first.meta.id), first);
+	assert.equal(await check("doc-worker-build"), longer);
+	await assert.rejects(check("build"), /Ambiguous/);
+	assert.equal(read.mock.callCount(), 2);
+
+	// Observe target identity at the check boundary, not a destructive decision. A future
+	// stale-reference guard can decline a lookup without changing the suffix contract above.
+	async function target(previous: Instance["meta"]) {
+		try {
+			const { meta } = await check(previous.id);
+			return { id: meta.id, sameSession: meta.sessionId === previous.sessionId, sameRun: meta.dispatchId === previous.dispatchId };
+		} catch (error) { return String(error); }
+	}
+	instances.delete(first.meta.id);
+	const fallback = await target(first.meta);
+	const replacement = insert(first.meta.id);
+	const reuse = await target(first.meta);
+	const prior = { ...replacement.meta };
+	replacement.meta.dispatchId = randomUUID();
+	t.diagnostic(JSON.stringify({ fallback, reuse, continuation: await target(prior) }));
+	instances.clear();
+});
+
+const body = "fixture-mailbox-body";
+for (const scenario of ["direct", "outer failure", "cancel", "only failure"] as const) {
+	test(`Pi host check: ${scenario}`, async t => {
+		const { root } = sandbox(t);
+		const opened = capturePool(t);
+		const { session, faux } = await memoryPi(t, root, [
+			extension, createCodemodeExtension({ models: false, mode: scenario === "only failure" ? "only" : undefined }),
+		]);
+		const { pool, candidates, insert, instances } = opened();
+		const item = insert("worker-result");
+		item.meta.status = "awaiting_decision";
+		item.meta.unread = true;
+		item.finalOutput = body;
+		await pool.sweepUndecided();
+		assert.equal(candidates.mock.callCount(), 0, "unread control");
+		const active = session.getActiveToolNames();
+		assert.ok(active.includes("subagent_check"));
+		assert.ok(!active.includes("codemode"));
+		const nested = scenario !== "direct";
+		if (nested) session.setActiveToolsByName([...active, "codemode"]);
+
+		let nestedRead = false;
+		let aborted: boolean | undefined;
+		let modelSawBody = false;
+		let declared: string[] = [];
+		let outerError: boolean | undefined;
+		session.subscribe(event => {
+			if (event.type === "agent_settled") aborted = event.aborted;
+			if (event.type !== "tool_execution_end") return;
+			if (event.toolName === "codemode") outerError = event.isError;
+			if (event.toolName === "subagent_check" && event.parentToolCallId) {
+				nestedRead = !event.isError && JSON.stringify(event.result.content).includes(body);
+				if (scenario === "cancel") void session.abort();
+			}
+		});
+		const params = { instance: item.meta.id };
+		const code = `const result = await tools.subagent_check(${JSON.stringify(params)});
+			if (!result.includes('fixture-mailbox-' + 'body')) throw Error('missing result');
+			throw Error('outer failure');`;
+		const call = nested ? fauxToolCall("codemode", { code }) : fauxToolCall("subagent_check", params);
+		faux.setResponses([
+			context => {
+				declared = getCurrentTools(context.messages).map(tool => tool.name);
+				return fauxAssistantMessage(call, { stopReason: "toolUse" });
+			},
+			context => {
+				modelSawBody = JSON.stringify(context.messages).includes(body);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await session.prompt("Inspect the synthetic mailbox.", { source: "rpc" });
+		const results = session.messages.filter(message => message.role === "toolResult");
+		const contents = JSON.stringify(results.map(result => result.content));
+		const sweep = candidates.mock.calls.some(entry => entry.arguments[0] === item);
+		t.diagnostic(JSON.stringify({
+			declared: declared.filter(name => ["codemode", "subagent_check"].includes(name)),
+			nestedRead, outerError, aborted, requests: faux.state.callCount, modelSawBody,
+			toolContentHasBody: contents.includes(body), unread: item.meta.unread, sweep,
+		}));
+		assert.equal(declared.includes("codemode"), nested);
+		assert.equal(declared.includes("subagent_check"), scenario !== "only failure");
+		assert.equal(aborted, scenario === "cancel");
+		assert.equal(nestedRead, nested, contents);
+		if (!nested) {
+			assert.ok(modelSawBody && sweep, "a direct check exposes the result and reaches sweep admission");
+		} else {
+			assert.ok(!modelSawBody && !contents.includes(body), "nested tool output is not an independent model result");
+			if (scenario !== "cancel") assert.match(contents, /outer failure/);
+		}
+		instances.clear();
+	});
+}
+
+function invoke(session: AgentSession, name: string, args: Record<string, string>) {
+	const tool = session.getToolDefinition(name)!;
+	const id = randomUUID();
+	return tool.execute(id, args, undefined, undefined, session.extensionRunner.createToolContext(id, undefined));
+}
+
+/** Replace only mailbox publication and abort journaling, not the dispatcher's cancellation logic. */
+function simulateStorage(t: TestContext, pool: InstancePool) {
+	t.mock.method(pool, "ownershipState", () => "owned");
+	t.mock.method(pool, "rescanFromDisk", () => pool.list());
+	t.mock.method(pool, "legacyListStatus", () => ({ blocked: [], unverified: false }));
+	t.mock.method(pool, "finishDelivery", (item: Instance, result: TerminalResult) => {
+		item.meta = terminalResultMeta(item.meta, result);
+		item.finalOutput = result.output ?? "";
+	});
+	t.mock.method(pool as unknown as { sealAbortIntent(item: Instance): void }, "sealAbortIntent", (item: Instance) => {
+		pool["pendingAborts"].set(item, { phase: "running", client: item.client, mailbox: "fixture" });
+	});
+	t.mock.method(pool, "saveAbortedRun", (item: Instance, status: Instance["meta"]["status"]) => {
+		item.meta.status = status;
+		pool["pendingAborts"].delete(item);
+	});
+}
+
+async function assertProgress(session: AgentSession, item: Instance, status: "running" | "start_unconfirmed") {
+	const result = await invoke(session, "subagent_check", { instance: item.meta.id });
+	assert.equal((result.details as { status: string }).status, status);
+	const text = JSON.stringify(result.content);
+	if (status === "start_unconfirmed") {
+		assert.match(text, /120s.*still monitored.*Do not dispatch.*subagent_abort/);
+	} else assert.doesNotMatch(text, /start_unconfirmed/);
+	const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value };
+	const collapsed = renderSubagentResult(result, { expanded: false }, theme).render(180).join("\n");
+	assert.ok(collapsed.includes(`[${status}]`), collapsed);
+	const list = await invoke(session, "subagent_list", {});
+	assert.ok(JSON.stringify(list.content).includes(`${item.meta.id} [${status}, resident]`));
+}
+
+for (const route of ["initial", "ask_reply"] as const) {
+	for (const action of ["complete", "abort"] as const) {
+		test(`late Pi ${route} preflight: ${action} without replaying input`, async t => {
+			const { root } = sandbox(t);
+			const opened = capturePool(t);
+			const channel = createAskChannel();
+			const noUi = (): never => { throw new Error("RPC must not mount a widget"); };
+			let bridge: () => AskBridge | undefined = () => undefined;
+			const parent = await memoryPi(t, root, [extension, pi => {
+				// Keep Ask's real inbox, but don't start a parent turn to display a notification.
+				installAsk({ ...pi, sendMessage() {} }, noUi, {});
+				bridge = () => getAskBridge(pi);
+			}]);
+			const { pool, insert, instances } = opened();
+			simulateStorage(t, pool);
+			const answering = route === "ask_reply";
+			const preflight = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			let entered = 0;
+			const { session, faux } = await memoryPi(t, root, [pi => {
+				installAsk(pi, noUi, askChildEnv(channel));
+				pi.on("before_agent_start", async () => {
+					if (++entered === (answering ? 2 : 1)) await preflight.promise;
+				});
+			}]);
+			if (answering) faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("ask", { question: "Fixture?" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("waiting"),
+			]);
+			faux.appendResponses([async () => {
+				await finish.promise;
+				return fauxAssistantMessage("late result");
+			}]);
+
+			let now = 0;
+			t.mock.method(performance, "now", () => now);
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			async function advance(ms: number) {
+				now += ms;
+				t.mock.timers.tick(ms);
+				await flush();
+			}
+			const { client, trace, errors, kills, retained } = memoryRpc(t, session, channel);
+			const item = insert("worker-late", session.sessionId);
+			item.client = client;
+			const needsReap = new WeakSet<typeof client>();
+			const pendingPrompts = new WeakSet<typeof client>();
+			const notices: { text: string; guard?: SubagentNoticeGuard }[] = [];
+			const approvals = { openRun: () => ({ hasPending: () => false, close() {} }) };
+			const dispatch = createRunDispatcher({
+				activePool: () => pool, generations: new WeakMap(), askBridge: bridge,
+				deleteApprovals: approvals as unknown as DeleteApprovalBroker,
+				needsReap, pendingPrompts,
+				queueNotice: (text, guard) => notices.push({ text, guard }),
+			});
+			const reply = () => invoke(parent.session, "ask_reply", { questionId: trace.questionId, answer: "fixture" });
+			try {
+				dispatch(item, false, item.meta.task, pool);
+				await flush();
+				let timeout: Promise<void> | undefined;
+				if (answering) {
+					await advance(500);
+					await advance(500);
+					assert.ok(trace.questionId && item.delivery?.waitingAnswer, JSON.stringify(trace));
+					timeout = assert.rejects(reply(), /awaiting confirmation/);
+					await flush();
+				}
+				assert.equal(entered, answering ? 2 : 1);
+				assert.equal(trace.listenersAtStart.length, answering ? 1 : 0);
+				// Let every liveness probe complete on schedule, including those that see a
+				// streaming session before Pi has emitted agent_start or accepted the prompt.
+				for (let i = 0; i < 23; i++) await advance(5_000);
+				assert.equal(notices.length, 0);
+				await advance(5_001);
+				await timeout;
+				assert.equal(item.meta.status, "running");
+				assert.equal(item.meta.lastError, undefined);
+				assert.equal(item.delivery?.promptEndedAt, undefined);
+				assert.equal(item.finalOutput, "");
+				assert.equal(needsReap.has(client), false);
+				assert.equal(client.hasPendingAskReply, answering);
+				assert.equal(pendingPrompts.has(client), !answering);
+				assert.equal(notices.length, answering ? 0 : 1);
+				if (!answering) {
+					assert.match(notices[0].text, /start_unconfirmed/);
+					assert.equal(notices[0].guard?.isLive(), true);
+					await assertProgress(parent.session, item, "start_unconfirmed");
+					const probes = trace.probes;
+					await advance(5_000);
+					assert.equal(trace.probes, probes + 1, "keep supervising the original request");
+					assert.equal(notices.length, 1);
+					assert.equal(retained().requests, 1);
+				} else assert.ok(!item.delivery?.startUnconfirmed);
+				preflight.resolve();
+				await flush();
+				assert.equal(trace.receipts.at(-1), "started");
+				assert.equal(trace.listenersAtStart.length, entered);
+				assert.equal(session.isStreaming, true);
+				assert.ok(trace.listenersAtStart.every(count => count > 0));
+				assert.equal(client.hasPendingAskReply, false);
+				assert.equal(pendingPrompts.has(client), false);
+				if (!answering) {
+					assert.equal(notices[0].guard?.isLive(), false, "discard a deferred warning after acceptance");
+					await assertProgress(parent.session, item, "running");
+				}
+				let abort: Promise<string> | undefined;
+				if (action === "abort") {
+					abort = invoke(parent.session, "subagent_abort", { instance: item.meta.id })
+						.then(() => "accepted", error => String(error));
+					await flush();
+				}
+				finish.resolve();
+				await flush();
+				for (let i = 0; i < 4; i++) await advance(500);
+				if (answering && action === "complete") {
+					// Ask has its own passive receipt. An identical retry consumes it without a new steer.
+					assert.ok(item.delivery?.waitingAnswer);
+					assert.equal(item.finalOutput, "");
+					await reply();
+					await advance(500);
+					await advance(500);
+				}
+				assert.deepEqual(errors, []);
+				assert.equal(trace.prompts, answering ? 2 : 1);
+				assert.equal(trace.replies, answering ? 1 : 0);
+				assert.equal(trace.settled.length, entered);
+				assert.equal(trace.settled.at(-1), action === "abort");
+				assert.equal(kills.mock.callCount(), 0);
+				assert.equal(item.meta.status, "awaiting_decision");
+				if (action === "complete") {
+					assert.equal(trace.childOutput, "late result");
+					assert.equal(item.finalOutput, "late result");
+					assert.equal(item.meta.unread, true);
+					assert.equal(item.meta.lastError, undefined);
+					assert.match(notices.at(-1)!.text, /has completed/);
+					assert.equal(notices.length, answering ? 1 : 2);
+				} else {
+					assert.equal(await abort, "accepted");
+					assert.equal(trace.aborts, 1);
+					assert.equal(trace.clears, 1);
+					assert.equal(item.finalOutput, "");
+					assert.equal(notices.length, answering ? 0 : 1);
+				}
+				assert.deepEqual(retained(), { events: 0, exits: 0, requests: 0 });
+			} finally {
+				preflight.resolve();
+				finish.resolve();
+				instances.clear();
+			}
+		});
+	}
+}

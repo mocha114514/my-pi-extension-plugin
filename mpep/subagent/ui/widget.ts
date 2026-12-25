@@ -26,18 +26,19 @@ import {
 import { t } from "../../shared/i18n/index.ts";
 import { setEditorStatusSlot } from "../../shared/editor/status-row.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
-import type { Instance, InstancePool, InstanceStatus } from "../pool.ts";
+import { runningStatus, type Instance, type InstancePool, type InstanceStatus } from "../pool.ts";
 
 /** Content rows visible before wheel scrolling kicks in. */
 const MAX_VIEWPORT_ROWS = 8;
 
-type WidgetStatus = InstanceStatus | "starting" | "deleting" | "waiting_answer";
+type WidgetStatus = InstanceStatus | "starting" | "deleting" | ReturnType<typeof runningStatus>;
 
 const STATUS_COLOR: Record<WidgetStatus, ThemeColor> = {
 	deleting: "warning",
 	starting: "accent",
 	running: "success",
 	waiting_answer: "warning",
+	start_unconfirmed: "warning",
 	awaiting_decision: "warning",
 	kept: "accent",
 	recovered: "dim",
@@ -48,6 +49,7 @@ const STATUS_LABEL: Record<WidgetStatus, string> = {
 	starting: "starting",
 	running: "running",
 	waiting_answer: "waiting_answer",
+	start_unconfirmed: "start_unconfirmed",
 	awaiting_decision: "awaiting",
 	kept: "kept",
 	recovered: "leftover",
@@ -55,13 +57,13 @@ const STATUS_LABEL: Record<WidgetStatus, string> = {
 
 /** Prefer a transition over ordinary statuses so the indicator does not hide it. */
 const STATUS_PRIORITY: readonly WidgetStatus[] = [
-	"deleting", "starting", "waiting_answer", "running", "awaiting_decision", "kept", "recovered",
+	"deleting", "starting", "waiting_answer", "start_unconfirmed", "running", "awaiting_decision", "kept", "recovered",
 ];
 
 function widgetStatus(pool: InstancePool, instance: Instance): WidgetStatus {
 	const transition = pool.listTransition(instance);
 	if (transition === "starting" || transition === "deleting") return transition;
-	return instance.meta.status === "running" && instance.delivery?.waitingAnswer ? "waiting_answer" : instance.meta.status;
+	return instance.meta.status === "running" ? runningStatus(instance) : instance.meta.status;
 }
 
 /** Strip the provider prefix for compact display: "local-x/flash" -> "flash". */
@@ -201,7 +203,7 @@ class SubagentIndicator implements Component {
 		const top = STATUS_PRIORITY.find(status => statuses.has(status)) ?? "kept";
 		const dot = theme.fg(STATUS_COLOR[top], "●");
 		const label = theme.fg("dim", t("subagent.indicator", { count: items.length }));
-		const transition = top === "starting" || top === "deleting" || top === "waiting_answer"
+		const transition = top === "starting" || top === "deleting" || top === "waiting_answer" || top === "start_unconfirmed"
 			? theme.fg(STATUS_COLOR[top], ` · ${top}`) : "";
 		return [truncateToWidth(` ${dot} ${label}${transition}`, Math.max(1, width))];
 	}

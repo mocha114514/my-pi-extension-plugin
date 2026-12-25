@@ -96,9 +96,21 @@ export interface Instance {
 		/** Idle with unresolved questions is still the original running dispatch.
 		 * Never persist this display state or make it eligible for the result sweep. */
 		waitingAnswer?: boolean;
+		/** Display only. The original RPC and the running mailbox remain live. */
+		startUnconfirmed?: boolean;
 		promptEndedAt?: number;
 		staged?: StagedResult;
 	};
+}
+
+/** A pending start is not a startup reservation or a persisted mailbox state. */
+export function runningStatus(instance: Instance): "running" | "waiting_answer" | "start_unconfirmed" {
+	const { delivery } = instance;
+	if (delivery?.waitingAnswer) return "waiting_answer";
+	if (delivery?.startUnconfirmed && !delivery.cancel.signal.aborted && delivery.dispatchId === instance.meta.dispatchId) {
+		return "start_unconfirmed";
+	}
+	return "running";
 }
 
 type ReleasedInstanceRecovery =
@@ -225,6 +237,16 @@ export class InstancePool {
 			instance.meta.status !== "running" || !!delivery.waitingAnswer === waiting) return;
 		delivery.waitingAnswer = waiting;
 		this.emit();
+	}
+
+	setStartUnconfirmed(instance: Instance, delivery: NonNullable<Instance["delivery"]>, waiting: boolean): void {
+		if (!!delivery.startUnconfirmed === waiting) return;
+		const current = instance.delivery === delivery && instance.meta.dispatchId === delivery.dispatchId &&
+			instance.meta.status === "running";
+		// Always clear the old delivery's own flag, never repaint a replacement for it.
+		if (waiting && !current) return;
+		delivery.startUnconfirmed = waiting;
+		if (current) this.emit();
 	}
 
 	/** List-only states do not rewrite meta.json. */

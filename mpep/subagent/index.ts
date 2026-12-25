@@ -31,11 +31,11 @@ import { registerSubagentResetCommand } from "./agents/reset-command.ts";
 import { RpcSessionMismatchError, RpcSubprocess } from "./rpc/client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, registerDeleteApprovalTool } from "./delete-approval/broker.ts";
 import { DELETE_APPROVAL_RELAY_PROMPT } from "./delete-approval/relay.ts";
-import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
+import { emptyUsage, InstancePool, runningStatus, type Instance, type InstanceMeta } from "./pool.ts";
 import { UnconfirmedPreflightStop } from "./preflight/run.ts";
 import { DiscoveryRetry } from "./storage/discovery-retry.ts";
 import { installSubagentNotices } from "./delivery/notices.ts";
-import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "./delivery/dispatcher.ts";
+import { createRunDispatcher, startUnconfirmedNotice, TOKEN_LIMIT_NOTICE } from "./delivery/dispatcher.ts";
 import {
 	hasProjectedRecoveryReminder,
 	markRecoveryReminderProjected,
@@ -703,11 +703,12 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (instance.starting || instance.meta.status === "running") {
-				const status = instance.starting ? "starting" : instance.delivery?.waitingAnswer ? "waiting_answer" : "running";
+				const status = instance.starting ? "starting" : runningStatus(instance);
 				return {
 					content: [{
 						type: "text" as const,
 						text: status === "starting" ? `${timing}\nSubagent "${instance.meta.id}" is preparing its process; no result is available yet.`
+							: status === "start_unconfirmed" ? `${timing}\n${startUnconfirmedNotice(instance.meta.id)}`
 							: status === "waiting_answer" ? `${timing}\nSubagent "${instance.meta.id}" [waiting_answer] is waiting for a reply via ask_reply; the task is still open.`
 							: `${timing}\nSubagent "${instance.meta.id}" is still running. You will be notified when it completes; there is no result to read yet. ` +
 							(deleteApprovals.isRelaying
@@ -796,7 +797,7 @@ export default function (pi: ExtensionAPI): void {
 						const transition = currentPool.listTransition(i);
 						if (transition) return `  ${i.meta.id} [${transition}, ${live}] agent=${i.meta.agent}`;
 						const unread = !i.foreignOwner && i.meta.unread ? " UNREAD (call subagent_check)" : "";
-						const status = i.meta.status === "running" && i.delivery?.waitingAnswer ? "waiting_answer" : i.meta.status;
+						const status = i.meta.status === "running" ? runningStatus(i) : i.meta.status;
 						return `  ${i.meta.id} [${status}, ${live}${unread}] agent=${i.meta.agent} ` +
 							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
 					})];

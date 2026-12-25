@@ -134,6 +134,9 @@ interface PromptDispatchObserver {
 	promptId?: string;
 	onSent(): void;
 	onPreflightRejected(): void;
+	/** The warning lasts only until the preflight watchdog hands off or retires.
+	 * A run start disarms it but does not stand in for the RPC receipt. */
+	onStartUnconfirmed?(until: AbortSignal): void;
 }
 
 /** One passive receipt slot per actual Ask write. No payload, promise or timer
@@ -806,6 +809,7 @@ export class RpcSubprocess {
 		const cancellation = new AbortController();
 		const awaitingPreflight = () => this.pending.has(id) && this.runStartVersion === previousRun;
 		let failures = 0;
+		let warned = false;
 		const observeEvents = () => {
 			if (seenEvents === this.forwardEventVersion) return false;
 			seenEvents = this.forwardEventVersion;
@@ -836,9 +840,17 @@ export class RpcSubprocess {
 			}
 			if (!awaitingPreflight()) return;
 			observeEvents();
-			if (performance.now() - lastProgressAt >= PROMPT_IDLE_TIMEOUT_MS) {
-				this.failRequest(id, new RpcPromptUnconfirmedError("Prompt not confirmed after 120s without progress; no new task will be sent on this connection."));
-				return;
+			if (!warned && performance.now() - lastProgressAt >= PROMPT_IDLE_TIMEOUT_MS) {
+				// Internal nudges and standalone callers still have a bounded wait. For an
+				// initial dispatch, neither busy nor idle proves acceptance or rejection.
+				// Keep matching this ID and checking the writer until real evidence arrives.
+				if (!observer?.onStartUnconfirmed) {
+					this.failRequest(id, new RpcPromptUnconfirmedError("Prompt not confirmed after 120s without progress; no new task will be sent on this connection."));
+					return;
+				}
+				warned = true;
+				observer.onStartUnconfirmed(cancellation.signal);
+				if (!awaitingPreflight()) return;
 			}
 			timer = setTimeout(() => void probe(), PROMPT_PROBE_INTERVAL_MS);
 		};
