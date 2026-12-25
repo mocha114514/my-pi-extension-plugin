@@ -18,7 +18,7 @@ import {
 	readGitChanges,
 } from "../../shared/git/changes.ts";
 import { getLocale, t, type MessageKey } from "../../shared/i18n/index.ts";
-import type { GitFileSource } from "../../shared/git/file-diff.ts";
+import { type GitFileSource, readGitFileDiff } from "../../shared/git/file-diff.ts";
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../../shared/git/history.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import { showGitCodePreview } from "./code-preview.ts";
@@ -59,12 +59,21 @@ interface PreviewRow {
 	pathEnd?: number;
 }
 
+interface ReviewGroup {
+	files: readonly GitChangeFile[];
+	reveal: (current: GitChangeFile) => void;
+}
+
+function categoryFiles(files: GitChangeFile[], category: GitChangeCategory): GitChangeFile[] {
+	return files.filter(file => file.categories.includes(category));
+}
+
 export interface GitPreviewPanelOptions {
 	theme: () => PreviewTheme;
 	maxHeight: () => number;
 	requestRender: () => void;
 	onClose: () => void;
-	onOpen: (file: GitChangeFile, source: GitFileSource) => Promise<void>;
+	onOpen: (file: GitChangeFile, source: GitFileSource, review: ReviewGroup) => Promise<void>;
 	loadHistory: (options: { anchor?: string; skip: number; limit: number }) => Promise<GitHistoryPage>;
 	loadCommit: (commit: GitCommit) => Promise<GitChangeFile[]>;
 }
@@ -88,6 +97,7 @@ export class GitPreviewPanel implements Component {
 	private disposed = false;
 	private initialPosition = true;
 	private scrollAnchor: { key: string; offset: number } | undefined;
+	private reviewTarget?: { section: PreviewSection; category: GitChangeCategory; file: GitChangeFile };
 	private notice: string | undefined;
 	private scrollOffset = 0;
 	private width = 0;
@@ -149,6 +159,7 @@ export class GitPreviewPanel implements Component {
 			if (!this.historyLoading && (this.workspace.files || this.workspace.failed)) this.initialPosition = false;
 		}
 		this.clampScroll(rows.length);
+		this.revealReviewedFile(rows);
 		const top = this.top();
 		if (height === 1) return [top];
 		const visible = rows.slice(this.scrollOffset, this.scrollOffset + this.viewport).map(row => row.text);
@@ -200,7 +211,7 @@ export class GitPreviewPanel implements Component {
 			if (clicks === 2) this.toggle(row.section);
 			return { handled: true, render: clicks === 2 };
 		}
-		if (row?.section && row.category && clicks === 1) {
+		if (row?.section && row.category && !row.file && clicks === 1) {
 			const expanded = row.section.categories;
 			if (expanded.has(row.category)) expanded.delete(row.category);
 			else expanded.add(row.category);
@@ -209,8 +220,9 @@ export class GitPreviewPanel implements Component {
 			return { handled: true, render: true };
 		}
 		const contentX = event.x - 2;
-		if (clicks === 1 && row?.file && row.section && contentX >= row.pathStart! && contentX < row.pathEnd!) {
-			void this.open(row.file, row.section.source);
+		if (clicks === 1 && row?.file && row.section && row.category &&
+			contentX >= row.pathStart! && contentX < row.pathEnd!) {
+			void this.open(row.section, row.category, row.file);
 		}
 		return { handled: true };
 	}
@@ -312,14 +324,47 @@ export class GitPreviewPanel implements Component {
 		}
 	}
 
-	private async open(file: GitChangeFile, source: GitFileSource): Promise<void> {
+	private async open(section: PreviewSection, category: GitChangeCategory, file: GitChangeFile): Promise<void> {
 		this.notice = undefined;
+		this.initialPosition = false;
+		// Traverse file metadata in display order, independent of wrapping and folding.
+		// A worktree path can appear in multiple categories; keep the clicked one.
+		const workspace = section.source.kind === "workspace";
+		const categories = workspace ? [category] : GIT_CHANGE_CATEGORIES;
+		const files = categories.flatMap(key => categoryFiles(section.files!, key));
 		try {
-			await this.options.onOpen(file, source);
+			await this.options.onOpen(file, section.source, {
+				files,
+				reveal: current => {
+					const target = workspace ? category : current.categories[0];
+					if (!section.categories.has(target)) {
+						section.categories.add(target);
+						this.invalidate();
+					}
+					this.reviewTarget = { section, category: target, file: current };
+					this.options.requestRender();
+				},
+			});
 		} catch {
 			if (!this.disposed) this.notice = t("gitPreview.openFailed");
 		}
 		if (!this.disposed) this.options.requestRender();
+	}
+
+	// Apply after history anchoring, using the actual viewport at return time.
+	private revealReviewedFile(rows: PreviewRow[]): void {
+		const target = this.reviewTarget;
+		if (!target || !this.viewport) return;
+		this.reviewTarget = undefined;
+		const matches = (row: PreviewRow) =>
+			row.section === target.section && row.category === target.category && row.file === target.file;
+		const first = rows.findIndex(matches);
+		if (first < 0) return;
+		// Fit the wrapped path if possible, prioritizing its start on very small screens.
+		let end = first + 1;
+		while (end < rows.length && end - first < this.viewport && matches(rows[end])) end++;
+		if (first < this.scrollOffset) this.scrollOffset = first;
+		else if (end > this.scrollOffset + this.viewport) this.scrollOffset = end - this.viewport;
 	}
 
 	private clampScroll(total: number): void {
@@ -379,7 +424,7 @@ export class GitPreviewPanel implements Component {
 			deleteWidth = Math.max(deleteWidth, String(file.deletions ?? 0).length + 1);
 		}
 		for (const category of GIT_CHANGE_CATEGORIES) {
-			const entries = files.filter(file => file.categories.includes(category));
+			const entries = categoryFiles(files, category);
 			if (entries.length === 0) continue;
 			const expanded = section.categories.has(category);
 			const categoryLabel = `${expanded ? "▼" : "▶"} ${t(CATEGORY_LABELS[category])} (${entries.length})`;
@@ -429,6 +474,7 @@ export class GitPreviewPanel implements Component {
 				key: `${prefix}:path:${index}`,
 				text: " ".repeat(indent) + theme.fg("mdLink", path) + suffix,
 				section,
+				category,
 				file,
 				pathStart: indent,
 				pathEnd: indent + visibleWidth(path),
@@ -478,13 +524,21 @@ export class GitPreviewPanel implements Component {
 	}
 }
 
+const defaultReaders = {
+	workspace: readGitChanges,
+	history: readGitHistory,
+	commit: readCommitChanges,
+	diff: readGitFileDiff,
+};
+
 export function showGitPreview(options: {
 	tui: TUI;
 	theme: () => Pick<Theme, "fg" | "bg" | "getBgAnsi">;
 	root: string;
 	onClose: () => void;
+	readers?: typeof defaultReaders;
 }): () => void {
-	const { tui, root } = options;
+	const { tui, root, readers = defaultReaders } = options;
 	const controller = new AbortController();
 	const { signal } = controller;
 	let closed = false;
@@ -504,9 +558,9 @@ export function showGitPreview(options: {
 		maxHeight: () => Math.max(1, Math.min(tui.terminal.rows - 2, Math.floor(tui.terminal.rows * 0.8))),
 		requestRender: () => { if (!closed) tui.requestRender(); },
 		onClose: close,
-		loadHistory: page => readGitHistory(root, { ...page, signal }),
-		loadCommit: commit => readCommitChanges(root, commit, signal),
-		onOpen: async (file, source) => {
+		loadHistory: page => readers.history(root, { ...page, signal }),
+		loadCommit: commit => readers.commit(root, commit, signal),
+		onOpen: async (file, source, review) => {
 			if (closed) return;
 			closeFile?.();
 			closeFile = showGitCodePreview({
@@ -515,13 +569,18 @@ export function showGitPreview(options: {
 				root,
 				file,
 				source,
-				onClose: () => { closeFile = undefined; },
+				group: review.files,
+				readDiff: readers.diff,
+				onClose: current => {
+					closeFile = undefined;
+					if (!closed) review.reveal(current);
+				},
 			});
 		},
 	});
 	handle = tui.showOverlay(panel, { anchor: "center", width: "90%", maxHeight: "80%", margin: 1 });
 	panel.start();
-	void readGitChanges(root, signal).then(files => {
+	void readers.workspace(root, signal).then(files => {
 		if (closed) return;
 		panel.setFiles(files);
 		tui.requestRender();

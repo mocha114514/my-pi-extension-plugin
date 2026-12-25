@@ -37,6 +37,8 @@ export interface GitCodePreviewOptions {
 	onClose: () => void;
 	path: string;
 	source: GitFileSource;
+	progress?: string;
+	onNavigate?: (step: -1 | 1) => void;
 	/** Injectable for focused rendering tests; production uses Pi's highlighter. */
 	highlight?: (code: string, language?: string) => string[];
 }
@@ -85,6 +87,7 @@ export class GitCodePreviewPanel implements Component {
 	private width = 0;
 	private viewport = 0;
 	private vertical = 0;
+	private firstChange = -1;
 	private horizontal = 0;
 	private closeStart = Number.POSITIVE_INFINITY;
 	private overviewStart = Number.POSITIVE_INFINITY;
@@ -94,9 +97,12 @@ export class GitCodePreviewPanel implements Component {
 		this.options = options;
 	}
 
-	setData(data: GitFileDiff): void {
+	setData(data: GitFileDiff | undefined): void {
 		this.data = data;
 		this.failed = false;
+		this.vertical = 0;
+		this.horizontal = 0;
+		this.firstChange = data?.kind === "text" ? data.rows.findIndex(row => row.kind !== "context") : -1;
 		this.invalidate();
 	}
 
@@ -125,6 +131,11 @@ export class GitCodePreviewPanel implements Component {
 		// Keep the full available height even for short files so the track stays clickable.
 		const height = Math.max(1, Math.floor(this.options.maxHeight()));
 		this.viewport = Math.max(0, height - 2);
+		// Wait for a usable viewport. Resizing or repainting later must not undo a scroll.
+		if (this.firstChange >= 0 && this.viewport > 0) {
+			this.vertical = this.firstChange - Math.min(3, this.viewport - 1);
+			this.firstChange = -1;
+		}
 		this.clamp(count);
 		if (height === 1) return [this.top()];
 
@@ -170,6 +181,8 @@ export class GitCodePreviewPanel implements Component {
 			this.options.onClose();
 			return;
 		}
+		if (matchesKey(data, "[")) return this.options.onNavigate?.(-1);
+		if (matchesKey(data, "]")) return this.options.onNavigate?.(1);
 		const page = Math.max(1, this.viewport - 1);
 		if (matchesKey(data, "up")) this.vertical--;
 		else if (matchesKey(data, "down")) this.vertical++;
@@ -306,7 +319,12 @@ export class GitCodePreviewPanel implements Component {
 		const source = this.options.source.kind === "workspace"
 			? t("gitPreview.workspace")
 			: this.options.source.commit.hash.slice(0, 8);
-		const title = truncateToWidth(` ${source} · ${displayPath(this.options.path)} `, Math.max(0, inner - close.length), "");
+		const available = Math.max(0, inner - close.length);
+		const label = ` ${source} · ${displayPath(this.options.path)} `;
+		const { progress } = this.options;
+		const title = progress && visibleWidth(label) + progress.length + 1 <= available
+			? `${label}${progress} `
+			: truncateToWidth(label, available, "");
 		return theme.fg(box.color, box.topLeft) + theme.fg("accent", title) +
 			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(title) - close.length))) +
 			theme.fg("muted", close) + theme.fg(box.color, box.topRight);
@@ -328,35 +346,57 @@ export function showGitCodePreview(options: {
 	root: string;
 	file: GitChangeFile;
 	source: GitFileSource;
-	onClose: () => void;
+	group?: readonly GitChangeFile[];
+	readDiff?: typeof readGitFileDiff;
+	onClose: (current: GitChangeFile) => void;
 }): () => void {
-	const controller = new AbortController();
+	const { readDiff = readGitFileDiff } = options;
+	const group = options.group ?? [options.file];
+	let index = group.indexOf(options.file);
+	let controller: AbortController | undefined;
 	let closed = false;
 	let handle: OverlayHandle | undefined;
 	const close = () => {
 		if (closed) return;
 		closed = true;
-		controller.abort();
+		controller?.abort();
 		handle?.hide();
-		options.onClose();
+		options.onClose(group[index]);
 	};
 	const panel = new GitCodePreviewPanel({
 		theme: options.theme,
 		maxHeight: () => Math.max(1, Math.min(options.tui.terminal.rows - 2, Math.floor(options.tui.terminal.rows * 0.9))),
 		requestRender: () => { if (!closed) options.tui.requestRender(); },
 		onClose: close,
-		path: options.file.path,
+		get path() { return group[index].path; },
+		get progress() { return group.length > 1 ? `${index + 1}/${group.length}` : undefined; },
 		source: options.source,
+		onNavigate: step => {
+			if (closed || !group[index + step]) return;
+			index += step;
+			panel.setData(undefined);
+			void load();
+			options.tui.requestRender();
+		},
 	});
+
+	async function load(): Promise<void> {
+		controller?.abort();
+		controller = new AbortController();
+		// Capture this read's signal: even A → B → A must reject the first A.
+		const { signal } = controller;
+		try {
+			const data = await readDiff(options.root, options.source, group[index], signal);
+			if (closed || signal.aborted) return;
+			panel.setData(data);
+		} catch {
+			if (closed || signal.aborted) return;
+			panel.setFailed();
+		}
+		options.tui.requestRender();
+	}
+
 	handle = options.tui.showOverlay(panel, { anchor: "center", width: "96%", maxHeight: "90%", margin: 1 });
-	void readGitFileDiff(options.root, options.source, options.file, controller.signal).then(data => {
-		if (closed) return;
-		panel.setData(data);
-		options.tui.requestRender();
-	}).catch(() => {
-		if (closed) return;
-		panel.setFailed();
-		options.tui.requestRender();
-	});
+	void load();
 	return close;
 }
