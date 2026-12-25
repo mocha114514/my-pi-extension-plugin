@@ -109,7 +109,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	private internalSelection: InternalSelection | null = null;
 	private latestClipboardRequest: symbol | undefined;
 	private pasteReplacement?: { range: EditorRange; previousCounter: number };
-	private stopDrag?: () => void;
+	private drag?: ReturnType<typeof watchEditorDrag>;
 	private version = 0;
 	private disposed = false;
 
@@ -208,7 +208,7 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	dispose(): void {
 		this.disposed = true;
-		if (this.stopDrag) this.resetNativeEditorSelection();
+		if (this.drag) this.resetNativeEditorSelection();
 		this.cancelExit();
 		this.internalSelection = null;
 		this.latestClipboardRequest = undefined;
@@ -228,8 +228,8 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	private resetNativeEditorSelection(): void {
 		const selection = this.selectionTui.getSelectionBounds?.();
-		if (this.stopDrag || (selection && this.editorBoxFor(selection))) {
-			this.stopDrag?.();
+		if (this.drag || (selection && this.editorBoxFor(selection))) {
+			this.drag?.stop();
 			this.selectionTui.resetTextSelection?.();
 		}
 	}
@@ -398,7 +398,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	 */
 	private clearActiveSelection(): void {
 		this.internalSelection = null;
-		this.stopDrag?.();
+		this.drag?.stop();
 		this.selectionTui.resetTextSelection?.();
 		this.tui.requestRender();
 	}
@@ -608,18 +608,72 @@ export class StylizedDesignEditor extends CustomEditor {
 			.join("/");
 	}
 
+	// Pi copies actions into this instance's map directly. Matching a binding
+	// is not proof of dispatch: extensions, history and earlier actions can
+	// all win. Observe the first matching display handler in Pi's map order
+	// without dispatching it ourselves or changing that order.
+	private observeDisplayToggle(data: string) {
+		const handlers = this.actionHandlers;
+		for (const [action, handler] of handlers) {
+			if (action !== "app.tools.expand" && action !== "app.thinking.toggle") continue;
+			if (!this.editorKeybindings.matches(data, action)) continue;
+
+			const renderer = this.tui.valueOf();
+			const ownsDraft = () => {
+				if (this.tui.valueOf() !== renderer) return false;
+				if (this.internalSelection) return this.focused && !this.tui.hasOverlay();
+				return !!this.drag?.ownsSelection();
+			};
+			if (!ownsDraft()) return;
+			const range = this.getActiveEditorRange();
+			if (!range) return;
+			const snapshot = this.snapshotSelection(range);
+			let executed = false;
+			const observe = () => {
+				restore(); // A nested dispatch must see the real handler.
+				handler();
+				executed = true;
+			};
+			const restore = () => {
+				if (handlers.get(action) === observe) handlers.set(action, handler);
+			};
+			handlers.set(action, observe);
+			return {
+				restore,
+				native: snapshot.native,
+				keep: () => executed && ownsDraft() && this.isCurrentSelection(snapshot),
+			};
+		}
+	}
+
 	private dispatchNative(data: string): void {
 		const internal = this.internalSelection;
 		const native = this.selectionTui.getSelectionBounds?.();
 		const inEditor = native && this.editorBoxFor(native);
+		// Even a display toggle invalidates earlier clipboard requests. Only
+		// the selection may survive, never an outstanding replacement permit.
 		this.version++;
-		// Keep the selection through dispatch. The insertion hooks above consume
-		// it only when Pi actually inserts, not for commands or rejected input.
-		super.handleInput(data);
+		const hasDraft = internal ? !native : inEditor && this.drag;
+		const toggle = hasDraft ? this.observeDisplayToggle(data) : undefined;
+		try {
+			// Keep the selection through dispatch. The insertion hooks above consume
+			// it only when Pi actually inserts, not for commands or rejected input.
+			super.handleInput(data);
+		} finally {
+			toggle?.restore();
+		}
+		if (toggle?.keep()) return;
 		if (internal === this.internalSelection) this.clearInternalSelection();
-		if (inEditor && this.selectionTui.getSelectionBounds?.()?.start === native?.start) {
-			this.stopDrag?.();
-			this.selectionTui.resetTextSelection?.();
+		if (!inEditor) return;
+		// A chip's projected start can change during a synchronous redraw.
+		// Cancel the old gesture on a failed check, never a newer selection.
+		const tui = this.selectionTui;
+		const unchanged = toggle?.native
+			? tui.selectionAnchor === toggle.native.start && tui.selectionFocus === toggle.native.end
+			: tui.getSelectionBounds?.()?.start === native?.start;
+		if (unchanged) {
+			this.drag?.stop();
+			tui.resetTextSelection?.();
 		}
 	}
 
@@ -759,17 +813,17 @@ export class StylizedDesignEditor extends CustomEditor {
 
 		// Pi creates its native anchor after dispatch. Observe an editor body
 		// press without consuming it or taking over clicks and transcript drags.
-		this.stopDrag?.();
+		this.drag?.stop();
 		const box = this.editorBox();
 		if (!box) return;
 		const y = event.screenY - box.rect.y + (box.lineOffset ?? 0);
 		if (y < 1 || y > this.insertionInternals.renderedVisibleLineCount) return;
-		this.stopDrag = watchEditorDrag(
+		this.drag = watchEditorDrag(
 			this.tui, this.insertionInternals, box,
 			root => this.findComponentBox(root, this),
 			(selection, rows) => this.getEditorSelectionRange(selection, rows) !== null,
 			selection => this.selectionText(this.getEditorSelectionRange(selection)),
-			() => { this.stopDrag = undefined; },
+			() => { this.drag = undefined; },
 		);
 	}
 

@@ -65,6 +65,9 @@ function fixture(
 	const bindings = new KeybindingsManager({
 		...TUI_KEYBINDINGS,
 		"app.clear": { defaultKeys: "ctrl+c", description: "Clear" },
+		"app.tools.expand": { defaultKeys: "ctrl+o", description: "Toggle tool output" },
+		"app.thinking.toggle": { defaultKeys: "ctrl+t", description: "Toggle thinking blocks" },
+		"app.thinking.cycle": { defaultKeys: "shift+tab", description: "Cycle thinking level" },
 		"app.interrupt": { defaultKeys: "escape", description: "Interrupt" },
 		"app.message.copy": { defaultKeys: "ctrl+x", description: "Copy" },
 		"app.clipboard.pasteImage": { defaultKeys: "ctrl+v", description: "Paste" },
@@ -523,6 +526,200 @@ test("terminal-interaction: extension shortcuts win, remapped clear confirms twi
 	editor.handleInput(clearKey);
 	assert.equal(exits, 1);
 	assert.equal(editor.getText(), "keep");
+});
+
+const ctrlO = "\x0f";
+const ctrlT = "\x14";
+
+for (const [action, key] of [["app.tools.expand", ctrlO], ["app.thinking.toggle", ctrlT]] as const) {
+	for (const all of [false, true]) {
+		test(`terminal-interaction: display toggle ${action} preserves ${all ? "Ctrl+A" : "mouse"} through copy, replace and undo`, async t => {
+			const { editor, terminal, tui, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+			const details = new Text("header", 0, 0);
+			tui.setLayoutRoot(new VStack([details, editor]));
+			const draft = "same 中 same";
+			editor.setText(draft);
+			let commands = 0;
+			let shortcuts = 0;
+			editor.onExtensionShortcut = data => {
+				if (data === key) shortcuts++;
+				return false;
+			};
+			// Pi copies these entries directly from the default editor. Exercise
+			// its real dispatch, but move the dock without writing any settings.
+			const toggle = () => {
+				commands++;
+				details.setText(commands % 2 ? "header\ndetails" : "header");
+				if (key === ctrlT) draw();
+				else tui.requestRender();
+			};
+			editor.actionHandlers.set(action, toggle);
+			const select = (row: number) => {
+				draw();
+				if (all) terminal.input!(ctrlA);
+				else terminal.drag(12, row, 9);
+				terminal.input!(key);
+				assert.equal(editor.actionHandlers.get(action), toggle);
+			};
+			select(2);
+			assert.equal(commands, 1);
+			assert.equal(shortcuts, 1);
+			assert.equal(highlightedText(draw()[3]!), all ? draft : "same");
+			terminal.input!(ctrlC);
+			await tick();
+			assert.deepEqual(copied, [all ? draft : "same"]);
+			select(3);
+			draw();
+			terminal.input!("Z");
+			assert.equal(editor.getText(), all ? "Z" : "same 中 Z");
+			terminal.input!("\x1a");
+			assert.equal(editor.getText(), draft);
+			assert.equal(commands, 2);
+			assert.equal(shortcuts, 2);
+		});
+	}
+}
+
+test("terminal-interaction: display toggle follows remapped actions, not their original keys", t => {
+	const { editor, terminal, draw } = fixture(t, {
+		"app.tools.expand": "alt+o",
+		"app.thinking.toggle": "alt+t",
+		"tui.editor.cursorLeft": "ctrl+o",
+	});
+	const calls: string[] = [];
+	editor.onAction("app.tools.expand", () => { calls.push("tools"); });
+	editor.onAction("app.thinking.toggle", () => { calls.push("thinking"); });
+	editor.setText("draft");
+	draw();
+	terminal.drag(2, 1, 3);
+	terminal.input!("\x1bo");
+	terminal.input!("\x1bt");
+	assert.deepEqual(calls, ["tools", "thinking"]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "dZft");
+	terminal.input!(ctrlA);
+	terminal.input!(ctrlO);
+	terminal.input!("!");
+	assert.equal(editor.getText(), "!dZft");
+	assert.equal(calls.length, 2);
+});
+
+for (const winner of ["extension", "earlier action", "history", "unregistered"]) {
+	test("terminal-interaction: display toggle binding loses to " + winner + " without preserving a stale range", t => {
+		const { editor, terminal, draw } = fixture(t, {
+			"app.thinking.cycle": "ctrl+t",
+			"tui.editor.historyNext": winner === "history" ? "ctrl+t" : [],
+		});
+		const calls: string[] = [];
+		editor.onExtensionShortcut = data => {
+			if (data !== ctrlT) return false;
+			calls.push("shortcut");
+			return winner === "extension";
+		};
+		if (winner === "earlier action") editor.onAction("app.thinking.cycle", () => { calls.push("cycle"); });
+		if (winner !== "unregistered") editor.onAction("app.thinking.toggle", () => { calls.push("toggle"); });
+		editor.setText("draft");
+		draw();
+		terminal.input!(ctrlA);
+		terminal.input!(ctrlT);
+		assert.deepEqual(calls, winner === "earlier action" ? ["shortcut", "cycle"] : ["shortcut"]);
+		terminal.input!("Z");
+		assert.equal(editor.getText(), "draftZ");
+	});
+}
+
+test("terminal-interaction: display toggle does not overwrite a handler installed by an intercepting shortcut", t => {
+	const { editor, terminal, draw } = fixture(t);
+	editor.setText("abc def");
+	draw();
+	terminal.drag(1, 1, 3);
+	let calls = 0;
+	const replacement = () => { calls++; };
+	editor.onAction("app.tools.expand", () => assert.fail("intercepted"));
+	editor.onExtensionShortcut = data => {
+		if (data !== ctrlO) return false;
+		editor.onAction("app.tools.expand", replacement);
+		return true;
+	};
+	terminal.input!(ctrlO);
+	assert.equal(editor.actionHandlers.get("app.tools.expand"), replacement);
+	assert.equal(highlightedText(draw()[1]!), "");
+	editor.onExtensionShortcut = undefined;
+	terminal.click(2, 1);
+	terminal.click(2, 1);
+	terminal.input!(ctrlO);
+	assert.equal(calls, 1);
+	assert.equal(highlightedText(draw()[1]!), "abc");
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "Z def");
+});
+
+test("terminal-interaction: display toggle never recreates a changed or clipped selection", t => {
+	const { editor, terminal, tui, draw } = fixture(t, {}, 48, 24);
+	editor.setText("draft");
+	editor.onAction("app.tools.expand", () => editor.setText("draft"));
+	terminal.input!(ctrlA);
+	terminal.input!(ctrlO);
+	terminal.input!("!");
+	assert.equal(editor.getText(), "draft!");
+	editor.setText("first\nsecond\nthird\nfour\nfive\nsix\nlast");
+	draw();
+	terminal.drag(1, 1, 3);
+	editor.onAction("app.tools.expand", () => { terminal.rows = 14; });
+	terminal.input!(ctrlO);
+	draw();
+	assert.equal(tui.hasActiveSelection(), false);
+	terminal.input!("!");
+	assert.equal(editor.getText(), "first\nsecond\nthird\nfour\nfive\nsix\nlast!");
+});
+
+test("terminal-interaction: display toggle cannot revive a pending paste or steal a newer range", async t => {
+	const { editor, terminal, draw, tui } = fixture(t);
+	editor.setText("abc def");
+	editor.onPasteImage = () => { setImmediate(() => editor.insertTextAtCursor("late")); };
+	editor.onAction("app.tools.expand", () => tui.requestRender());
+	draw();
+	terminal.drag(2, 1, 0, 0);
+	terminal.input!(ctrlV);
+	terminal.input!(ctrlO);
+	await tick();
+	assert.equal(editor.getText(), "abc def");
+	assert.equal(highlightedText(draw()[1]!), "ab");
+	editor.onAction("app.tools.expand", () => terminal.drag(5, 1, 7));
+	terminal.input!(ctrlO);
+	terminal.input!("!");
+	assert.equal(editor.getText(), "abc !");
+});
+
+test("terminal-interaction: display toggle leaves an empty selection, transcript and focused overlay alone", async t => {
+	const { editor, terminal, draw, tui, copied } = fixture(t);
+	mountMovingDock(tui, editor);
+	editor.setText("draft");
+	let toggles = 0;
+	editor.onAction("app.thinking.toggle", () => { toggles++; });
+	draw();
+	terminal.input!(ctrlT);
+	assert.equal(tui.hasActiveSelection(), false);
+	terminal.input!("!");
+	assert.equal(editor.getText(), "draft!");
+	terminal.input!(ctrlA);
+	draw();
+	terminal.drag(0, 0, 5);
+	terminal.input!(ctrlT);
+	terminal.input!(ctrlC);
+	await tick();
+	assert.deepEqual(copied, ["answer"]);
+	const received: string[] = [];
+	const overlay = tui.showOverlay({
+		render: () => ["menu"],
+		invalidate() {},
+		handleInput(data: string) { received.push(data); },
+	});
+	t.after(() => overlay.hide());
+	draw();
+	terminal.input!(ctrlT);
+	assert.deepEqual(received, [ctrlT]);
+	assert.equal(toggles, 2);
 });
 
 for (const key of [ctrlC, ctrlX, "!"]) {

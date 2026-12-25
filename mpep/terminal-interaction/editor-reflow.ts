@@ -171,7 +171,7 @@ function ownsRows(host: SelectionHost, view: Frame, a: number, b: number): boole
 }
 
 function bodySelection(host: SelectionHost, view: Frame): NativeSelection | undefined {
-	if (!host.selectionDragged || host.selectionPressActive) return;
+	if (host.selectionPressActive) return;
 	const selection = host.getSelectionBounds?.();
 	if (!selection) return;
 	// Check both raw points and path-snapped bounds after Pi's final mouse-up.
@@ -225,7 +225,7 @@ export function watchEditorDrag(
 	fitsVisibleRows: (selection: NativeSelection, rows: VisibleRows) => boolean,
 	copyText: (selection: NativeSelection) => string,
 	onStop: () => void,
-): (() => void) | undefined {
+): { stop(): void; ownsSelection(): boolean } | undefined {
 	const host = reference.valueOf() as SelectionHost;
 	const required = [
 		"applySelection", "handleSelectionMouseEvent", "getSelectionSourceLine", "updateSelectionFocus", "resetTextSelection",
@@ -273,7 +273,7 @@ export function watchEditorDrag(
 	if (typeof Reflect.get(host, "copySelectionToClipboard") === "function" &&
 		typeof Reflect.get(host, "getActiveSelectionText") === "function") {
 		releases.push(wrapMethod<SelectionHost, [], Promise<boolean>>(host, "copySelectionToClipboard", next => {
-			const selection = bodySelection(host, painted);
+			const selection = host.selectionDragged && bodySelection(host, painted);
 			if (!selection || !ownedBox()) return next();
 
 			const text = copyText(selection);
@@ -367,5 +367,10 @@ export function watchEditorDrag(
 			restore();
 		}
 	}));
-	return stop;
+	return {
+		stop,
+		// A completed word or line selection also belongs to the editor,
+		// even though only actual drags opt into the copy-on-select hook.
+		ownsSelection: () => !!ownedBox() && !!bodySelection(host, painted),
+	};
 }
