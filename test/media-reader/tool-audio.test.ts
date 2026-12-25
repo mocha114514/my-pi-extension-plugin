@@ -17,15 +17,25 @@ const full: MediaAccess = { model, mode: "full" };
 const audio: MediaAudio = { mimeType: "audio/wav", startSeconds: 0, data: Buffer.from([1, 2]) };
 const soundtrack: MediaAudio = { ...audio, startSeconds: 3, data: Buffer.from([3, 4]) };
 
-function fixture() {
+function fixture(maxBytes?: number) {
 	const handlers = new Map<string, (event: object, ctx: object) => unknown>();
 	const pi = {
 		on: (name: string, handler: (event: object, ctx: object) => unknown) => handlers.set(name, handler),
 	} as unknown as ExtensionAPI;
-	const store = createToolAudioStore(pi);
+	const store = createToolAudioStore(pi, maxBytes);
+	const profile = { id: "session", file: "a.jsonl", messages: [] as Message[], leaf: "initial" };
+	const entries = new Map<string, { type: string; parentId: string | null }>();
+	const manager = {
+		getSessionId: () => profile.id,
+		getSessionFile: () => profile.file,
+		getLeafId: () => profile.leaf,
+		getEntry: (id: string) => entries.get(id),
+		buildSessionProjection: () => ({ messages: profile.messages }),
+		getBranch: () => assert.fail("Raw history is not the effective context"),
+	};
 	const run = new AbortController().signal;
-	function emit(type: string, event: object = {}, signal = run) {
-		return handlers.get(type)?.({ type, ...event }, { signal });
+	function emit(type: string, event: object = {}, signal = run, sessionManager = manager) {
+		return handlers.get(type)?.({ type, ...event }, { signal, sessionManager });
 	}
 
 	// Pi lets tool_result hooks revise the outcome before tool_execution_end.
@@ -44,7 +54,14 @@ function fixture() {
 		observe(message);
 		return finish(message);
 	}
-	return { store, emit, observe, finish, direct };
+	function bind(id: string, clip = audio, source: "audio" | "video" = "audio") {
+		return direct(result(id, store.register(id, clip, source)));
+	}
+	function replay(reply: ToolResultMessage, access = full) {
+		const context = normalizeContext({ messages: [assistant(call(reply.toolCallId)), reply] });
+		return store.plan(context, access)[0][0].clips;
+	}
+	return { store, emit, observe, finish, direct, bind, replay, profile, manager, entries };
 }
 
 function call(id: string, name = "read_media"): ToolCall {
@@ -181,6 +198,108 @@ test("tool audio: references are local to the owner and cannot cross a session b
 		if (boundary === "clear") store.clear();
 		else emit(boundary);
 		assert.deepEqual(store.plan(context, full)[0][0].clips, []);
+	}
+});
+
+test("tool audio: LRU uses WAV view bytes, promotes only real hits and leaves in-flight plans intact", () => {
+	const { bind, replay, emit, profile } = fixture(5);
+	const view = { ...audio, data: Buffer.alloc(24, 7).subarray(1, 4) };
+	const a = bind("a", view);
+	const b = bind("b", soundtrack, "video");
+	const inFlight = replay(a);
+	assert.deepEqual(inFlight, [view]);
+	// Neither a forbidden or mismatched receipt nor a reachability pass can promote b.
+	assert.deepEqual(replay(b, { ...full, mode: "audio-only" }), []);
+	assert.deepEqual(replay({ ...b, timestamp: 99 }), []);
+	profile.messages = [assistant(call("a"), call("b")), a, b];
+	emit("session_compact", { reason: "manual" });
+	const c = bind("c");
+	assert.deepEqual(replay(b), []);
+	assert.deepEqual(replay(a), [view]);
+	assert.deepEqual(replay(c), [audio]);
+	// One insertion can evict multiple keys. An oversized clip cannot flush the cache.
+	const d = bind("d", { ...audio, data: Buffer.alloc(5) });
+	assert.deepEqual(replay(a), []);
+	assert.deepEqual(replay(c), []);
+	assert.deepEqual(replay(bind("too-large", { ...audio, data: Buffer.alloc(6) })), []);
+	assert.equal(replay(d)[0].data.length, 5);
+	assert.equal(inFlight[0], view);
+	assert.deepEqual([...inFlight[0].data], [7, 7, 7]);
+});
+
+test("tool audio: prune only committed projected receipts after compaction, tree changes and boundary drafts", () => {
+	for (const [boundary, reason] of [
+		["session_compact", "manual"], ["session_compact", "threshold"], ["session_tree"], ["agent_settled"],
+	]) {
+		const { bind, replay, profile, emit, store, observe, finish } = fixture(8);
+		emit("session_start");
+		const dropped = bind("old");
+		const kept = bind("kept", soundtrack, "video");
+		const child = result("p/1", store.register("p/1", audio, "audio"));
+		observe(child, "p");
+		const parent = finish(scriptResult("p", "p/1"));
+		const waiting = result("waiting", store.register("waiting", audio, "audio"));
+		observe(waiting);
+		const plan = replay(dropped);
+		if (boundary === "agent_settled") {
+			// The hook sees a preview before later extensions and the final commit.
+			emit("turn_end", { entries: [{ type: "compaction" }] }, new AbortController().signal);
+			assert.deepEqual(replay(dropped), [audio]);
+		}
+		profile.messages = [assistant(call("kept"), script("p")), kept, parent];
+		emit(boundary, { reason });
+		assert.deepEqual(plan, [audio]);
+		assert.deepEqual(replay(dropped), []);
+		assert.deepEqual(replay(kept), [soundtrack]);
+		const context = normalizeContext({ messages: profile.messages });
+		assert.deepEqual(store.plan(context, full)[0][1].clips, [audio]);
+		assert.deepEqual(replay(finish(waiting)), [audio]);
+		// A forged timestamp and an unconfirmed child cannot keep references alive.
+		profile.messages = [assistant(call("kept"), script("p")), { ...kept, timestamp: 99 }, { ...parent, nestedCalls: undefined }];
+		emit("session_tree");
+		assert.equal(store.hasClips(), false);
+		assert.deepEqual(store.plan(context, full)[0][1].clips, []);
+	}
+});
+
+test("tool audio: a continuation sees only committed boundary edits, never a preview or request projection", () => {
+	const { bind, replay, profile, entries, emit } = fixture();
+	emit("session_start");
+	const old = bind("old");
+	const kept = bind("kept");
+	emit("turn_end", { entries: [{ type: "compaction" }] });
+	// A later handler withdrew the proposed compaction. An empty request is not a pruning signal.
+	emit("context_with_system", { messages: [] });
+	assert.deepEqual(replay(old), [audio]);
+	emit("turn_end", { entries: [] });
+	entries.set("checkpoint", { type: "compaction", parentId: profile.leaf });
+	entries.set("after", { type: "custom", parentId: "checkpoint" });
+	profile.leaf = "after";
+	profile.messages = [assistant(call("kept")), kept];
+	emit("context_with_system", { messages: [] });
+	assert.deepEqual(replay(old), []);
+	assert.deepEqual(replay(kept), [audio]);
+});
+
+test("tool audio: UI rebinding preserves pending and bound clips only for the same manager, ID and file", () => {
+	for (const change of ["file", "id", "manager", "shutdown"]) {
+		const { emit, profile, manager, bind, replay, store, observe, finish } = fixture(4);
+		emit("session_start");
+		const bound = bind("bound");
+		const waiting = result("waiting", store.register("waiting", audio, "audio"));
+		observe(waiting);
+		emit("session_start");
+		assert.deepEqual(replay(bound), [audio]);
+		assert.deepEqual(replay(finish(waiting)), [audio]);
+		const stale = result("stale", store.register("stale", audio, "audio"));
+		observe(stale);
+		if (change === "file") profile.file = "other.jsonl";
+		if (change === "id") profile.id = "other";
+		if (change === "shutdown") emit("session_shutdown");
+		else emit("session_start", {}, undefined, change === "manager" ? { ...manager } : manager);
+		assert.equal(store.hasClips(), false);
+		assert.deepEqual(replay(finish(stale)), []);
+		assert.deepEqual(replay(bound), []);
 	}
 });
 

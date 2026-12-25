@@ -1,10 +1,10 @@
 import { join } from "node:path";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { createMediaReader } from "../shared/media/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
-import { createToolAudioStore } from "../shared/tool-audio.ts";
+import { captureAudioSession, createToolAudioStore } from "../shared/tool-audio.ts";
 import { emptyMediaRules, loadMediaRules } from "./config.ts";
 import { installMediaPermissions } from "./access/permissions.ts";
 import { installMediaRouting } from "./access/routing.ts";
@@ -22,27 +22,36 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		stageAudio: audio.register,
 	}));
 
-	let disposeSession: (() => void) | undefined;
+	let active: {
+		owner: ReturnType<typeof captureAudioSession>;
+		registry: ExtensionContext["modelRegistry"];
+		dispose: () => void;
+	} | undefined;
 	pi.on("session_start", async (_event, ctx) => {
-		disposeSession?.();
-		const owner = ctx.sessionManager.getSessionId();
+		// bindExtensions can fire session_start again for the same live UI.
+		// Keep both the store and the routing snapshot of an in-flight request.
+		if (active && active.registry === ctx.modelRegistry && active.owner.matches(ctx.sessionManager)) return;
+		active?.dispose();
+		const owner = captureAudioSession(ctx.sessionManager);
 		let detach: (() => void) | undefined;
 		const dispose = () => {
-			if (disposeSession !== dispose) return;
-			disposeSession = undefined;
+			if (active?.dispose !== dispose) return;
+			active = undefined;
 			unregister();
 			detach?.();
-			audio.clear();
 		};
+		// The store owns normal session changes. SDK disposal can skip shutdown.
 		const unregister = registerSessionResourceCleanup(id => {
-			if (id === undefined || id === owner) dispose();
+			if (active?.dispose !== dispose || (id !== undefined && id !== owner.id)) return;
+			audio.clear();
+			dispose();
 		});
-		disposeSession = dispose;
+		active = { owner, registry: ctx.modelRegistry, dispose };
 
 		// A failed or superseded config load must never carry over an opt-in.
 		const rules = await loadMediaRules(join(getAgentDir(), "models.json")).catch(emptyMediaRules);
-		if (disposeSession !== dispose) return;
+		if (active?.dispose !== dispose || !owner.matches(ctx.sessionManager)) return;
 		detach = installMediaRouting(ctx, rules, permissions, audio);
 	});
-	pi.on("session_shutdown", () => disposeSession?.());
+	pi.on("session_shutdown", () => active?.dispose());
 }

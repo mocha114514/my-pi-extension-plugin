@@ -1,8 +1,22 @@
 import { randomUUID } from "node:crypto";
 import type { ToolCall, ToolResultMessage, TranscriptContext } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionProjection } from "@earendil-works/pi-coding-agent";
 import type { MediaAccess } from "./media/access.ts";
 import type { MediaAudio } from "./media/index.ts";
+
+const MAX_BOUND_BYTES = 512 * 1024 * 1024;
+type Manager = ExtensionContext["sessionManager"];
+
+/** Pi can bind its UI again on the same manager, or open a different file with
+ * the same session ID. Snapshot both values before the manager can change. */
+export function captureAudioSession(manager: Manager) {
+	const id = manager.getSessionId();
+	const file = manager.getSessionFile();
+	return {
+		id,
+		matches: (other: Manager) => manager === other && id === other.getSessionId() && file === other.getSessionFile(),
+	};
+}
 
 /** The only audio state carried by a Pi message. No bytes, paths or replay permissions. */
 export type ToolAudioRef = {
@@ -87,11 +101,10 @@ function successfulChildren(result: ToolResultMessage): Set<string> {
  * interrupt a batch; a user or another assistant closes it. Missing results still
  * occupy their call slots because Pi can synthesize an error during serialization.
  */
-function planBatches(
-	context: TranscriptContext,
-	resolve: (call: ToolCall, result: ToolResultMessage) => StoredClip[],
-): ToolAudioPlan {
-	const batches: ToolAudioSlot[][] = [];
+function visitBatches(
+	messages: SessionProjection["messages"] | TranscriptContext["messages"],
+	visit: (calls: ToolCall[], results: ReadonlyMap<string, ToolResultMessage | undefined>) => void,
+): void {
 	let calls: ToolCall[] = [];
 	const results = new Map<string, ToolResultMessage | undefined>();
 
@@ -104,24 +117,12 @@ function planBatches(
 			seen.add(call.id);
 		}
 
-		batches.push(calls.map(call => {
-			const toolCallId = call.id ?? "";
-			const result = results.get(toolCallId);
-			const clips = toolCallId && result?.toolName === call.name && result.isError === false
-				? resolve(call, result)
-				: [];
-			return {
-				toolCallId,
-				toolName: call.name,
-				clips: clips.map(clip => clip.audio),
-				...(clips.length ? { sourceToolCallIds: clips.map(clip => clip.toolCallId) } : {}),
-			};
-		}));
+		visit(calls, results);
 		calls = [];
 		results.clear();
 	}
 
-	for (const message of context.messages) {
+	for (const message of messages) {
 		if (message.role === "system") continue;
 		if (message.role === "toolResult") {
 			if (!calls.length) continue;
@@ -136,29 +137,81 @@ function planBatches(
 		}
 	}
 	closeBatch();
-	return batches;
 }
 
 /** One owner per extension instance. Registration is not permission to replay a clip. */
-export function createToolAudioStore(pi: ExtensionAPI): ToolAudioStore {
+export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTES): ToolAudioStore {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid audio cache budget");
 	const pending = new Map<string, StagedClip>();
+	// Insertion order is LRU order. A plan already in flight owns its references;
+	// eviction must never mutate a buffer or a slot in an existing plan.
 	const clips = new Map<string, BoundClip>();
+	let bytes = 0;
+	let session: ReturnType<typeof captureAudioSession> | undefined;
+	let boundaryLeaf: string | null | undefined;
 
 	function clear(): void {
 		pending.clear();
 		clips.clear();
+		bytes = 0;
+		boundaryLeaf = undefined;
+		session = undefined;
 	}
 
-	function bind(key: string, clip: StoredClip, result: ToolResultMessage): ToolAudioRef {
+	function evict(key: string): void {
+		const clip = clips.get(key);
+		if (!clip) return;
+		bytes -= clip.audio.data.byteLength;
+		clips.delete(key);
+	}
+
+	function bind(key: string, clip: StoredClip, result: ToolResultMessage): ToolAudioRef | undefined {
 		const { toolCallId, audio, source } = clip;
-		// Move the one buffer into the session cache. Do not retain the event,
-		// signal, tool arguments or any other part of the transcript.
 		pending.delete(key);
+		const size = audio.data.byteLength;
+		if (size > maxBytes) return;
+		for (const oldest of clips.keys()) {
+			if (bytes + size <= maxBytes) break;
+			evict(oldest);
+		}
+		// Retain only the original buffer and receipt identity, not the run or signal.
 		clips.set(key, {
 			toolCallId, audio, source,
 			owner: result.toolCallId, tool: result.toolName, timestamp: result.timestamp,
 		});
+		bytes += size;
 		return { version: 1, key, sourceToolCallId: toolCallId };
+	}
+
+	// Both replay and reachability require a genuine call/result pair. Only
+	// replay checks model permissions and promotes hits in the LRU.
+	function visitClips(
+		call: ToolCall,
+		result: ToolResultMessage | undefined,
+		visit: (key: string, clip: BoundClip) => void,
+	): void {
+		if (!call.id || result?.toolName !== call.name || result.isError !== false) return;
+		if (call.name !== "codemode" && (call.name !== "read_media" || call.arguments?.audio !== true)) return;
+		const refs = references(result.details);
+		if (!refs.length) return;
+		const children = call.name === "codemode" ? successfulChildren(result) : undefined;
+		for (const ref of refs) {
+			const clip = clips.get(ref.key);
+			if (!clip || clip.owner !== call.id || clip.tool !== call.name || clip.timestamp !== result.timestamp ||
+				clip.toolCallId !== ref.sourceToolCallId || (children && !children.has(clip.toolCallId))) continue;
+			visit(ref.key, clip);
+		}
+	}
+
+	function prune(manager: Manager): void {
+		if (session && !session.matches(manager)) return;
+		boundaryLeaf = undefined;
+		if (!clips.size) return;
+		const live = new Set<string>();
+		visitBatches(manager.buildSessionProjection().messages, (calls, results) => {
+			for (const call of calls) visitClips(call, results.get(call.id), key => live.add(key));
+		});
+		for (const key of clips.keys()) if (!live.has(key)) evict(key);
 	}
 
 	// Unclaimed registrations (aborts, removed details, non-codemode parents)
@@ -169,9 +222,37 @@ export function createToolAudioStore(pi: ExtensionAPI): ToolAudioStore {
 		}
 	}
 
-	pi.on("session_start", clear);
+	pi.on("session_start", (_event, ctx) => {
+		if (session?.matches(ctx.sessionManager)) return;
+		clear();
+		session = captureAudioSession(ctx.sessionManager);
+	});
 	pi.on("session_shutdown", clear);
-	pi.on("turn_end", (_event, ctx) => discardPending(ctx.signal));
+	pi.on("session_compact", (_event, ctx) => prune(ctx.sessionManager));
+	pi.on("session_tree", (_event, ctx) => prune(ctx.sessionManager));
+	// Boundary drafts are only previews during turn_end. A later extension can
+	// still add or remove a compaction. Check the committed tail if Pi continues
+	// before settling, without rescanning the whole history on ordinary turns.
+	pi.on("turn_end", (_event, ctx) => {
+		discardPending(ctx.signal);
+		if (clips.size && session?.matches(ctx.sessionManager)) boundaryLeaf = ctx.sessionManager.getLeafId();
+	});
+	pi.on("context_with_system", (_event, ctx) => {
+		const manager = ctx.sessionManager;
+		if (boundaryLeaf === undefined || !session?.matches(manager)) return;
+		const before = boundaryLeaf;
+		boundaryLeaf = undefined;
+		for (let id = manager.getLeafId(); id !== null && id !== before;) {
+			const entry = manager.getEntry(id);
+			if (!entry || entry.type === "compaction" || entry.type === "context_edit") {
+				prune(manager);
+				break;
+			}
+			id = entry.parentId;
+		}
+	});
+	// Also covers agent_before_settle drafts with no subsequent request.
+	pi.on("agent_settled", (_event, ctx) => prune(ctx.sessionManager));
 	pi.on("agent_end", (_event, ctx) => discardPending(ctx.signal));
 
 	pi.on("tool_result", (event, ctx) => {
@@ -237,7 +318,9 @@ export function createToolAudioStore(pi: ExtensionAPI): ToolAudioStore {
 		const refs: ToolAudioRef[] = [];
 		for (const id of successfulChildren(message)) {
 			const child = children.get(id);
-			if (child) refs.push(bind(child[0], child[1], message));
+			if (!child) continue;
+			const ref = bind(child[0], child[1], message);
+			if (ref) refs.push(ref);
 		}
 		if (refs.length) return { message: { ...message, details: { ...details, mpepAudio: refs } } };
 	});
@@ -252,21 +335,27 @@ export function createToolAudioStore(pi: ExtensionAPI): ToolAudioStore {
 		hasClips: () => clips.size > 0,
 
 		plan(context, access) {
-			return planBatches(context, (call, result) => {
-				if (!clips.size || (access.mode !== "full" && access.mode !== "audio-only")) return [];
-				if (call.name !== "codemode" && (call.name !== "read_media" || call.arguments?.audio !== true)) return [];
-				const refs = references(result.details);
-				if (!refs.length) return [];
-				const children = call.name === "codemode" ? successfulChildren(result) : undefined;
-				const allowed: StoredClip[] = [];
-				for (const ref of refs) {
-					const clip = clips.get(ref.key);
-					if (!clip || clip.owner !== call.id || clip.tool !== call.name || clip.timestamp !== result.timestamp ||
-						clip.toolCallId !== ref.sourceToolCallId || (children && !children.has(clip.toolCallId))) continue;
-					if (access.mode === "full" || clip.source === "audio") allowed.push(clip);
-				}
-				return allowed;
+			const batches: ToolAudioSlot[][] = [];
+			const replay = clips.size > 0 && (access.mode === "full" || access.mode === "audio-only");
+			visitBatches(context.messages, (calls, results) => {
+				batches.push(calls.map(call => {
+					const slot: ToolAudioSlot = { toolCallId: call.id ?? "", toolName: call.name, clips: [] };
+					if (!replay) return slot;
+					const allowed: BoundClip[] = [];
+					visitClips(call, results.get(call.id), (key, clip) => {
+						if (access.mode !== "full" && clip.source !== "audio") return;
+						clips.delete(key);
+						clips.set(key, clip);
+						allowed.push(clip);
+					});
+					if (allowed.length) {
+						slot.clips = allowed.map(clip => clip.audio);
+						slot.sourceToolCallIds = allowed.map(clip => clip.toolCallId);
+					}
+					return slot;
+				}));
 			});
+			return batches;
 		},
 		clear,
 	};
