@@ -173,10 +173,7 @@ function claimCustomMessage(key: CustomMessageRecord["key"], customType?: string
 	activeGroup.refresh?.();
 }
 
-/**
- * Fold an extension custom entry into the active group. Entries carry no display flag;
- * archival entries simply never bind a view and stay invisible inside the fold.
- */
+/** Claim a potentially visible entry before Pi binds its component. */
 export function observeCustomEntry(entry: { id?: string }): boolean {
 	if (!entry.id) return false;
 	if (activeGroup) {
@@ -536,9 +533,10 @@ export function finishAssistant(message: AssistantMessage): void {
 }
 
 export function syncFromSessionHistory(
-	entries: readonly { type: string; message?: unknown }[],
+	entries: readonly { type: string; message?: unknown; customType?: string }[],
 	isRunning = false,
 	expanded = false,
+	isArchiveOnly?: (customType: string) => boolean,
 ): void {
 	resetTurnState(expanded);
 	isRunActive = isRunning;
@@ -564,7 +562,9 @@ export function syncFromSessionHistory(
 			}
 			continue;
 		} else if (entry.type === "custom") {
-			// Custom entries never act as boundaries; they only join a group mid-run.
+			// Keep the full history for boundary decisions. Only skip the UI claim:
+			// a pending entry would otherwise create a group on the next plain answer.
+			if (entry.customType !== undefined && isArchiveOnly?.(entry.customType)) continue;
 			claimHistoryCustomEntry(entry, entries, index, isRunning);
 			continue;
 		}

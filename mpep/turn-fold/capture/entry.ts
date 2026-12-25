@@ -1,5 +1,11 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { InteractiveMode, type AgentSessionEvent, type SessionEntry, type ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import {
+	InteractiveMode,
+	type AgentSession,
+	type AgentSessionEvent,
+	type SessionEntry,
+	type ToolExecutionComponent,
+} from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { wrapMethod } from "../../shared/method-wrappers.ts";
 import type { ToolKey } from "../extension-types.ts";
@@ -22,6 +28,7 @@ interface EntryComponent extends Component {
 }
 
 interface ChatHost {
+	session: Pick<AgentSession, "extensionRunner">;
 	streamingMessage?: AssistantMessage;
 	pendingTools?: Map<string, ToolExecutionComponent>;
 	chatContainer: { children: Component[]; removeChild(component: Component): void };
@@ -32,6 +39,15 @@ interface ChatHost {
 // their claims are derived before Pi constructs the new transcript.
 const suppressed = new Map<string, { component: EntryComponent; render: Component["render"] }>();
 const displaced = new Map<ToolKey, ToolExecutionComponent>();
+
+/**
+ * Only a missing registration proves the entry has no UI. Don't invoke the renderer:
+ * a bound component can start empty and become visible after an update or expansion.
+ */
+export function isArchiveOnly(session: Pick<AgentSession, "extensionRunner">, customType: string): boolean {
+	const runner = session.extensionRunner;
+	return typeof runner?.getEntryRenderer === "function" && runner.getEntryRenderer(customType) === undefined;
+}
 
 export function resetEntryCapture(): void {
 	suppressed.clear();
@@ -158,7 +174,9 @@ export function installEntryCapture(): () => void {
 			// only actual UI events, and leave already replayed entries to the rebuild.
 			if (event.type === "entry_appended" && !this.entriesRenderedByBoundaryCompaction.has(event.entry.id)) {
 				const entry = event.entry;
-				if (entry.type === "custom") observeCustomEntry(entry);
+				if (entry.type === "custom" && !isArchiveOnly(this.session, entry.customType)) {
+					observeCustomEntry(entry);
+				}
 			}
 			return next(event);
 		},

@@ -1,6 +1,11 @@
-import { InteractiveMode, type ExtensionUIContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	InteractiveMode,
+	type AgentSession,
+	type ExtensionUIContext,
+	type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import type { Container } from "@earendil-works/pi-tui";
-import { resetEntryCapture } from "../capture/entry.ts";
+import { isArchiveOnly, resetEntryCapture } from "../capture/entry.ts";
 import { resetMouseTiming } from "../view/mouse-interaction-handler.ts";
 import { resetNotifyCapture } from "../capture/notify.ts";
 import { installRetainedRegion } from "./retained-region.ts";
@@ -46,7 +51,7 @@ export function placeCompactionAtCut<T extends PlacementEntry>(
 
 interface RenderHost {
 	sessionManager: ContextSession;
-	session: { isStreaming: boolean };
+	session: Pick<AgentSession, "isStreaming" | "extensionRunner">;
 	chatContainer: Container;
 	ui: { requestRender(): void };
 	createExtensionUIContext(): Pick<ExtensionUIContext, "getToolsExpanded" | "theme">;
@@ -95,7 +100,9 @@ export function installCompactionPlacement(): () => void {
 			setLatestTheme(ui.theme);
 			resetEntryCapture();
 			resetNotifyCapture();
-			syncFromSessionHistory(ordered, this.session.isStreaming, expanded);
+			syncFromSessionHistory(ordered, this.session.isStreaming, expanded, (customType) =>
+				isArchiveOnly(this.session, customType),
+			);
 
 			const cut = ordered.findLast((entry) => entry.type === "compaction");
 			// Live compaction appends the banner synchronously after the kept tail.

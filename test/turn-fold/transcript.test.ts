@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import type { ExtensionAPI, ToolRenderers } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import type {
+	EntryRenderer,
+	ExtensionAPI,
+	ToolRenderers,
+} from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import test, { type TestContext } from "node:test";
 
 const timestamp = "2026-01-01T00:00:00.000Z";
@@ -264,6 +269,136 @@ const readResult = (text: string) => ({
 	content: [{ type: "text" as const, text }],
 	isError: false,
 	timestamp: 30,
+});
+
+async function entryFixture(t: TestContext, renderer?: EntryRenderer) {
+	const f = await setup(t);
+	const { createEventBus, createExtensionRuntime, ExtensionRunner, SessionManager } =
+		await import("@earendil-works/pi-coding-agent");
+	const manager = SessionManager.inMemory(".");
+	const runtime = createExtensionRuntime();
+	type RunnerArgs = ConstructorParameters<typeof ExtensionRunner>;
+	const extensions: RunnerArgs[0] = [];
+	if (renderer) {
+		const { resolve } = await import("import-meta-resolve");
+		const agent = resolve("@earendil-works/pi-coding-agent", pathToFileURL("package.json").href);
+		const { loadExtensionFromFactory } = await import(new URL("./core/extensions/loader.js", agent).href);
+		extensions.push(await loadExtensionFromFactory((pi: ExtensionAPI) => {
+			pi.registerEntryRenderer("panel", renderer);
+		}, ".", createEventBus(), runtime));
+	}
+	// Use Pi's actual registry and context entries. No model or tool execution is needed.
+	const runner = new ExtensionRunner(extensions, runtime, ".", manager, {} as RunnerArgs[4]);
+	t.after(() => runner.invalidate());
+	f.host.session.extensionRunner = runner;
+	manager.appendMessage({ role: "user", content: "question", timestamp: 1 });
+	const replay = (entries = manager.buildContextEntries()) => f.replay(entries, manager.getBranch());
+	return { ...f, manager, replay };
+}
+
+test("archive-only entries leave a direct answer identical to replay without those entries", async t => {
+	const f = await entryFixture(t);
+	f.manager.appendCustomEntry("archive-only", { checkpoint: 1 });
+	f.manager.appendCustomEntry("archive-only", { checkpoint: 2 });
+	f.manager.appendMessage(f.fauxAssistantMessage("direct-answer", { timestamp: 2 }));
+	const entries = f.manager.buildContextEntries();
+	const original = structuredClone(entries);
+	assert.equal(entries.filter(item => item.type === "custom").length, 2);
+
+	f.replay(entries.filter(item => item.type !== "custom"));
+	const direct = f.output();
+	assert.match(direct, /direct-answer/);
+	f.replay();
+	assert.equal(f.output(), direct);
+	f.state.setAllGlobalExpanded(true);
+	assert.equal(f.output(), direct);
+	assert.equal(f.state.turnStates.size, 0);
+	assert.deepEqual(f.manager.buildContextEntries(), original);
+});
+
+test("live archive appends cannot create an empty group before or during a plain reply", async t => {
+	const f = await entryFixture(t);
+	const append = async () => {
+		const id = f.manager.appendCustomEntry("archive-only", { checkpoint: true });
+		await f.host.handleEvent({ type: "entry_appended", entry: f.manager.getEntry(id) });
+	};
+	f.state.markRunStart();
+	await append();
+	const message = f.fauxAssistantMessage("live-answer", { timestamp: 2 });
+	f.state.observeAssistant(message, true);
+	await f.host.handleEvent({ type: "message_start", message });
+	await append();
+	f.state.finishAssistant(message);
+	await f.host.handleEvent({ type: "message_end", message });
+	f.state.endLiveCollection();
+	assert.match(f.output(), /live-answer/);
+	assert.doesNotMatch(f.output(), /Cooking process|double-click/);
+	assert.equal(f.state.turnStates.size, 0);
+});
+
+test("a bound entry that paints no rows yet can reveal its content inside the fold later", async t => {
+	let ready = false;
+	const f = await entryFixture(t, () => ({
+		invalidate() {},
+		render: () => ready ? ["deferred-panel"] : [],
+	}));
+	f.manager.appendCustomEntry("archive-only");
+	f.manager.appendCustomEntry("panel");
+	f.manager.appendMessage(f.fauxAssistantMessage("final-answer", { timestamp: 2 }));
+	f.replay();
+	assert.match(f.output(), /Cooking process/);
+	f.state.setAllGlobalExpanded(true);
+	assert.doesNotMatch(f.output(), /deferred-panel/);
+	await Promise.resolve();
+	ready = true;
+	assert.deepEqual(f.output().match(/deferred-panel|final-answer/g), ["deferred-panel", "final-answer"]);
+});
+
+test("Pi alone invokes a live entry renderer and its diagnostic remains available inside the group", async t => {
+	let calls = 0;
+	const f = await entryFixture(t, () => {
+		calls++;
+		throw new Error("panel-failed");
+	});
+	const message = f.start();
+	const id = f.manager.appendCustomEntry("panel");
+	await f.host.handleEvent({ type: "entry_appended", entry: f.manager.getEntry(id) });
+	assert.equal(calls, 1);
+	f.state.finishAssistant(message);
+	f.state.endLiveCollection();
+	assert.doesNotMatch(f.output(), /panel-failed/);
+	f.state.setAllGlobalExpanded(true);
+	assert.deepEqual(f.output().match(/panel-failed/g), ["panel-failed"]);
+});
+
+test("archives neither split nor suppress mixed tools, hidden reasoning, notices and errors", async t => {
+	const f = await entryFixture(t);
+	f.host.hideThinkingBlock = true;
+	f.manager.appendCustomEntry("archive-only");
+	f.manager.appendMessage(f.fauxAssistantMessage([
+		{ type: "thinking", thinking: "hidden-reasoning" },
+		readCall("visible-task"),
+	], { timestamp: 10, stopReason: "toolUse" }));
+	f.manager.appendMessage(readResult("visible-result"));
+	f.manager.appendCustomEntry("archive-only");
+	f.manager.appendCustomMessageEntry("archive-only", "visible-note", true);
+	f.manager.appendMessage(f.fauxAssistantMessage([], {
+		timestamp: 40, stopReason: "error", errorMessage: "visible-diagnostic",
+	}));
+	f.replay();
+	f.state.setAllGlobalExpanded(true);
+	assert.equal(f.state.turnStates.size, 1);
+	const lines = f.output().split("\n");
+	const y = lines.findIndex(line => line.includes("Thinking..."));
+	assert.ok(y >= 0);
+	assert.doesNotMatch(lines.join(""), /hidden-reasoning/);
+	f.chat.handleMouse({
+		type: "click", button: "left", x: 3, y, screenX: 3, screenY: y, width: 96, height: lines.length,
+		shift: false, alt: false, ctrl: false,
+	});
+	assert.deepEqual(f.output().match(/hidden-reasoning|visible-[a-z]+/g), [
+		"hidden-reasoning", "visible-task", "visible-result", "visible-note", "visible-diagnostic",
+	]);
 });
 
 test("replay binds repeated IDs to each native renderer, including a missing reply and independent clicks", async (t) => {
