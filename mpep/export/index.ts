@@ -20,6 +20,36 @@ interface CommandOptions {
 	open: boolean;
 }
 
+/** Only a whole path may be quoted. This is not shell syntax: backslashes,
+ * whitespace inside quotes and apostrophes in ordinary names stay literal. */
+function* exportArguments(input: string): Generator<string> {
+	let cursor = 0;
+	while (cursor < input.length) {
+		if (/\s/.test(input[cursor])) {
+			cursor++;
+			continue;
+		}
+		const first = input[cursor];
+		if (first === '"' || first === "'") {
+			const end = input.indexOf(first, cursor + 1);
+			if (end < 0 || (end + 1 < input.length && !/\s/.test(input[end + 1]))) {
+				throw new Error(t("export.invalidArgs"));
+			}
+			const path = input.slice(cursor + 1, end);
+			// Quoted input must never select a mode or fall back to the default name.
+			if (!path.trim() || path.startsWith("--")) throw new Error(t("export.invalidArgs"));
+			yield path;
+			cursor = end + 1;
+		} else {
+			const start = cursor;
+			while (cursor < input.length && !/\s/.test(input[cursor])) cursor++;
+			const token = input.slice(start, cursor);
+			if (token.includes('"') || token.endsWith("'")) throw new Error(t("export.invalidArgs"));
+			yield token;
+		}
+	}
+}
+
 /** Resolve consent before reading the branch, creating directories or launching a viewer. */
 export async function resolveExportOptions(
 	input: string,
@@ -28,7 +58,7 @@ export async function resolveExportOptions(
 	let mode: ExportMode | undefined;
 	let path: string | undefined;
 	let open = true;
-	for (const token of input.trim().split(/\s+/).filter(Boolean)) {
+	for (const token of exportArguments(input)) {
 		if (token === "--no-open") {
 			open = false;
 		} else if (token === "--share" || token === "--archive") {

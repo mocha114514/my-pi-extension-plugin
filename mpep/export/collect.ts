@@ -208,10 +208,15 @@ function trailingAnswers(content: readonly unknown[]): string[] {
 	const answers: string[] = [];
 	for (let index = content.length - 1; index >= 0; index--) {
 		const block = content[index];
-		if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string" || !block.text.trim()) break;
-		answers.unshift(block.text);
+		if (!isRecord(block)) break;
+		// Ignore only blank blocks omitted from the run's visible items. Real
+		// thinking, calls and unknown blocks still end the answer suffix.
+		if (block.type === "thinking" && typeof block.thinking === "string" && !block.thinking.trim()) continue;
+		if (block.type !== "text" || typeof block.text !== "string") break;
+		// Test visibility without stripping indentation or line breaks from code.
+		if (block.text.trim()) answers.push(block.text);
 	}
-	return answers;
+	return answers.reverse();
 }
 
 function stopNotice(message: AssistantMessage): string | undefined {
@@ -271,7 +276,7 @@ export function collectSession(entries: readonly SessionEntry[], mode: ExportMod
 		if (last) {
 			const content = Array.isArray(last.content) ? last.content : [];
 			if (last.stopReason === "stop") {
-				const answers = trailingAnswers(content).filter((text) => text.trim().length > 0);
+				const answers = trailingAnswers(content);
 				// Popping the same number of trailing text items keeps body/answer split in sync.
 				if (answers.length > 0 && current.block.items.length >= answers.length) {
 					const tail = current.block.items.slice(-answers.length);

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { collectSession, type ExportModel } from "../../mpep/export/collect.ts";
@@ -56,6 +57,43 @@ test("export selects a mode with UI or requires an explicit flag; preserves path
 	assert.equal(headless.prompts(), 0);
 });
 
+test("export treats a fully quoted path as one literal argument in any flag order", async () => {
+	const headless = commandContext(false);
+	const windows = String.raw`C:\Project Files\O'Brien\two  spaces\notes.html`;
+	assert.deepEqual(await resolveExportOptions(`--archive "${windows}" --no-open`, headless.ctx), {
+		path: windows, mode: "archive", open: false,
+	});
+	const literal = String.raw`\\server\My Reports\$HOME & %TEMP% (copy).html`;
+	assert.deepEqual(await resolveExportOptions(`'${literal}' --no-open --share`, headless.ctx), {
+		path: literal, mode: "share", open: false,
+	});
+	assert.deepEqual(await resolveExportOptions(`--no-open --share "folder/--archive draft.html"`, headless.ctx), {
+		path: "folder/--archive draft.html", mode: "share", open: false,
+	});
+	assert.equal((await resolveExportOptions(`--archive O'Brien.html`, headless.ctx))?.path, "O'Brien.html");
+	assert.equal((await resolveExportOptions(`--share "plain.html"`, headless.ctx))?.path, "plain.html");
+	assert.equal(headless.prompts(), 0);
+	const interactive = commandContext(true, 0);
+	assert.deepEqual(await resolveExportOptions(`"my report.html"`, interactive.ctx), {
+		path: "my report.html", mode: "share", open: true,
+	});
+	assert.equal(interactive.prompts(), 1);
+});
+
+test("export rejects malformed quotes and multiple paths before mode selection", async () => {
+	const rpc = commandContext(true, 0);
+	for (const args of [
+		`"unfinished`, `'unfinished`, `"mismatch'`, `trailing"`, `trailing'`,
+		`""`, `''`, `"   "`, `part"quoted".html`, `"a"suffix`, `'a''b'`,
+		`"a"--share`, `"first path" second`, `one 'second path'`, `"--archive"`,
+		`--share "out file" --archive`, `--unknown 'out file'`,
+	]) {
+		await assert.rejects(resolveExportOptions(args, rpc.ctx), /--share.*--archive/, args);
+	}
+	assert.equal(rpc.prompts(), 0);
+	assert.equal(rpc.reads(), 0);
+});
+
 test("default exports claim distinct names in the same second without changing earlier files", t => {
 	const parent = join("vb-test", "export");
 	mkdirSync(parent, { recursive: true });
@@ -102,6 +140,85 @@ const call = (id: string, name = "read") => ({ type: "toolCall", id, name, argum
 const assistant = (...content: unknown[]) => message("assistant", { content, stopReason: "stop" });
 const result = (toolCallId: string, output: string, toolName = "read", extra = {}) => message("toolResult", {
 	toolCallId, toolName, content: [text(output)], isError: false, ...extra,
+});
+
+test("export keeps explicit writes distinct from exclusive default names in memory", async t => {
+	let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+	register({ registerCommand(_name, command) { handler = command.handler; } } as ExtensionAPI);
+	const { ctx } = commandContext(false);
+	// The NUL makes the synthetic root unusable by the filesystem even if a mock breaks.
+	const cwd = resolve("synthetic\0export");
+	Object.assign(ctx.sessionManager, {
+		getCwd: () => cwd,
+		getSessionName: () => "synthetic",
+		getBranch: () => branch(assistant(text("answer"))),
+	});
+	const assets = await import("../../mpep/export/assets.ts");
+	const browser = await import("../../mpep/export/open.ts");
+	t.mock.method(assets, "readExportLibraries", () => ({}));
+	const open = t.mock.method(browser, "openInBrowser", async () => false);
+	t.mock.method(fs, "mkdirSync", () => undefined);
+	const writes = t.mock.method(fs, "writeFileSync", () => undefined);
+	// The command uses named imports of the built-ins, not the default object.
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	syncBuiltinESMExports();
+
+	await handler(`--share "my reports/O'Brien.html" --no-open`, ctx);
+	await handler("--no-open --archive", ctx);
+	assert.equal(open.mock.callCount(), 0);
+	assert.equal(writes.mock.callCount(), 2);
+	const [explicit, automatic] = writes.mock.calls.map(call => call.arguments);
+	assert.equal(explicit[0], join(cwd, "my reports", "O'Brien.html"));
+	assert.equal(explicit[2], "utf8");
+	assert.match(String(automatic[0]), /mpep-session-.*\.html$/);
+	assert.deepEqual(automatic[2], { encoding: "utf8", flag: "wx" });
+});
+
+test("export keeps clean final answers outside the fold despite invisible trailing blocks", () => {
+	const code = "    const value = 42;\n    return value;  \n";
+	const blank = { type: "thinking", thinking: " \n\t", thinkingSignature: "opaque" };
+	const entries = branch(
+		assistant(text("progress"), call("read")), result("read", "ok"),
+		assistant({ type: "thinking", thinking: "work" }, text("Answer:"), blank, text("  "), text(code), blank, text("\n")),
+	);
+	for (const mode of ["share", "archive"] as const) {
+		const model = collectSession(entries, mode);
+		const [run] = model.blocks;
+		assert.ok(run.kind === "run");
+		assert.deepEqual(run.answer, ["Answer:", code]);
+		assert.deepEqual(run.items.map(item => item.kind), ["text", "tool", "thinking"]);
+		assert.equal(run.thinking, 1);
+		assert.equal(run.foldable, true);
+		if (mode === "archive") assert.deepEqual(JSON.parse(model.archive!), entries);
+	}
+	for (const tail of [text(""), text(" \t"), { type: "thinking", thinking: "" }, blank]) {
+		const [direct] = collectSession(branch(assistant(text(code), tail)), "share").blocks;
+		assert.ok(direct.kind === "run");
+		assert.deepEqual(direct.answer, [code]);
+		assert.equal(direct.foldable, false);
+	}
+});
+
+test("export never promotes process text across real boundaries or an unsuccessful stop", () => {
+	for (const boundary of [call("id"), { type: "thinking", thinking: "real work" }, { type: "unknown" }]) {
+		const [run] = collectSession(branch(assistant(text("work"), boundary, text(" "))), "share").blocks;
+		assert.ok(run.kind === "run");
+		assert.deepEqual(run.answer, []);
+		assert.deepEqual(run.items[0], { kind: "text", text: "work" });
+	}
+	for (const stopReason of ["error", "aborted", "length", "toolUse"]) {
+		const entries = branch(message("assistant", {
+			content: [text("partial"), text(" ")], stopReason, errorMessage: "stopped",
+		}));
+		const [run] = collectSession(entries, "share").blocks;
+		assert.ok(run.kind === "run");
+		assert.deepEqual(run.answer, []);
+		assert.deepEqual(run.items, [{ kind: "text", text: "partial" }]);
+		assert.equal(run.notice, stopReason === "toolUse" ? undefined : "stopped");
+	}
 });
 
 function tools(model: ExportModel) {
