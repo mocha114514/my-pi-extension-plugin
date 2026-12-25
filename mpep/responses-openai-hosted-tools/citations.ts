@@ -31,7 +31,7 @@ export interface NormalizedCitationRecord {
 	readonly rawStartIndex?: number;
 	/** Raw uncoerced end_index from provider annotation, if supplied. */
 	readonly rawEndIndex?: number;
-	/** Text of the containing content part. */
+	/** Legacy v1 records may inline the containing part. New records share sourceText. */
 	readonly localText?: string;
 	/** Original raw URL from provider before normalization or canonicalization. */
 	readonly rawUrl?: string;
@@ -869,7 +869,6 @@ export class CitationCollector {
 			partIndex: number;
 			rawStartIndex?: number;
 			rawEndIndex?: number;
-			localText?: string;
 			rawUrl?: string;
 			rawTitle?: string;
 		}> = [];
@@ -924,7 +923,6 @@ export class CitationCollector {
 					partIndex,
 					rawStartIndex,
 					rawEndIndex,
-					localText: partText,
 					rawUrl,
 					rawTitle,
 				}));
@@ -948,7 +946,6 @@ export class CitationCollector {
 					partIndex,
 					rawStartIndex,
 					rawEndIndex,
-					localText: partText,
 					rawUrl,
 					rawTitle,
 				}));
@@ -973,7 +970,6 @@ export class CitationCollector {
 						partIndex,
 						rawStartIndex,
 						rawEndIndex,
-						localText: partText,
 						rawUrl,
 						rawTitle,
 					}));
@@ -990,7 +986,6 @@ export class CitationCollector {
 					partIndex,
 					rawStartIndex,
 					rawEndIndex,
-					localText: partText,
 					rawUrl,
 					rawTitle,
 				}));
@@ -1007,7 +1002,6 @@ export class CitationCollector {
 				partIndex,
 				rawStartIndex,
 				rawEndIndex,
-				localText: partText,
 				rawUrl,
 				rawTitle,
 			});
@@ -1032,7 +1026,6 @@ export class CitationCollector {
 					partIndex: cand.partIndex,
 					rawStartIndex: cand.rawStartIndex,
 					rawEndIndex: cand.rawEndIndex,
-					localText: cand.localText,
 					rawUrl: cand.rawUrl,
 					rawTitle: cand.rawTitle,
 				}));
@@ -1065,7 +1058,6 @@ export class CitationCollector {
 				partIndex: cand.partIndex,
 				rawStartIndex: cand.rawStartIndex,
 				rawEndIndex: cand.rawEndIndex,
-				localText: cand.localText,
 				rawUrl: cand.rawUrl,
 				rawTitle: cand.rawTitle,
 			}));
