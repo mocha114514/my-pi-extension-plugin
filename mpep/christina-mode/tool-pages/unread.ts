@@ -8,11 +8,14 @@ import {
 	type ChristinaToolHint,
 	type ChristinaWorkerNoticeEvent,
 } from "../protocol.ts";
-import type { ChristinaUnreadPage } from "../storage/unread-events.ts";
+import { pageCursor, type ChristinaUnreadPage } from "../storage/unread-events.ts";
 
 export const UNREAD_LIMIT = 20;
 export const DEFAULT_UNREAD_LIMIT = 10;
-export const UNREAD_CURSOR = /^[A-Za-z0-9:_-]{1,512}$/;
+const EVENT_ID = /^[A-Za-z0-9:_-]{1,512}$/;
+// Keep the original raw ID limit. Only a value cursor can need extra space
+// for the worker, timestamp and offset when encoding a long legacy ID.
+export const UNREAD_CURSOR = /^(?:[A-Za-z0-9:_-]{1,512}|christina-unread:[A-Za-z0-9_-]{1,960})$/;
 export const UNREAD_CONTENT_BYTES = 8_192;
 
 const UNREAD_NOTE =
@@ -156,6 +159,14 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 
 	// Reserve exact room for the full JSON envelope and largest possible pagination
 	// object before spending byte budget on any worker event payload.
+	let cursorBytes = page.nextCursor?.length ?? 0;
+	for (const event of events) {
+		if (!EVENT_ID.test(event.id) || !Number.isSafeInteger(event.createdAt) || event.createdAt < 0) {
+			throw new Error("Invalid unread event in worker page.");
+		}
+		cursorBytes = Math.max(cursorBytes, pageCursor(workerId, event, Number.MAX_SAFE_INTEGER).length);
+	}
+	const reservedCursor = "w".repeat(cursorBytes);
 	const maxShellBytes = utf8ByteLength(
 		formatToolSuccessJson({
 			tool: "christina_status",
@@ -169,9 +180,9 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 				events: [],
 				pagination: {
 					hasMore: true,
-					nextCursor: "w".repeat(512),
+					nextCursor: reservedCursor,
 					nextOffset: Number.MAX_SAFE_INTEGER,
-					nextAction: nextPageAction(workerId, limit, "w".repeat(512), Number.MAX_SAFE_INTEGER),
+					nextAction: nextPageAction(workerId, limit, reservedCursor, Number.MAX_SAFE_INTEGER),
 				},
 			} satisfies UnreadPageData,
 		}),
@@ -183,8 +194,6 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 	for (const { id, workerId: eventWorkerId, createdAt, message, offset, totalLength, truncated } of events) {
 		if (
 			eventWorkerId !== workerId ||
-			!UNREAD_CURSOR.test(id) ||
-			!Number.isSafeInteger(createdAt) ||
 			typeof message !== "string" ||
 			!Number.isSafeInteger(offset) ||
 			offset < 0 ||
@@ -215,7 +224,7 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 					continue;
 				}
 				if (rows.length > 0) {
-					nextCursor = id;
+					nextCursor = pageCursor(workerId, { createdAt, id }, 0);
 					nextOffset = undefined;
 					break;
 				}
@@ -231,7 +240,7 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 		// Start the next event on a fresh page rather than returning a tiny fragment
 		// after previous events. A long first event always makes forward progress.
 		if (rows.length > 0 && (bodyBudget < 0 || body.nextOffset !== undefined)) {
-			nextCursor = id;
+			nextCursor = pageCursor(workerId, meta, offset);
 			nextOffset = offset || undefined;
 			break;
 		}
@@ -247,9 +256,10 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 		budget -= rowBytes;
 
 		if (body.nextOffset !== undefined) {
-			// Resume by exact event ID at an absolute UTF-16 offset into the stored body.
-			nextCursor = id;
+			// Keep the storage seek key so a concurrent acknowledgment cannot
+			// transfer this absolute UTF-16 offset to a different event.
 			nextOffset = offset + body.nextOffset;
+			nextCursor = pageCursor(workerId, meta, nextOffset);
 			break;
 		}
 	}

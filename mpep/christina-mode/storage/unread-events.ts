@@ -58,7 +58,8 @@ function compareEvents(left: EventKey, right: EventKey): number {
 	return left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id === right.id ? 0 : 1);
 }
 
-function pageCursor(workerId: string, event: EventKey, offset: number | null): string {
+/** A numeric offset resumes inclusively; null skips the entire boundary event. */
+export function pageCursor(workerId: string, event: EventKey, offset: number | null): string {
 	const key: Cursor = [workerId, event.createdAt, event.id, offset];
 	return CURSOR_PREFIX + Buffer.from(JSON.stringify(key)).toString("base64url");
 }

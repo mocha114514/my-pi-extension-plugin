@@ -36,7 +36,9 @@ export interface WorkerApprovalDetail {
 	/** JSON of the exact request; offsets are UTF-16 indices into this text. */
 	text: string;
 	deliveredThrough: number;
-	/** Commit only after constructing the tool result. False means stale or noncontiguous. */
+	/** Check freshness without crediting any part of an unconfirmed result. */
+	isCurrent?(): boolean;
+	/** Commit only at the successful batch boundary. False means stale or noncontiguous. */
 	recordDelivery(offset: number, end: number): boolean;
 }
 
@@ -99,6 +101,7 @@ export class WorkerApprovalBroker {
 			approval: structuredClone(entry.data),
 			text,
 			deliveredThrough: entry.deliveredThrough,
+			isCurrent: () => this.pending.get(requestId) === entry && !entry.inFlight,
 			recordDelivery: (offset, end) => {
 				if (this.pending.get(requestId) !== entry || entry.inFlight) return false;
 				// Replays may overlap the existing prefix, but a gap never counts as delivered.

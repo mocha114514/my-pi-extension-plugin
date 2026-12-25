@@ -373,6 +373,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		flushTimer = setTimeout(() => {
 			flushTimer = undefined;
 			if (!activeInSession || compactionInFlight || treeNavInFlight) return;
+			// An SDK host can repoint the same manager before the next bind.
+			if (!currentCtx || !ownsContext(currentCtx)) return;
 			const includeNormal = normalNoticeDeadline === undefined || Date.now() >= normalNoticeDeadline;
 			const batch = heldNotices.splice(0).filter(notice => {
 				if (includeNormal || !isNormalNotice(notice)) return true;
@@ -388,7 +390,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				const current = fleet;
 				// Only a running steer enters Pi's clearable queue. Keep synthetic
 				// roster notices and uncorrelated legacy events out of recovery.
-				const notices = !passive && current && currentCtx && !currentCtx.isIdle()
+				const notices = !passive && current && !currentCtx.isIdle()
 					? batch.filter((notice): notice is ChristinaWorkerNoticeEvent =>
 						isChristinaWorkerNoticeEvent(notice) && !!current.noticeEventId(notice))
 					: [];
@@ -420,7 +422,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	};
 
 	const sendPassiveReminder = (reason: string) => {
-		if (!activeInSession || !currentConfig?.remindPrompt) return;
+		if (!activeInSession || !currentConfig?.remindPrompt || !currentCtx || !ownsContext(currentCtx)) return;
 		try {
 			pi.sendMessage(
 				{
@@ -521,6 +523,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		listScope: (ctx) => sessionFleet(ctx).key,
 	};
 	const christinaTools = registerChristinaTools(pi, christinaHost);
+	const { approvalDeliveries } = christinaTools;
 
 	// Registering an exposure change refreshes the tool loadout. Pi can reactivate
 	// disabled tools from --tools during that refresh. Prune only unintended
@@ -1104,8 +1107,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	};
 	pi.on("session_start", (event, ctx) => beginForegroundSession(ctx, event.reason === "reload"));
 
-	pi.on("turn_start", (_event, ctx) => {
-		if (fleet && ownsContext(ctx)) fleetSteers.get(fleet)?.startTurn();
+	pi.on("turn_start", (event, ctx) => {
+		if (!ownsContext(ctx)) return;
+		approvalDeliveries.start(event.turnIndex);
+		if (fleet) fleetSteers.get(fleet)?.startTurn();
 	});
 
 	pi.on("message_start", ({ message }, ctx) => {
@@ -1120,7 +1125,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("context", (event, ctx) => {
-		if (!activeInSession) {
+		if (!activeInSession || !ownsContext(ctx)) {
 			// If a session previously recorded christina-mode reminders/notices and is later
 			// opened without active christina mode (e.g. headless print/RPC or disabled),
 			// strip stale christina directives so they do not misdirect the agent.
@@ -1146,7 +1151,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			return { ...msg, content: rec.content.replace(LEGACY_WAKE_POLICY_RE, "") } as typeof msg;
 		});
 		// Request-only projection: no new wakeup, transcript entry or unread record.
-		if (fleet && fleetSteers.get(fleet)?.size && ownsContext(ctx)) {
+		if (fleet && fleetSteers.get(fleet)?.size) {
 			for (const content of projectMissingWakeups(fleet)) {
 				cleaned.push({ role: "custom", customType: NOTICE_TYPE, content, display: false, timestamp: Date.now() });
 				changed = true;
@@ -1175,7 +1180,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", (event, ctx) => {
+		if (!ownsContext(ctx)) return;
 		reconcilePreservedPendingTools();
 		if (!activeInSession || !currentConfig?.christinaPrompt) {
 			promptHookActiveForRun = false;
@@ -1213,6 +1219,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	// on inner `agent_end`, because retries and continuations reuse the run
 	// prompt sections without re-running `before_agent_start`.
 	pi.on("agent_settled", () => {
+		approvalDeliveries.discard();
 		promptHookActiveForRun = false;
 	});
 
@@ -1257,6 +1264,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 
 	pi.on("turn_end", (event, ctx) => {
 		if (!ownsContext(ctx)) return;
+		approvalDeliveries.finish(event);
 		if (fleet) fleetSteers.get(fleet)?.observeQueue(event.context.pendingMessages);
 		checkReminderMilestones(ctx);
 	});
@@ -1265,7 +1273,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		if (fleet && ownsContext(ctx)) fleetSteers.get(fleet)?.observeQueue(event.context.pendingMessages);
 	});
 
-	pi.on("session_before_compact", () => {
+	pi.on("session_before_compact", (_event, ctx) => {
+		if (!ownsContext(ctx)) return;
 		compactionInFlight = true;
 		if (flushTimer) {
 			clearTimeout(flushTimer);
@@ -1273,7 +1282,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	const finishCompaction = (succeeded: boolean) => {
+	const finishCompaction = (ctx: ExtensionContext, succeeded: boolean) => {
+		if (!ownsContext(ctx)) return;
 		compactionInFlight = false;
 		if (succeeded) {
 			firedMilestones.clear();
@@ -1282,10 +1292,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		scheduleFlushHeldNotices();
 	};
 
-	pi.on("session_compact", () => finishCompaction(true));
-	pi.on("session_compact_failed", () => finishCompaction(false));
+	pi.on("session_compact", (_event, ctx) => finishCompaction(ctx, true));
+	pi.on("session_compact_failed", (_event, ctx) => finishCompaction(ctx, false));
 
-	pi.on("session_before_tree", (event) => {
+	pi.on("session_before_tree", (event, ctx) => {
+		if (!ownsContext(ctx)) return;
 		treeNavInFlight = true;
 		if (flushTimer) {
 			clearTimeout(flushTimer);
@@ -1324,7 +1335,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		treeNavSafetyTimer.unref?.();
 	});
 
-	pi.on("session_tree", () => {
+	pi.on("session_tree", (_event, ctx) => {
+		if (!ownsContext(ctx)) return;
 		treeNavInFlight = false;
 		if (treeNavSafetyTimer) {
 			clearTimeout(treeNavSafetyTimer);
@@ -1371,6 +1383,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}
 		preservedPendingTools.clear();
 		transcriptLoadoutRestored = false;
+		approvalDeliveries.retire();
 		const wasActive = activeInSession;
 		activeInSession = false;
 		sessionStarting = false;

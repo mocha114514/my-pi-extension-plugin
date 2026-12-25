@@ -6,6 +6,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { attachWorkerId } from "../../mpep/christina-mode/protocol.ts";
 import { workerDir } from "../../mpep/christina-mode/paths.ts";
 import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/roster/worker-name.ts";
 import { setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
@@ -126,7 +127,7 @@ test("the first SDK create after reload persists its name with a legacy-shaped s
 	}));
 
 // One manager and one transcript ID are deliberately reused; the physical file is the only difference.
-test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: 30_000 }, () =>
+test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: 30_000 }, t =>
 	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { saveChristinaPreferences } = await import("../../mpep/christina-mode/preferences.ts");
@@ -138,7 +139,11 @@ test("SDK rebinding uses the exact file identity and returns the claim on UI ini
 		writeFileSync(fileA, `${header}\n`);
 		writeFileSync(fileB, `${header}\n${JSON.stringify({ type: "custom", customType: christinaStateType, id: "replacement-state", parentId: null, data: { enabled: false } })}\n`);
 		const manager = sdk.SessionManager.open(fileA, dir);
-		const session = await create(manager, () => install);
+		const sent: string[] = [];
+		const session = await create(manager, () => pi => install({
+			...pi,
+			sendMessage: message => { sent.push(String(message.content)); },
+		}));
 		const readOwner = () => shared.owner;
 		const errors: string[] = [];
 		const notices: string[] = [];
@@ -160,8 +165,33 @@ test("SDK rebinding uses the exact file identity and returns the claim on UI ini
 		const fallback = shared.sessionStateFallback.get(first.key);
 		assert.ok(typeof fallback === "object" && fallback.enabled);
 		assert.equal(manager.getLeafId(), originalLeaf, "Pi rolls back the failed append");
-		manager.setSessionFile(fileB);
-		assert.equal(manager.getSessionId(), id);
+		// Queue a completion without constructing a worker. Both files share
+		// the same session ID and live manager before the next SDK bind.
+		const queue = (summary: string) => {
+			first.hold([attachWorkerId("w1", {
+				eventType: "worker_finished", elapsedSeconds: 0, hasTextOutput: false, summary, nextActions: [],
+			})]);
+			first.commitBinding();
+		};
+		t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+		try {
+			queue("delivered-to-A");
+			t.mock.timers.tick(100);
+			assert.match(sent.join(""), /delivered-to-A/);
+			queue("only-for-A");
+			manager.setSessionFile(fileB);
+			assert.equal(manager.getSessionId(), id);
+			t.mock.timers.tick(100);
+			assert.doesNotMatch(sent.join(""), /only-for-A/);
+		} finally { t.mock.timers.reset(); }
+		const runner = session.extensionRunner;
+		assert.deepEqual(await runner.emitContext([]), []);
+		const start = await runner.emitBeforeAgentStart({ messageType: "user", prompt: "fixture" }, {
+			cwd: dir, appendSystemPrompt: "keep this", selectedTools: [], hiddenTools: [],
+			toolSnippets: {}, toolGuidelines: {}, promptGuidelines: [], sections: {}, contextFiles: [], skills: [],
+		});
+		assert.equal(start.systemPromptOptions.appendSystemPrompt, "keep this");
+		assert.deepEqual(start.messages, []);
 		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices) });
 		assert.equal(readOwner()?.sessionManager, manager);
 		assert.notEqual(readOwner()?.storageKey, first.key);

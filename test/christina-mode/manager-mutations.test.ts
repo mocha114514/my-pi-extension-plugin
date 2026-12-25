@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -23,7 +23,7 @@ import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager
 import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX } from "../../mpep/christina-mode/worker/navigation/commands.ts";
 import { RESUME_WITHDRAWAL } from "../../mpep/christina-mode/worker/task-queue/withdrawal.ts";
 import { TASK_BOUNDARY_PREFIX } from "../../mpep/christina-mode/worker/task-queue/boundaries.ts";
-import { MAX_SETTLE_RETRIES, CHRISTINA_COMPACT_PREFIX, SETTLE_CONFIRM_MS, type ChristinaWorkerHooks } from "../../mpep/christina-mode/worker/types.ts";
+import { MAX_SETTLE_RETRIES, META_FILE, CHRISTINA_COMPACT_PREFIX, SETTLE_CONFIRM_MS, type ChristinaWorkerHooks } from "../../mpep/christina-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 function managed(t: TestContext, hooks?: ChristinaWorkerHooks, storageKey = "manager-mutation") {
@@ -37,6 +37,10 @@ function managed(t: TestContext, hooks?: ChristinaWorkerHooks, storageKey = "man
 	}, undefined, "off", undefined, true, hooks ?? { onWakeup: event => notices.push(event), onStateChange() {} });
 	const state = worker as unknown as {
 		client: ChristinaRpcClient;
+		dir: string;
+		generationAbort: AbortController;
+		sessionIdentityConflict?: string;
+		relays: { bind(client: ChristinaRpcClient, id: string): void; isCurrent(client: ChristinaRpcClient): boolean };
 		activity: WorkerActivity;
 		compaction: WorkerCompaction;
 		status: string;
@@ -272,6 +276,30 @@ test("late compact ACK restarts stats hydration after compaction_end could not r
 	assert.deepEqual(f.worker.getSnapshot().compaction, { pending: false, lastOutcome: "ok" });
 	assert.equal(f.worker.getSnapshot().turns, 4);
 	assert.equal(f.worker.getSnapshot().contextTokens, 37);
+});
+
+test("reset preflight failures leave the current writer and its relay generation intact", async t => {
+	const { worker, state } = managed(t);
+	assert.equal(state.acquireOwnership().ok, true);
+	const { client, generationAbort, sessionIdentityConflict } = state;
+	state.relays.bind(client, "w1");
+	const stillCurrent = () => {
+		assert.equal(state.client, client);
+		assert.equal(client.alive, true);
+		assert.equal(state.generationAbort, generationAbort);
+		assert.equal(generationAbort.signal.aborted, false);
+		assert.equal(state.relays.isCurrent(client), true);
+		assert.equal(state.sessionIdentityConflict, sessionIdentityConflict);
+	};
+	t.mock.method(state, "acquireOwnership", () => ({ ok: false }), { times: 1 });
+	await assert.rejects(worker.control("reset"), /owns this worker directory/);
+	stillCurrent();
+
+	const foreign = JSON.stringify({ mainSessionFile: join(state.dir, "another-session.jsonl") });
+	writeFileSync(join(state.dir, META_FILE), foreign);
+	await assert.rejects(worker.control("reset"), /different foreground session file/);
+	stillCurrent();
+	assert.equal(readFileSync(join(state.dir, META_FILE), "utf8"), foreign);
 });
 
 test("successful reset does not expose the old session's compact outcome", async t => {

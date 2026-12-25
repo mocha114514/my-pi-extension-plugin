@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient, type RpcUIResponder } from "../../mpep/christina-mode/rpc-client.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/christina-mode/tools.ts";
+import { readApprovalBatch } from "./helpers/approval-batch.ts";
 import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals/broker.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { WorkerActivity, type WorkerActivityPort } from "../../mpep/christina-mode/worker/control/activity.ts";
@@ -92,9 +93,10 @@ function foreground(worker: ChristinaWorkerManager) {
 			return operation(worker);
 		},
 	};
-	registerChristinaTools(api as unknown as ExtensionAPI, host as ChristinaToolsHost);
-	return async (args: Record<string, unknown>, signal?: AbortSignal) => {
-		const result = await approval!.execute("call", { workerId: "w1", ...args }, signal, undefined, {} as ExtensionToolContext);
+	const { approvalDeliveries } = registerChristinaTools(api as unknown as ExtensionAPI, host as ChristinaToolsHost);
+	return async (args: Record<string, unknown>, signal?: AbortSignal, beforeFinish?: () => Promise<void>) => {
+		const call = () => approval!.execute("call", { workerId: "w1", ...args }, signal, undefined, {} as ExtensionToolContext);
+		const result = await (args.action === "list" ? readApprovalBatch(approvalDeliveries, call, beforeFinish) : call());
 		const first = result.content[0]!;
 		assert.ok(first.type === "text");
 		assert.ok(Buffer.byteLength(first.text) <= 16 * 1024);
@@ -136,7 +138,11 @@ test("idle relay reaches the original christina_approval; paging covers provenan
 	for (const action of ["approve", "deny"]) await assert.rejects(decide(action), /Read the full details/);
 	let text = page.workerRequestText;
 	while (page.page.nextAction) {
-		page = await tool(page.page.nextAction.args);
+		page = await tool(page.page.nextAction.args, undefined, async () => {
+			// Even the final page is not visible to decisions in its own batch.
+			for (const action of ["approve", "deny"]) await assert.rejects(decide(action), /Read the full details/);
+			assert.equal(f.writes.length, 0);
+		});
 		assert.equal(page.sourceKind, "subagent");
 		text += page.workerRequestText;
 	}

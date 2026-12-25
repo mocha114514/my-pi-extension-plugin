@@ -12,6 +12,7 @@
  * Native pre-execution rejections, including schema errors, bypass them.
  */
 
+import { ApprovalDeliveries, type ApprovalPage } from "./foreground/approval-delivery.ts";
 import { formatApprovalDetail, formatApprovalList } from "./tool-pages/approval.ts";
 import type { WorkerOutput, WorkerOutputSummary } from "./storage/output-store.ts";
 import { formatRosterList } from "./tool-pages/roster.ts";
@@ -611,6 +612,7 @@ function christinaResultRenderer(toolName: ChristinaToolName): NonNullable<ToolD
 }
 
 export interface ChristinaToolsController {
+	readonly approvalDeliveries: ApprovalDeliveries;
 	/**
 	 * Hide inactive tools from the model and tool discovery, and expose them
 	 * directly when Christina is active.
@@ -683,6 +685,7 @@ export function registerChristinaTools(
 	pi: ExtensionAPI,
 	host: ChristinaToolsHost,
 ): ChristinaToolsController {
+	const approvalDeliveries = new ApprovalDeliveries();
 	const definitions: Array<Parameters<ExtensionAPI["registerTool"]>[0]> = [];
 	let currentExposure: "hidden" | "direct" = "hidden";
 
@@ -1373,31 +1376,34 @@ export function registerChristinaTools(
 			if (signal?.aborted) {
 				throw new ChristinaToolError("aborted", "Approval tool call was cancelled; no decision was delivered.");
 			}
-			const delivered: Array<{ record: (offset: number, end: number) => boolean; offset: number; end: number }> = [];
+			const stage = params.action === "list" ? approvalDeliveries.reserve(_toolCallId) : undefined;
+			const pages: ApprovalPage[] = [];
+			let source: ChristinaWorkerManager | undefined;
 			const result = await host.useWorker(context, workerId, async (worker) => {
 				const name = knownWorkerName(host, context, workerId);
 				if (params.action === "list") {
+					source = worker;
 					rejectExtraArgs(params, ["workerId", "action", "requestId", "offset", "limit", "cursor"], "approval listing");
 					if (params.requestId !== undefined) {
 						if (params.cursor !== undefined || params.limit !== undefined) {
 							throw new ChristinaToolError("invalid_arguments", "Request detail paging does not accept list cursor or limit.");
 						}
 						const requestId = requireExactId(params.requestId, "requestId");
-						const detail = worker.readApprovalDetail(requestId, signal);
+						const detail = approvalDeliveries.read(worker, requestId, signal);
 						if (!detail) throw new Error("No matching pending approval request. Inspect the current list.");
 						const offset = params.offset === undefined ? 0 : params.offset;
 						const { envelope, end } = formatApprovalDetail(workerId, detail, offset, name);
 						const result = jsonToolResult(envelope, { action: "list", requestId, offset });
-						delivered.push({ record: detail.recordDelivery, offset, end });
+						pages.push({ detail, offset, end });
 						return result;
 					}
 					if (params.offset !== undefined) throw new ChristinaToolError("invalid_arguments", "Approval offset requires requestId.");
 					const deliveries = (worker as ApprovalDeliverySource).listApprovalDeliveries?.() ?? [];
 					const { envelope, inline } = formatApprovalList(workerId, host.listScope?.(context) ?? "approval",
-						worker.listApprovals(), deliveries, id => worker.readApprovalDetail(id, signal),
+						worker.listApprovals(), deliveries, id => approvalDeliveries.read(worker, id, signal),
 						validateLimit(params.limit, 10, 20), params.cursor, name);
 					const result = jsonToolResult(envelope, { action: "list", ...envelope.data });
-					for (const detail of inline) delivered.push({ record: detail.recordDelivery, offset: 0, end: detail.text.length });
+					for (const detail of inline) pages.push({ detail, offset: 0, end: detail.text.length });
 					return result;
 				}
 
@@ -1413,6 +1419,7 @@ export function registerChristinaTools(
 						"Both requestId and a non-empty reason are required for approve/deny.",
 					);
 				}
+				approvalDeliveries.requireComplete(worker, requestId, signal);
 				const submitted = await worker.decideInspectedApproval(requestId, params.action, reason, signal);
 				return jsonToolResult(
 					{
@@ -1433,12 +1440,13 @@ export function registerChristinaTools(
 			}, "approval detail delivery");
 			if (params.action === "list") {
 				signal?.throwIfAborted();
-				// The roster lease has confirmed this response can be returned. The
-				// broker still verifies the exact pending entry and worker instance.
-				for (const { record, offset, end } of delivered) {
-					if (!record(offset, end) && params.requestId !== undefined) {
-						throw new Error("Approval request changed before delivery. Inspect the current list.");
-					}
+				// Do not advance a prefix here. Pi can still replace this result,
+				// or execute another tool call in the very same assistant batch.
+				if (params.requestId !== undefined && pages[0]?.detail.isCurrent?.() === false) {
+					throw new Error("Approval request changed before delivery. Inspect the current list.");
+				}
+				if (source && pages.length) {
+					stage?.({ worker: source, pages, text: result.content[0]!.text, details: result.details, signal });
 				}
 			}
 			return result;
@@ -1446,6 +1454,7 @@ export function registerChristinaTools(
 	});
 
 	return {
+		approvalDeliveries,
 		setExposure(next: "hidden" | "direct") {
 			if (next === currentExposure) return;
 			currentExposure = next;

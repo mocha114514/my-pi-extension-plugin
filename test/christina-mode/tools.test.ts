@@ -19,6 +19,7 @@ import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/chri
 import type { ChristinaWorkerManager, WorkerSnapshot } from "../../mpep/christina-mode/worker/index.ts";
 import { WorkerApprovalBroker, type WorkerApprovalDelivery } from "../../mpep/christina-mode/worker/approvals/broker.ts";
 import { ChristinaUnreadEvents } from "../../mpep/christina-mode/storage/unread-events.ts";
+import { approvalMessage, readApprovalBatch } from "./helpers/approval-batch.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 const ctx = {} as ExtensionToolContext;
@@ -117,8 +118,11 @@ function fixture(options: {
 		assert.ok(definition, `Missing ${name}`);
 		return definition;
 	};
-	const execute = (name: string, args: Record<string, unknown>, signal?: AbortSignal) =>
-		tool(name).execute("call", args, signal, undefined, ctx);
+	const execute = (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+		const call = () => tool(name).execute("call", args, signal, undefined, ctx);
+		return name === "christina_approval" && args.action === "list"
+			? readApprovalBatch(controller.approvalDeliveries, call) : call();
+	};
 	return { controller, registrations, lookups, leased, tool, execute };
 }
 
@@ -794,7 +798,13 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	assert.deepEqual(middle.rows.map(({ id }) => id), short.slice(10, 20).map(({ id }) => id));
 	const lastShort = await read({ cursor: middle.details.nextCursor, limit: 20 });
 	assert.deepEqual(lastShort.rows.map(({ id }) => id), short.slice(20).map(({ id }) => id));
-	assert.equal(lastShort.details.nextCursor, "long", "the byte budget deferred a body rather than dropping its event");
+	const deferred = lastShort.details.nextCursor;
+	assert.ok(deferred && deferred !== "long", "a byte-deferred event retains its storage seek key");
+	const partial = await read({ cursor: "long" }); // Legacy bare IDs still select the exact event.
+	assert.deepEqual((await read({ cursor: deferred })).rows, partial.rows);
+	assert.ok(partial.details.nextCursor && partial.details.nextOffset);
+	const resumed = await read({ cursor: partial.details.nextCursor });
+	assert.equal(resumed.rows[0].offset, partial.details.nextOffset, "the cursor itself carries the absolute offset");
 
 	let reconstructed = "";
 	let cursor: string | undefined = lastShort.details.nextCursor;
@@ -817,6 +827,34 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	assert.equal(reconstructed, body);
 	assert.deepEqual(tail, ["arrival"]);
 	assert.equal(events.list(w1).length, 24, "only the two selected local events were removed");
+
+	// Another reader consumes the boundary event. Both its deferred and its
+	// partial cursor must still reach the next event, starting at offset zero.
+	await execute("christina_status", { ...args, consumeIds: ["long"] });
+	for (const page of [{ cursor: deferred }, { cursor: partial.details.nextCursor, offset: partial.details.nextOffset }]) {
+		const after = await read(page);
+		assert.deepEqual(after.rows.map(row => [row.id, row.offset, row.chunk]), [["arrival", 0, "arrived after listing"]]);
+	}
+
+	// A complete structured event may also be deferred by the tool budget.
+	// Exercise the largest accepted raw ID, including its encoded nextAction.
+	const longId = "z".repeat(512);
+	events.persist([
+		{ id: longId, workerId: w1, createdAt: 28, message: JSON.stringify({
+			workerId: w1, eventType: "worker_finished", summary: "🧪".repeat(2_500), nextActions: [],
+		}) },
+		{ id: "after", workerId: w1, createdAt: 29, message: "last" },
+	]);
+	const before = await execute("christina_status", { ...args, cursor: "arrival" });
+	assert.ok(Buffer.byteLength(textOf(before)) <= 8_192);
+	const beforeData = parseSuccess(before).data;
+	assert.equal(beforeData.events.length, 1);
+	const continuation = beforeData.pagination.nextAction.args;
+	const chunk = await execute("christina_status", continuation);
+	assert.ok(Buffer.byteLength(textOf(chunk)) <= 8_192);
+	assert.equal(parseSuccess(chunk).data.events[0].id, longId);
+	events.consume(w1, [longId]);
+	assert.equal(parseSuccess(await execute("christina_status", continuation)).data.events[0].id, "after");
 	assert.ok(lookups.every(lookup => lookup.startsWith("row:")), "unread never leases a live worker");
 
 	const legacy = fixture();
@@ -828,7 +866,7 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	});
 });
 
-test("named unread pages reserve envelope bytes and resume by ID without a manager", async () => {
+test("named unread pages reserve envelope bytes and resume by cursor without a manager", async () => {
 	const name = "🧪".repeat(40);
 	const body = '\\"\n🧪'.repeat(3_000);
 	const { execute, lookups } = fixture({
@@ -993,7 +1031,10 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 		};
 		return {
 			listApprovals: () => [pending],
-			readApprovalDetail: () => undefined,
+			readApprovalDetail: () => ({
+				approval: pending, text: JSON.stringify(pending.request),
+				deliveredThrough: JSON.stringify(pending.request).length, recordDelivery: () => true,
+			}),
 			decideInspectedApproval: async (requestId, decision, reason, signal) => {
 				assert.equal(signal, decisionSignal);
 				decisions.push([workerId, requestId, decision, reason]);
@@ -1010,6 +1051,9 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 	assert.doesNotMatch(JSON.stringify(pending), /synthetic-command-w1/);
 	assert.equal((pending.details as { workerId: string }).workerId, "w2");
 
+	await expectToolError(execute("christina_approval", {
+		workerId: "w1", action: "deny", requestId: "shared", reason: "not inspected here",
+	}, decisionSignal), { message: /Read the full details/ });
 	const decision = await execute("christina_approval", { workerId: "w2", action: "deny", requestId: " shared ", reason: " declined " }, decisionSignal);
 	assert.deepEqual(decisions, [["w2", "shared", "deny", "declined"]]);
 	const decisionJson = parseSuccess(decision);
@@ -1018,7 +1062,7 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 	assert.equal(decisionJson.data.requestId, "shared");
 	assert.equal(decisionJson.data.command, undefined, "the command is not repeated at decision time");
 	assert.equal(decisionJson.data.delivery, "submitted_not_acknowledged");
-	assert.deepEqual(lookups, ["lease:w2", "row:w2", "lease:w2", "row:w2"]);
+	assert.deepEqual(lookups, ["lease:w2", "row:w2", "lease:w1", "row:w1", "row:w1", "lease:w2", "row:w2"]);
 });
 
 test("rejects missing IDs and attributes lookup, validation, inactive and cancellation errors", async () => {
@@ -1312,6 +1356,67 @@ test("sorted roster pages stay within 16 KiB and preserve oversized configuratio
 	assert.equal(chunks.join(""), huge);
 	assert.deepEqual(options, ["small", "high"]);
 	await expectToolError(execute("christina_worker", { action: "create", limit: 2 }), { code: "invalid_arguments", message: /only accepted with list/ });
+});
+
+test("only unique successful approval results from an earlier live batch credit inspection", async () => {
+	const broker = new WorkerApprovalBroker();
+	let writes = 0;
+	const capture = (toolCallId: string) => broker.tryCaptureDeletePrompt({
+		method: "select", options: ["deny", "approve"],
+		title: encodeDeleteRequest({ toolCallId, toolName: "fixture", cwd: "/fixture", command: "synthetic", reasons: ["fixture"], arguments: {} }),
+	}, async () => { writes++; return true; })!.requestId;
+	const first = capture("first");
+	const second = capture("second");
+	const { controller, tool } = fixture({ workers: { w1: {
+		listApprovals: () => broker.list(),
+		readApprovalDetail: id => broker.readDetail(id),
+		decideInspectedApproval: (id, decision, reason, signal) => broker.decide(id, decision, reason, true, signal, true),
+	} } });
+	const deliveries = controller.approvalDeliveries;
+	const call = (id: string, action: string, requestId: string, signal?: AbortSignal) => tool("christina_approval").execute(
+		id, { workerId: "w1", action, requestId, ...(action === "list" ? {} : { reason: "fixture" }) }, signal, undefined, ctx,
+	);
+	const blocked = async (requestId: string) => {
+		for (const action of ["approve", "deny"]) {
+			await expectToolError(call("decision", action, requestId), { message: /Read the full details/ });
+		}
+	};
+	for (const failure of ["aborted", "error", "replaced", "cloned", "missing", "duplicate", "cancelled", "retired"] as const) {
+		deliveries.start(0);
+		const cancel = new AbortController();
+		const message = approvalMessage(await call("call", "list", first, cancel.signal));
+		await blocked(first);
+		if (failure === "error") message.isError = true;
+		if (failure === "replaced") message.content[0] = { type: "text", text: "replacement" };
+		if (failure === "cloned") message.details = structuredClone(message.details);
+		if (failure === "cancelled") cancel.abort();
+		if (failure === "retired") { deliveries.retire(); deliveries.start(0); }
+		deliveries.finish({
+			turnIndex: 0, outcome: failure === "aborted" ? "aborted" : "completed",
+			toolResults: failure === "missing" ? [] : failure === "duplicate" ? [message, message] : [message],
+		});
+		assert.equal(broker.readDetail(first)?.deliveredThrough, 0);
+		await blocked(first);
+	}
+
+	deliveries.start(1);
+	const [a, b] = await Promise.all([call("a", "list", first), call("b", "list", second)]);
+	await blocked(first);
+	assert.equal(writes, 0);
+	deliveries.finish({ turnIndex: 1, outcome: "completed", toolResults: [
+		{ ...approvalMessage(b, "b"), isError: true }, approvalMessage(a, "a"),
+	] });
+	await blocked(second);
+	const inspected = broker.readDetail(first)!;
+	assert.equal(inspected.deliveredThrough, inspected.text.length, "the other successful result still counts");
+	deliveries.retire();
+	await blocked(first); // A retained broker must not authorize a replacement foreground.
+	deliveries.start(2);
+	const inline = await tool("christina_approval").execute("call", { workerId: "w1", action: "list" }, undefined, undefined, ctx);
+	await blocked(first);
+	deliveries.finish({ turnIndex: 2, outcome: "completed", toolResults: [approvalMessage(inline)] });
+	await call("decision", "deny", first);
+	assert.equal(writes, 1);
 });
 
 test("long deletion details require contiguous actual delivery before either decision", async () => {

@@ -396,8 +396,13 @@ export class ChristinaWorkerManager {
 			this.meta = loaded.meta;
 			this.resumedSession = loaded.resumed;
 		}
-		if (this.sessionIdentityConflict || releaseIdentityUnresolved(this.dir)) {
-			const msg = this.sessionIdentityConflict ?? RELEASE_IDENTITY_UNRESOLVED;
+		// A rejected reset does not change the live manager's cached state.
+		// Revalidate the archive even when a continuous lease skips metadata reload.
+		const conflict = this.sessionIdentityConflict ?? (lock.continuousOwnership
+			? checkExistingSessionIdentityConflict(this.dir, this.ephemeral, this.cwd, this.mainSessionFile)
+			: undefined);
+		if (conflict || releaseIdentityUnresolved(this.dir)) {
+			const msg = conflict ?? RELEASE_IDENTITY_UNRESOLVED;
 			this.dirLock.releaseOwnership();
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
@@ -1370,7 +1375,6 @@ export class ChristinaWorkerManager {
 		if (action === "reset") {
 			return this.runWithBarrier(async () => {
 				this.assertAcceptingWork(true);
-				const gen = this.advanceGeneration();
 				const lock = this.acquireOwnership();
 				if (!lock.ok) {
 					const holderDesc = lock.holderPid ? ` (PID ${lock.holderPid})` : "";
@@ -1380,10 +1384,11 @@ export class ChristinaWorkerManager {
 				}
 				const identityConflict = checkExistingSessionIdentityConflict(this.dir, this.ephemeral, this.cwd, this.mainSessionFile);
 				if (identityConflict) {
-					this.sessionIdentityConflict = identityConflict;
 					if (!this.hasLiveProcess()) this.dirLock.releaseOwnership();
 					throw new Error(identityConflict);
 				}
+				// Only a committed reset may revoke questions, relays and navigation receipts.
+				const gen = this.advanceGeneration();
 				const stopped = await this.cleanupClient(false);
 				this.assertActive(gen);
 				if (!stopped) {
@@ -1505,6 +1510,7 @@ export class ChristinaWorkerManager {
 		const detail = broker.readDetail(requestId);
 		return detail && {
 			...detail,
+			isCurrent: () => Boolean(isCurrent() && detail.isCurrent?.()),
 			recordDelivery: (offset, end) => Boolean(isCurrent() && detail.recordDelivery(offset, end)),
 		};
 	}
