@@ -7,7 +7,7 @@ if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href 
 	try {
 		const { postinstall } = await import("./installer.mjs");
 		await postinstall({ cwd: process.cwd(), env: process.env, home: homedir(), warn: console.warn });
-	} catch (error) {
-		console.warn("MPEP: optional FFmpeg installation failed:", error.message);
+	} catch {
+		console.warn("MPEP: optional FFmpeg installation failed");
 	}
 }

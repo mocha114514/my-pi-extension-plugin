@@ -27,6 +27,15 @@ function checkCount(count: number): void {
 	}
 }
 
+/** Count half-open slots on the same microsecond clock as trim and setpts.
+ * Quantize endpoints before subtracting: a long seek can dwarf the interval.
+ * A fractional FPS can still round an integral product just above its boundary. */
+export function frameSlotCount({ startSeconds, endSeconds }: MediaInterval, fps: number): number {
+	const durationUs = Math.round(endSeconds * 1e6) - Math.round(startSeconds * 1e6);
+	const total = durationUs * fps / 1e6;
+	return Math.ceil(total - 8 * Number.EPSILON * total);
+}
+
 /** Validate and snapshot all filter inputs before queuing or opening a file. */
 export function planFrames(options: ReadFramesOptions): FramePlan {
 	if (!options || typeof options !== "object") throw new TypeError("Expected frame options");
@@ -66,9 +75,7 @@ export function planFrames(options: ReadFramesOptions): FramePlan {
 	let step: number;
 	if ("fps" in options) {
 		if (!Number.isFinite(options.fps) || options.fps <= 0) throw new RangeError("Invalid sampling rate");
-		const total = duration * options.fps;
-		// Avoid an extra sample at the exclusive end from e.g. (0.4 - 0.1) * 10.
-		count = Math.ceil(total - 8 * Number.EPSILON * total);
+		count = frameSlotCount(interval, options.fps);
 		step = 1 / options.fps;
 	} else {
 		count = options.count;

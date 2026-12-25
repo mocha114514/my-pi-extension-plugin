@@ -326,6 +326,15 @@ test("read_media: fps and uniform count use half-open source intervals with opti
 	]);
 });
 
+test("read_media: the frame cap uses the playback clock even after a long seek", async () => {
+	const { execute, reads } = fixture({ probe: async () => ({ ...source, durationSeconds: 4000 }) });
+	const range = { startSeconds: 3600, endSeconds: 3600.8 };
+	await execute({ ...range, fps: 20 });
+	await execute({ ...range, fps: 19.5 });
+	await assert.rejects(execute({ ...range, endSeconds: 3600.800001, fps: 20 }), /16 frames/);
+	assert.deepEqual(reads, [{ ...range, fps: 20 }, { ...range, fps: 19.5 }]);
+});
+
 test("read_media: the default output cap uses cropped dimensions, never the whole source by mistake", async () => {
 	const { execute, reads } = fixture({ probe: async () => ({ ...source, width: 4096, height: 2160 }) });
 	const crop = { x: 32, y: 48, width: 3072, height: 1536 };

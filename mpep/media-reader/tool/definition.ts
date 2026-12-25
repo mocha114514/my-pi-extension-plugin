@@ -3,7 +3,7 @@ import type { AgentToolResult, ExtensionContext, ToolDefinition } from "@earendi
 import { type Static, Type } from "typebox";
 import type { MediaAccess, MediaMode } from "../../shared/media/access.ts";
 import type {
-	MediaAudio, MediaFrame, MediaInterval, MediaProbe, MediaReader, VideoReader,
+	MediaAudio, MediaFrame, MediaInterval, MediaProbe, MediaReader, TrackReader, TrackSelection, VideoReader,
 } from "../../shared/media/types.ts";
 import type { ToolAudioRef } from "../../shared/tool-audio.ts";
 import { resolveMediaPath } from "./path.ts";
@@ -34,7 +34,7 @@ interface MediaDetails extends MediaProbe {
 }
 
 interface MediaToolDeps {
-	getReader(): MediaReader & VideoReader;
+	getReader(): MediaReader & VideoReader & Partial<TrackReader>;
 	requireAccess(toolCallId: string, ctx: ExtensionContext): MediaAccess;
 	stageAudio(toolCallId: string, audio: MediaAudio, source: "audio" | "video"): ToolAudioRef;
 }
@@ -62,18 +62,7 @@ function resultFor(
 		: `Audio track: ${hasAudio ? "present (not included)" : "none"}`);
 	const content: AgentToolResult<MediaDetails>["content"] = [{ type: "text", text: summary.join("\n") }];
 	const timestamps: number[] = [];
-	let bytes = 0;
 	for (const { timestampSeconds, mimeType, data } of frames) {
-		if (!Number.isFinite(timestampSeconds) || timestampSeconds < 0) {
-			throw new Error("A decoded frame is missing a valid source timestamp.");
-		}
-		if ((mimeType !== "image/jpeg" && mimeType !== "image/png") || !Buffer.isBuffer(data) || !data.length) {
-			throw new Error("The media reader returned an invalid image.");
-		}
-		bytes += data.length;
-		if (bytes > MAX_IMAGE_BYTES) {
-			throw new Error("Images exceed 12 MiB. Request fewer frames or a smaller size.");
-		}
 		// The decoder's timestamp can differ from both a seek target and index / fps.
 		// Keep the original precision and put the label immediately before its image.
 		const image = { type: "image" as const, mimeType, data: data.toString("base64") };
@@ -118,12 +107,25 @@ export function getMediaDeclaration(mode: Exclude<MediaMode, "hidden">): Tool {
 	return { name: "read_media", description: descriptions[mode], parameters: mediaParameters[mode] };
 }
 
-function checkFrames(frames: MediaFrame[], indices?: readonly number[]): void {
+function checkFrames(frames: readonly MediaFrame[], indices?: readonly number[]): void {
 	if (!frames.length) throw new Error("No frames were returned for this selection.");
 	if (frames.length > MAX_FRAMES) throw new Error(`The reader exceeded the ${MAX_FRAMES}-frame limit.`);
 	// Input limits apply before deduplication; the reader returns each requested index once.
 	if (indices && frames.length !== new Set(indices).size) {
 		throw new Error("Not all exact frame indices were available. Check the requested frame numbers.");
+	}
+	let bytes = 0;
+	for (const { timestampSeconds, mimeType, data } of frames) {
+		if (!Number.isFinite(timestampSeconds) || timestampSeconds < 0) {
+			throw new Error("A decoded frame is missing a valid source timestamp.");
+		}
+		if ((mimeType !== "image/jpeg" && mimeType !== "image/png") || !Buffer.isBuffer(data) || !data.length) {
+			throw new Error("The media reader returned an invalid image.");
+		}
+		bytes += data.length;
+		if (bytes > MAX_IMAGE_BYTES) {
+			throw new Error("Images exceed 12 MiB. Request fewer frames or a smaller size.");
+		}
 	}
 }
 
@@ -144,9 +146,8 @@ export function createMediaTool(deps: MediaToolDeps): ToolDefinition<typeof medi
 			const reader = deps.getReader();
 			let interval: MediaInterval | undefined;
 
-			// Decide from probed tracks, never the extension or the requested output.
-			// For images this runs inside readVideo, before its decoder starts.
-			function select(probe: MediaProbe) {
+			// Authorize by the selected source, never by the extension or requested output.
+			function select(probe: MediaProbe): TrackSelection {
 				signal?.throwIfAborted();
 				if (mode === "audio-only" && hasVideo(probe)) {
 					throw new Error("read_media accepts only audio-only files for this model, not video files.");
@@ -158,27 +159,34 @@ export function createMediaTool(deps: MediaToolDeps): ToolDefinition<typeof medi
 					if (!probe.hasAudio) throw new Error("This file has no audio track.");
 					interval = planInterval(request.audio, probe);
 				}
-				return request.frames && planFrames(request.frames, probe);
+				return {
+					frames: request.frames && planFrames(request.frames, probe),
+					audio: interval,
+					validateFrames: frames => checkFrames(frames, request.frames?.frameIndices),
+				};
 			}
 
 			let source: MediaProbe;
 			let frames: MediaFrame[] = [];
-			if (request.frames) {
-				({ source, frames } = await reader.readVideo(file, select, signal));
-				signal?.throwIfAborted();
-				checkFrames(frames, request.frames.frameIndices);
+			let clip: MediaAudio | undefined;
+			if (reader.readTracks) {
+				({ source, frames, audio: clip } = await reader.readTracks(file, select, signal));
 			} else {
-				source = await reader.probe(file, signal);
-				select(source);
+				// Compatibility for injected readers implementing only the original interfaces.
+				if (request.frames) {
+					({ source, frames } = await reader.readVideo(file, probe => select(probe).frames, signal));
+					signal?.throwIfAborted();
+					checkFrames(frames, request.frames.frameIndices);
+				} else {
+					source = await reader.probe(file, signal);
+					select(source);
+				}
+				if (interval) clip = await reader.readAudio(file, interval, signal);
 			}
-
-			// Validate every image before spending a second read on audio. Stage only
-			// after both tracks succeed; neither model-facing output carries the ref.
+			signal?.throwIfAborted();
 			const result = resultFor(source, frames, interval);
 			if (interval) {
-				const clip = await reader.readAudio(file, interval, signal);
-				signal?.throwIfAborted();
-				if (clip.mimeType !== "audio/wav" || !Buffer.isBuffer(clip.data) || !clip.data.length
+				if (!clip || clip.mimeType !== "audio/wav" || !Buffer.isBuffer(clip.data) || !clip.data.length
 					|| clip.startSeconds !== interval.startSeconds) {
 					throw new Error("The media reader returned invalid WAV audio.");
 				}

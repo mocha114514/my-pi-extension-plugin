@@ -1,4 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
+import fs from "node:fs/promises";
 import { resolve } from "node:path";
 import type { MediaInterval } from "../types.ts";
 
@@ -19,11 +19,30 @@ function isLocal(path: string): boolean {
 	return !/^[a-z][a-z\d+.\-]*:/i.test(name) || (process.platform === "win32" && /^[a-z]:[\\/]/i.test(name));
 }
 
-export async function localMediaPath(path: string): Promise<string> {
+// FFmpeg opens by name. This detects ordinary replacements and writes between
+// stages, but is not an atomic snapshot or a guarantee against transient swaps.
+async function fileRevision(file: string): Promise<string | undefined> {
+	try {
+		const info = await fs.lstat(file, { bigint: true });
+		if (info.isFile()) return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+	} catch {
+		// Do not include the canonical path in errors sent to the model.
+	}
+}
+
+export async function localMediaFile(path: string) {
 	if (!isLocal(path)) throw new TypeError("Expected a local media file");
 	try {
-		const file = await realpath(resolve(path));
-		if (isLocal(file) && (await stat(file)).isFile()) return file;
+		const file = await fs.realpath(resolve(path));
+		const revision = isLocal(file) && await fileRevision(file);
+		if (revision) {
+			return {
+				file,
+				async checkRevision() {
+					if (await fileRevision(file) !== revision) throw new Error("Local media file unavailable");
+				},
+			};
+		}
 	} catch {
 		// Filesystem errors include the original path.
 	}

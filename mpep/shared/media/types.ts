@@ -58,6 +58,22 @@ export interface VideoReader {
 	): Promise<{ source: MediaProbe; frames: MediaFrame[] }>;
 }
 
+export interface TrackSelection {
+	frames?: ReadFramesOptions;
+	audio?: ReadAudioOptions;
+	/** Apply the caller's image budget before decoding a second track. */
+	validateFrames?(frames: readonly MediaFrame[]): void;
+}
+
+/** Authorize and select both tracks from one probe, within one read slot. */
+export interface TrackReader {
+	readTracks(
+		path: string,
+		select: (source: MediaProbe) => TrackSelection,
+		signal?: AbortSignal,
+	): Promise<{ source: MediaProbe; frames: MediaFrame[]; audio?: MediaAudio }>;
+}
+
 export interface MediaReader {
 	probe(path: string, signal?: AbortSignal): Promise<MediaProbe>;
 	/** Returns display-oriented frames in time order. Sample slots sharing a frame return it once. */

@@ -1,7 +1,7 @@
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import type { MediaMode } from "../../shared/media/access.ts";
-import type { MediaInterval, MediaProbe, ReadFramesOptions } from "../../shared/media/types.ts";
+import { frameSlotCount, type MediaInterval, type MediaProbe, type ReadFramesOptions } from "../../shared/media/index.ts";
 
 export const MAX_FRAMES = 16;
 const MAX_EDGE = 2048;
@@ -168,10 +168,7 @@ export function planFrames(options: FrameOptions, source: MediaProbe): ReadFrame
 	const range = { startSeconds, endSeconds, ...transforms };
 	if (count !== undefined) return { ...range, count };
 	if (fps === undefined) throw new Error("A frame selection is required.");
-	// Half-open sampling needs ceil(duration * fps) slots. Ignore floating-point
-	// roundoff at the exact upper boundary, not a genuine extra sample.
-	const total = (endSeconds - startSeconds) * fps;
-	if (Math.ceil(total - 8 * Number.EPSILON * total) > MAX_FRAMES) {
+	if (frameSlotCount(range, fps) > MAX_FRAMES) {
 		throw new Error(`At most ${MAX_FRAMES} frames. Shorten the interval, lower fps or use count.`);
 	}
 	return { ...range, fps };

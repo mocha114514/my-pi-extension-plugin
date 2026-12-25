@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -134,7 +136,7 @@ test("a failed installation is nonfatal and the workspace hook never doubles the
 	const options = {
 		home,
 		warn: message => warnings.push(message),
-		request: async () => { requests++; throw new Error("offline"); },
+		request: async () => { requests++; throw new Error("proxy-private-token"); },
 	};
 	assert.equal(deferToRoot(child, { ...env, npm_config_local_prefix: child }), false);
 	await postinstall({ ...options, cwd: child, env });
@@ -144,6 +146,17 @@ test("a failed installation is nonfatal and the workspace hook never doubles the
 	assert.equal(requests, pair.files.length ? 1 : 0);
 	assert.equal(warnings.length, 1);
 	assert.ok(warnings[0].includes(manualInstructions(pair)));
+	assert.doesNotMatch(warnings[0], /proxy-private-token/);
+	if (!pair.files.length) return;
+	assert.match(warnings[0], /^network\n/);
+
+	for (const [fields, expected] of [[{ status: 503 }, "HTTP 503"], [{ code: "ENOSPC" }, "ENOSPC"]]) {
+		await postinstall({
+			...options, cwd, env: {},
+			request: async () => { throw Object.assign(new Error("proxy-private-token"), fields); },
+		});
+		assert.equal(warnings.at(-1), `${expected}\n${manualInstructions(pair)}`);
+	}
 });
 
 test("reject corrupt downloads before publication, reuse verified files and accept manual repair", async t => {
@@ -182,6 +195,36 @@ test("reject corrupt downloads before publication, reuse verified files and acce
 		await assert.rejects(resolvePair(pair), /\/m-ffmpeg/);
 		assert.match(manualInstructions(pair), /chmod u\+x/);
 	}
+});
+
+test("cancelling verification aborts only that caller's stream and does not poison a sibling", async t => {
+	const root = await sandbox(t);
+	const pair = tinyPair(root);
+	await mkdir(pair.directory, { recursive: true });
+	for (const file of pair.files) await writeFile(file.path, file.tool, { mode: 0o700 });
+	const first = new AbortController();
+	const second = new AbortController();
+	const openStream = fs.createReadStream;
+	const observed = [];
+	let sibling;
+	const read = t.mock.method(fs, "createReadStream", (path, options) => {
+		const stream = openStream(path, options);
+		observed.push(options?.signal);
+		if (observed.length === 1) {
+			sibling = resolvePair(pair, second.signal);
+			queueMicrotask(() => first.abort());
+		}
+		return stream;
+	});
+	// cache.mjs imports the named builtin, not the default namespace.
+	syncBuiltinESMExports();
+	t.after(() => { read.mock.restore(); syncBuiltinESMExports(); });
+	await assert.rejects(resolvePair(pair, first.signal), { name: "AbortError" });
+	assert.deepEqual(await sibling, { ffmpeg: pair.files[0].path, ffprobe: pair.files[1].path });
+	assert.deepEqual(observed, [first.signal, second.signal, second.signal]);
+	assert.equal(second.signal.aborted, false);
+	// The public runtime lookup must also forward cancellation on a cold cache.
+	await assert.rejects(resolveMediaBinaries(root, first.signal), { name: "AbortError" });
 });
 
 test("complete postinstall reuse does not require a writable lock path", async t => {

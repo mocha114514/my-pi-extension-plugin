@@ -27,7 +27,13 @@ interface ProbeOutput {
 export interface SourceInfo {
 	probe: MediaProbe;
 	video?: { index: number; frameCount?: number; legacyRotation?: number };
-	audio?: { index: number; sampleRate: number; channels: number };
+	audio?: {
+		index: number;
+		sampleRate: number;
+		channels: number;
+		/** Optional playback-relative end for size preflight, never a decode cutoff. */
+		endSeconds?: number;
+	};
 }
 
 function frameRate(value?: string): number {
@@ -51,6 +57,17 @@ function durationOf(format: ProbeOutput["format"], streams: Stream[]): number {
 	// Matroska's segment duration can be the final packet's end timestamp.
 	if (format?.format_name?.includes("matroska") && origin > 0 && duration > origin) duration -= origin;
 	return validSeconds(duration) && duration > 0 ? duration : Math.max(...ends.filter(validSeconds));
+}
+
+/** Unlike the overall duration fallback, a shorter audio estimate requires
+ * both explicit origins and a positive length on the selected stream. */
+function audioEnd(format: ProbeOutput["format"], stream: Stream, durationSeconds: number): number | undefined {
+	const origin = format?.start_time;
+	if (![origin, stream.start_time, stream.duration].every(value => typeof value === "string" && value.trim())) return;
+	const start = Number(stream.start_time) - Number(origin);
+	const length = Number(stream.duration);
+	const end = start + length;
+	if (validSeconds(start) && length > 0 && end > start && end <= durationSeconds) return end;
 }
 
 export function parseProbe(data: Buffer): SourceInfo {
@@ -94,6 +111,7 @@ export function parseProbe(data: Buffer): SourceInfo {
 				index: audio.index,
 				sampleRate: Number(audio.sample_rate),
 				channels: audio.channels ?? 0,
+				endSeconds: audioEnd(format, audio, durationSeconds),
 			},
 		};
 	} catch {

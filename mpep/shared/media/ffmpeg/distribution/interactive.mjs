@@ -1,7 +1,7 @@
 import { access, mkdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isReady, matchesBinary } from "./cache.mjs";
-import { installDistribution } from "./installer.mjs";
+import { failure, installDistribution } from "./installer.mjs";
 import { distributionFor, hasLocalPaths, manualInstructions, RELEASE } from "./release.mjs";
 import { resolvePair } from "./runtime.mjs";
 
@@ -20,18 +20,6 @@ async function claimOffer(marker, automatic) {
 		volatileClaims.add(marker);
 		return { release: () => volatileClaims.delete(marker) };
 	}
-}
-
-// Only report known categories and numeric HTTP statuses. Network and fs
-// messages can contain proxy credentials, signed redirect URLs or local paths.
-function failure(error) {
-	if (error.code === "INTEGRITY") return { state: "integrity" };
-	if (error.name === "TimeoutError" || error.cause?.code === "ETIMEDOUT") return { state: "timeout" };
-	if (Number.isInteger(error.status)) return { state: "http", status: error.status };
-	if (["EPERM", "EACCES", "ENOSPC", "EROFS", "EISDIR", "ENOTDIR", "EBUSY"].includes(error.code)) {
-		return { state: "storage" };
-	}
-	return { state: "network" };
 }
 
 export async function requestRepair(options, distribution = distributionFor(options.cacheDir), request = fetch) {
@@ -85,7 +73,7 @@ export async function requestRepair(options, distribution = distributionFor(opti
 		return { state: "installed" };
 	} catch (error) {
 		if (signal.aborted) return { state: "quiet" };
-		if (error.code === "INSTALL_BUSY") return { state: "busy" };
+		if (error?.code === "INSTALL_BUSY") return { state: "busy" };
 		return { ...failure(error), manual };
 	}
 }

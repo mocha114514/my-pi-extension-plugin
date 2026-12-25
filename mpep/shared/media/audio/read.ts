@@ -53,11 +53,19 @@ export async function decodeAudio(
 	if (!Number.isInteger(audio.channels) || audio.channels < 1) throw new Error("Invalid audio channels");
 	// A classic PCM header is widely playable for mono and stereo.
 	const channels = Math.min(audio.channels, 2);
-	const samples = Math.ceil((endSeconds - startSeconds) * rate);
-	if (samples * channels * BYTES_PER_SAMPLE + HEADER_BYTES > MAX_OUTPUT_BYTES) {
+	const blockAlign = channels * BYTES_PER_SAMPLE;
+	const maxSamples = Math.floor((MAX_OUTPUT_BYTES - HEADER_BYTES) / blockAlign);
+	// A short track can end well before the video. Count from the requested
+	// start (including any leading silence), not from the first audio packet.
+	const estimatedEnd = Math.min(endSeconds, audio.endSeconds ?? endSeconds);
+	const estimatedSamples = Math.ceil(Math.max(0, estimatedEnd - startSeconds) * rate);
+	if (estimatedSamples > maxSamples) {
 		throw new RangeError("Audio output limit exceeded");
 	}
 
+	// Metadata can understate the audio length. Trim only to the requested
+	// interval and reject oversized PCM at the pipe, not by truncating it.
+	const samples = Math.ceil((endSeconds - startSeconds) * rate);
 	// Anchor sample zero to the requested time, not to the first decoded
 	// sample. Preserve a delayed track's leading silence and cap any resampler
 	// rounding at the number of samples that fit the half-open interval.
@@ -72,6 +80,6 @@ export async function decodeAudio(
 		"-af", filters.join(","),
 		"-ar", String(rate), "-ac", String(channels),
 		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
-	], samples * channels * BYTES_PER_SAMPLE, signal);
+	], Math.min(samples, maxSamples) * blockAlign, signal);
 	return { startSeconds, mimeType: "audio/wav", data: wavFromPcm(data, rate, channels) };
 }

@@ -58,6 +58,16 @@ test("sampling uses half-open slots and rational source PTS, not nominal FPS", (
 	assert.throws(() => collectFrames({ data: image, stats: Buffer.from("1010 1/1000 6") }, plan, frames));
 });
 
+test("FPS sampling counts microsecond endpoints before multiplying by fractional rates", () => {
+	const range = { startSeconds: 3600, endSeconds: 3600.8 };
+	const exact = planFrames({ ...range, fps: 20 });
+	assert.equal(exact.points.length, 16);
+	assert.equal(exact.points.at(-1), 3600.75);
+	assert.equal(planFrames({ ...range, endSeconds: 3600.800001, fps: 20 }).points.length, 17);
+	assert.equal(planFrames({ ...range, fps: 2.5 }).points.length, 2);
+	assert.equal(planFrames({ ...range, fps: 2.51 }).points.length, 3);
+});
+
 test("different exact ordinals with identical source PTS remain different frames", () => {
 	const plan = planFrames({ frameIndices: [7, 0, 7] });
 	const first = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
@@ -91,6 +101,52 @@ test("PCM WAV reports actual RIFF size, sample layout and data length", () => {
 	assert.equal(wav.readUInt32LE(40), pcm.length);
 	assert.deepEqual(wav.subarray(44), pcm);
 	assert.throws(() => wavFromPcm(Buffer.alloc(3), 16000, 1));
+});
+
+test("short audio uses its playback end for preflight only; silence and the WAV limit still count", async t => {
+	const range = { startSeconds: 0, endSeconds: 600 };
+	function source(start: string | undefined, duration: string | undefined, origin?: string) {
+		return parseProbe(Buffer.from(JSON.stringify({
+			format: { start_time: origin, duration: "600" },
+			streams: [
+				{ index: 0, codec_type: "video", width: 32, height: 32, start_time: "7", duration: "600" },
+				{ index: 1, codec_type: "audio", start_time: start, duration, sample_rate: "48000", channels: 2 },
+			],
+		})));
+	}
+	const filters: string[] = [];
+	let overflow = false;
+	t.mock.method(childProcess, "spawn", (_binary: string, args: string[]) => {
+		filters.push(args[args.indexOf("-af") + 1]);
+		const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+		queueMicrotask(() => {
+			if (overflow) {
+				// One block beyond the PCM budget, still smaller than 64 MiB without the header.
+				const chunk = Buffer.alloc(1024 * 1024);
+				for (let i = 0; i < 63; i++) child.stdout.emit("data", chunk);
+				child.stdout.emit("data", chunk.subarray(40));
+			} else {
+				child.stdout.emit("data", Buffer.alloc(8));
+			}
+			child.emit("close", 0);
+		});
+		return child;
+	});
+	const decode = (info: ReturnType<typeof source>) => decodeAudio(process.execPath, "sample", info, range);
+	for (const info of [
+		source(undefined, "60", "7"), source("7", undefined, "7"), source("7", "60"),
+		source("407", "60", "7"), // 400 seconds of leading silence alone exceed the budget.
+	]) await assert.rejects(decode(info), /Audio output limit/);
+	assert.equal(filters.length, 0);
+
+	const delayed = source("17", "60", "7");
+	assert.equal(delayed.audio?.endSeconds, 70);
+	await decode(delayed);
+	assert.match(filters[0], /first_pts=0,atrim=end_sample=28800000$/);
+	const understated = source("7", "0.000020", "7");
+	assert.equal((await decode(understated)).data.length, 44 + 8);
+	overflow = true;
+	await assert.rejects(decode(understated), /Media output limit/);
 });
 
 test("reject non-local input, bad samples and absent audio before decoding", async () => {

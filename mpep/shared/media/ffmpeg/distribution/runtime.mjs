@@ -16,6 +16,6 @@ export async function resolvePair(distribution, signal) {
 	return { ffmpeg: ffmpeg.path, ffprobe: ffprobe.path };
 }
 
-export function resolveMediaBinaries(cacheDir) {
-	return resolvePair(distributionFor(cacheDir));
+export function resolveMediaBinaries(cacheDir, signal) {
+	return resolvePair(distributionFor(cacheDir), signal);
 }

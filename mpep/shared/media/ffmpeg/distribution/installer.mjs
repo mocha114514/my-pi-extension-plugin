@@ -154,6 +154,21 @@ export async function installDistribution(distribution, request = fetch, options
 	}
 }
 
+// Only report known categories and numeric HTTP statuses. Network and fs
+// messages can contain proxy credentials, signed redirect URLs or local paths.
+export function failure(error) {
+	if (!error) return { state: "network" };
+	if (error.code === "INTEGRITY") return { state: "integrity" };
+	if (error.name === "TimeoutError" || error.cause?.code === "ETIMEDOUT") return { state: "timeout" };
+	if (Number.isInteger(error.status) && error.status >= 100 && error.status <= 599) {
+		return { state: "http", status: error.status };
+	}
+	if (["EPERM", "EACCES", "ENOSPC", "EROFS", "EISDIR", "ENOTDIR", "EBUSY"].includes(error.code)) {
+		return { state: "storage" };
+	}
+	return { state: "network" };
+}
+
 export async function postinstall({ cwd, env, home, request, warn }) {
 	if (deferToRoot(cwd, env)) return;
 	const cacheDir = installCacheDir(env, home);
@@ -162,11 +177,20 @@ export async function postinstall({ cwd, env, home, request, warn }) {
 		return;
 	}
 	const distribution = distributionFor(cacheDir);
+	if (!hasLocalPaths(distribution) || !distribution.files.length) {
+		warn(manualInstructions(distribution));
+		return;
+	}
 	try {
 		await installDistribution(distribution, request);
 	} catch (error) {
 		// This warning may be hidden. The TUI independently detects an incomplete
 		// pair, even if the script never ran or the cache could not be written.
-		warn(`${error.message}\n${manualInstructions(distribution)}`);
+		// Lifecycle warnings may persist in npm logs. Never relay arbitrary exception text.
+		const result = failure(error);
+		let reason = result.state;
+		if (result.state === "http") reason = `HTTP ${result.status}`;
+		else if (result.state === "storage" || error?.code === "INSTALL_BUSY") reason = error.code;
+		warn(`${reason}\n${manualInstructions(distribution)}`);
 	}
 }

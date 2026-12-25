@@ -54,7 +54,7 @@ export async function withMediaSlot<T>(signal: AbortSignal | undefined, read: ()
 	}
 }
 
-/** Stop waiting for shared setup without cancelling another caller's resolution. */
+/** Stop waiting for non-abortable filesystem work and never expose the caller's abort reason. */
 export function waitForSetup<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return pending;
 	return new Promise((resolve, reject) => {
