@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, readdir, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isReady, matchesBinary, publish, recordInstallation } from "./cache.mjs";
 import { distributionFor, hasLocalPaths, isLocalExecutable, manualInstructions } from "./release.mjs";
@@ -47,6 +48,38 @@ function ownerIsGone(pid) {
 	}
 }
 
+// Recheck the exact PID-UUID ticket after each wait. An unreadable directory,
+// replacement link or second entry is not evidence that we still own the lock.
+async function stillOwnsLock(lock, owner) {
+	try {
+		if (!(await lstat(lock)).isDirectory()) return false;
+		const entries = await readdir(lock);
+		return entries.length === 1 && join(lock, entries[0]) === owner && (await lstat(owner)).isFile();
+	} catch {
+		return false;
+	}
+}
+
+async function releaseInstall(lock, owner) {
+	const waits = [25, 75];
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await unlink(owner);
+			break;
+		} catch (error) {
+			// On Windows a sharing conflict can temporarily deny deletion.
+			const transient = error.code === "EBUSY" || error.code === "EINTR" ||
+				(process.platform === "win32" && error.code === "EPERM");
+			if (!transient || attempt >= waits.length) throw error;
+			await delay(waits[attempt]);
+			if (!await stillOwnsLock(lock, owner)) throw error;
+		}
+	}
+	// Without our ticket the directory has no provable owner. Never retry
+	// rmdir by path; leave a failed removal to the existing empty-lock recovery.
+	await rmdir(lock);
+}
+
 // The lock is shared by npm and all Pi processes using this release/target.
 // A unique owner name prevents two stale-lock cleaners from unlinking a new
 // owner's file. Never recursively remove the directory or evict a live PID.
@@ -79,10 +112,7 @@ async function claimInstall(directory) {
 		await rmdir(lock).catch(() => {});
 		throw error;
 	}
-	return async () => {
-		await unlink(owner);
-		await rmdir(lock);
-	};
+	return () => releaseInstall(lock, owner);
 }
 
 // Hold one pinned asset at a time. Only authenticated bytes reach disk.
@@ -149,9 +179,12 @@ export async function installDistribution(distribution, request = fetch, options
 		}
 		signal?.throwIfAborted();
 		await recordInstallation(distribution);
-	} finally {
-		await release();
+	} catch (error) {
+		// A secondary cleanup failure must not mask the original installation error.
+		await release().catch(() => {});
+		throw error;
 	}
+	await release();
 }
 
 // Only report known categories and numeric HTTP statuses. Network and fs
