@@ -12,10 +12,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	applyEdits,
 	findNodeAtLocation,
@@ -27,6 +24,7 @@ import {
 } from "jsonc-parser";
 import { isLocalPricingApi } from "../data.ts";
 import { errorCode } from "../storage.ts";
+import type { PriceSync } from "./sync.ts";
 
 export const priceFields = [
 	"input",
@@ -44,32 +42,63 @@ export interface ModelTarget {
 
 type ChatRegistry = Pick<ExtensionContext["modelRegistry"], "find" | "getError">;
 
+type ChatModel = NonNullable<ReturnType<ChatRegistry["find"]>>;
+
+// A draft must not retain the configuration, model object or endpoint: all
+// three may carry credentials. Snapshot identity even if Pi reuses the object.
+interface PriceRevision {
+	config: string;
+	model: string;
+}
+
+function revision(text: string | undefined): string {
+	return text === undefined ? "missing" : createHash("sha256").update(text).digest("hex");
+}
+
+function modelRevision(model: ChatModel): string {
+	return revision(JSON.stringify([
+		model.provider, model.id, model.type ?? "chat", model.api, model.baseUrl,
+	]));
+}
+
 /** Registry.find is Pi's chat-only lookup. Never infer a chat from a models[] id alone. */
-function chatModel(registry: ChatRegistry, target: ModelTarget) {
-	if (!isLocalPricingApi(target.chatApi) || !target.provider || !target.model || registry.getError()) {
+function chatModel(registry: ChatRegistry, target: ModelTarget, expected?: PriceRevision): ChatModel {
+	if (!isLocalPricingApi(target.chatApi) || !target.provider || !target.model) {
 		throw new Error(t("price.ambiguousTarget"));
 	}
-	const model = registry.find(target.provider, target.model);
+	let model: ChatModel | undefined;
+	try {
+		if (!registry.getError()) model = registry.find(target.provider, target.model);
+	} catch {
+		// A provider error can contain request details. Only expose our own diagnostic.
+		throw new Error(t("price.ambiguousTarget"));
+	}
 	if (!model || model.provider !== target.provider || model.id !== target.model ||
 		(model.type ?? "chat") !== "chat" || model.api !== target.chatApi) {
 		throw new Error(t("price.ambiguousTarget"));
 	}
+	if (expected && modelRevision(model) !== expected.model) throw new Error(t("price.targetChanged"));
 	return model;
-}
-
-// Keep only a revision, never the contents of a credentials-bearing file, in a draft.
-function revision(text: string | undefined): string {
-	return text === undefined ? "missing" : createHash("sha256").update(text).digest("hex");
 }
 
 export interface PriceDraft {
 	prices: Prices;
 	tiered: boolean;
-	revision: string;
+	revision: PriceRevision;
 }
+
+// Rejections keep the draft editable. A resolved notice is a receipt for a
+// completed write, never a request to resubmit the old revision.
+export type PriceNotice =
+	| "price.savedRefreshFailed"
+	| "price.savedUnverified"
+	| "price.savedCatalogMismatch"
+	| "price.savedSelectionMismatch"
+	| "price.savedReleaseFailed";
+
 export interface PriceActions {
 	load(target: ModelTarget): Promise<PriceDraft>;
-	save(target: ModelTarget, prices: Prices, revision: string): Promise<void>;
+	save(target: ModelTarget, prices: Prices, revision: PriceRevision): Promise<PriceNotice | void>;
 }
 
 export function parsePrice(value: string): number | undefined {
@@ -159,7 +188,8 @@ export function priceDraft(
 	target: ModelTarget,
 	registry: ChatRegistry,
 ): PriceDraft {
-	const fallback = chatModel(registry, target).cost;
+	const model = chatModel(registry, target);
+	const fallback = model.cost;
 	const tree = document((original ?? "{}").replace(/^\uFEFF/, ""));
 	const { custom, override } = paths(tree, target);
 	const prices = {} as Prices;
@@ -180,7 +210,7 @@ export function priceDraft(
 		(custom ? findNodeAtLocation(tree, [...custom, "tiers"]) : undefined);
 	return {
 		prices,
-		revision: revision(original),
+		revision: { config: revision(original), model: modelRevision(model) },
 		tiered: tiers
 			? Boolean(tiers.children?.length)
 			: Boolean(fallback?.tiers?.length),
@@ -212,14 +242,14 @@ export function updatedPriceDocument(
 	target: ModelTarget,
 	prices: Prices,
 	registry: ChatRegistry,
-	expectedRevision: string,
+	expectedRevision: PriceRevision,
 ): string {
-	chatModel(registry, target);
+	chatModel(registry, target, expectedRevision);
 	for (const field of priceFields) {
 		if (!Number.isFinite(prices[field]) || prices[field] < 0)
 			throw new Error(t("price.nonNegative", { field: t(`column.${field}`) }));
 	}
-	if (revision(original) !== expectedRevision) throw new Error(t("price.changed"));
+	if (revision(original) !== expectedRevision.config) throw new Error(t("price.changed"));
 	const bom = original?.startsWith("\uFEFF") ? "\uFEFF" : "";
 	let text = (original ?? "{}\n").slice(bom.length);
 	const tree = document(text);
@@ -273,6 +303,7 @@ async function replacePrices(
 	updated: string,
 	target: ModelTarget,
 	registry: ChatRegistry,
+	expectedRevision: PriceRevision,
 ): Promise<void> {
 	const mode = original === undefined ? 0o600 : (await stat(file)).mode & 0o777;
 	const pending = await writePending(file, updated, mode);
@@ -280,14 +311,21 @@ async function replacePrices(
 	try {
 		if (original !== undefined)
 			backup = await writePending(`${file}.usage-backup`, original, 0o600);
-		chatModel(registry, target);
 		if ((await readConfig(file)) !== original)
 			throw new Error(t("price.changed"));
-		if (backup) await rename(backup, `${file}.usage-backup`);
+		chatModel(registry, target, expectedRevision);
+		if (backup) {
+			await rename(backup, `${file}.usage-backup`);
+			// A provider can be replaced while the backup rename is pending.
+			chatModel(registry, target, expectedRevision);
+		}
 		await rename(pending, file);
-	} finally {
+	} catch (error) {
+		// Successful renames consume both temporary names. Do not turn an
+		// unnecessary cleanup after publication into a retryable write error.
 		await rm(pending, { force: true });
 		if (backup) await rm(backup, { force: true });
+		throw error;
 	}
 }
 
@@ -296,8 +334,8 @@ export async function savePrices(
 	target: ModelTarget,
 	prices: Prices,
 	registry: ChatRegistry,
-	expectedRevision: string,
-): Promise<boolean> {
+	expectedRevision: PriceRevision,
+): Promise<boolean | "releaseFailed"> {
 	const prepare = async () => {
 		const original = await readConfig(file);
 		const updated = updatedPriceDocument(original, target, prices, registry, expectedRevision);
@@ -317,31 +355,149 @@ export async function savePrices(
 	}
 
 	const claim = await claimPriceWrite(file);
+	let result: boolean | "releaseFailed" = false;
 	try {
 		const edit = await prepare();
 		if (!edit) return false;
-		await replacePrices(file, edit.original, edit.updated, target, registry);
-		return true;
+		await replacePrices(file, edit.original, edit.updated, target, registry, expectedRevision);
+		result = true;
 	} finally {
-		claim.release();
+		try {
+			claim.release();
+		} catch (error) {
+			if (!result) throw error;
+			result = "releaseFailed";
+		}
+	}
+	return result;
+}
+
+type ModelControls = Pick<ExtensionAPI, "setModel" | "getThinkingLevel" | "setThinkingLevel">;
+
+function selectedModel(ctx: ExtensionContext) {
+	const model = ctx.model;
+	return model && { model, identity: modelRevision(model) };
+}
+
+interface LocalEdit {
+	target: ModelTarget;
+	prices: Prices;
+	expected: PriceRevision;
+	selection: ReturnType<typeof selectedModel>;
+}
+
+// A peer must not acknowledge a stale selection. Locally we can also compare
+// the saved rates with the catalog and show a more specific receipt.
+class UnverifiedSelection extends Error {}
+
+export async function refreshPrices(
+	pi: ModelControls,
+	ctx: ExtensionContext,
+	edit?: LocalEdit,
+): Promise<void> {
+	const selected = edit ? edit.selection : selectedModel(ctx);
+	const registry = ctx.modelRegistry;
+	const result = await registry.refresh({ allowNetwork: false });
+	const failed = edit ? result?.errors?.has(edit.target.provider) : result?.errors?.size;
+	if (registry.getError() || result?.aborted || failed) {
+		throw new Error("Model catalog refresh failed");
+	}
+	if (!selected) return;
+	const { model, identity } = selected;
+	if (edit && (model.provider !== edit.target.provider || model.id !== edit.target.model)) return;
+
+	// Preserve the original single refresh, never a later model_select correction.
+	// Both the selection and the catalog can change during the asynchronous reload.
+	const next = registry.find(model.provider, model.id);
+	if (
+		ctx.model !== model || modelRevision(model) !== identity ||
+		!next?.baseUrl || modelRevision(next) !== identity ||
+		!priceFields.every(field => Number.isFinite(next.cost?.[field])) ||
+		(edit && identity !== edit.expected.model)
+	) {
+		throw new UnverifiedSelection();
+	}
+	if (edit && !priceFields.every(field => next.cost?.[field] === edit.prices[field])) {
+		// The refreshed catalog does not reflect this edit. Do not select unexpected rates.
+		throw new UnverifiedSelection();
+	}
+	const cost = JSON.stringify(next.cost);
+	if (cost === JSON.stringify(model.cost)) return;
+
+	const thinking = pi.getThinkingLevel();
+	if (!(await pi.setModel(next))) throw new Error("Model refresh declined");
+	// Pi checks authorization asynchronously. Never restore a setting onto
+	// another selection, and never switch back to repair a failed attempt.
+	const applied = ctx.model;
+	if (applied !== next || modelRevision(applied) !== identity) throw new UnverifiedSelection();
+	pi.setThinkingLevel(thinking);
+	const latest = registry.find(applied.provider, applied.id);
+	if (
+		ctx.model !== applied || pi.getThinkingLevel() !== thinking ||
+		!latest || modelRevision(latest) !== identity ||
+		JSON.stringify(latest.cost) !== cost || JSON.stringify(applied.cost) !== cost
+	) {
+		throw new UnverifiedSelection();
 	}
 }
 
-export async function refreshPrices(
-	pi: Pick<ExtensionAPI, "setModel" | "getThinkingLevel" | "setThinkingLevel">,
+function verifyPrices(
 	ctx: ExtensionContext,
-): Promise<void> {
-	await ctx.modelRegistry.refresh({ allowNetwork: false });
-	if (ctx.modelRegistry.getError())
-		throw new Error(t("price.refreshFailed"));
-	const current = ctx.model;
-	if (!current) return;
-	const next = ctx.modelRegistry.find(current.provider, current.id);
-	if (next && JSON.stringify(next.cost) !== JSON.stringify(current.cost)) {
-		const thinking = pi.getThinkingLevel();
-		if (!(await pi.setModel(next)))
-			throw new Error(t("price.modelNotRefreshed"));
-		if (ctx.model?.provider === next.provider && ctx.model?.id === next.id)
-			pi.setThinkingLevel(thinking);
+	target: ModelTarget,
+	prices: Prices,
+	expected: PriceRevision,
+): PriceNotice | undefined {
+	// A successful reload is not evidence that our JSON layer won. Compare
+	// just the four edited base rates, not tiers, history or the JSON text.
+	const check = (model: ChatModel, mismatch: PriceNotice) => {
+		if (!model.baseUrl || modelRevision(model) !== expected.model ||
+			!priceFields.every(field => Number.isFinite(model.cost?.[field]))) {
+			return "price.savedUnverified";
+		}
+		return priceFields.every(field => model.cost[field] === prices[field]) ? undefined : mismatch;
+	};
+	try {
+		const model = chatModel(ctx.modelRegistry, target);
+		const catalog = check(model, "price.savedCatalogMismatch");
+		if (catalog) return catalog;
+		const current = ctx.model;
+		if (current?.provider === target.provider && current.id === target.model) {
+			return check(current, "price.savedSelectionMismatch");
+		}
+	} catch {
+		return "price.savedUnverified";
 	}
+}
+
+export function priceActions(
+	file: string,
+	ctx: ExtensionContext,
+	sync: Pick<PriceSync, "refreshLocal" | "notifyPeers">,
+	pi: ModelControls,
+): PriceActions {
+	return {
+		load: target => loadPrices(file, target, ctx.modelRegistry),
+		async save(target, prices, expected) {
+			const selection = selectedModel(ctx);
+			const saved = await savePrices(file, target, prices, ctx.modelRegistry, expected);
+			if (!saved) return;
+
+			// Publication is final. A refresh failure must neither revive the
+			// draft nor prevent other windows from refreshing independently.
+			try {
+				await sync.refreshLocal(() => refreshPrices(pi, ctx, { target, prices, expected, selection }));
+			} catch (error) {
+				if (error instanceof UnverifiedSelection) {
+					return verifyPrices(ctx, target, prices, expected) ?? "price.savedUnverified";
+				}
+				return "price.savedRefreshFailed";
+			} finally {
+				sync.notifyPeers(count =>
+					ctx.ui.notify(t("usage.peerRefreshFailed", { count }), "warning"),
+				);
+			}
+			return verifyPrices(ctx, target, prices, expected) ??
+				(saved === "releaseFailed" ? "price.savedReleaseFailed" : undefined);
+		},
+	};
 }

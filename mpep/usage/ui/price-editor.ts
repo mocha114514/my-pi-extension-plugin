@@ -17,6 +17,8 @@ import {
 import {
 	type ModelTarget,
 	type PriceActions,
+	type PriceDraft,
+	type PriceNotice,
 	type Prices,
 	parsePrice,
 	priceFields,
@@ -44,16 +46,14 @@ export class PriceEditor implements Component, Focusable {
 	private readonly inputs = priceFields.map(() => new Input());
 	private active = 0;
 	private isFocused = false;
-	private loaded = false;
+	private draft?: PriceDraft;
+	private receipt?: PriceNotice;
 	private disposed = false;
 	private saving = false;
-	private tiered = false;
 	private error = "";
 	private positions: { x: number; y: number; index: number; width: number }[] =
 		[];
 	private pending: Promise<void>;
-	private initial: Prices | undefined;
-	private revision = "";
 	private scrollOffset = 0;
 	private maxScroll = 0;
 	private revealField = true;
@@ -63,12 +63,9 @@ export class PriceEditor implements Component, Focusable {
 		this.pending = options.actions
 			.load(options.target)
 			.then((draft) => {
-				this.initial = draft.prices;
-				this.revision = draft.revision;
-				this.tiered = draft.tiered;
+				this.draft = draft;
 				for (const [index, field] of priceFields.entries())
 					this.inputs[index].setValue(String(draft.prices[field]));
-				this.loaded = true;
 			})
 			.catch((error: unknown) => {
 				this.error = error instanceof Error ? error.message : t("price.readFailed");
@@ -95,7 +92,7 @@ export class PriceEditor implements Component, Focusable {
 		await this.pending;
 	}
 
-	private commit(): void {
+	private commit(draft: PriceDraft): void {
 		const prices = {} as Prices;
 		for (const [index, field] of priceFields.entries()) {
 			const value = parsePrice(this.inputs[index].getValue());
@@ -109,7 +106,7 @@ export class PriceEditor implements Component, Focusable {
 			}
 			prices[field] = value;
 		}
-		if (priceFields.every((field) => prices[field] === this.initial?.[field])) {
+		if (priceFields.every((field) => prices[field] === draft.prices[field])) {
 			this.options.close();
 			return;
 		}
@@ -117,11 +114,15 @@ export class PriceEditor implements Component, Focusable {
 		this.error = "";
 		this.options.redraw();
 		this.pending = this.options.actions
-			.save(this.options.target, prices, this.revision)
-			.then(() => {
-				if (!this.disposed) this.options.close();
-			})
-			.catch((error: unknown) => {
+			.save(this.options.target, prices, draft.revision)
+			.then((notice) => {
+				// Retire the revision before displaying a receipt or closing the overlay.
+				this.draft = undefined;
+				if (this.disposed) return;
+				if (!notice) return this.options.close();
+				this.receipt = notice;
+				this.scrollOffset = 0;
+			}, (error: unknown) => {
 				this.error = error instanceof Error ? error.message : t("price.saveFailed");
 			})
 			.finally(() => {
@@ -139,9 +140,9 @@ export class PriceEditor implements Component, Focusable {
 			this.options.close();
 			return;
 		}
-		if (!this.loaded) return;
+		if (!this.draft) return;
 		if (matchesKey(data, Key.ctrl("s"))) {
-			this.commit();
+			this.commit(this.draft);
 			return;
 		}
 		if (
@@ -167,7 +168,7 @@ export class PriceEditor implements Component, Focusable {
 			this.revealField = false;
 			return { handled: true, render: true };
 		}
-		if (!this.loaded || this.saving) return { handled: true };
+		if (!this.draft || this.saving) return { handled: true };
 		const position = this.positions.find(
 			(item) =>
 				event.y === item.y && event.x >= 2 && event.x < item.x + item.width,
@@ -197,6 +198,19 @@ export class PriceEditor implements Component, Focusable {
 			const display = truncateToWidth(line, inner, "");
 			return `${side} ${display}${" ".repeat(inner - visibleWidth(display))} ${side}`;
 		};
+		const rows = this.options.rows();
+		const available = Math.max(1, Math.min(Math.floor(rows * 0.9), rows - 2) - 2);
+		const panel = (content: readonly string[]) => [
+			border(box.top(title + box.line(width - 2 - visibleWidth(title)))),
+			...content.slice(this.scrollOffset, this.scrollOffset + available).map(frame),
+			border(box.bottom(box.line(width - 2))),
+		];
+		if (this.receipt) {
+			const lines = new Text(theme.fg("warning", t(this.receipt)), 0, 0).render(inner);
+			this.maxScroll = Math.max(0, lines.length - available);
+			this.scrollOffset = Math.min(this.scrollOffset, this.maxScroll);
+			return panel(lines);
+		}
 		const name = stripTerminalSequences(
 			`${target.provider}/${target.model}`,
 		).replace(/[\r\n\t]/g, " ");
@@ -204,7 +218,7 @@ export class PriceEditor implements Component, Focusable {
 		content.push(theme.fg("dim", "USD / 1M tokens"));
 		const status =
 			this.error ||
-			(this.saving ? t("price.saving") : this.loaded ? "" : t("price.reading"));
+			(this.saving ? t("price.saving") : this.draft ? "" : t("price.reading"));
 		if (status)
 			content.push(
 				...new Text(
@@ -219,7 +233,7 @@ export class PriceEditor implements Component, Focusable {
 		for (const [index, field] of priceFields.entries()) {
 			const fieldLabel = truncateToWidth(t(`column.${field}`), prefixWidth, "");
 			const label = fieldLabel + " ".repeat(prefixWidth - visibleWidth(fieldLabel));
-			const value = this.loaded
+			const value = this.draft
 				? index === this.active
 					? this.inputs[index].render(inner - prefixWidth)[0]
 					: `> ${this.inputs[index].getValue()}`
@@ -232,17 +246,12 @@ export class PriceEditor implements Component, Focusable {
 		content.push(
 			...new Text(theme.fg("dim", historyPriceNotice()), 0, 0).render(inner),
 		);
-		if (this.tiered)
+		if (this.draft?.tiered)
 			content.push(
 				...new Text(theme.fg("dim", t("price.tiersPreserved")), 0, 0).render(
 					inner,
 				),
 			);
-		const available = Math.max(
-			1,
-			Math.min(Math.floor(this.options.rows() * 0.9), this.options.rows() - 2) -
-				2,
-		);
 		this.maxScroll = Math.max(0, content.length - available);
 		this.scrollOffset = Math.min(this.scrollOffset, this.maxScroll);
 		if (this.revealField) {
@@ -264,10 +273,6 @@ export class PriceEditor implements Component, Focusable {
 					width: inner - prefixWidth,
 				});
 		}
-		return [
-			border(box.top(title + box.line(width - 2 - visibleWidth(title)))),
-			...content.slice(start, start + available).map(frame),
-			border(box.bottom(box.line(width - 2))),
-		];
+		return panel(content);
 	}
 }

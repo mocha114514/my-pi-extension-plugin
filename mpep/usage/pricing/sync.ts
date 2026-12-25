@@ -62,32 +62,41 @@ export async function notificationHeader(
 	}
 }
 
-export function sendPriceRefresh(endpoint: PriceEndpoint): Promise<boolean> {
+// Only a failure before dispatch is safe to retry. A negative reply or a
+// lost acknowledgement may already include the peer's one model switch.
+function requestRefresh(endpoint: PriceEndpoint): Promise<boolean | undefined> {
 	return new Promise((resolve) => {
 		const socket = createConnection({ host: "127.0.0.1", port: endpoint.port });
 		let response = "";
 		let finished = false;
-		const finish = (ok: boolean) => {
+		let sent = false;
+		const finish = (ok?: boolean) => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
 			socket.destroy();
-			resolve(ok);
+			resolve(ok ?? (sent ? false : undefined));
 		};
-		const timer = setTimeout(() => finish(false), timeout);
-		socket.on("error", () => finish(false));
-		socket.on("close", () => finish(false));
-		socket.on("connect", () =>
+		const timer = setTimeout(() => finish(), timeout);
+		socket.on("error", () => finish());
+		socket.on("close", () => finish());
+		socket.on("connect", () => {
+			if (finished) return;
+			sent = true;
 			socket.write(
 				`${JSON.stringify({ version: 1, type: "models_changed", token: endpoint.token, config: endpoint.config })}\n`,
-			),
-		);
+			);
+		});
 		socket.on("data", (data: Buffer) => {
 			response += data.toString("utf8");
 			if (response.length > limit) finish(false);
 			else if (response.includes("\n")) finish(response === "OK\n");
 		});
 	});
+}
+
+export async function sendPriceRefresh(endpoint: PriceEndpoint): Promise<boolean> {
+	return (await requestRefresh(endpoint)) ?? (await requestRefresh(endpoint)) ?? false;
 }
 
 export class PriceSync {
@@ -180,9 +189,11 @@ export class PriceSync {
 		return this.endpoint;
 	}
 
-	refreshLocal(): Promise<void> {
+	// A local save knows its provider; peer notifications carry no model identity.
+	refreshLocal(refresh = this.refresh): Promise<void> {
 		const task = this.queue.then(async () => {
-			if (!this.stopped) await this.refresh();
+			if (this.stopped) throw new Error("Price refresh stopped");
+			await refresh();
 		});
 		this.queue = task.catch(() => {});
 		return task;
@@ -220,11 +231,7 @@ export class PriceSync {
 							this.probe(header.owner).catch(() => "unknown"),
 						);
 					if ((await owners.get(owner)) !== "alive") continue;
-					if (
-						!(await sendPriceRefresh(endpoint)) &&
-						!(await sendPriceRefresh(endpoint))
-					)
-						failed++;
+					if (!(await sendPriceRefresh(endpoint))) failed++;
 				}
 				if (failed && !this.stopped) onFailure(failed);
 			})

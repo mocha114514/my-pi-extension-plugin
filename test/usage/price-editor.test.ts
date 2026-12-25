@@ -42,7 +42,7 @@ async function fixture(t: TestContext, options: Options = {}) {
 	tui.start();
 	t.after(() => tui.stop());
 
-	const store = { prices: { ...initial }, revision: "original" };
+	const store = { prices: { ...initial }, revision: { config: "original", model: "chat" } };
 	const attempts: Prices[] = [];
 	const editor = new PriceEditor({
 		target: { provider: "fixture", model: "chat", chatApi: "openai-completions" },
@@ -66,7 +66,7 @@ async function fixture(t: TestContext, options: Options = {}) {
 				if (revision !== store.revision) throw new Error("stale draft");
 				if (options.failure === "save") throw new Error("save failed");
 				store.prices = prices;
-				store.revision = "saved";
+				store.revision = { config: "saved", model: "chat" };
 			},
 		},
 	});
@@ -121,7 +121,7 @@ test("Ctrl+S on unchanged prices closes without a write", async t => {
 for (const reason of ["invalid", "read", "stale", "save"] as const) {
 	test(`cancel exits after ${reason} without validation or another attempt`, async t => {
 		const ui = await fixture(t, { failure: reason === "read" || reason === "save" ? reason : undefined });
-		if (reason === "stale") ui.store.revision = "changed elsewhere";
+		if (reason === "stale") ui.store.revision = { config: "changed elsewhere", model: "chat" };
 		if (reason !== "read") ui.key(reason === "invalid" ? "x" : "7", save);
 		await ui.settled();
 		ui.assertOpen();

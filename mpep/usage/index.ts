@@ -11,7 +11,7 @@ import {
 import { parseDays } from "./data.ts";
 import { UsageLedger } from "./ledger/manager.ts";
 import { PriceSync } from "./pricing/sync.ts";
-import { loadPrices, refreshPrices, savePrices } from "./pricing/prices.ts";
+import { priceActions, refreshPrices } from "./pricing/prices.ts";
 import { currentOwner } from "./process/index.ts";
 import { Recorder, UncertainUsageWrite } from "./ledger/recorder.ts";
 import { SessionUsageHistory, SessionUsageRecorder } from "./session-usage.ts";
@@ -46,21 +46,10 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	const modelsFile = join(getAgentDir(), "models.json");
 	let activeContext: ExtensionContext | undefined;
 	const sync = new PriceSync(root, modelsFile, async () => {
-		if (activeContext) await refreshPrices(pi, activeContext);
+		if (!activeContext) throw new Error("No active context for price refresh");
+		await refreshPrices(pi, activeContext);
 	});
-	const ui = new UsageUI((ctx) => ({
-		load: (target) => loadPrices(modelsFile, target, ctx.modelRegistry),
-		save: async (target, prices, revision) => {
-			await savePrices(modelsFile, target, prices, ctx.modelRegistry, revision);
-			try {
-				await sync.refreshLocal();
-			} finally {
-				sync.notifyPeers((count) =>
-					ctx.ui.notify(t("usage.peerRefreshFailed", { count }), "warning"),
-				);
-			}
-		},
-	}));
+	const ui = new UsageUI(ctx => priceActions(modelsFile, ctx, sync, pi));
 	let recorder: Recorder | undefined;
 	let starting: Promise<void> | undefined;
 	let job: UsageJob | undefined;

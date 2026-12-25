@@ -63,7 +63,7 @@ export class UsageLedger {
 }
 function unexpected() { throw new Error("Unexpected operation in history fixture"); }
 export {
-	unexpected as loadPrices, unexpected as savePrices, unexpected as refreshPrices,
+	unexpected as priceActions, unexpected as refreshPrices,
 	unexpected as Text, unexpected as PriceEditor, unexpected as formatNumber, unexpected as renderReport,
 };
 
