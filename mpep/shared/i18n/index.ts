@@ -19,11 +19,16 @@ const shared = globalThis as typeof globalThis & { [stateKey]?: LanguageState };
 const settingsPath = () => join(getCacheDir(), "settings.json");
 const resolve = (mode: LanguageMode) => resolveLocale(mode, process.env, Intl.DateTimeFormat().resolvedOptions().locale);
 
-export function reloadLanguageSettings(): LanguageState {
+/** Inspect persisted preferences without publishing them to already running extensions. */
+export function readLanguageSettingsSnapshot(): LanguageState {
   const path = settingsPath();
   let mode: LanguageMode = "auto", error: unknown;
   try { mode = readLanguageMode(path); } catch (cause) { error = cause; }
-  return shared[stateKey] = { path, mode, locale: resolve(mode), error };
+  return { path, mode, locale: resolve(mode), error };
+}
+
+export function reloadLanguageSettings(): LanguageState {
+  return shared[stateKey] = readLanguageSettingsSnapshot();
 }
 
 function state(): LanguageState {

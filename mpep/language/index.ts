@@ -1,5 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getLanguageMode, reloadLanguageSettings, setLanguageMode, t, type LanguageMode } from "../shared/i18n/index.ts";
+import {
+  readLanguageSettingsSnapshot,
+  reloadLanguageSettings,
+  setLanguageMode,
+  t,
+  type LanguageMode,
+} from "../shared/i18n/index.ts";
 
 export default function languageExtension(pi: ExtensionAPI) {
   reloadLanguageSettings();
@@ -8,9 +14,8 @@ export default function languageExtension(pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) { ctx.ui.notify(t("language.requiresUI"), "warning"); return; }
       if (!ctx.isIdle()) { ctx.ui.notify(t("language.busy"), "warning"); return; }
-      const { error } = reloadLanguageSettings();
+      const { mode: current, error } = readLanguageSettingsSnapshot();
       if (error) { ctx.ui.notify(t("language.readFailed"), "error"); return; }
-      const current = getLanguageMode();
       // Autonyms remain recognizable even when the current UI language is unfamiliar.
       const options: { mode: LanguageMode; label: string }[] = [
         { mode: "auto", label: t("language.auto") },
