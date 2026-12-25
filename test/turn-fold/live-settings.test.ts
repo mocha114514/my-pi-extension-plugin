@@ -1,0 +1,431 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+
+const call = (path: string, id = "reuse") => ({ type: "toolCall" as const, name: "read", id, arguments: { path } });
+const text = (value: string) => ({ type: "text" as const, text: value });
+const result = (value: string, toolCallId = "reuse") => ({
+	role: "toolResult", toolCallId, toolName: "read", content: [text(value)], isError: false, timestamp: 10,
+});
+
+async function setup(t: TestContext) {
+	// Load Pi only after the memory terminal fixture has isolated its theme and profile.
+	const { transcriptFixture, theme } = await import("../shared/transcript-fixture.ts");
+	const { InteractiveMode, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+	const { resolve } = await import("import-meta-resolve");
+	const agent = resolve("@earendil-works/pi-coding-agent", pathToFileURL("package.json").href);
+	const { KeybindingsManager } = await import(new URL("./core/keybindings.js", agent).href);
+	const { Container, getKeybindings, setKeybindings } = await import("@earendil-works/pi-tui");
+	const { fauxAssistantMessage: assistant } = await import("@earendil-works/pi-ai");
+	const { default: turnFold } = await import("../../mpep/turn-fold/index.ts");
+	const f = transcriptFixture();
+	const keys = getKeybindings();
+	const handlers = new Map<string, (event: object) => void>();
+	t.after(() => {
+		f.tui.stop({ preserveScreen: true });
+		handlers.get("session_shutdown")?.({});
+		setKeybindings(keys);
+	});
+	turnFold({ on: handlers.set.bind(handlers), registerToolRenderer() {} } as unknown as ExtensionAPI);
+	assert.ok(handlers.has("message_start"));
+
+	f.terminal.rows = 48;
+	f.chat.clear();
+	f.document.removeChild(f.document.children[0]);
+	const [, pendingMessagesContainer, , , editorContainer] = f.tui.children;
+	assert.ok(editorContainer instanceof Container);
+	const [editor] = editorContainer.children;
+	const keybindings = new KeybindingsManager();
+	setKeybindings(keybindings);
+	Reflect.set(editor, "keybindings", keybindings);
+
+	// Actual InteractiveMode input, selector, event and replay methods; no agent or tools run.
+	const host = Object.create(InteractiveMode.prototype);
+	const session = {
+		isStreaming: false, autoCompactionEnabled: true, steeringMode: "all", followUpMode: "all",
+		modelRuntime: { getAvailableSnapshot: () => [], getModel: () => undefined },
+		extensionRunner: { getMessageRenderer: () => undefined, getEntryRenderer: () => undefined },
+	};
+	const entries: object[] = [];
+	const history = () => entries;
+	const settings = SettingsManager.inMemory({
+		markdown: { showLinkUrls: false },
+		notices: { cacheMisses: false, cacheWarming: true },
+	});
+	Object.defineProperties(host, {
+		session: { value: session },
+		sessionManager: { value: { getCwd: () => ".", getBranch: history, getEntries: history, buildContextEntries: history } },
+		settingsManager: { value: settings },
+	});
+	Object.assign(host, {
+		isInitialized: true, ui: f.tui, renderer: f.tui, chatContainer: f.chat,
+		editorContainer, pendingMessagesContainer, builtInHeader: new Container(), loadedResourcesContainer: new Container(),
+		editor, defaultEditor: editor, keybindings, outputPad: 1, toolOutputExpanded: false, hideThinkingBlock: false,
+		pendingTools: new Map(), entriesRenderedByBoundaryCompaction: new Set(),
+		themeController: { getThemeSelection: () => "dark", getTerminalTheme: () => undefined },
+		footer: { invalidate() {} },
+		extensionDialogs: [],
+		programStatus: { handleEvent() {}, setBlocked() {} },
+		getMarkdownTransformers: () => [], getRegisteredToolDefinition: () => undefined,
+		maybeShowThinkingDropNotice() {}, maybeSuggestBugReport() {},
+		createExtensionUIContext: () => ({
+			getToolsExpanded: () => host.toolOutputExpanded,
+			theme: { ...theme, italic: (s: string) => s },
+		}),
+	});
+	host.setupKeyHandlers();
+	f.tui.setFocus(editor);
+	const input = (data: string) => Reflect.get(f.terminal, "input")(data);
+	function screen() {
+		f.tui.renderNow();
+		return f.screen().map(line => line.replace(/┃$/, "").trimEnd()).filter(Boolean).join("\n");
+	}
+	function toggle(id: "show-link-urls" | "cacheMisses" | "cacheWarming" | "compactionCosts") {
+		const value = () => id === "show-link-urls" ? settings.getShowLinkUrls() : settings.getNotices()[id];
+		const before = value();
+		host.showSettingsSelector();
+		host.editorContainer.children[0].getSettingsList().selectItem(id === "show-link-urls" ? id : "notices");
+		if (id !== "show-link-urls") {
+			input("\r");
+			const index = ["cacheMisses", "cacheWarming", "compactionCosts"].indexOf(id);
+			for (let i = 0; i < index; i++) input("\x1b[B");
+		}
+		input("\r");
+		assert.equal(value(), !before);
+		if (id !== "show-link-urls") input("\x1b");
+		input("\x1b");
+		assert.equal(host.editorContainer.children[0], editor);
+	}
+	function persist(message: object) {
+		entries.push({ type: "message", id: String(entries.length), timestamp: "2026-01-01T00:00:00Z", message });
+	}
+	function replay() {
+		f.chat.clear();
+		host.renderSessionEntries(entries);
+	}
+	async function send(type: string, data: object = {}) {
+		const event = { type, ...data };
+		handlers.get(type)?.(event);
+		await host.handleEvent(event);
+		// Pi appends the message only after notifying the UI, never on a delta.
+		if (type === "message_end" && "message" in data) persist(data.message as object);
+	}
+	async function start(message: ReturnType<typeof assistant>) {
+		await send("message_start", { message });
+		await send("message_update", { message });
+		return host.streamingComponent;
+	}
+	async function run() {
+		replay();
+		session.isStreaming = true;
+		await send("agent_start");
+	}
+	function settle() {
+		session.isStreaming = false;
+		handlers.get("agent_settled")?.({});
+	}
+	persist({ role: "user", content: "first-question", timestamp: 1 });
+	return { ...f, host, assistant, entries, persist, replay, input, screen, toggle, send, start, run, settle };
+}
+
+test("Ctrl+O/T update the attached streaming component synchronously without replay", async t => {
+	const f = await setup(t);
+	await f.run();
+	const row = await f.start(f.assistant({ type: "thinking", thinking: "live-thought" }));
+	const children = f.chat.children;
+	assert.match(f.screen(), /live-thought/);
+	f.input("\x14");
+	assert.equal(f.host.hideThinkingBlock, true);
+	assert.doesNotMatch(f.screen(), /live-thought/);
+	f.input("\x0f");
+	assert.equal(f.host.toolOutputExpanded, true);
+	f.input("\x0f");
+	f.input("\x14");
+	assert.equal(f.host.toolOutputExpanded, false);
+	assert.match(f.screen(), /live-thought/);
+	assert.equal(f.chat.children, children);
+	assert.ok(f.chat.children.includes(row));
+});
+
+for (const setting of ["show-link-urls", "cacheWarming"] as const) {
+	test(setting + " retains the active assistant through deltas, completion and the next message", async t => {
+		const f = await setup(t);
+		f.persist(f.assistant("old-answer", { timestamp: 2 }));
+		f.persist({ role: "user", content: "second-question", timestamp: 3 });
+		await f.run();
+		const row = await f.start(f.assistant("draft-answer", { timestamp: 4 }));
+		assert.match(f.screen(), /draft-answer/);
+		f.toggle(setting);
+		await f.send("message_update", { message: f.assistant("current-answer", { timestamp: 4 }) });
+		assert.deepEqual(f.screen().match(/\w+-answer/g), ["old-answer", "current-answer"]);
+		assert.equal(f.chat.children.filter(child => child === row).length, 1);
+		await f.send("message_end", { message: f.assistant("final-answer", { timestamp: 4 }) });
+		assert.deepEqual(f.screen().match(/\w+-answer/g), ["old-answer", "final-answer"]);
+		f.toggle(setting);
+		await f.start(f.assistant("next-answer", { timestamp: 5 }));
+		assert.deepEqual(f.screen().match(/\w+-answer/g), ["old-answer", "final-answer", "next-answer"]);
+	});
+}
+
+test("a final error, independent status and diagnostic survive a display change", async t => {
+	const f = await setup(t);
+	await f.run();
+	const draft = f.assistant({ type: "thinking", thinking: "checking" });
+	await f.start(draft);
+	f.input("\x0f");
+	f.host.showExtensionNotify("independent-status", "info");
+	f.host.showExtensionNotify("independent-error", "error");
+	f.host.showExtensionNotify("visible-warning", "warning");
+	assert.match(f.screen(), /independent-error/);
+	f.toggle("cacheWarming");
+	await f.send("message_end", { message: { ...draft, stopReason: "error", errorMessage: "provider-error" } });
+	assert.match(f.screen(), /visible-warning/);
+	assert.deepEqual(f.screen().match(/independent-status|independent-error|provider-error/g), [
+		"independent-status", "independent-error", "provider-error",
+	]);
+});
+
+test("a pending call and an executing row keep their identity, partial result and reused ID", async t => {
+	const f = await setup(t);
+	f.persist(f.assistant(call("old-task"), { timestamp: 2, stopReason: "toolUse" }));
+	f.persist(result("old-result"));
+	f.persist({ role: "user", content: "new-question", timestamp: 3 });
+	await f.run();
+	f.input("\x0f");
+	const tool = call("new-task");
+	const event = { toolCallId: tool.id, toolName: tool.name, args: tool.arguments };
+	const message = f.assistant(tool, { timestamp: 4, stopReason: "toolUse" });
+	await f.start(message);
+	const pending = f.host.pendingTools.get(tool.id);
+	assert.ok(pending);
+	f.toggle("show-link-urls");
+	assert.ok(f.host.pendingTools.get(tool.id) === pending);
+	await f.send("message_end", { message });
+	await f.send("tool_execution_start", event);
+	await f.send("tool_execution_update", { ...event, partialResult: result("partial-result") });
+	assert.match(f.screen(), /partial-result/);
+	f.toggle("cacheMisses");
+	assert.ok(f.host.pendingTools.get(tool.id) === pending);
+	assert.match(f.screen(), /partial-result/);
+	const final = result("new-result");
+	await f.send("tool_execution_end", { ...event, result: final, isError: false });
+	await f.send("message_end", { message: final });
+	assert.equal(f.host.pendingTools.size, 0);
+	const marks = () => f.screen().match(/\w+-(?:task|result)/g);
+	const expected = ["old-task", "old-result", "new-task", "new-result"];
+	assert.deepEqual(marks(), expected);
+	f.settle();
+	f.replay();
+	assert.ok(!f.chat.children.includes(pending));
+	assert.deepEqual(marks(), expected);
+});
+
+test("an in-flight tool keeps receiving partial and final results after its assistant finished", async t => {
+	const f = await setup(t);
+	await f.run();
+	const tool = call("running-task");
+	const event = { toolCallId: tool.id, toolName: tool.name, args: tool.arguments };
+	const message = f.assistant(tool, { stopReason: "toolUse" });
+	await f.start(message);
+	await f.send("message_end", { message });
+	f.input("\x0f");
+	await f.send("tool_execution_start", event);
+	const pending = f.host.pendingTools.get(tool.id);
+	await f.send("tool_execution_update", { ...event, partialResult: result("partial-result") });
+	assert.match(f.screen(), /partial-result/);
+	f.toggle("cacheWarming");
+	assert.match(f.screen(), /partial-result/);
+	assert.ok(pending && pending === f.host.pendingTools.get(tool.id));
+	await f.send("tool_execution_end", { ...event, result: result("finished-result"), isError: false });
+	assert.deepEqual(f.screen().match(/\w+-result/g), ["finished-result"]);
+});
+
+test("the live refresh applies link settings and Pi's derived notices immediately", async t => {
+	const f = await setup(t);
+	f.entries.push({
+		type: "usage", kind: "cache_warm", id: "warm", note: "warm-record",
+		usage: { input: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 0.125 } },
+	});
+	await f.run();
+	const row = await f.start(f.assistant("current-answer"));
+	assert.match(f.screen(), /warm-record/);
+	f.toggle("cacheWarming");
+	assert.doesNotMatch(f.screen(), /warm-record/);
+	f.toggle("show-link-urls");
+	assert.equal(row.markdownTheme.showLinkUrls, true);
+	f.toggle("cacheWarming");
+	assert.deepEqual(f.screen().match(/warm-record|current-answer/g), ["warm-record", "current-answer"]);
+	f.toggle("show-link-urls");
+	assert.equal(row.markdownTheme.showLinkUrls, false);
+});
+
+test("replay after settlement still replaces the completed rows and restores a single final error", async t => {
+	const f = await setup(t);
+	await f.run();
+	const message = f.assistant("kept-answer", { stopReason: "error", errorMessage: "final-failure" });
+	const row = await f.start(message);
+	await f.send("message_end", { message });
+	f.settle();
+	f.input("\x0f");
+	const expected = ["kept-answer", "final-failure"];
+	assert.deepEqual(f.screen().match(/kept-answer|final-failure/g), expected);
+	f.toggle("show-link-urls");
+	assert.ok(!f.chat.children.includes(row));
+	assert.deepEqual(f.screen().match(/kept-answer|final-failure/g), expected);
+});
+
+test("link targets change in painted history and the streaming slice, without opening a link", async t => {
+	const f = await setup(t);
+	const { getCapabilities, setCapabilities } = await import("@earendil-works/pi-tui");
+	const caps = getCapabilities();
+	setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => setCapabilities(caps));
+	f.persist(f.assistant("[old](https://history.invalid)", { timestamp: 3 }));
+	await f.run();
+	const row = await f.start(f.assistant("[current](https://current.invalid)", { timestamp: 4 }));
+	const targets = () => f.screen().match(/\w+\.invalid/g);
+	assert.equal(targets(), null);
+	f.toggle("show-link-urls");
+	assert.deepEqual(targets(), ["history.invalid", "current.invalid"]);
+	await f.send("message_update", { message: f.assistant("[later](https://later.invalid)", { timestamp: 4 }) });
+	assert.deepEqual(targets(), ["history.invalid", "later.invalid"]);
+	f.toggle("show-link-urls");
+	assert.equal(targets(), null);
+	assert.equal(f.host.streamingComponent, row);
+});
+
+test("enabling cache misses uses persisted usage and leaves the live row and widgets alone", async t => {
+	const f = await setup(t);
+	const first = f.assistant("first-answer", { timestamp: 2 });
+	const second = f.assistant("next-answer", { timestamp: 3 });
+	first.usage = { ...first.usage, input: 40000, cacheRead: 5000 };
+	second.usage = { ...second.usage, input: 40000, cacheRead: 0 };
+	f.persist(first);
+	f.persist({ role: "user", content: "second-question", timestamp: 2 });
+	f.persist(second);
+	await f.run();
+	const row = await f.start(f.assistant("pending-answer", { timestamp: 4 }));
+	const { Text } = await import("@earendil-works/pi-tui");
+	const approval = new Text("approval-widget", 0, 0);
+	f.widgetsAbove.addChild(approval);
+	const marks = () => f.screen().match(/\w+-answer|Cache miss|approval-widget/g);
+	const hidden = ["first-answer", "next-answer", "pending-answer", "approval-widget"];
+	assert.deepEqual(marks(), hidden);
+	for (let i = 0; i < 2; i++) {
+		f.toggle("cacheMisses");
+		assert.deepEqual(marks(), ["first-answer", "next-answer", "Cache miss", "pending-answer", "approval-widget"]);
+		f.toggle("cacheMisses");
+		assert.deepEqual(marks(), hidden);
+	}
+	assert.ok(f.chat.children.includes(row));
+	assert.equal(f.widgetsAbove.children[0], approval);
+});
+
+test("the final message can still withdraw and insert a call after a settings change", async t => {
+	const f = await setup(t);
+	await f.run();
+	const draft = f.assistant(call("withdrawn-task", "gone"), { timestamp: 2, stopReason: "toolUse" });
+	await f.start(draft);
+	f.toggle("show-link-urls");
+	const tool = call("inserted-task", "added");
+	const message = { ...draft, content: [text("final-text"), tool] };
+	await f.send("message_end", { message });
+	assert.equal(f.host.pendingTools.size, 0);
+	const data = { toolCallId: tool.id, toolName: tool.name, args: tool.arguments };
+	await f.send("tool_execution_start", data);
+	const pending = f.host.pendingTools.get(tool.id);
+	assert.ok(pending);
+	f.toggle("cacheWarming");
+	const final = result("inserted-result", tool.id);
+	await f.send("tool_execution_end", { ...data, result: final, isError: false });
+	f.toggle("show-link-urls"); // Result delivered to Pi, but not persisted yet.
+	await f.send("message_end", { message: final });
+	f.input("\x0f");
+	const marks = () => f.screen().match(/final-text|\w+-(?:task|result)/g);
+	const expected = ["final-text", "inserted-task", "inserted-result"];
+	assert.deepEqual(marks(), expected);
+	f.settle();
+	f.replay();
+	assert.deepEqual(marks(), expected);
+});
+
+test("a real rebuild without a setting change is never mistaken for a display refresh", async t => {
+	const f = await setup(t);
+	await f.run();
+	const row = await f.start(f.assistant("stale-answer"));
+	f.toggle("show-link-urls");
+	f.entries.length = 0;
+	f.persist({ role: "user", content: "new-session", timestamp: 4 });
+	f.host.showSettingsSelector(); // A selector alone is not evidence of a display change.
+	f.host.rebuildChatFromMessages();
+	assert.ok(!f.chat.children.includes(row));
+	assert.deepEqual(f.screen().match(/new-session|stale-answer|first-question/g), ["new-session"]);
+});
+
+test("toggling notices does not duplicate a live cache miss separated by a status", async t => {
+	const f = await setup(t);
+	const first = f.assistant("first-answer", { timestamp: 2 });
+	first.usage = { ...first.usage, input: 40000, cacheRead: 5000 };
+	f.persist(first);
+	await f.run();
+	f.toggle("cacheMisses");
+	const second = f.assistant("second-answer", { timestamp: 3 });
+	second.usage = { ...second.usage, input: 40000, cacheRead: 0 };
+	await f.start(second);
+	f.host.showStatus("between-rows");
+	await f.send("message_end", { message: second });
+	const misses = () => f.screen().match(/Cache miss/g) ?? [];
+	assert.equal(misses().length, 1);
+	f.toggle("cacheMisses");
+	assert.equal(misses().length, 0);
+	f.toggle("cacheMisses");
+	assert.equal(misses().length, 1);
+});
+
+test("derived costs and aggregated warming stay on their side of a retained compaction", async t => {
+	const f = await setup(t);
+	const usage = { input: 20, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0.125 } };
+	const warm = { type: "usage", kind: "cache_warm", note: "kept-warm", usage };
+	const cut = { type: "compaction", id: "cut", timestamp: "2026-01-01T00:00:00Z", summary: "summary", tokensBefore: 75, usage };
+	f.entries.push({ ...warm, id: "one" }, { ...warm, id: "two" }, cut);
+	f.host.sessionManager.buildContextEntries = () => [cut, ...f.entries.slice(0, -1)];
+	await f.run();
+	const row = await f.start(f.assistant("current-answer"));
+	assert.doesNotMatch(f.screen(), /kept-warm|tokens billed/);
+	f.toggle("compactionCosts");
+	assert.match(f.screen(), /tokens billed/);
+	assert.doesNotMatch(f.screen(), /kept-warm/);
+	f.toggle("cacheWarming");
+	f.toggle("cacheWarming");
+	assert.doesNotMatch(f.screen(), /kept-warm/);
+	f.input("\x0f");
+	assert.deepEqual(f.screen().match(/kept-warm|\$0\.250|tokens billed|current-answer/g), [
+		"kept-warm", "$0.250", "tokens billed", "current-answer",
+	]);
+	assert.ok(f.chat.children.includes(row));
+});
+
+test("a permission prompt takes focus after the refresh; Ctrl+O does not answer it", async t => {
+	const f = await setup(t);
+	await f.run();
+	const message = f.assistant(call("approval-task"), { stopReason: "toolUse" });
+	await f.start(message);
+	await f.send("message_end", { message });
+	const pending = f.host.pendingTools.get("reuse");
+	assert.ok(pending);
+	f.host.showSettingsSelector();
+	f.host.editorContainer.children[0].getSettingsList().selectItem("show-link-urls");
+	f.input("\r");
+	const decision = f.host.showExtensionConfirm("permission-check", "in-memory only");
+	assert.match(f.screen(), /permission-check/);
+	f.input("\x0f");
+	assert.equal(f.host.toolOutputExpanded, true);
+	assert.equal(f.host.extensionDialogs.length, 1);
+	assert.match(f.screen(), /permission-check/);
+	assert.ok(pending === f.host.pendingTools.get("reuse"));
+	f.input("\x1b");
+	assert.equal(await decision, false);
+	assert.equal(f.host.extensionDialogs.length, 0);
+	assert.equal(f.host.editorContainer.children[0], f.host.editor);
+});

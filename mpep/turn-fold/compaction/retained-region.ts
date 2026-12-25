@@ -41,6 +41,13 @@ function gateChild(child: Component, region: RegionState): void {
 	child.render = (width) => (original.region.expanded ? original.render.call(child, width) : []);
 }
 
+/** A notice inserted by a live settings change belongs to the same retained interval as its source. */
+export function inheritRetainedRegion(source: Component, children: readonly Component[]): void {
+	const region = gated.get(source)?.region;
+	if (!region) return;
+	for (const child of children) gateChild(child, region);
+}
+
 function createRegionHeader(region: RegionState, refresh: () => void): Component & { setExpanded: (expanded: boolean) => void } {
 	// Same double-click cadence as process fold headers (see ../view/process-fold-components.ts).
 	let lastClick = 0;

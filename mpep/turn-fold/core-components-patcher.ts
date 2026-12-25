@@ -15,6 +15,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { transformMarkdown } from "./view/markdown-transform.ts";
 import { installActivityComponents } from "./view/activity-components.ts";
+import { installLiveSettings } from "./view/live-settings.ts";
 import { installCompactionPlacement } from "./compaction/placement.ts";
 import { isCompactionDoubleClick, isPaddedLineBlank } from "./view/mouse-interaction-handler.ts";
 import { safeThemeBold, safeThemeFg } from "./view/summary-preview-renderer.ts";
@@ -51,6 +52,7 @@ export function applyPatches(): () => void {
 	patches[patchSlot]?.();
 	const disposeActivity = installActivityComponents();
 	const disposePlacement = installCompactionPlacement();
+	const disposeSettings = installLiveSettings();
 	const compactionPrototype = CompactionSummaryMessageComponent.prototype as unknown as CompactionInternals;
 	const originalCompaction = compactionPrototype.updateDisplay;
 	const originalMouse = compactionPrototype.handleMouse;
@@ -133,6 +135,7 @@ export function applyPatches(): () => void {
 	const installedCompaction = compactionPrototype.updateDisplay;
 	const installedMouse = compactionPrototype.handleMouse;
 	const dispose = () => {
+		disposeSettings();
 		disposeActivity();
 		disposePlacement();
 		if (compactionPrototype.updateDisplay === installedCompaction)
