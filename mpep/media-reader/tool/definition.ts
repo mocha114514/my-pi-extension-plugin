@@ -5,7 +5,7 @@ import type { MediaAccess, MediaMode } from "../../shared/media/access.ts";
 import type {
 	MediaAudio, MediaFrame, MediaInterval, MediaProbe, MediaReader, TrackReader, TrackSelection, VideoReader,
 } from "../../shared/media/types.ts";
-import type { ToolAudioRef } from "../../shared/tool-audio.ts";
+import type { ToolAudioRef, ToolAudioStore } from "../../shared/tool-audio.ts";
 import { resolveMediaPath } from "./path.ts";
 import { MAX_FRAMES, mediaParameters, parseRequest, planFrames, planInterval } from "./request.ts";
 
@@ -36,7 +36,7 @@ interface MediaDetails extends MediaProbe {
 interface MediaToolDeps {
 	getReader(): MediaReader & VideoReader & Partial<TrackReader>;
 	requireAccess(toolCallId: string, ctx: ExtensionContext): MediaAccess;
-	stageAudio(toolCallId: string, audio: MediaAudio, source: "audio" | "video"): ToolAudioRef;
+	stageAudio: ToolAudioStore["register"];
 }
 
 function hasVideo(source: MediaProbe): boolean {
@@ -137,7 +137,10 @@ export function createMediaTool(deps: MediaToolDeps): ToolDefinition<typeof medi
 		parameters: mediaParameters.full,
 		outputSchema: mediaOutput,
 		async execute(id, input, signal, _update, ctx) {
-			signal ??= ctx.signal;
+			// Pi's context signal is a live getter. Capture the issuing run before
+			// the first await; a nested call may have a shorter-lived signal.
+			const runSignal = ctx.signal;
+			signal ??= runSignal;
 			signal?.throwIfAborted();
 			const { mode } = deps.requireAccess(id, ctx);
 			const request = parseRequest(input, mode);
@@ -190,7 +193,10 @@ export function createMediaTool(deps: MediaToolDeps): ToolDefinition<typeof medi
 					|| clip.startSeconds !== interval.startSeconds) {
 					throw new Error("The media reader returned invalid WAV audio.");
 				}
-				result.details.mpepAudio = [deps.stageAudio(id, clip, hasVideo(source) ? "video" : "audio")];
+				const ref = deps.stageAudio(id, clip, hasVideo(source) ? "video" : "audio", {
+					input, signal: runSignal, childSignal: signal,
+				});
+				result.details.mpepAudio = [ref];
 			}
 			return result;
 		},

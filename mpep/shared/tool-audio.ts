@@ -7,6 +7,7 @@ import type { MediaAccess } from "./media/access.ts";
 import type { MediaAudio } from "./media/index.ts";
 
 const MAX_BOUND_BYTES = 512 * 1024 * 1024;
+const MAX_PENDING_BYTES = 512 * 1024 * 1024;
 type Manager = ExtensionContext["sessionManager"];
 
 /** Pi can bind its UI again on the same manager, or open a different file with
@@ -43,8 +44,16 @@ export interface ToolAudioSlot {
 export type ToolAudioPlan = readonly (readonly ToolAudioSlot[])[];
 export type ApplyToolAudio = (payload: unknown, plan: ToolAudioPlan) => unknown;
 
+interface AudioExecution {
+	input: object;
+	signal?: AbortSignal;
+	childSignal?: AbortSignal;
+}
+
 export interface ToolAudioStore {
-	register(toolCallId: string, audio: MediaAudio, source: "audio" | "video"): ToolAudioRef;
+	/** The live tool supplies its issuing execution. Standalone registrations
+	 * acquire their run from the first verified tool_result instead. */
+	register(toolCallId: string, audio: MediaAudio, source: "audio" | "video", execution?: AudioExecution): ToolAudioRef;
 	/** Pending registrations are not replayable until bound to a successful result. */
 	hasClips(): boolean;
 	plan(context: TranscriptContext, access: MediaAccess): ToolAudioPlan;
@@ -57,8 +66,24 @@ interface StoredClip {
 	source: "audio" | "video";
 }
 
+interface PendingCall {
+	id: string;
+	parent?: string;
+	key?: string;
+}
+
+interface AudioTurn {
+	inputs: WeakMap<object, PendingCall>;
+	// Never retain text/images just to recognize a receipt stripped by a later hook.
+	outputs: WeakMap<object, string | null>;
+}
+
 interface StagedClip extends StoredClip {
-	run?: { parent?: string; signal?: AbortSignal; finished: boolean };
+	size: number;
+	call?: PendingCall;
+	signal?: AbortSignal;
+	childSignal?: AbortSignal;
+	run?: { parent?: string; finished: boolean };
 }
 
 interface BoundClip extends StoredClip {
@@ -173,9 +198,18 @@ function visitBatches(
 }
 
 /** One owner per extension instance. Registration is not permission to replay a clip. */
-export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTES): ToolAudioStore {
+export function createToolAudioStore(
+	pi: ExtensionAPI,
+	maxBytes = MAX_BOUND_BYTES,
+	maxPendingBytes = MAX_PENDING_BYTES,
+): ToolAudioStore {
 	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid audio cache budget");
+	if (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 0) throw new RangeError("Invalid pending WAV budget");
 	const pending = new Map<string, StagedClip>();
+	const turns = new Map<AbortSignal | undefined, AudioTurn>();
+	const watches = new Map<AbortSignal, { keys: Set<string>; abort: () => void }>();
+	let pendingBytes = 0;
+
 	// Insertion order is LRU order. A plan already in flight owns its references;
 	// eviction must never mutate a buffer or a slot in an existing plan.
 	const clips = new Map<string, BoundClip>();
@@ -183,8 +217,45 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 	let session: ReturnType<typeof captureAudioSession> | undefined;
 	let boundaryLeaf: string | null | undefined;
 
+	// Parallel calls share the agent signal. A sandbox may also cancel just one
+	// unfinished call. Keep one listener per signal, never one per WAV.
+	function watch(signal: AbortSignal | undefined, key: string): void {
+		if (!signal) return;
+		let group = watches.get(signal);
+		if (!group) {
+			const keys = new Set<string>();
+			const abort = () => {
+				turns.delete(signal);
+				for (const id of keys) release(id);
+			};
+			group = { keys, abort };
+			watches.set(signal, group);
+			signal.addEventListener("abort", abort, { once: true });
+		}
+		group.keys.add(key);
+	}
+
+	function unwatch(signal: AbortSignal | undefined, key: string): void {
+		if (!signal) return;
+		const group = watches.get(signal);
+		if (!group || !group.keys.delete(key) || group.keys.size) return;
+		signal.removeEventListener("abort", group.abort);
+		watches.delete(signal);
+	}
+
+	// The sole exit from pending, whether a receipt is committed or discarded.
+	function release(key: string): void {
+		const clip = pending.get(key);
+		if (!clip) return;
+		pending.delete(key);
+		pendingBytes -= clip.size;
+		unwatch(clip.signal, key);
+		unwatch(clip.childSignal, key);
+	}
+
 	function clear(): void {
-		pending.clear();
+		turns.clear();
+		for (const key of pending.keys()) release(key);
 		clips.clear();
 		bytes = 0;
 		boundaryLeaf = undefined;
@@ -200,7 +271,6 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 
 	function bind(key: string, clip: StoredClip, result: ToolResultMessage): ToolAudioRef | undefined {
 		const { toolCallId, audio, source } = clip;
-		pending.delete(key);
 		const size = audio.data.byteLength;
 		if (size > maxBytes) return;
 		for (const oldest of clips.keys()) {
@@ -247,11 +317,33 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 		for (const key of clips.keys()) if (!live.has(key)) evict(key);
 	}
 
-	// Unclaimed registrations (aborts, removed details, non-codemode parents)
-	// must not be matched by the next batch if Pi reuses the same call IDs.
-	function discardPending(signal?: AbortSignal): void {
+	function owns(ctx: ExtensionContext): boolean {
+		return !session || session.matches(ctx.sessionManager);
+	}
+
+	// Pi passes the same validated argument object through tool_call, execute
+	// and tool_result. A reused ID is not proof that a late decoder belongs to
+	// the new turn, even when the manager or the agent signal is reused.
+	function audioTurn(signal?: AbortSignal): AudioTurn {
+		let turn = turns.get(signal);
+		if (!turn) {
+			turn = { inputs: new WeakMap(), outputs: new WeakMap() };
+			turns.set(signal, turn);
+		}
+		return turn;
+	}
+
+	pi.on("tool_call", (event, ctx) => {
+		if (event.toolName !== "read_media" || event.input.audio !== true || !owns(ctx)) return;
+		audioTurn(ctx.signal).inputs.set(event.input, { id: event.toolCallId, parent: event.parentToolCallId });
+	});
+
+	function discardPending(ctx: ExtensionContext): void {
+		if (!owns(ctx)) return;
+		const signal = ctx.signal;
+		turns.delete(signal);
 		for (const [key, clip] of pending) {
-			if (!clip.run || clip.run.signal === signal) pending.delete(key);
+			if (clip.signal === signal) release(key);
 		}
 	}
 
@@ -260,14 +352,16 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 		clear();
 		session = captureAudioSession(ctx.sessionManager);
 	});
-	pi.on("session_shutdown", clear);
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (owns(ctx)) clear();
+	});
 	pi.on("session_compact", (_event, ctx) => prune(ctx.sessionManager));
 	pi.on("session_tree", (_event, ctx) => prune(ctx.sessionManager));
 	// Boundary drafts are only previews during turn_end. A later extension can
 	// still add or remove a compaction. Check the committed tail if Pi continues
 	// before settling, without rescanning the whole history on ordinary turns.
 	pi.on("turn_end", (_event, ctx) => {
-		discardPending(ctx.signal);
+		discardPending(ctx);
 		if (clips.size && session?.matches(ctx.sessionManager)) boundaryLeaf = ctx.sessionManager.getLeafId();
 	});
 	pi.on("context_with_system", (_event, ctx) => {
@@ -286,50 +380,109 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 	});
 	// Also covers agent_before_settle drafts with no subsequent request.
 	pi.on("agent_settled", (_event, ctx) => prune(ctx.sessionManager));
-	pi.on("agent_end", (_event, ctx) => discardPending(ctx.signal));
+	pi.on("agent_end", (_event, ctx) => discardPending(ctx));
 
 	pi.on("tool_result", (event, ctx) => {
-		if (event.toolName !== "read_media") return;
-		for (const ref of references(event.details)) {
+		if (event.toolName !== "read_media" || !pending.size || !owns(ctx)) return;
+		const signal = ctx.signal;
+		const call = turns.get(signal)?.inputs.get(event.input);
+		const parent = event.parentToolCallId;
+		const refs = references(event.details);
+		if (call?.key && !pending.get(call.key)?.run && call.id === event.toolCallId && call.parent === parent &&
+			!refs.some(ref => ref.key === call.key && ref.sourceToolCallId === call.id)) {
+			// An earlier hook removed the receipt. Only the exact invocation can surrender it.
+			release(call.key);
+		}
+		for (const ref of refs) {
 			const clip = pending.get(ref.key);
-			if (!clip || clip.toolCallId !== event.toolCallId || ref.sourceToolCallId !== event.toolCallId) continue;
-			if (event.isError !== false || event.input.audio !== true) {
-				pending.delete(ref.key);
-				continue;
-			}
-			const parent = event.parentToolCallId;
+			if (!clip || clip.run || clip.toolCallId !== event.toolCallId || ref.sourceToolCallId !== event.toolCallId) continue;
+			if (clip.call && (clip.call !== call || clip.signal !== signal || clip.call.parent !== parent)) continue;
 			// Only an immediate Pi child is eligible, never an ID prefix in isolation.
-			if (parent && (!event.toolCallId.startsWith(`${parent}/`) ||
-				!/^\/[1-9]\d*$/.test(event.toolCallId.slice(parent.length)))) {
-				pending.delete(ref.key);
+			if (event.isError !== false || event.input.audio !== true || signal?.aborted ||
+				(parent && (!event.toolCallId.startsWith(`${parent}/`) ||
+					!/^\/[1-9]\d*$/.test(event.toolCallId.slice(parent.length))))) {
+				release(ref.key);
 				continue;
 			}
-			clip.run ??= { parent, signal: ctx.signal, finished: false };
+			if (!clip.call) {
+				clip.signal = signal;
+				watch(signal, ref.key);
+			}
+			clip.run = { parent, finished: false };
+			rememberOutput(signal, ref.key, event);
 		}
 	});
 
-	// Unlike tool_result, this event sees the final outcome after all result hooks.
-	// Nested results have no message of their own, so verify their references here.
+	// Pi forwards content and details by identity unless a hook replaces them.
+	// A stripped receipt is disposable only with a surviving witness. If both
+	// disappeared, defer to parent/turn cleanup instead of guessing from an ID.
+	function rememberOutput(signal: AbortSignal | undefined, key: string, result: { content: object; details?: unknown }): void {
+		const { outputs } = audioTurn(signal);
+		for (const value of [result.content, result.details]) {
+			if (!value || typeof value !== "object") continue;
+			const previous = outputs.get(value);
+			outputs.set(value, previous === undefined || previous === key ? key : null);
+		}
+	}
+
+	function finalRefs(
+		signal: AbortSignal | undefined,
+		id: string,
+		result: { content: object; details?: unknown },
+		parent?: string,
+	): ToolAudioRef[] {
+		const refs = references(result.details);
+		const outputs = turns.get(signal)?.outputs;
+		for (const value of [result.content, result.details]) {
+			if (!value || typeof value !== "object") continue;
+			const key = outputs?.get(value);
+			if (!key || refs.some(ref => ref.key === key)) continue;
+			const clip = pending.get(key);
+			if (clip?.run && clip.toolCallId === id && clip.run.parent === parent) release(key);
+		}
+		return refs;
+	}
+
+	// Unlike tool_result, this sees the final outcome after all result hooks.
+	// Successful children now belong to the parent, not to its sandbox signal.
 	pi.on("tool_execution_end", (event, ctx) => {
-		if (event.toolName !== "read_media" || !event.parentToolCallId || event.isError !== false) return;
-		for (const ref of references(event.result?.details)) {
-			const clip = pending.get(ref.key);
-			if (clip?.run?.parent === event.parentToolCallId && clip.run.signal === ctx.signal &&
-				clip.toolCallId === event.toolCallId && ref.sourceToolCallId === event.toolCallId) {
-				clip.run.finished = true;
+		if (!pending.size || !owns(ctx)) return;
+		const signal = ctx.signal;
+		if (event.toolName === "codemode" && event.isError) {
+			for (const [key, clip] of pending) {
+				if (clip.signal === signal && clip.run?.parent === event.toolCallId) release(key);
 			}
+		}
+		if (event.toolName !== "read_media" || !event.result) return;
+		const refs = finalRefs(signal, event.toolCallId, event.result, event.parentToolCallId);
+		for (const ref of refs) {
+			const clip = pending.get(ref.key);
+			if (!clip?.run || clip.run.finished || clip.run.parent !== event.parentToolCallId ||
+				clip.signal !== signal || clip.toolCallId !== event.toolCallId) continue;
+			if (event.isError !== false || ref.sourceToolCallId !== event.toolCallId) {
+				release(ref.key);
+				continue;
+			}
+			clip.run.finished = true;
+			if (!clip.run.parent) rememberOutput(signal, ref.key, event.result);
+			unwatch(clip.childSignal, ref.key);
+			clip.childSignal = undefined;
 		}
 	});
 
 	pi.on("message_end", ({ message }, ctx) => {
-		if (message.role !== "toolResult" || !pending.size) return;
+		if (message.role !== "toolResult" || !pending.size || !owns(ctx)) return;
+		const signal = ctx.signal;
 		if (message.toolName === "read_media") {
-			for (const ref of references(message.details)) {
+			const refs = finalRefs(signal, message.toolCallId, message);
+			for (const ref of refs) {
 				const clip = pending.get(ref.key);
-				if (!clip?.run || clip.run.parent || clip.run.signal !== ctx.signal ||
-					clip.toolCallId !== message.toolCallId) continue;
+				if (!clip?.run || clip.run.parent || clip.signal !== signal || clip.toolCallId !== message.toolCallId) continue;
+				release(ref.key);
+				// A real execution also needs a verified final outcome, even if a
+				// message hook restores the original details after a tool failure.
+				if (clip.call && !clip.run.finished) continue;
 				if (message.isError === false && ref.sourceToolCallId === message.toolCallId) bind(ref.key, clip, message);
-				else pending.delete(ref.key);
 			}
 			return;
 		}
@@ -339,8 +492,8 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 		// Only the real parent message can commit the children, in invocation order.
 		const children = new Map<string, [string, StagedClip] | undefined>();
 		for (const [key, clip] of pending) {
-			if (clip.run?.parent !== message.toolCallId || clip.run.signal !== ctx.signal) continue;
-			pending.delete(key);
+			if (clip.run?.parent !== message.toolCallId || clip.signal !== signal) continue;
+			release(key);
 			if (!clip.run.finished) continue;
 			const id = clip.toolCallId;
 			children.set(id, children.has(id) ? undefined : [key, clip]);
@@ -359,9 +512,28 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 	});
 
 	return {
-		register(toolCallId, audio, source) {
+		register(toolCallId, audio, source, execution) {
+			const signal = execution?.signal;
+			const childSignal = execution?.childSignal === signal ? undefined : execution?.childSignal;
+			signal?.throwIfAborted();
+			childSignal?.throwIfAborted();
+			const call = execution && turns.get(signal)?.inputs.get(execution.input);
+			if (execution && (!call || call.id !== toolCallId || call.key)) {
+				throw new Error("This WAV read no longer belongs to the active turn.");
+			}
+
+			// Admission is synchronous and precedes the tool's success result. Waiting
+			// here would deadlock a serial child whose parent must commit the batch.
+			const size = audio.data.byteLength;
+			if (size > maxPendingBytes - pendingBytes) {
+				throw new RangeError("Pending WAV audio limit exceeded. Split audio reads into smaller batches across turns.");
+			}
 			const key = randomUUID();
-			pending.set(key, { toolCallId, audio, source });
+			if (call) call.key = key;
+			pending.set(key, { toolCallId, audio, source, size, signal, childSignal, call });
+			pendingBytes += size;
+			watch(signal, key);
+			watch(childSignal, key);
 			return { version: 1, key, sourceToolCallId: toolCallId };
 		},
 
