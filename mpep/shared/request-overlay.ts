@@ -1,4 +1,6 @@
-import type { AnyModel, Model, Provider, StreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type {
+    AnyModel, Model, ModelsRequestTransforms, Provider, StreamOptions, TranscriptContext,
+} from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { wrapMethod } from "./method-wrappers.ts";
 
@@ -13,6 +15,7 @@ export type RequestContextOverlay = (
 
 type Feature = "ws" | "search";
 interface Layer {
+    revision: number;
     matches(model: Model<string>): boolean;
     transform: RequestOptionsOverlay;
     project?: RequestContextOverlay;
@@ -39,16 +42,26 @@ export interface RequestOverlay {
     ): { context: TranscriptContext; options: T | undefined };
 }
 
+interface Owner {
+    token: symbol;
+    references: number;
+}
+
 interface Dispatch {
     runtime: object;
+    owners: Map<ModelRegistry, Owner>;
+    shared: boolean;
+    // A null claim is retired or ambiguous. Never fall back to a different owner.
+    claims: WeakMap<object, symbol | null>;
     overlays: Set<RequestOverlay>;
-    providers: Map<string, Layers>;
-    dispose(): void;
+    providers: Map<string, Map<symbol, Layers>>;
+    revision: number;
+    dispose?: () => void;
 }
 
 // Pi imports extensions independently. Share the dispatcher, not a
 // provider snapshot. More than one registry facade can refer to the same runtime.
-const key = Symbol.for("mpep.request-dispatch.v2");
+const key = Symbol.for("mpep.request-dispatch.v3");
 const shared = globalThis as typeof globalThis & { [key]?: WeakMap<object, Dispatch> };
 const dispatchers = shared[key] ??= new WeakMap();
 
@@ -75,32 +88,76 @@ function runtimeOf(registry: ModelRegistry): object {
     return runtime;
 }
 
-function installDispatcher(runtime: object, registry: ModelRegistry): Dispatch {
-    const providers = new Map<string, Layers>();
-    const overlays = new Set<RequestOverlay>();
-    const dispose = wrapMethod<object, [AnyModel, unknown?], Promise<PreparedRequest>>(
+function claim(dispatch: Dispatch, key: object, token: symbol): void {
+    const previous = dispatch.claims.get(key);
+    dispatch.claims.set(key, previous === undefined || previous === token ? token : null);
+}
+
+/** Capture identity before Pi strips transformHeaders and any layer composes signals. */
+function requestOwner(dispatch: Dispatch, request?: StreamOptions & ModelsRequestTransforms) {
+    const signal = request?.signal;
+    const hook = request?.transformHeaders;
+    const initial = signal && dispatch.claims.get(signal);
+    // Pi 1.11 creates a fresh header transform per SDK request. Cache warming
+    // shallow-copies it but replaces the run signal. Learn only from a bound
+    // main request, never from a session ID or the single-owner fallback.
+    if (initial && hook && request.onPayload && !request.disableContinuation) claim(dispatch, hook, initial);
+
+    return (original?: StreamOptions) => {
+        if (signal && signal !== original?.signal) return;
+        const current = original?.signal && dispatch.claims.get(original.signal);
+        if (current === null) return;
+        if (hook && original?.disableContinuation) {
+            const replay = dispatch.claims.get(hook);
+            if (replay === null || (current && replay && current !== replay)) return;
+            if (replay) return replay;
+        }
+        if (current) return current;
+        // Once shared, a late anonymous request must not inherit the survivor's rules.
+        if (!dispatch.shared) return dispatch.owners.values().next().value?.token;
+    };
+}
+
+function installDispatcher(dispatch: Dispatch): () => void {
+    const { runtime, providers, overlays } = dispatch;
+    return wrapMethod<object, [AnyModel, (StreamOptions & ModelsRequestTransforms)?], Promise<PreparedRequest>>(
         runtime, "prepareRequest", async (next, ...args) => {
+            const ownerOf = requestOwner(dispatch, args[1]);
+            const revision = dispatch.revision;
             const prepared = await next(...args);
             const { model, provider } = prepared;
             if (model.type && model.type !== "chat") return prepared;
             // WS and hosted tools are Responses-only, even if a provider serves multiple APIs.
-            const layers = model.api === "openai-responses" ? providers.get(model.provider) : undefined;
+            const routes = model.api === "openai-responses" ? providers.get(model.provider) : undefined;
             const matched = [...overlays].filter(overlay => overlay.matches(model));
-            if ((!layers && !matched.length) || externallyOwned(registry, model.provider)) return prepared;
+            // Catalog ownership is runtime-wide. Do not retain the first runner's registry.
+            const registry = dispatch.owners.keys().next().value;
+            if ((!routes && !matched.length) || !registry || externallyOwned(registry, model.provider)) return prepared;
             // A selected model can outlive a catalog refresh. Never apply stale
             // transport or media permissions to an ID no longer on this API.
             if (provider !== registry.getProvider(model.provider) ||
                 !provider.getModels().some(item => item.id === model.id && item.api === model.api)) return prepared;
-            return { ...prepared, provider: forRequest(provider, layers, matched) };
+            const layersFor = (original?: StreamOptions) => {
+                const owner = ownerOf(original);
+                return owner && routes?.get(owner);
+            };
+            return { ...prepared, provider: forRequest(provider, layersFor, revision, matched) };
         },
     );
-    return { runtime, providers, overlays, dispose };
 }
 
-function forRequest(base: Provider, layers: Layers | undefined, overlays: RequestOverlay[]): Provider {
+function forRequest(
+    base: Provider,
+    layersFor: (original?: StreamOptions) => Layers | undefined,
+    revision: number,
+    overlays: RequestOverlay[],
+): Provider {
     function project<T extends StreamOptions>(model: Model<string>, context: TranscriptContext, options?: T) {
         const original = options;
-        for (const layer of layers?.values() ?? []) {
+        // Look up live layers once. A provider prepared before teardown may
+        // neither call a removed layer nor pick up its replacement.
+        for (const layer of layersFor(original)?.values() ?? []) {
+            if (layer.revision > revision) continue;
             if (model.api !== "openai-responses" || !layer.matches(model)) continue;
             options = layer.transform(model, options);
             // A skipped video bridge must not project an executable attachment.
@@ -145,28 +202,66 @@ function forRequest(base: Provider, layers: Layers | undefined, overlays: Reques
     };
 }
 
-function getDispatch(registry: ModelRegistry): Dispatch {
+// One registry facade per Pi runner, shared by that runner's extensions. An
+// inactive feature still counts as an owner but must not patch prepareRequest.
+function retain(registry: ModelRegistry, install: boolean) {
     const runtime = runtimeOf(registry);
     let dispatch = dispatchers.get(runtime);
     if (!dispatch) {
-        dispatch = installDispatcher(runtime, registry);
+        dispatch = {
+            runtime, owners: new Map(), shared: false, claims: new WeakMap(),
+            providers: new Map(), overlays: new Set(), revision: 0,
+        };
         dispatchers.set(runtime, dispatch);
     }
-    return dispatch;
+    if (install) dispatch.dispose ??= installDispatcher(dispatch);
+    let owner = dispatch.owners.get(registry);
+    if (!owner) {
+        owner = { token: Symbol(), references: 0 };
+        dispatch.owners.set(registry, owner);
+        if (dispatch.owners.size > 1) dispatch.shared = true;
+    }
+    owner.references++;
+    return { dispatch, owner };
 }
 
-function release(dispatch: Dispatch): void {
+function release(dispatch: Dispatch, registry: ModelRegistry, owner: Owner): void {
+    if (--owner.references === 0) dispatch.owners.delete(registry);
     if (dispatch.providers.size || dispatch.overlays.size) return;
-    dispatchers.delete(dispatch.runtime);
-    dispatch.dispose();
+    dispatch.dispose?.();
+    dispatch.dispose = undefined;
+    // Keep weak identity history for this runtime, not references to retired sessions.
+}
+
+/** Bind Pi lifecycle evidence independently of asynchronous rule loading. */
+export function registerResponsesOwner(registry: ModelRegistry) {
+    const { dispatch, owner } = retain(registry, false);
+    let live = true;
+    return {
+        bind(signal: AbortSignal | undefined) {
+            if (live && signal) claim(dispatch, signal, owner.token);
+        },
+        end(signal: AbortSignal | undefined) {
+            if (live && signal && dispatch.claims.get(signal) === owner.token) dispatch.claims.set(signal, null);
+        },
+        dispose() {
+            if (!live) return;
+            live = false;
+            release(dispatch, registry, owner);
+        },
+    };
 }
 
 /** Each extension owns its finalizer, even when several sessions share a runtime. */
 export function installRequestOverlay(registry: ModelRegistry, overlay: RequestOverlay): () => void {
-    const dispatch = getDispatch(registry);
+    const { dispatch, owner } = retain(registry, true);
     dispatch.overlays.add(overlay);
+    let live = true;
     return () => {
-        if (dispatch.overlays.delete(overlay)) release(dispatch);
+        if (!live) return;
+        live = false;
+        dispatch.overlays.delete(overlay);
+        release(dispatch, registry, owner);
     };
 }
 
@@ -181,12 +276,16 @@ export function installResponsesLayer(
     if (externallyOwned(registry, providerId)) return { status: "conflict" };
     if (!registry.getProvider(providerId)?.getModels().some(matches)) return { status: "no-model" };
 
-    const dispatch = getDispatch(registry);
-    const { providers } = dispatch;
-    let layers = providers.get(providerId);
-    if (!layers) providers.set(providerId, layers = new Map());
-    if (layers.has(feature)) return { status: "conflict" };
-    const layer = { matches, transform, project: projectContext };
+    const { dispatch, owner } = retain(registry, true);
+    let routes = dispatch.providers.get(providerId);
+    if (!routes) dispatch.providers.set(providerId, routes = new Map());
+    let layers = routes.get(owner.token);
+    if (!layers) routes.set(owner.token, layers = new Map());
+    if (layers.has(feature)) {
+        release(dispatch, registry, owner);
+        return { status: "conflict" };
+    }
+    const layer = { revision: ++dispatch.revision, matches, transform, project: projectContext };
     layers.set(feature, layer);
     return {
         status: "installed",
@@ -194,9 +293,9 @@ export function installResponsesLayer(
         dispose() {
             if (layers.get(feature) !== layer) return;
             layers.delete(feature);
-            if (layers.size) return;
-            providers.delete(providerId);
-            release(dispatch);
+            if (!layers.size) routes.delete(owner.token);
+            if (!routes.size) dispatch.providers.delete(providerId);
+            release(dispatch, registry, owner);
         },
     };
 }

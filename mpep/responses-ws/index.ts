@@ -1,8 +1,9 @@
 import { join } from "node:path";
-import { registerSessionResourceCleanup, type Api, type Model, type StreamOptions } from "@earendil-works/pi-ai";
+import type { Api, Model, StreamOptions } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
+import { onResponsesSession } from "../shared/responses-owner.ts";
 import { loadWsRules, type WsRules } from "./config.ts";
 import { createWsFetch } from "./fetch-adapter.ts";
 import { installResponsesOverlay, type Installation } from "./provider-overlay.ts";
@@ -16,11 +17,11 @@ export function shouldUseWs(model: Model<Api>, rules: WsRules): boolean {
 }
 
 export default function responsesWsExtension(pi: ExtensionAPI): void {
-    if (!isPluginEnabled("responses-ws")) return;
+    if (!isPluginEnabled("responses-ws")) return onResponsesSession(pi);
 
     let disposeSession: (() => void) | undefined;
     let reconcile: (() => void) | undefined;
-    pi.on("session_start", async (_event, ctx) => {
+    onResponsesSession(pi, async ctx => {
         disposeSession?.();
         const sessionId = ctx.sessionManager.getSessionId();
         const pool = new ResponsesWsPool();
@@ -32,15 +33,11 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
         const dispose = () => {
             if (!active) return;
             active = false;
-            unregisterCleanup();
             reconcile = undefined;
             for (const installation of overlays.values()) installation.dispose();
             overlays.clear();
             pool.dispose();
         };
-        const unregisterCleanup = registerSessionResourceCleanup((ownerId) => {
-            if (ownerId === undefined || ownerId === sessionId) dispose();
-        });
         disposeSession = dispose;
 
         let rules: WsRules;
@@ -116,7 +113,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
             }
         };
         reconcile();
-    });
+    }, () => disposeSession?.());
 
     // A login or a catalog refresh can make a previously missing route usable.
     pi.on("before_agent_start", () => reconcile?.());

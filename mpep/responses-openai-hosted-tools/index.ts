@@ -1,5 +1,4 @@
 import { join } from "node:path";
-import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import {
     getAgentDir,
     type ExtensionAPI,
@@ -8,6 +7,7 @@ import {
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
+import { onResponsesSession } from "../shared/responses-owner.ts";
 import { CitationCollector } from "./citations.ts";
 import {
     emptyHostedToolsRules,
@@ -22,7 +22,7 @@ import { installHostedToolsRouting, type HostedVideoBridge } from "./request-rou
 import { installVideoTools } from "./video-tools.ts";
 
 export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionAPI): Promise<void> {
-    if (!isPluginEnabled("responses-openai-hosted-tools")) return;
+    if (!isPluginEnabled("responses-openai-hosted-tools")) return onResponsesSession(pi);
 
     const inactiveRules = emptyHostedToolsRules();
     let rules: HostedToolsRules = inactiveRules;
@@ -36,7 +36,6 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     type Installed = Extract<ReturnType<typeof installHostedToolsRouting>, { status: "installed" }>;
     const routing = new Map<string, Installed>();
     const warned = new Set<string>();
-    let unregisterCleanup: (() => void) | undefined;
     const videoTools = installVideoTools(pi, () => rules);
 
     const clearPendingResults = () => {
@@ -51,8 +50,6 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     };
 
     const reset = () => {
-        unregisterCleanup?.();
-        unregisterCleanup = undefined;
         videoTools.resetSession();
         generation++;
         rules = inactiveRules;
@@ -74,17 +71,9 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const collectorKey = (provider: string, model: string) =>
         JSON.stringify([provider, model]);
 
-    pi.on("session_start", async (_event, ctx) => {
+    onResponsesSession(pi, async ctx => {
         reset();
         const startupGeneration = generation;
-        const owner = ctx.sessionManager.getSessionId();
-        // SDK disposal need not emit session_shutdown. Detach without calling
-        // the now-stale extension API, including during an asynchronous load.
-        unregisterCleanup = registerSessionResourceCleanup(id => {
-            if (id !== undefined && id !== owner) return;
-            reset();
-            video?.dispose();
-        });
         try {
             const loaded = await loadHostedToolsRules(join(getAgentDir(), "models.json"));
             // A newer startup or shutdown can supersede the asynchronous read.
@@ -101,6 +90,9 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         // Publish the loaded rules before routing. A missing route or bridge cannot
         // turn a configured native video model into a generic video fallback.
         videoTools.bindSession(ctx.modelRegistry);
+    }, () => {
+        reset();
+        video?.dispose();
     });
 
     pi.on("before_agent_start", (_event, ctx) => {

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model, Provider, StreamOptions } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { installResponsesOverlay } from "../../mpep/responses-ws/provider-overlay.ts";
+import { installRequestOverlay, registerResponsesOwner } from "../../mpep/shared/request-overlay.ts";
 
 const provider = "openai";
 const virtualId = "mpep-offline-route";
@@ -232,4 +233,92 @@ test("Responses overlay: conflicts and stale disposal respect other registration
     registry.registerProvider(provider, { name: "External config" });
     assert.equal(install(registry, "ws").status, "conflict");
     assert.equal(registry.getRegisteredProviderConfig(provider)?.name, "External config");
+});
+
+test("Responses overlay: select one owner before composing signals, including retained providers", async t => {
+    const { registry: a, runtime, physical } = await offlinePi(t);
+    const { ModelRegistry } = await import("@earendil-works/pi-coding-agent");
+    const { normalizeContext } = await import("@earendil-works/pi-ai");
+    const b = new ModelRegistry(runtime);
+    await runtime.setRuntimeApiKey(provider, "offline-openai");
+    const original = Reflect.get(runtime, "prepareRequest");
+    const left = registerResponsesOwner(a);
+    const right = registerResponsesOwner(b);
+    const first = new AbortController().signal;
+    const second = new AbortController().signal;
+    left.bind(first);
+    right.bind(second);
+    assert.equal(Reflect.get(runtime, "prepareRequest"), original);
+
+    const steps: string[] = [];
+    const add = (registry: ModelRegistry, feature: "ws" | "search", name: string) => {
+        const layer = installResponsesOverlay(registry, provider, feature, isResponses, (_model, options) => {
+            steps.push(name);
+            return options && { ...options, signal: new AbortController().signal };
+        });
+        assert.equal(layer.status, "installed");
+        return layer;
+    };
+    const aWs = add(a, "ws", "a-ws");
+    const aSearch = add(a, "search", "a-search");
+    const bSearch = add(b, "search", "b-search");
+    const bWs = add(b, "ws", "b-ws");
+    assert.equal(install(b, "ws").status, "conflict");
+    const detach = installRequestOverlay(a, {
+        matches: isResponses,
+        apply(_model, context, options, original) {
+            if (original?.signal === first && options?.signal !== first) steps.push("finalizer");
+            return { context, options };
+        },
+    });
+
+    // Split the same two steps as ModelRuntime.stream[Simple] so a route can
+    // be uninstalled between authentication and entry into the provider.
+    const prepare = async (signal?: AbortSignal) => {
+        const options: StreamOptions = {
+            signal,
+            fetch: async () => new Response('data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n', {
+                headers: { "content-type": "text/event-stream" },
+            }),
+        };
+        const prepared: { provider: Provider; model: Model<string>; options: StreamOptions } =
+            await Reflect.get(runtime, "prepareRequest").call(runtime, physical, options);
+        return async (entry: "stream" | "streamSimple" = "streamSimple") => {
+            const context = normalizeContext({ messages: [] });
+            const result = await prepared.provider[entry](prepared.model, context, { ...prepared.options }).result();
+            assert.equal(result.stopReason, "stop", result.errorMessage ?? "Offline provider failed");
+            return steps.splice(0);
+        };
+    };
+    const send = async (signal?: AbortSignal, entry?: "stream" | "streamSimple") => {
+        const dispatch = await prepare(signal);
+        return dispatch(entry);
+    };
+    assert.deepEqual(await send(first, "stream"), ["a-ws", "a-search", "finalizer"]);
+    assert.deepEqual(await send(second), ["b-search", "b-ws"]);
+    assert.deepEqual(await send(), []);
+    const collision = new AbortController().signal;
+    left.bind(collision);
+    right.bind(collision);
+    assert.deepEqual(await send(collision), []);
+
+    const retained = await prepare(first);
+    aWs.dispose();
+    const replacement = add(a, "ws", "replacement");
+    assert.deepEqual(await retained(), ["a-search", "finalizer"]);
+    aWs.dispose();
+    assert.ok(replacement.isCurrent());
+    const stale = await prepare(first);
+    aSearch.dispose();
+    replacement.dispose();
+    detach();
+    left.dispose();
+    assert.deepEqual(await stale("stream"), []);
+    assert.deepEqual(await send(first), []);
+    assert.deepEqual(await send(), []);
+    assert.deepEqual(await send(second), ["b-search", "b-ws"]);
+    bWs.dispose();
+    bSearch.dispose();
+    right.dispose();
+    assert.equal(Reflect.get(runtime, "prepareRequest"), original);
 });
