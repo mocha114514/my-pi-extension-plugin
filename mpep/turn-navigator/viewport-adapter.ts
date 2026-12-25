@@ -240,6 +240,12 @@ class ViewportAttachment {
 			}
 		}
 		const maxTop = Math.max(0, (lines?.length ?? 0) - viewportHeight);
+		// A reflow or dock resize can change the clamped landing without
+		// changing scrollTop. Do not pin the rail to a now distant turn.
+		if (this.selection) {
+			const anchor = this.anchors[this.selection.index];
+			if (!anchor || Math.min(anchor.row, maxTop) !== scrollTop) this.selection = undefined;
+		}
 		// Without an explicit selection, the last turn owns the end, even if its header
 		// is too short to cross the focus line.
 		const active =
