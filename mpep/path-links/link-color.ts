@@ -41,7 +41,6 @@ interface LinkScope {
 
 export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 	patches[patchSlot]?.();
-	const linkLabels = new WeakSet<InlineToken[]>();
 	// A token keeps its identity through Pi's cached re-renders and soft wraps.
 	const runIds = new WeakMap<InlineToken, number>();
 	let nextRunId = 0;
@@ -49,10 +48,7 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 		Markdown.prototype,
 		"renderInlineTokens",
 		function (next, tokens, styleContext) {
-			const context = linkLabels.has(tokens)
-				? withoutForeground(styleContext ?? this.getDefaultInlineStyleContext())
-				: styleContext;
-			if (!tokens.some((token) => token.type === "link")) return next(tokens, context);
+			if (!tokens.some((token) => token.type === "link")) return next(tokens, styleContext);
 
 			// Pi renders the label *before* resolving its href. Resolve once here so
 			// a missing target keeps exactly the surrounding text's foreground.
@@ -61,7 +57,7 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 			const theme = this.theme;
 			const fullscreen = scope?.fullscreen() ?? false;
 			const resolved = new Map<string, string | undefined>();
-			const added: InlineToken[][] = [];
+			const labels = new Set<InlineToken[]>();
 			const runs = new Map<string, LinkRun[]>();
 			for (const token of tokens) {
 				if (token.type !== "link" || token.href === undefined) continue;
@@ -87,10 +83,13 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 					entries.push({ id, href });
 					runs.set(url, entries);
 				}
-				if (!token.tokens || linkLabels.has(token.tokens)) continue;
-				linkLabels.add(token.tokens);
-				added.push(token.tokens);
+				if (token.tokens) labels.add(token.tokens);
 			}
+			// Pi recursively enters this instance for the original label array. Supply
+			// its style *before* the prototype chain can split math runs or clone <br>
+			// tokens. Restore the prior instance method even for nested links/errors.
+			const own = Object.getOwnPropertyDescriptor(this, "renderInlineTokens");
+			const renderInline = this.renderInlineTokens;
 			this.theme = {
 				...theme,
 				resolveLink: (href) => resolved.has(href) ? resolved.get(href) : theme.resolveLink?.(href),
@@ -103,11 +102,22 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 				},
 			};
 			try {
-				const rendered = next(tokens, context);
+				if (labels.size) {
+					this.renderInlineTokens = function (this: MarkdownInternals, children, inherited) {
+						const context = labels.has(children)
+							? withoutForeground(inherited ?? this.getDefaultInlineStyleContext())
+							: inherited;
+						return renderInline.call(this, children, context);
+					};
+				}
+				const rendered = next(tokens, styleContext);
 				return runs.size ? tagLinkRuns(rendered, runs) : rendered;
 			} finally {
 				this.theme = theme;
-				for (const label of added) linkLabels.delete(label);
+				if (labels.size) {
+					if (own) Object.defineProperty(this, "renderInlineTokens", own);
+					else Reflect.deleteProperty(this, "renderInlineTokens");
+				}
 			}
 		},
 	);

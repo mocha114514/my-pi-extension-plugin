@@ -26,6 +26,12 @@ interface NativeSelectionReader {
 	getActiveSelectionText?(): string | undefined;
 }
 
+// Only a projected editor layout carries these spans. They use the same
+// visual UTF-16 offsets as its rows, not screen cells or buffer offsets.
+interface SelectionLayout extends VisualLayout {
+	chips?: readonly (readonly { start: number; end: number }[] | undefined)[];
+}
+
 interface EditorInsertionInternals extends VisualEditor {
 	isInPaste: boolean;
 	pasteBuffer: string;
@@ -62,6 +68,11 @@ interface ClipboardRequest {
 }
 
 const clipboardContext = new AsyncLocalStorage<ClipboardRequest>();
+
+interface EditorBox {
+	rect: { x: number; y: number; width: number; height: number };
+	lineOffset?: number;
+}
 
 interface EditorRange {
 	startLine: number;
@@ -193,27 +204,39 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	// Only trust an actual editor hit. Matching a selected substring elsewhere
 	// in the UI against the input text can delete unrelated text on Ctrl+X.
-	private editorBoxFor(selection: NativeSelection): { x: number; y: number; width: number; height: number } | undefined {
+	private editorBox(): EditorBox | undefined {
+		return this.findComponentBox(Reflect.get(this.tui, "currentLayout")?.root, this);
+	}
+
+	private editorBoxFor(selection: NativeSelection): EditorBox | undefined {
 		if (selection.start.scrollView || selection.end.scrollView) return undefined;
-		const root = (this.tui as any).currentLayout?.root;
-		const rect = this.findComponentBox(root, this)?.rect;
-		if (!rect || selection.start.row < rect.y || selection.end.row >= rect.y + rect.height) return undefined;
-		return rect;
+		const box = this.editorBox();
+		if (!box) return undefined;
+		const { rect } = box;
+		if (selection.start.row < rect.y || selection.end.row >= rect.y + rect.height) return undefined;
+		return box;
 	}
 
 	private getEditorSelectionRange(): EditorRange | null {
 		const selection = this.selectionTui.getSelectionBounds?.();
 		if (!selection) return null;
-		const rect = this.editorBoxFor(selection);
-		if (!rect) return null;
+		const box = this.editorBoxFor(selection);
+		if (!box) return null;
+		// Pi clips a short dock around the cursor *after* the editor has scrolled.
+		// Native selection points are screen cells, not offsets into the rendered leaf.
+		const { rect, lineOffset = 0 } = box;
 		const layout = readEditorLayout(this);
 		const padding = editorPadding(this.getPaddingX(), rect.width);
 		const convert = (point: SelectionPoint, end: boolean) => this.cellToLogicalPos(
-			layout, point.row - rect.y, point.col - rect.x - padding, end, !!point.boundary,
+			layout, point.row - rect.y + lineOffset, point.col - rect.x - padding, end, !!point.boundary,
 		);
 		const start = convert(selection.start, false);
 		const end = convert(selection.end, true);
 		if (!start || !end || start.line > end.line || (start.line === end.line && start.col >= end.col)) return null;
+		// A wrapped chip can extend beyond the painted rows of a short dock.
+		// Finish snapping in buffer space, after rejecting empty padding drags.
+		start.col = this.chipBoundary(layout, start.line, start.col, false);
+		end.col = this.chipBoundary(layout, end.line, end.col, true);
 		const selected = this.insertionInternals.state.lines.slice(start.line, end.line + 1);
 		selected[selected.length - 1] = selected[selected.length - 1]!.slice(0, end.col);
 		selected[0] = selected[0]!.slice(start.col);
@@ -224,6 +247,19 @@ export class StylizedDesignEditor extends CustomEditor {
 			endCol: end.col,
 			selectedText: selected.join("\n"),
 		};
+	}
+
+	private chipBoundary(layout: SelectionLayout, line: number, col: number, end: boolean): number {
+		const map = layout[visualMaps]?.[line];
+		const chips = layout.chips?.[line];
+		if (!map || !chips) return col;
+		for (const chip of chips) {
+			const from = map.toLogical[chip.start]!;
+			const to = map.toLogical[chip.end]!;
+			if (col <= from) break;
+			if (col < to) return end ? to : from;
+		}
+		return col;
 	}
 
 	private cellToLogicalPos(
@@ -257,7 +293,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		if (!box) return undefined;
 		if (box.component === target) return box;
 		// Support container components (e.g. editorContainer.children includes target)
-		if (box.component?.children && Array.isArray(box.component.children) && box.component.children.includes(target)) {
+		if (!box.children?.length && Array.isArray(box.component?.children) && box.component.children.includes(target)) {
 			return box;
 		}
 		if (Array.isArray(box.children)) {
@@ -360,6 +396,12 @@ export class StylizedDesignEditor extends CustomEditor {
 	private getInternalSelectionRange(): EditorRange | null {
 		const sel = this.internalSelection;
 		if (!sel) return null;
+		// A transcript drag never reaches Editor.handleMouse. Check at both paint and
+		// edit time: a key can arrive before Pi paints the newly selected text.
+		if (this.selectionTui.getSelectionBounds?.()) {
+			this.internalSelection = null;
+			return null;
+		}
 		const lines = this.insertionInternals.state.lines;
 		if (lines.length === 0) {
 			this.internalSelection = null;
@@ -631,6 +673,14 @@ export class StylizedDesignEditor extends CustomEditor {
 		if (event.type === "press" || event.type === "click" || event.type === "wheel") {
 			if (event.type !== "wheel") this.version++;
 			this.cancelExit();
+		}
+		// Pi 1.11 paints lineOffset but sends leaf-relative mouse coordinates. Do
+		// not translate events that a host or another layer has already corrected.
+		if (event.type === "click" || event.type === "wheel") {
+			const box = this.editorBox();
+			if (box?.lineOffset && event.y === event.screenY - box.rect.y) {
+				event = { ...event, y: event.y + box.lineOffset };
+			}
 		}
 		const baseResult = super.handleMouse(event);
 		if (baseResult) {

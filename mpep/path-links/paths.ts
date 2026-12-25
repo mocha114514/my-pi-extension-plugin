@@ -95,7 +95,17 @@ export function displayNameForUrl(raw: string): string {
 		const last = url.pathname.split("/").filter(Boolean).at(-1);
 		if (last) {
 			try {
-				return decodeURIComponent(last);
+				const decoded = decodeURIComponent(last);
+				// A label is re-lexed as Markdown. Keep structural/control escapes
+				// encoded; decoding ordinary Unicode (including CJK) is still useful.
+				if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(decoded)) return last;
+				// Only newly decoded punctuation matters. A literal underscore in
+				// the URL must not prevent decoding adjacent Unicode characters.
+				for (const escape of last.matchAll(/%([0-7][a-f0-9])/gi)) {
+					const char = String.fromCharCode(Number.parseInt(escape[1]!, 16));
+					if ("[]\\*_`~<>|$&".includes(char)) return last;
+				}
+				return decoded;
 			} catch {
 				return last;
 			}
@@ -509,9 +519,47 @@ function transformLine(line: string, mode: PathMarkdownMode): string {
 	return out;
 }
 
+interface CodeFence {
+	marker: string;
+	quotes: number;
+	indent: number;
+}
+
+// Scan block prefixes once, only in the Markdown transformer. In particular,
+// editor token detection must never invoke a Markdown lexer or parse a document.
+function blockPrefix(line: string, listIndent: number, fence?: CodeFence): { quotes: number; indent: number; body: string; list: boolean } {
+	let cursor = 0;
+	let quotes = 0;
+	let indent = 0;
+	let list = false;
+	while (cursor < line.length) {
+		const char = line[cursor];
+		if (char === " " || char === "\t") {
+			indent += char === " " ? 1 : 4 - indent % 4;
+			cursor++;
+		} else if ((fence && quotes >= fence.quotes) || (!list && indent >= listIndent + 4)) {
+			break;
+		} else if (char === ">") {
+			quotes++;
+			cursor++;
+			if (line[cursor] === " " || line[cursor] === "\t") cursor++;
+			indent = 0;
+		} else {
+			const marker = /^(?:[-+*]|\d{1,9}[.)])[ \t]/.exec(line.slice(cursor));
+			if (!marker) break;
+			list = true;
+			cursor += marker[0].length;
+			indent += marker[0].length;
+		}
+	}
+	return { quotes, indent, body: line.slice(cursor), list };
+}
+
 /** Rewrite path and URL tokens. The live transformer always supplies its renderer mode. */
 export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode = "fullscreen"): string {
-	let fence = "";
+	if (!/[\\/]|(?:https?:|mailto:|file:|www\.)/i.test(markdown)) return markdown;
+	let fence: CodeFence | undefined;
+	let listIndent = 0;
 	let mathDelimiter = "";
 	return markdown.split("\n").map((line) => {
 		if (mathDelimiter) {
@@ -519,14 +567,25 @@ export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode =
 			if (closing >= 0 && line.startsWith(mathDelimiter, closing) && !isEscaped(line, closing)) mathDelimiter = "";
 			return line;
 		}
+		// A quote or list can end an unclosed fence implicitly. Check the
+		// container boundary before considering a closing fence on this line.
+		let prefix = blockPrefix(line, listIndent, fence);
 		if (fence) {
-			const closing = /^ {0,3}(`{3,}|~{3,})[ \t\r]*$/.exec(line)?.[1];
-			if (closing?.[0] === fence[0] && closing.length >= fence.length) fence = "";
-			return line;
+			if (!line.trim() || (prefix.quotes >= fence.quotes && prefix.indent >= fence.indent)) {
+				const closing = /^(`{3,}|~{3,})[ \t\r]*$/.exec(prefix.body)?.[1];
+				if (prefix.quotes === fence.quotes && !prefix.list && prefix.indent <= fence.indent + 3 &&
+					closing?.[0] === fence.marker[0] && closing.length >= fence.marker.length) fence = undefined;
+				return line;
+			}
+			fence = undefined;
+			prefix = blockPrefix(line, listIndent);
 		}
-		const opening = /^ {0,3}(`{3,}(?!`)(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+		if (prefix.list) listIndent = prefix.indent;
+		else if (line.trim() && prefix.indent < listIndent) listIndent = 0;
+		if (prefix.indent >= listIndent + 4) return line;
+		const opening = /^(`{3,}(?!`)(?=[^`]*$)|~{3,})/.exec(prefix.body)?.[1];
 		if (opening) {
-			fence = opening;
+			fence = { marker: opening, quotes: prefix.quotes, indent: listIndent };
 			return line;
 		}
 		// On the same line, display delimiters can instead enclose inline math.

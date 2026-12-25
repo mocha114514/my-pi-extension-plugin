@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import type { ExtensionAPI, KeybindingsManager as AppBindings } from "@earendil-works/pi-coding-agent";
 import {
+	Container,
 	Editor,
 	getKeybindings,
 	getOsc8LinkAtColumn,
@@ -13,7 +14,10 @@ import {
 	setCapabilities,
 	setKeybindings,
 	stripTerminalSequences,
+	ScrollView,
+	Text,
 	TuiAltScreen,
+	VStack,
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
@@ -59,8 +63,11 @@ function fixture(t: TestContext, overrides: KeybindingsConfig = {}, width = 48, 
 	}, overrides) as AppBindings;
 	setKeybindings(bindings);
 	const terminal = new MemoryTerminal(width, height);
-	const tui = new TuiAltScreen(terminal, true, undefined, { copyOnSelect: false });
 	const copied: string[] = [];
+	const tui = new TuiAltScreen(terminal, true, undefined, {
+		copyOnSelect: false,
+		copySelection: async (text) => { copied.push(text); return true; },
+	});
 	const editor = new StylizedDesignEditor(tui, editorTheme, bindings, { paddingX: 1 }, {
 		copyText: async (text) => { copied.push(text); },
 	});
@@ -354,4 +361,155 @@ test("terminal-interaction: extension shortcuts win, remapped clear confirms twi
 	editor.handleInput(clearKey);
 	assert.equal(exits, 1);
 	assert.equal(editor.getText(), "keep");
+});
+
+for (const key of [ctrlC, ctrlX, "!"]) {
+	test("terminal-interaction: transcript drag supersedes Ctrl+A before repaint " + JSON.stringify(key), async (t) => {
+		const { editor, tui, terminal, draw, copied } = fixture(t);
+		const chat = new ScrollView(new Text("answer", 0, 0), { primary: true });
+		tui.setLayoutRoot(new VStack([{ component: chat, basis: 4 }, editor]));
+		editor.setText("unsent draft");
+		editor.handleInput(ctrlA);
+		draw();
+		terminal.drag(0, 0, 5);
+		editor.handleInput(key);
+		await tick();
+		assert.equal(editor.getText(), key === "!" ? "unsent draft!" : "unsent draft");
+		assert.deepEqual(copied, key === ctrlC ? ["answer"] : []);
+	});
+}
+
+for (const chips of [false, true]) {
+	test("terminal-interaction: clipped dock uses the painted row exactly once, chips=" + chips, async (t) => {
+		const { editor, tui, terminal, draw, copied } = fixture(t, {}, 64);
+		if (chips) t.after(installEditorPathChips(pathTheme));
+		const dock = new Container();
+		dock.addChild(editor);
+		tui.setLayoutRoot(new VStack([{ component: dock, basis: 3, shrink: 0 }]));
+		const lines = [image, "one", "two", "three", "four", "five", "six"];
+		editor.setText(lines.join("\n"));
+		// Editor scrolls by two; the dock clips three further rows (including its border).
+		assert.deepEqual(draw().slice(0, 3).map((row) => stripTerminalSequences(row).trim()), ["four", "five", "six"]);
+		terminal.drag(1, 0, 4);
+		editor.handleInput(ctrlX);
+		await tick();
+		assert.deepEqual(copied, ["four"]);
+		lines[4] = "";
+		assert.equal(editor.getText(), lines.join("\n"));
+		editor.setText(lines.join("\n"));
+		draw();
+		terminal.click(2, 1);
+		assert.deepEqual(editor.getCursor(), { line: 5, col: 1 });
+		tui.setLayoutRoot(dock);
+		draw();
+		terminal.drag(1, 1, 3);
+		editor.handleInput("Z");
+		lines[2] = "Z";
+		assert.equal(editor.getText(), lines.join("\n"));
+	});
+}
+
+// Inspect the composed frame, not just the logical range returned for editing.
+function highlightedText(row: string): string {
+	const inverse = /\x1b\[7m(.*?)\x1b\[27m/g;
+	return [...row.matchAll(inverse)].map((part) => stripTerminalSequences(part[1]!)).join("");
+}
+
+test("terminal-interaction: partial chip drags paint, copy and cut one whole path without its neighbours", async (t) => {
+	const { editor, terminal, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 72);
+	t.after(installEditorPathChips(pathTheme));
+	const input = "甲乙 " + image + " 丙丁";
+	editor.setText(input);
+	draw();
+	// The projected label occupies cells [6, 16). Drag entirely inside it.
+	terminal.drag(8, 1, 12);
+	assert.equal(highlightedText(draw()[1]!), "sample.png");
+	editor.handleInput(ctrlC);
+	await tick();
+	assert.deepEqual(copied, [image]);
+	assert.equal(editor.getText(), input);
+
+	draw();
+	terminal.drag(13, 1, 7);
+	assert.equal(highlightedText(draw()[1]!), "sample.png");
+	editor.handleInput(ctrlX);
+	await tick();
+	assert.deepEqual(copied, [image, image]);
+	assert.equal(editor.getText(), "甲乙  丙丁");
+	assert.deepEqual(editor.getCursor(), { line: 0, col: 3 });
+	editor.handleInput("\x1a");
+	assert.equal(editor.getText(), input);
+});
+
+test("terminal-interaction: only the intersected chip expands on delete, typing or bracketed paste", (t) => {
+	const { editor, terminal, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 72);
+	t.after(installEditorPathChips(pathTheme));
+	const input = "甲乙 " + image + " 丙丁";
+	for (const [from, to, key, expected] of [
+		[3, 8, "\x7f", "甲 丙丁"],
+		[17, 10, "\x1b[3~", "甲乙 丁"],
+		[9, 11, "Z", "甲乙 Z 丙丁"],
+		[11, 9, "\x1b[200~X\nY\x1b[201~", "甲乙 X\nY 丙丁"],
+		[3, 5, "Z", "甲Z" + image + " 丙丁"],
+	] as const) {
+		editor.setText(input);
+		draw();
+		terminal.drag(from, 1, to);
+		// Input can arrive before Pi repaints the selection.
+		editor.handleInput(key);
+		assert.equal(editor.getText(), expected);
+		editor.handleInput("\x1a");
+		assert.equal(editor.getText(), input);
+	}
+});
+
+test("terminal-interaction: reverse multiline drag snaps both paths, including equal names", async (t) => {
+	const { editor, terminal, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 72);
+	t.after(installEditorPathChips(pathTheme));
+	const other = image.replace("project", "second");
+	const input = "甲 " + image + " 尾\n中 " + other + " 末";
+	editor.setText(input);
+	draw();
+	terminal.drag(7, 2, 6, 1);
+	const rows = draw();
+	assert.equal(highlightedText(rows[1]!).trimEnd(), "sample.png 尾");
+	assert.equal(highlightedText(rows[2]!).trimStart(), "中 sample.png");
+	editor.handleInput(ctrlX);
+	await tick();
+	assert.deepEqual(copied, [image + " 尾\n中 " + other]);
+	assert.equal(editor.getText(), "甲  末");
+	editor.handleInput("\x1a");
+	assert.equal(editor.getText(), input);
+});
+
+test("terminal-interaction: selecting a visible fragment includes the scrolled-off part of the chip", async (t) => {
+	const { editor, terminal, draw, copied } = fixture(t, {}, 16);
+	t.after(installEditorPathChips(pathTheme));
+	const path = image.replace("sample", "abcdefghij".repeat(12));
+	editor.setText(path);
+	const frame = draw();
+	assert.ok(readEditorLayout(editor).rows.length > 5);
+	assert.equal(decodePathHref(getOsc8LinkAtColumn(frame[2]!, 3)), path);
+	terminal.drag(3, 2, 5);
+	editor.handleInput(ctrlX);
+	await tick();
+	assert.deepEqual(copied, [path]);
+	assert.equal(editor.getText(), "");
+});
+
+test("terminal-interaction: clicking a folded label still expands it for character-level edits", (t) => {
+	const { editor, terminal, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 72);
+	t.after(installEditorPathChips(pathTheme));
+	const input = "中 " + image + " end";
+	editor.setText(input);
+	assert.equal(stripTerminalSequences(draw()[1]!).trim(), "中 sample.png end");
+	terminal.click(6, 1);
+	assert.equal(stripTerminalSequences(draw()[1]!).trim(), input);
+	const label = 4 + image.indexOf("sample");
+	terminal.drag(label + 3, 1, label + 1);
+	assert.equal(highlightedText(draw()[1]!), "amp");
+	editor.handleInput("Z");
+	assert.equal(editor.getText(), input.replace("sample", "sZle"));
+	editor.handleInput("\x1a");
+	assert.equal(editor.getText(), input);
 });

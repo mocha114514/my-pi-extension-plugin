@@ -147,6 +147,19 @@ test("path-links: a single editor chip spanning visual rows expands only once", 
 		terminal.drag(0, 1, 2, rows.length);
 		await tui.copyActiveSelectionToClipboard();
 		assert.deepEqual(copied, [target]);
+
+		// Selecting only two cells of the second visual row must also paint
+		// the other fragments and still emit exactly one path on native copy.
+		terminal.drag(3, 2, 2);
+		tui.renderNow();
+		const selected = tui.getScreenLines().slice(1, rows.length + 1).map((row) => {
+			const span = /\x1b\[7m(.*?)\x1b\[27m/.exec(row);
+			assert.ok(span);
+			return stripTerminalSequences(span[1]!).trim();
+		});
+		assert.equal(selected.join(""), "this-is-a-very-long-image-name.png");
+		await tui.copyActiveSelectionToClipboard();
+		assert.deepEqual(copied, [target, target]);
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
@@ -269,4 +282,88 @@ test("path-links: private targets require a local path and an attached opener", 
 	}
 	fullscreen = false;
 	assert.equal(getOsc8LinkAtColumn(render("[x](mpep-path:src%2Fmain.ts)").render(80)[0]!, 0), undefined);
+});
+
+test("path-links: nested and streaming code is opaque, prose resumes after the container", () => {
+	const code = "cat ./src/example/file.ts --help";
+	const prose = "open ./src/example/file.ts here";
+	const rewritten = transformPathMarkdown(prose);
+	assert.match(rewritten, /mpep-path:/);
+	for (const block of [
+		["> ```shell", "> " + code, "> ```"],
+		["> > ~~~~", "> > " + code, "> > ~~~~"],
+		["1. item", "", "   - ```shell", "     " + code, "     ```"],
+		["    " + code], ["\t" + code], ["    - " + code],
+		["> ~~~", "> " + code],
+	]) {
+		const source = block.join("\n");
+		assert.equal(transformPathMarkdown(source + "\n\n" + prose), source + "\n\n" + rewritten);
+	}
+	const pending = "- ~~~js\n  " + code;
+	assert.equal(transformPathMarkdown(pending), pending);
+});
+
+test("path-links: decoded labels cannot introduce controls or Markdown; OSC and copy retain the URL", (t) => {
+	t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+	for (const label of ["a%0Ab", "a%1B%5B31mb", "%2Ax%2A", "a%7Cb", "%E4%B8%AD%E6%96%87"]) {
+		const url = "https://example.org/" + label;
+		const lines = render("`" + url + "`").render(96);
+		assert.equal(lines.length, 1);
+		const line = lines[0]!;
+		assert.equal(stripTerminalSequences(line).trim(), label.startsWith("%E4") ? "中文" : label);
+		assert.equal(getOsc8LinkAtColumn(line, 0), url);
+		assert.equal(copy(line), url);
+	}
+});
+
+for (const linksFirst of [true, false]) {
+	test("path-links: label style precedes token splitting, linksFirst=" + linksFirst, (t) => {
+		const installLinks = () => installMarkdownLinkColor({ fullscreen: () => true });
+		const enhance = () => setupMarkdownEnhancements({ registerMarkdownTransformer() {} } as unknown as ExtensionAPI);
+		const first = linksFirst ? installLinks() : enhance();
+		const second = linksFirst ? enhance() : installLinks();
+		t.after(first);
+		t.after(second);
+		const url = "https://example.org/label";
+		const labels: string[] = [];
+		const style = theme();
+		style.link = (value) => { labels.push(value); return value; };
+		const md = new Markdown("[alpha <br> beta](" + url + ") [a $x$ b](" + url + ")", 0, 0, style, {
+			color: (text) => "\x1b[31m" + text + "\x1b[39m",
+		});
+		const rows = md.render(96);
+		assert.equal(labels.length, 2);
+		assert.match(stripTerminalSequences(labels[0]!), /alpha\nbeta/);
+		assert.doesNotMatch(labels.join(""), /\x1b\[31m/);
+		assert.equal(getOsc8LinkAtColumn(rows[0]!, 0), url);
+		assert.equal(Object.hasOwn(md, "renderInlineTokens"), false);
+		first();
+		md.invalidate();
+		assert.equal(getOsc8LinkAtColumn(md.render(96)[0]!, 0), url);
+	});
+}
+
+test("path-links: hover treats decoded file names as plain text without changing activation", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const terminal = new MemoryTerminal(100, 12);
+	const opened: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, { openUrl: (url) => opened.push(url) });
+	const interaction = installPathLinkInteraction({ theme: pathTheme });
+	const href = fileUrl + "%1B%5B31m_suffix";
+	tui.addChild(render("[file](<" + href + ">)"));
+	tui.start();
+	t.after(() => {
+		interaction.dispose();
+		tui.stop({ preserveScreen: true });
+	});
+	assert.ok(interaction.attach(tui));
+	tui.renderNow();
+	terminal.input!("\x1b[<35;1;1M");
+	t.mock.timers.tick(160);
+	tui.renderNow();
+	const preview = tui.getScreenLines().slice(1).join("");
+	assert.doesNotMatch(preview, /\x1b\[31m_suffix/);
+	assert.match(stripTerminalSequences(preview), /\[31m_suffix/);
+	terminal.click(0, 0);
+	assert.deepEqual(opened, [href]);
 });

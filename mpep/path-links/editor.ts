@@ -24,6 +24,7 @@ import {
 	type VisualRow,
 } from "../shared/editor/visual-map.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
+import { installChipSelection } from "./editor-selection.ts";
 import { collapseLineVisual, encodePathHref, findCollapsibleTokens, identifyLink } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
@@ -164,12 +165,9 @@ function decorateRow(
 		const to = renderedOffset(end);
 		const text = rendered.slice(from, to);
 		const link = hyperlink(theme.fg("mdLink", `\x1b[4m${text}\x1b[24m`), chip.href);
-		// Each fragment is rendered separately; only fragments of the same
-		// logical chip may collapse into a single path during native drag copy.
-		const wrapped = chip.start < row.startCol || chip.end > rowEnd;
-		output += rendered.slice(offset, from) + (wrapped
-			? identifyLink(link, `chip-${row.logicalLine}-${chip.start}`)
-			: link);
+		// A selection can start in any fragment. Give even a one-row chip
+		// its own identity, independent of the URL and surrounding prose.
+		output += rendered.slice(offset, from) + identifyLink(link, `chip-${row.logicalLine}-${chip.start}`);
 		offset = to;
 	}
 	return output + rendered.slice(offset);
@@ -246,12 +244,35 @@ export function installEditorPathChips(theme: () => PathTheme): () => void {
 	};
 	try {
 		installLayers(proto, theme, layers);
+		layers.push(installChipSelection());
 	} catch {
 		dispose();
 		return () => {};
 	}
 	patches[patchSlot] = dispose;
 	return dispose;
+}
+
+// The plain editor can be used without terminal-interaction. Pi clips the dock
+// around its cursor, but its mouse dispatch still uses the unclipped box origin.
+function paintedClickRow(editor: EditorInternals, event: TuiMouseEvent): number {
+	interface Box {
+		component: object & { children?: object[] };
+		rect: { y: number };
+		lineOffset?: number;
+		children: Box[];
+	}
+	function find(box: Box): Box | undefined {
+		if (box.lineOffset && (box.component === editor || box.component.children?.includes(editor))) return box;
+		for (const child of box.children) {
+			const hit = find(child);
+			if (hit) return hit;
+		}
+	}
+	const root = Reflect.get(editor.tui, "currentLayout")?.root;
+	const box = root && find(root);
+	// A subclass may already have applied this offset before calling super.
+	return box?.lineOffset && event.y === event.screenY - box.rect.y ? event.y + box.lineOffset : event.y;
 }
 
 function installLayers(proto: object, theme: () => PathTheme, layers: (() => void)[]): void {
@@ -313,10 +334,13 @@ function installLayers(proto: object, theme: () => PathTheme, layers: (() => voi
 	wrap<EditorInternals, [TuiMouseEvent], TuiMouseEventResult | undefined>(
 		proto, "handleMouse", function (next, event) {
 			// Autocomplete, borders, drag and wheel remain Pi's responsibility.
-			if (event.type !== "click" || event.button !== "left" || event.y <= 0 || event.y > this.renderedVisibleLineCount) {
-				return next(event);
-			}
+			if (event.type !== "click" || event.button !== "left") return next(event);
 			const previous = painted.get(this);
+			if (previous) {
+				const y = paintedClickRow(this, event);
+				if (y !== event.y) event = { ...event, y };
+			}
+			if (event.y <= 0 || event.y > this.renderedVisibleLineCount) return next(event);
 			const layout = readEditorLayout(this);
 			if (!layout[visualMaps]) return next(event);
 			const scroll = previous?.layout === layout ? previous.offset : this.scrollOffset;

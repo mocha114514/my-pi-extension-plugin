@@ -5,6 +5,7 @@ import {
 	type Component,
 	getOsc8LinkAtColumn,
 	type OverlayHandle,
+	replaceControlCharacters,
 	truncateToWidth,
 	TuiAltScreen,
 	type TUI,
@@ -33,7 +34,9 @@ class PathPreview implements Component {
 	private readonly theme: () => PathTheme;
 
 	constructor(path: string, theme: () => PathTheme) {
-		this.path = path.replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+		// File URLs can decode to control bytes. The preview is plain text;
+		// sanitizing it must not change the URL passed to Pi's opener.
+		this.path = replaceControlCharacters(path);
 		this.theme = theme;
 	}
 
