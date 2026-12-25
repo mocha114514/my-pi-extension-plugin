@@ -81,6 +81,8 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			"Ask one question of the local user or your direct parent agent. Returns immediately, not an answer.",
 			"Call once per question. Continue unrelated work; never guess a pending decision or treat it as approval.",
 			"When blocked, stop naturally without polling or claiming completion. Answers will resume the work.",
+			"If a local user's written reply seeks clarification or discussion instead of deciding, that choice remains pending, not approved.",
+			"Call ask again to address their specific concern and restate the choice in a new self-contained card, not in chat.",
 		].join(" "),
 		parameters: Type.Object({
 			question: Type.String({ minLength: 1, description: "One self-contained question." }),
