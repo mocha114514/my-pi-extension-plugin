@@ -145,16 +145,20 @@ export function planFrames(options: FrameOptions, source: MediaProbe): ReadFrame
 	if (crop && (crop.x + crop.width > source.width || crop.y + crop.height > source.height)) {
 		throw new Error(`crop must fit within the original ${source.width}x${source.height} pixels.`);
 	}
-	const { width, height } = crop ?? source;
-	const scale = MAX_EDGE / Math.max(width, height);
 	const transforms: Pick<ReadFramesOptions, "crop" | "size"> = {};
 	if (crop) transforms.crop = crop;
 	if (options.size) transforms.size = options.size;
-	else if (scale < 1) {
-		transforms.size = {
-			width: Math.max(1, Math.round(width * scale)),
-			height: Math.max(1, Math.round(height * scale)),
-		};
+	else {
+		// Keep the full crop on the rotated pixel grid. Fit its display ratio
+		// inside the old default bounds: wide pixels shrink height, tall pixels
+		// shrink width. Round only after applying both scale factors.
+		const { width, height } = crop ?? source;
+		const scale = Math.min(1, MAX_EDGE / Math.max(width, height));
+		const ratio = source.sampleAspectRatio;
+		const sar = ratio && Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+		const w = Math.max(1, Math.round(width * scale * Math.min(1, sar)));
+		const h = Math.max(1, Math.round(height * scale / Math.max(1, sar)));
+		if (w !== width || h !== height) transforms.size = { width: w, height: h };
 	}
 
 	if (frameIndices) return { frameIndices, ...transforms };

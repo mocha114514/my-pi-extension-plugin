@@ -3,6 +3,8 @@ export interface MediaProbe {
 	/** Full-resolution display pixels after rotation. Audio-only tracks report zero dimensions and FPS. */
 	width: number;
 	height: number;
+	/** Internal pixel width / height after rotation. Does not change the crop grid. */
+	readonly sampleAspectRatio?: number;
 	/** Nominal/average rate for display, never a frame-to-time conversion. */
 	sourceFps: number;
 	hasAudio: boolean;

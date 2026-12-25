@@ -7,6 +7,7 @@ interface Stream {
 	codec_type: string;
 	width?: number;
 	height?: number;
+	sample_aspect_ratio?: string;
 	avg_frame_rate?: string;
 	r_frame_rate?: string;
 	nb_frames?: string;
@@ -41,6 +42,18 @@ function frameRate(value?: string): number {
 	const [num, den = 1] = value.split("/").map(Number);
 	const rate = num / den;
 	return rate > 0 && Number.isFinite(rate) ? rate : 0;
+}
+
+/** ffprobe reports sample width:height on the encoded grid. Only right-angle
+ * rotations map those axes unambiguously to the crop grid. */
+function orientedSar(value: string | undefined, rotation: number): number | undefined {
+	if (typeof value !== "string" || rotation % 90 !== 0) return;
+	const match = /^([1-9]\d*):([1-9]\d*)$/.exec(value);
+	if (!match) return;
+	const width = Number(match[1]);
+	const height = Number(match[2]);
+	if (width === height || width > 0x7fff_ffff || height > 0x7fff_ffff) return;
+	return rotation % 180 === 0 ? width / height : height / width;
 }
 
 function durationOf(format: ProbeOutput["format"], streams: Stream[]): number {
@@ -93,15 +106,21 @@ export function parseProbe(data: Buffer): SourceInfo {
 		if (video && (!Number.isInteger(width) || !Number.isInteger(height)
 			|| width <= 0 || height <= 0 || width * height > MAX_PIXELS)) throw new Error();
 
+		const probe: MediaProbe = {
+			durationSeconds,
+			width,
+			height,
+			sourceFps: frameRate(video?.avg_frame_rate) || frameRate(video?.r_frame_rate),
+			hasAudio: !!audio,
+		};
+		// Pass a sizing hint to the selector without exposing a new metadata
+		// field in object spreads or serialized probe results.
+		const sar = orientedSar(video?.sample_aspect_ratio, rotation);
+		if (sar !== undefined) Object.defineProperty(probe, "sampleAspectRatio", { value: sar });
+
 		const frameCount = Number(video?.nb_frames);
 		return {
-			probe: {
-				durationSeconds,
-				width,
-				height,
-				sourceFps: frameRate(video?.avg_frame_rate) || frameRate(video?.r_frame_rate),
-				hasAudio: !!audio,
-			},
+			probe,
 			video: video && {
 				index: video.index,
 				legacyRotation,
@@ -123,7 +142,7 @@ export function parseProbe(data: Buffer): SourceInfo {
 export async function probeFile(ffprobe: string, file: string, signal?: AbortSignal): Promise<SourceInfo> {
 	const entries = [
 		"format=duration,start_time,format_name",
-		"stream=index,codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,start_time,duration,sample_rate,channels",
+		"stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,nb_frames,start_time,duration,sample_rate,channels",
 		"stream_disposition=attached_pic,timed_thumbnails,still_image",
 		"stream_side_data=rotation", "stream_tags=rotate",
 	];
