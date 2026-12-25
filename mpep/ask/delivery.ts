@@ -42,7 +42,8 @@ export class AskDelivery {
 	private compacting = false;
 	private navigating = false;
 	private waitingFor?: "controller" | "agent_start" | "context";
-	private projectedStop?: { reason: string; entryId?: string };
+	private projectedRun?: AbortSignal;
+	private projectedStop?: { reason: string; entryId?: string; recorded?: boolean };
 
 	constructor(
 		private readonly pi: Pick<ExtensionAPI, "sendMessage">,
@@ -73,6 +74,7 @@ export class AskDelivery {
 
 	resetLocal(): void {
 		for (const id of this.live.keys()) this.forget(id);
+		this.projectedRun = undefined;
 		this.projected.clear();
 		if (!this.held.size) this.stopProbe();
 	}
@@ -241,10 +243,45 @@ export class AskDelivery {
 		return details.source === route.source && details.taskId === route.taskId;
 	}
 
-	observeReply(reason: string, entryId?: string): void {
-		// message_end is provisional. turn_end supplies the persisted stop reason
-		// and the exact source ID even if another handler replaced the message.
-		if (this.steers.size || this.projected.size) this.projectedStop = { reason, entryId };
+	verifyProjection(messages: Message[]): void {
+		if (!this.projected.size) return;
+		// Pi runs this phase after all conversation-only transforms. Do not
+		// acknowledge an answer a later context handler removed or replaced.
+		// Projected batches normally sit at the tail of the request.
+		const absent = new Set(this.projected);
+		for (let i = messages.length - 1; i >= 0 && absent.size; i--) {
+			const message = messages[i];
+			if (message.role !== "custom" || message.customType !== ANSWERS) continue;
+			const id = confirmationId(message.details);
+			if (!id || !absent.has(id)) continue;
+			const batch = this.history.undelivered.get(id);
+			if (batch && message.content === answerNotice(batch).content) absent.delete(id);
+		}
+		for (const id of absent) {
+			this.projected.delete(id);
+			this.forget(id);
+		}
+		if (this.projected.size) this.projectedRun = this.ctx.signal;
+	}
+
+	messageEnded(message: Extract<Message, { role: "assistant" }>): void {
+		const run = this.projectedRun;
+		this.projectedRun = undefined;
+		if (!this.steers.size && !this.projected.size) return;
+		this.projectedStop = { reason: message.stopReason };
+		// Pi has not assigned the assistant entry ID yet. Leave a small witness
+		// on its parent path, never on the message or in the provider payload.
+		if (run && !run.aborted && run === this.ctx.signal && this.projected.size) {
+			this.projectedStop.recorded = this.history.recordSource(message, this.projected);
+		}
+	}
+
+	observeReply(reason: string, entryId: string): void {
+		// turn_end supplies the persisted stop reason and exact source ID even
+		// if another message_end handler replaced the provisional message.
+		if (this.steers.size || this.projected.size) {
+			this.projectedStop = { ...this.projectedStop, reason, entryId };
+		}
 	}
 
 	private settleProjection(): void {
@@ -279,10 +316,13 @@ export class AskDelivery {
 	}
 
 	agentSettled(aborted: boolean): void {
+		this.projectedRun = undefined;
 		if (aborted && this.projected.size) {
+			const stop = this.projectedStop;
 			this.projectedStop = undefined;
 			this.projected.clear();
 			this.steers.deferProjection();
+			if (stop?.recorded && stop.entryId) this.history.cancelSource(stop.entryId);
 		}
 		this.settleProjection();
 		// Preparation can abort before context. Do not strand that batch, or
@@ -309,6 +349,7 @@ export class AskDelivery {
 	}
 
 	project(messages: Message[]) {
+		this.projectedRun = undefined;
 		this.syncLocal();
 		this.settleProjection();
 		const present = new Set<string>();

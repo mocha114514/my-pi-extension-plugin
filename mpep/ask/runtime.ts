@@ -182,8 +182,9 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		}),
 		pi.on("agent_before_settle", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
 		pi.on("context", ({ messages }, ctx) => delivery(ctx)?.project(messages)),
+		pi.on("context_with_system", ({ messages }, ctx) => delivery(ctx)?.verifyProjection(messages)),
 		pi.on("message_end", ({ message }, ctx) => {
-			if (message.role === "assistant") delivery(ctx)?.observeReply(message.stopReason);
+			if (message.role === "assistant") delivery(ctx)?.messageEnded(message);
 			if (message.role === "custom") return delivery(ctx)?.guardAnswer(message);
 		}),
 		pi.on("agent_settled", (event, ctx) => {

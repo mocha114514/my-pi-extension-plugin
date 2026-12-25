@@ -259,3 +259,97 @@ test("Ask history: legacy local evidence survives, but RPC cards, malformed data
 	assert.equal(h.notices.length, 0);
 	return assert.rejects(h.reply(card.questionId, "never"), /No pending/);
 });
+
+const SOURCE = "mpep.ask.local-projection-source.v1";
+
+async function projectBatch(t: Parameters<typeof setup>[0]) {
+	const h = setup(t);
+	await h.ask("First?");
+	h.setIdle(false);
+	h.view().confirm(h.view().read()[0].questionId, "first answer");
+	const confirmationId = h.manager.getLeafId()!;
+	h.emit("turn_end", { context: { pendingMessages: [] } });
+	const messages = h.context();
+	assert.deepEqual(messages.map(m => m.content), [h.notices[0].content]);
+	return { h, messages, confirmationId };
+}
+
+test("Ask history: a private source binds only the first raw reply on the selected path", async t => {
+	const { h, messages, confirmationId } = await projectBatch(t);
+	const { manager } = h;
+	h.emit("context_with_system", { messages });
+	const reply = assistant("stop");
+	reply.responseId = "provider-reply";
+	reply.content = [{ type: "text", text: "private reply body" }];
+	const raw = structuredClone(reply);
+	h.emit("message_end", { message: reply });
+	assert.deepEqual(reply, raw);
+	const source = manager.getLeafEntry();
+	assert.ok(source?.type === "custom" && source.customType === SOURCE);
+	const data = source.data as { confirmations: string[]; fingerprint: string };
+	assert.deepEqual(Object.keys(data).sort(), ["confirmations", "fingerprint"]);
+	assert.deepEqual(data.confirmations, [confirmationId]);
+	assert.match(data.fingerprint, /^[a-f0-9]{64}$/);
+	const exact = manager.appendMessage(JSON.parse(JSON.stringify(raw)));
+	h.emit("session_tree");
+	assert.deepEqual(h.context(), []);
+
+	const outstanding = () => {
+		h.emit("session_tree");
+		assert.deepEqual(h.context().map(m => m.content), [messages[0].content]);
+	};
+	manager.branch(source.id);
+	outstanding();
+	for (const first of [
+		{ ...raw, responseId: "another" },
+		{ ...raw, timestamp: raw.timestamp + 1 },
+		{ ...raw, content: [{ type: "text" as const, text: "replacement" }] },
+		{ ...raw, stopReason: "error" as const },
+		{ ...raw, stopReason: "aborted" as const },
+		{ role: "user" as const, content: "a new request", timestamp: 2 },
+	]) {
+		manager.branch(source.id);
+		manager.appendMessage(first);
+		manager.appendMessage(raw); // A later identical success cannot rescue a mismatch.
+		outstanding();
+	}
+	manager.branch(source.id);
+	manager.appendCustomMessageEntry("other", "a different custom prompt", false);
+	manager.appendMessage(raw);
+	outstanding();
+	for (const edit of [null, { content: "changed" }]) {
+		manager.branch(exact);
+		manager.appendContextEdit(exact, edit);
+		manager.appendMessage(raw);
+		outstanding();
+	}
+	manager.branch(exact);
+	h.emit("session_tree");
+	assert.deepEqual(h.context(), [], "an edit on another branch does not revoke this reply");
+	await h.ask("Later?");
+	h.view().confirm(h.view().read()[0].questionId, "later answer");
+	h.emit("session_tree");
+	assert.deepEqual(h.context().map(m => m.content), [h.notices[1].content]);
+	manager.createBranchedSession(source.id);
+	h.start();
+	assert.deepEqual(h.context().map(m => m.content), [messages[0].content], "a fork before the reply has no proof");
+	assert.equal(h.notices.length, 2);
+});
+
+for (const outcome of ["removed", "error", "aborted", "cancelled after stop", "omitted length"] as const) {
+	test(`Ask history: an unconsumed projection survives replay (${outcome})`, async t => {
+		const { h, messages } = await projectBatch(t);
+		h.emit("context_with_system", { messages: outcome === "removed" ? [] : messages });
+		const reason = outcome === "aborted" || outcome === "error" ? outcome :
+			outcome === "omitted length" ? "length" : "stop";
+		const replyId = h.finish(reason);
+		if (outcome === "omitted length") h.manager.appendContextEdit(replyId, null);
+		h.emit("agent_settled", { aborted: outcome === "aborted" || outcome === "cancelled after stop" });
+		const recorded = outcome === "omitted length" || outcome === "cancelled after stop";
+		const sources = privateEntries(h.manager).filter(e => e.type === "custom" && e.customType === SOURCE);
+		assert.equal(sources.length, recorded ? 1 : 0);
+		h.emit("session_tree");
+		assert.deepEqual(h.context().map(m => m.content), [messages[0].content]);
+		assert.equal(h.notices.length, 1);
+	});
+}

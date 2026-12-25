@@ -143,6 +143,42 @@ for (const when of ["before receipt", "during threshold compaction"] as const) {
 		assert.equal(h.manager.getEntries().length, path.length);
 		assert.deepEqual(h.starts, [false]);
 		assert.deepEqual(h.errors, []);
+
+		// The ordinary steer is already formal. Return to its confirmation to
+		// exercise request-only recovery. Threshold delivery instead bridges the
+		// first continuation before Pi appends the passive message at turn_end.
+		if (when === "before receipt") {
+			const confirmation = path.find(e => e.type === "custom" && e.customType === "mpep.ask.local-confirmation.v1");
+			assert.ok(confirmation);
+			await h.session.navigateTree(confirmation.id);
+			await h.session.prompt("recover the outstanding answer");
+			assert.equal(h.requests.length, 3);
+			assert.equal(h.requests.at(-1)!.split(answer).length - 1, 1);
+		}
+		const delivered = h.manager.getBranch();
+		const sourcesOn = (entries: typeof path) => entries.filter(e =>
+			e.type === "custom" && e.customType === "mpep.ask.local-projection-source.v1",
+		);
+		if (when === "before receipt") assert.equal(sourcesOn(path).length, 0, "ordinary steer");
+		const sources = sourcesOn(delivered);
+		assert.equal(sources.length, 1);
+		const reply = delivered.findLast(e => e.type === "message" && e.message.role === "assistant");
+		assert.ok(reply);
+		assert.equal(reply.parentId, sources[0].id);
+		const count = h.requests.length;
+		await h.session.navigateTree(reply.id);
+		assert.equal(h.manager.getLeafId(), reply.id);
+		assert.equal(h.requests.length, count, "navigation cannot start a run");
+		await h.session.prompt("continue from the exact assistant node");
+		assert.equal(h.requests.length, count + 1);
+		assert.ok(!h.requests.at(-1)!.includes(answer), "the selected reply already saw the answer");
+
+		h.manager.createBranchedSession(reply.id);
+		await h.session.bindExtensions({ mode: "tui" });
+		await h.session.prompt("continue from a fork of the same node");
+		assert.equal(h.requests.length, count + 2);
+		assert.ok(!h.requests.at(-1)!.includes(answer), "fork must not require a later receipt");
+		assert.deepEqual(h.errors, []);
 	});
 }
 

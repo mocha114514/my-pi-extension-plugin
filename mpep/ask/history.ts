@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AskCard } from "../shared/ask.ts";
 
 export const ANSWERS = "mpep-ask-answers";
 const NESTED = "mpep.ask.local-source.v1";
 const CONFIRM = "mpep.ask.local-confirmation.v1";
 const PROJECTED = "mpep.ask.local-projection.v1";
+const SOURCE = "mpep.ask.local-projection-source.v1";
+const CANCELLED = "mpep.ask.local-projection-cancelled.v1";
 
 type Manager = ExtensionContext["sessionManager"];
 type Answer = { questionId: string; question: string; answer: string };
@@ -65,6 +68,16 @@ function successfulChild(entry: SessionEntry | undefined, childId: string): bool
 	return true;
 }
 
+// Use the same JSON representation Pi persists, including the provider, model,
+// timestamp, optional response ID, stop reason and full content. A replacement
+// that changes that representation must not inherit the original projection.
+function fingerprint(message: MessageEndEvent["message"]): string | undefined {
+	if (message.role !== "assistant" || !["stop", "toolUse", "length"].includes(message.stopReason) ||
+		!Number.isFinite(message.timestamp) || !text(message.provider) || !text(message.model) ||
+		!Array.isArray(message.content)) return;
+	return createHash("sha256").update(JSON.stringify(message)).digest("hex");
+}
+
 /** Local questions only. Replay never appends, queues mail or touches child routes. */
 export class AskHistory {
 	readonly waiting = new Map<string, Question>();
@@ -96,8 +109,55 @@ export class AskHistory {
 
 	restore(): void {
 		this.clear();
-		this.applyPath(this.manager.getBranch());
+		const path = this.manager.getBranch();
+		this.applyPath(path);
+		if (this.undelivered.size) this.recoverProjections(path);
 		this.leaf = this.manager.getLeafId();
+	}
+
+	/** A tree selection or fork can end at the reply, before its normal receipt.
+	 * Only replay needs this fallback. Live delivery still waits for turn_end
+	 * and settlement; a source alone is never a delivery acknowledgement. */
+	private recoverProjections(path: SessionEntry[]): void {
+		const invalid = new Set<string>();
+		let next: Extract<SessionEntry, { type: "message" }> | undefined;
+		for (let i = path.length - 1; i >= 0 && this.undelivered.size; i--) {
+			const entry = path[i];
+			if (entry.type === "context_edit") {
+				invalid.add(entry.targetId);
+			} else if (entry.type === "message") {
+				// Even an omitted, failed or unrelated message occupies the slot.
+				// Never search ahead for a different reply with the same digest.
+				next = !invalid.has(entry.id) && entry.message.role === "assistant" ? entry : undefined;
+			} else if (entry.type === "custom_message" || entry.type === "compaction" || entry.type === "branch_summary") {
+				next = undefined;
+			} else if (entry.type === "custom" && entry.customType === CANCELLED) {
+				if (record(entry.data) && text(entry.data.assistantId)) invalid.add(entry.data.assistantId);
+			} else if (entry.type === "custom" && entry.customType === SOURCE) {
+				const reply = next;
+				next = undefined;
+				const data = entry.data;
+				if (!reply || !record(data) || !text(data.fingerprint) || !Array.isArray(data.confirmations)) continue;
+				const ids = data.confirmations.filter(id =>
+					text(id) && this.undelivered.has(id) && this.successfulReply(reply.id, id),
+				);
+				if (!ids.length || fingerprint(reply.message) !== data.fingerprint) continue;
+				for (const id of ids) this.undelivered.delete(id);
+			}
+		}
+	}
+
+	recordSource(message: MessageEndEvent["message"], projected: ReadonlySet<string>): boolean {
+		const digest = fingerprint(message);
+		if (!digest) return false;
+		this.pi.appendEntry(SOURCE, { confirmations: [...projected], fingerprint: digest });
+		return true;
+	}
+
+	cancelSource(assistantId: string): void {
+		// A run can be cancelled after a successful message_end. Preserve that
+		// fact only on the path on which Pi actually reported the cancellation.
+		this.pi.appendEntry(CANCELLED, { assistantId });
 	}
 
 	private applyPath(path: SessionEntry[]): void {
