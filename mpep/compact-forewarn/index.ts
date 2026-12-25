@@ -12,6 +12,7 @@ import {
 } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
 import { buildCompactionCompletedNotice, NativeCompactionContinuation } from "./continuation.ts";
+import { WARNING_HEADER, WARNING_TYPE, WarningCycles } from "./warnings.ts";
 
 /**
  * Compact Forewarn (/m-ask)
@@ -57,7 +58,7 @@ const sharedState = globalThis as unknown as Record<symbol, boolean | undefined>
 function buildReminder(marginTokens: number, issuedAt: string): string {
 	return [
 		"<system-reminder>",
-		"This is an automated notice injected by the local environment (compact-forewarn extension), not a message from the user.",
+		WARNING_HEADER,
 		`This notice was issued at ${issuedAt}. It stays in the conversation history. Once any compaction has completed, every copy of this notice with an earlier timestamp is OBSOLETE — never act on it again; only the newest notice matters.`,
 		`A context compaction will trigger soon (approximately ${marginTokens.toLocaleString("en-US")} tokens remaining).`,
 		"To keep a sudden compaction from splitting an atomic piece of work, please:",
@@ -88,6 +89,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	let nativeOutcome: "completed" | "aborted" | undefined;
 	const nativeContinuation = new NativeCompactionContinuation();
 	const cursor = new CompactionCursor();
+	const warnings = new WarningCycles();
 	let checkFinalText = false;
 
 	// The legacy pending slot covers the compaction itself, not the gap between
@@ -282,6 +284,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 
 	const bindBranch = (ctx: ExtensionContext) => {
 		cursor.bind(ctx);
+		warnings.bind(ctx);
 		armed = false;
 		checkFinalText = false;
 		cancel("aborted");
@@ -325,7 +328,11 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (checkFinalText) checkForewarning(ctx, false);
 		checkFinalText = false;
 	});
-	pi.on("context", (_event, ctx) => observeCompaction(ctx, "boundary", false));
+	pi.on("context", ({ messages }, ctx) => {
+		observeCompaction(ctx, "boundary", false);
+		if (!messages.some(message => warnings.obsolete(message))) return;
+		return { messages: messages.filter(message => !warnings.obsolete(message)) };
+	});
 
 	pi.on("agent_settled", (event, ctx) => {
 		observeCompaction(ctx, "boundary", false);
@@ -372,7 +379,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		pi.appendEntry(ENTRY_TYPE, { tokens: usage.tokens, contextWindow: usage.contextWindow });
 		pi.sendMessage(
 			{
-				customType: "compact-forewarn-reminder",
+				customType: WARNING_TYPE,
+				details: warnings.details(),
 				content: buildReminder(marginTokens, new Date().toISOString()),
 				display: false,
 			},
@@ -386,6 +394,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	function observeCompaction(ctx: ExtensionContext, reason: string, willRetry: boolean): void {
 		const id = cursor.take(ctx);
 		if (!id) return;
+		warnings.bind(ctx);
 		const requestQueued = pending && !compactionStarted;
 		const supplement = nativeContinuation.observeCompaction({ id, reason, willRetry }, requestQueued);
 		if (requestQueued || supplement) {
