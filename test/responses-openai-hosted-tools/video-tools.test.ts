@@ -178,6 +178,19 @@ test("video tools: check the issuing message's model and current active tools fo
     assert.equal(hooks.canAttach(), false);
 });
 
+test("video tools: a skipped auxiliary projection cannot revoke the main request's grant", async () => {
+    const f = await fixture();
+    const baseline = f.prepare(history());
+    const main = { ...request, signal: new AbortController().signal };
+    const auxiliary = { ...request, signal: new AbortController().signal };
+    const projected = f.hooks.projectContext(physical, baseline, main, true);
+    assert.ok(f.names(projected).includes(attach));
+    assertAbsent(f.hooks.projectContext(physical, projected, auxiliary, false), attach);
+    f.reply(physical, "main", attach);
+    assert.equal(f.blocked(attach, "main"), false);
+    assert.equal(f.blocked(attach, "other"), true);
+});
+
 test("video tools: a missing route, skipped bridge or mismatched reply cannot authorize attachment", async () => {
     for (const selection of [physical, selected]) {
         const f = await fixture(selection);

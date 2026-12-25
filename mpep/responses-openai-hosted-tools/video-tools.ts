@@ -110,7 +110,8 @@ export function installVideoTools(
     ): TranscriptContext {
         // Summaries and cache warmers must never acquire a live attachment tool.
         if (!options?.onPayload || options.disableContinuation || !native(model)) return context;
-        if (request) request.projected = undefined;
+        // A skipped auxiliary request can filter its own copy, but it does not own the live grant.
+        if (bridgeReady && request) request.projected = undefined;
         const available = bridgeReady && attachmentActive() ? request : undefined;
         const messages = context.messages.map(message => message.role === "system"
             ? hideAttachment(message)
