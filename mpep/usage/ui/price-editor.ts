@@ -5,6 +5,8 @@ import {
 	type Component,
 	type Focusable,
 	Input,
+	Key,
+	matchesKey,
 	stripTerminalSequences,
 	Text,
 	type TuiMouseEvent,
@@ -94,11 +96,6 @@ export class PriceEditor implements Component, Focusable {
 	}
 
 	private commit(): void {
-		if (this.saving || this.disposed) return;
-		if (!this.loaded) {
-			if (this.error) this.options.close();
-			return;
-		}
 		const prices = {} as Prices;
 		for (const [index, field] of priceFields.entries()) {
 			const value = parsePrice(this.inputs[index].getValue());
@@ -134,13 +131,19 @@ export class PriceEditor implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
-		if (this.saving) return;
+		// A save may already have replaced the file. Let it settle before
+		// accepting another action; cancellation only discards an unsaved draft.
+		if (this.saving || this.disposed) return;
 		const match = (key: PriceKey) => this.options.matches(data, key);
 		if (match("tui.select.cancel")) {
-			this.commit();
+			this.options.close();
 			return;
 		}
 		if (!this.loaded) return;
+		if (matchesKey(data, Key.ctrl("s"))) {
+			this.commit();
+			return;
+		}
 		if (
 			match("tui.input.tab") ||
 			match("tui.select.down") ||
