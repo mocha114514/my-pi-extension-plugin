@@ -361,6 +361,28 @@ test("media routing: native wrapper runs first even when installed last and comp
 	assert.ok(parameters(googleRequest.context)?.audio);
 });
 
+test("media routing: an in-place Google hook cannot swap ID-less siblings after Pi conversion", async t => {
+	const name = "read_media";
+	const slot = (toolCallId: string, marker: number) => ({
+		toolCallId, toolName: name, positionalResult: "success" as const,
+		clips: [{ startSeconds: 0, mimeType: "audio/wav" as const, data: Buffer.from([marker]) }],
+	});
+	const f = fixture([[slot("old", 1)], [slot("a", 2), slot("b", 3)]]);
+	t.after(f.dispose);
+	const call = () => ({ functionCall: { name, args: { audio: true } } });
+	const reply = () => ({ functionResponse: { name, response: { output: "same" } } });
+	const payload = { contents: [
+		{ role: "model", parts: [call()] }, { role: "user", parts: [reply()] },
+		{ role: "model", parts: [call(), call()] }, { role: "user", parts: [reply(), reply()] },
+	] };
+	const { options } = await f.dispatch(google, f.prepare(), {
+		onPayload: () => { payload.contents[3].parts.reverse(); },
+	});
+	const final = await options.onPayload!(payload, google) as typeof payload;
+	assert.match(JSON.stringify(final.contents[1]), /AQ==/);
+	assert.deepEqual(final.contents[3], payload.contents[3]);
+});
+
 test("media routing: convert only the final payload and discard stale or mismatched callbacks", async t => {
 	const f = fixture([[{
 		toolCallId: "clip", toolName: "read_media",

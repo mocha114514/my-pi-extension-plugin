@@ -2,6 +2,7 @@ import type { Model, StreamOptions, TranscriptContext } from "@earendil-works/pi
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { installRequestOverlay, type RequestOverlay } from "../../shared/request-overlay.ts";
 import type { ToolAudioPlan, ToolAudioStore } from "../../shared/tool-audio.ts";
+import { applyGenerateContentAudio, captureGenerateContentAudio } from "../adapters/google.ts";
 import { getAudioAdapter } from "../adapters/index.ts";
 import type { MediaRules } from "../config.ts";
 import { mediaMode, samePhysical, type MediaPermissions } from "./permissions.ts";
@@ -45,11 +46,12 @@ export function installMediaRouting(
 			// payload; never store the converted request in its replay history.
 			const previous = options.onPayload;
 			const onPayload: NonNullable<StreamOptions["onPayload"]> = async (payload, requested) => {
+				const decorate = adapter === applyGenerateContentAudio ? captureGenerateContentAudio(payload) : adapter;
 				const replacement = await previous(payload, requested);
 				const finalized = replacement === undefined ? payload : replacement;
 				if (!live || !requested || !samePhysical(access.model, requested) ||
 					options.signal?.aborted || !route.current()) return finalized;
-				return adapter(finalized, plan);
+				return decorate(finalized, plan);
 			};
 			return { context, options: { ...options, onPayload } };
 		},

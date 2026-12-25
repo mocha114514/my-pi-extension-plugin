@@ -10,6 +10,7 @@ function slot(toolCallId: string, ...markers: number[]): ToolAudioSlot {
 	return {
 		toolCallId,
 		toolName: name,
+		positionalResult: "success",
 		clips: markers.map(marker => ({ startSeconds: 0, mimeType: "audio/wav", data: Buffer.from([marker]) })),
 	};
 }
@@ -63,6 +64,24 @@ test("Google GenerateContent: ID-less batches count earlier calls and silent par
 		}],
 	});
 	assert.equal(applyGenerateContentAudio(payload, plan.slice(1)), payload);
+});
+
+test("Google GenerateContent: silent slots also need positional evidence, including the outcome", () => {
+	const model = { role: "model", parts: [call(), call()] };
+	const payload = { contents: [model, { role: "user", parts: [reply(), reply()] }] };
+	const clip = slot("second", 2);
+	for (const positionalResult of [undefined, "error"] as const) {
+		const silent = { ...slot("first"), positionalResult };
+		assert.equal(applyGenerateContentAudio(payload, [[silent, clip]]), payload);
+	}
+	const error = { functionResponse: { name, response: { error: "failed" } } };
+	const failed = { contents: [model, { role: "user", parts: [error, reply()] }] };
+	const plan: ToolAudioSlot[][] = [[{ ...slot("first"), positionalResult: "error" }, clip]];
+	assert.deepEqual(applyGenerateContentAudio(failed, plan), {
+		contents: [model, { role: "user", parts: [
+			error, { functionResponse: { ...reply().functionResponse, parts: [inline("Ag==")] } },
+		] }],
+	});
 });
 
 test("Google GenerateContent: only Pi tool image turns may split a parallel result batch", () => {

@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolve as resolveModule } from "import-meta-resolve";
+import { runToolCall, type AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	normalizeContext,
 	type AssistantMessage,
 	type Message,
+	type Model,
 	type ToolCall,
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import { convertMessages } from "@earendil-works/pi-ai/api/google-shared";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { captureGenerateContentAudio } from "../../mpep/media-reader/adapters/google.ts";
+import { getMediaDeclaration } from "../../mpep/media-reader/tool/definition.ts";
 import type { MediaAccess } from "../../mpep/shared/media/access.ts";
 import type { MediaAudio } from "../../mpep/shared/media/index.ts";
 import { createToolAudioStore, type ToolAudioRef } from "../../mpep/shared/tool-audio.ts";
@@ -103,6 +109,65 @@ function scriptResult(id: string, ...childIds: string[]): ToolResultMessage {
 	};
 }
 
+for (const nested of [false, true]) {
+	test(`tool audio: Pi 1.11 validation and replay agree for ${nested ? "Codemode children" : "direct calls"}`, async () => {
+		// Use Pi's actual ctx.executeTool runner: it records the raw child arguments
+		// before runToolCall validates a copy. No sandbox or provider is needed.
+		const { NestedToolCallRunner } = await import(new URL(
+			"./core/nested-tool-calls.js", resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
+		).href);
+		const cases = [
+			[true, true], ["true", true], [1, true], ["1", true], ["TRUE", true],
+			[false, false], ["false", false], [0, false], ["0", false],
+			[undefined, undefined], [null, undefined], ["yes", "invalid"], [2, "invalid"],
+		] as const;
+		for (const [raw, expected] of cases) {
+			const { store, emit, finish, profile } = fixture();
+			const issued: ToolCall = {
+				...call("read"), arguments: { path: "synthetic.wav", ...(raw === undefined ? {} : { audio: raw }) },
+			};
+			const request = assistant(nested ? script("parent") : issued);
+			const executed: unknown[] = [];
+			const tool: AgentTool<any> = {
+				...getMediaDeclaration("full"), label: "Read Media",
+				async execute(id, args) {
+					executed.push(args.audio);
+					const refs = args.audio === true ? [store.register(id, audio, "audio")] : [];
+					return { content: result(id).content, details: refs.length ? { mpepAudio: refs } : {} };
+				},
+			};
+			const run = (toolCall: ToolCall, parentToolCallId?: string) => runToolCall(toolCall, {
+				tools: [tool], assistantMessage: request, context: { messages: [request], tools: [tool] },
+				afterToolCall: async ({ args, result, isError }) => {
+					emit("tool_result", {
+						toolCallId: toolCall.id, toolName: tool.name, parentToolCallId,
+						input: args, details: result.details, content: result.content, isError,
+					});
+					return undefined;
+				},
+			});
+			const runner = new NestedToolCallRunner({
+				getTools: () => [tool], isSequential: () => false, runToolCall: run,
+				emit: async (event: { type: string }) => { emit(event.type, event); },
+			});
+			const outcome = nested ? await runner.execute("parent", tool.name, issued.arguments) : await run(issued);
+			const label = `audio=${JSON.stringify(raw)}`;
+			assert.equal(outcome.isError, expected === "invalid", label);
+			assert.deepEqual(executed, expected === "invalid" ? [] : [expected], label);
+			const reply = finish(nested
+				? { ...scriptResult("parent"), nestedCalls: runner.takeRecord("parent").calls }
+				: { ...result(issued.id), details: outcome.result.details, isError: outcome.isError });
+			assert.equal(nested ? reply.nestedCalls?.calls[0].arguments?.audio : issued.arguments.audio, raw);
+			const refs = (reply.details as { mpepAudio?: ToolAudioRef[] })?.mpepAudio;
+			assert.equal(refs?.length ?? 0, expected === true ? 1 : 0, label);
+			profile.messages = [request, reply];
+			emit("agent_settled");
+			const plan = store.plan(normalizeContext({ messages: profile.messages }), full);
+			assert.deepEqual(plan[0][0].clips, expected === true ? [audio] : [], label);
+		}
+	});
+}
+
 test("tool audio: preserve entire batches and original IDs regardless of completion order", () => {
 	const { store, direct } = fixture();
 	const first = "same|fc_a";
@@ -133,6 +198,62 @@ test("tool audio: preserve entire batches and original IDs regardless of complet
 	assert.deepEqual(context.messages, messages);
 });
 
+// Exercise the actual Pi projection: missing results become trailing errors,
+// while present ones stay in transcript order even when all outputs are equal.
+function googleBatch(results: string[], requiresToolCallId = false) {
+	const { store, observe, finish, bind } = fixture();
+	const target = {
+		api: "google-generative-ai", provider: "google", id: "gemini-2.5-flash",
+		input: ["text", "image"], compat: { requiresToolCallId },
+	} as Model<"google-generative-ai">;
+	const replies = new Map([
+		["a", result("a")], ["b", bind("b", audio)], ["c", bind("c", soundtrack)],
+	]);
+	observe(result("parent/1", store.register("parent/1", soundtrack, "audio")), "parent");
+	const context = normalizeContext({ messages: [
+		assistant(call("old")), bind("old"),
+		assistant(call("a"), call("b"), call("c")), ...results.map(id => replies.get(id)!),
+		assistant(script("parent")), finish(scriptResult("parent", "parent/1")),
+	] });
+	const plan = store.plan(context, { model: target, mode: "full" });
+	const payload = { contents: convertMessages(target, context) };
+	const decorate = captureGenerateContentAudio(payload);
+	const updated = decorate(payload, plan) as typeof payload;
+	const responses = (body: typeof payload) => body.contents.flatMap(turn =>
+		turn.parts?.flatMap(part => part.functionResponse ? [part.functionResponse] : []) ?? [],
+	);
+	return {
+		wire: responses(payload),
+		clips: responses(updated).map(reply => reply.parts?.map(part => part.inlineData?.data) ?? []),
+	};
+}
+
+test("tool audio: Pi Google must not shift clips onto a sibling when it fills an omitted result", () => {
+	const { wire, clips } = googleBatch(["b", "c"]);
+	assert.ok(wire.every(response => response.id === undefined));
+	assert.deepEqual(wire[3].response, { error: "No result provided" });
+	assert.deepEqual(clips, [["AQI="], [], [], [], ["AwQ="]]);
+});
+
+test("tool audio: Pi Google skips only the reordered ID-less batch despite identical outputs", () => {
+	const { wire, clips } = googleBatch(["a", "c", "b"]);
+	assert.deepEqual(wire[2], wire[3]);
+	assert.deepEqual(clips, [["AQI="], [], [], [], ["AwQ="]]);
+});
+
+test("tool audio: Pi Google isolates duplicate results without dropping the surrounding batches", () => {
+	const { clips } = googleBatch(["a", "b", "b", "c"]);
+	assert.deepEqual(clips, [["AQI="], [], [], [], [], ["AwQ="]]);
+});
+
+test("tool audio: Pi Google preserves ordered namesakes, silent slots, nested calls and reordered IDs", () => {
+	const ordered = googleBatch(["a", "b", "c"]);
+	assert.deepEqual(ordered.clips, [["AQI="], [], ["AQI="], ["AwQ="], ["AwQ="]]);
+	const byId = googleBatch(["c", "b"], true);
+	assert.deepEqual(byId.wire.map(reply => reply.id), ["old", "c", "b", "a", "parent"]);
+	assert.deepEqual(byId.clips, [["AQI="], ["AwQ="], ["AQI="], [], ["AwQ="]]);
+});
+
 test("tool audio: recheck access against the registered source, not the result metadata", () => {
 	const { store, direct } = fixture();
 	const a = store.register("a", audio, "audio");
@@ -161,6 +282,9 @@ test("tool audio: reject text, unrequested audio, forged references and ambiguou
 		[request, { ...ok, details: undefined, content: [{ type: "text", text: JSON.stringify(ok.details) }] }],
 		[assistant({ ...call("a"), arguments: {} }), ok],
 		[assistant({ ...call("a"), arguments: { audio: false } }), ok],
+		[assistant({ ...call("a"), arguments: { audio: "false" } }), ok],
+		[assistant({ ...call("a"), arguments: { audio: "yes" } }), ok],
+		[assistant({ ...call("a"), arguments: { audio: 2 } }), ok],
 		[request, { ...ok, isError: true }],
 		[request, { ...ok, toolName: "bash" }],
 		[request, { ...ok, details: { mpepAudio: [null, { ...ref, version: 2 }] } }],
@@ -174,6 +298,19 @@ test("tool audio: reject text, unrequested audio, forged references and ambiguou
 	for (const messages of invalid) {
 		const plan = store.plan(normalizeContext({ messages }), full);
 		assert.ok(plan.every(batch => batch.every(slot => slot.clips.length === 0)));
+	}
+});
+
+test("tool audio: raw opt-in alone cannot bind a direct or nested receipt", () => {
+	const { store, emit, finish } = fixture();
+	for (const parentToolCallId of [undefined, "p"]) {
+		const id = parentToolCallId ? "p/1" : "direct";
+		const reply = result(id, store.register(id, audio, "audio"));
+		const ids = { toolName: reply.toolName, toolCallId: id, parentToolCallId };
+		emit("tool_result", { ...ids, details: reply.details, input: { audio: "true" }, isError: false });
+		emit("tool_execution_end", { ...ids, result: reply, isError: false });
+		finish(parentToolCallId ? scriptResult(parentToolCallId, id) : reply);
+		assert.equal(store.hasClips(), false);
 	}
 });
 

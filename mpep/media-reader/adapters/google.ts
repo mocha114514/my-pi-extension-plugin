@@ -1,4 +1,4 @@
-import type { ApplyToolAudio, ToolAudioSlot } from "../../shared/tool-audio.ts";
+import type { ApplyToolAudio, ToolAudioPlan, ToolAudioSlot } from "../../shared/tool-audio.ts";
 
 type WireObject = Record<string, unknown>;
 const WAV = "audio/wav";
@@ -23,14 +23,25 @@ function matchBatch(
 	results: WireObject[],
 	resultId: "id" | "call_id",
 ): readonly ToolAudioSlot[] | undefined {
-	if (!slots || slots.length !== calls.length || slots.length !== results.length) return;
+	if (!slots || slots.length !== calls.length) return;
 	if (!calls.every((call, i) => call.name === slots[i].toolName)) return;
 
 	const generateContent = resultId === "id";
 	if (generateContent && calls.every(call => call.id === undefined) && results.every(result => result.id === undefined)) {
-		return results.every((result, i) => result.name === slots[i].toolName) ? slots : undefined;
+		// Pi appends errors for missing calls. Names, counts and even identical
+		// output text cannot prove the remaining responses stayed in order.
+		const aligned = slots.length === results.length && results.every((result, i) => {
+			const slot = slots[i];
+			const value = result.response;
+			if (result.name !== slot.toolName || !isObject(value)) return false;
+			return "error" in value ? slot.positionalResult === "error"
+				: "output" in value && slot.positionalResult === "success";
+		});
+		// The batch boundary is known. Skip it without losing unrelated turns.
+		return aligned ? slots : [];
 	}
 
+	if (slots.length !== results.length) return;
 	const byId = new Map<string, ToolAudioSlot>();
 	for (const [i, call] of calls.entries()) {
 		const id = call.id;
@@ -100,8 +111,36 @@ function isToolImageTurn(content: WireObject | undefined): boolean {
 	});
 }
 
+interface BatchOrigin {
+	args: unknown[];
+	results: { response: WireObject; output: unknown }[];
+}
+
+/** Pi has already stripped IDs when earlier request hooks run. Keep the original
+ * argument and response identities across those hooks, even for identical text.
+ * Nothing is added to the payload or retained beyond this callback. */
+export function captureGenerateContentAudio(payload: unknown): ApplyToolAudio {
+	const origins: BatchOrigin[] = [];
+	if (isObject(payload) && isObjectList(payload.contents)) {
+		for (const { role, parts } of payload.contents) {
+			if (!isObjectList(parts)) continue;
+			if (role === "model") {
+				const args = parts.flatMap(({ functionCall }) => isObject(functionCall) ? [functionCall.args] : []);
+				if (args.length) origins.push({ args, results: [] });
+			} else if (role === "user") {
+				for (const { functionResponse } of parts) {
+					if (!isObject(functionResponse) || !isObject(functionResponse.response)) continue;
+					const { response } = functionResponse;
+					origins.at(-1)?.results.push({ response, output: response.output });
+				}
+			}
+		}
+	}
+	return (finalized, plan) => applyGenerateContentAudio(finalized, plan, origins);
+}
+
 /** Both Pi providers pass SDK parameters to onPayload before @google/genai serializes them. */
-export const applyGenerateContentAudio: ApplyToolAudio = (payload, plan) => {
+export function applyGenerateContentAudio(payload: unknown, plan: ToolAudioPlan, origins?: BatchOrigin[]): unknown {
 	if (!plan.length || !isObject(payload) || !isObjectList(payload.contents)) return payload;
 	const { contents } = payload;
 	let updated: WireObject[] | undefined;
@@ -132,8 +171,16 @@ export const applyGenerateContentAudio: ApplyToolAudio = (payload, plan) => {
 			groups.push({ index, parts: user.parts });
 		}
 
+		const origin = origins?.[batch];
 		const slots = matchBatch(plan[batch++], calls, results, "id");
 		if (!slots) return payload;
+		if (!slots.length) continue;
+		if (origins && calls[0].id === undefined) {
+			if (!origin || origin.args.length !== calls.length || origin.results.length !== results.length) continue;
+			if (!calls.every((call, i) => call.args === origin.args[i])) continue;
+			if (!origin.results.every(({ response, output }, i) =>
+				response === results[i].response && response.output === output)) continue;
+		}
 		let position = 0;
 		for (const group of groups) {
 			const nextParts = group.parts.map(part => {
@@ -151,7 +198,7 @@ export const applyGenerateContentAudio: ApplyToolAudio = (payload, plan) => {
 
 	if (!updated || batch !== plan.length) return payload;
 	return { ...payload, contents: updated };
-};
+}
 
 function withResultAudio(step: WireObject, slot: ToolAudioSlot): WireObject {
 	if (!slot.clips.length || step.is_error) return step;

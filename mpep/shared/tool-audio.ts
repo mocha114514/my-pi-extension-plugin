@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ToolCall, ToolResultMessage, TranscriptContext } from "@earendil-works/pi-ai";
+import { validateToolArguments, type ToolCall, type ToolResultMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionProjection } from "@earendil-works/pi-coding-agent";
 import type { MediaAccess } from "./media/access.ts";
 import type { MediaAudio } from "./media/index.ts";
@@ -29,6 +29,8 @@ export interface ToolAudioSlot {
 	toolCallId: string;
 	toolName: string;
 	clips: readonly MediaAudio[];
+	/** Present only for a unique result at this call's original batch position. */
+	positionalResult?: "success" | "error";
 	/** When present, one originating call ID per clip, in the same order. */
 	sourceToolCallIds?: readonly string[];
 }
@@ -74,6 +76,27 @@ function references(details: unknown): ToolAudioRef[] {
 	return [...refs.values()];
 }
 
+// Pi validates a copy for execution but keeps the original arguments in both
+// assistant and nested records. Recheck only the recorded flag with Pi's own
+// coercion rules. This never substitutes for the strict live tool_result check.
+const audioFlag = {
+	name: "read_media",
+	description: "",
+	parameters: { type: "object", properties: { audio: { type: "boolean" } } },
+};
+
+function requestedAudio(value: unknown): boolean {
+	if (typeof value !== "string" && typeof value !== "number") return value === true;
+	try {
+		const args = validateToolArguments(audioFlag, {
+			type: "toolCall", name: audioFlag.name, id: "replay", arguments: { audio: value },
+		});
+		return args.audio === true;
+	} catch {
+		return false;
+	}
+}
+
 /** Pi records children in invocation order, not completion order. Its bounded record
  * may omit arguments; in that case the live child hook still has to prove audio:true. */
 function successfulChildren(result: ToolResultMessage): Set<string> {
@@ -89,7 +112,7 @@ function successfulChildren(result: ToolResultMessage): Set<string> {
 		}
 		seen.add(call.id);
 		if (call.name === "read_media" && call.status === "ok" &&
-			(call.arguments === undefined || call.arguments?.audio === true)) {
+			(call.arguments === undefined || requestedAudio(call.arguments?.audio))) {
 			ids.add(call.id);
 		}
 	}
@@ -191,9 +214,9 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 		visit: (key: string, clip: BoundClip) => void,
 	): void {
 		if (!call.id || result?.toolName !== call.name || result.isError !== false) return;
-		if (call.name !== "codemode" && (call.name !== "read_media" || call.arguments?.audio !== true)) return;
 		const refs = references(result.details);
 		if (!refs.length) return;
+		if (call.name !== "codemode" && (call.name !== "read_media" || !requestedAudio(call.arguments?.audio))) return;
 		const children = call.name === "codemode" ? successfulChildren(result) : undefined;
 		for (const ref of refs) {
 			const clip = clips.get(ref.key);
@@ -338,9 +361,16 @@ export function createToolAudioStore(pi: ExtensionAPI, maxBytes = MAX_BOUND_BYTE
 			const batches: ToolAudioSlot[][] = [];
 			const replay = clips.size > 0 && (access.mode === "full" || access.mode === "audio-only");
 			visitBatches(context.messages, (calls, results) => {
+				// Map iteration preserves the real result order before Pi fills gaps.
+				// Keep this evidence separate from ID lookup, which allows reordering.
+				const ordered = results.size === calls.length ? results.values() : undefined;
 				batches.push(calls.map(call => {
 					const slot: ToolAudioSlot = { toolCallId: call.id ?? "", toolName: call.name, clips: [] };
 					if (!replay) return slot;
+					const atPosition = ordered?.next().value;
+					if (call.id && atPosition?.toolCallId === call.id && atPosition.toolName === call.name) {
+						slot.positionalResult = atPosition.isError ? "error" : "success";
+					}
 					const allowed: BoundClip[] = [];
 					visitClips(call, results.get(call.id), (key, clip) => {
 						if (access.mode !== "full" && clip.source !== "audio") return;
