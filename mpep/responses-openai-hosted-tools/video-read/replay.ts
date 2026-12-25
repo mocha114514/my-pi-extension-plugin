@@ -163,7 +163,7 @@ export class VideoStream {
             if (!final || item.type !== final.type || item.id !== final.id || item.call_id !== final.call_id ||
                 (native(item) && item.video_id !== final.video_id)) this.invalid = true;
         }
-        // Copy only sparse calls. Never mutate the adapter's event or replace
+        // Copy only sparse items. Never mutate the adapter's event or replace
         // nonempty terminal arguments that must pass the projection check.
         this.output = items.map((item, index) => {
             const namespace = this.namespaces.get(index);
@@ -171,6 +171,17 @@ export class VideoStream {
                 if (item.type !== "function_call" && item.type !== "custom_tool_call") this.invalid = true;
                 else if (item.namespace === undefined) item = { ...item, namespace };
                 else if (item.namespace !== namespace) this.invalid = true;
+            }
+            // Pi retains the opaque handle from output_item.done. The terminal
+            // snapshot can omit it or send null. Use only the validated slot and
+            // ID above, never the partial added item or any other reasoning field.
+            if (!this.invalid && item.type === "reasoning" && item.encrypted_content == null &&
+                typeof item.id === "string" && item.id && (item.status === undefined || item.status === "completed")) {
+                const done = this.done.get(index);
+                if (done && (done.status === undefined || done.status === "completed") &&
+                    typeof done.encrypted_content === "string" && done.encrypted_content) {
+                    return { ...item, encrypted_content: done.encrypted_content };
+                }
             }
             if (item.type === "function_call" && !item.arguments && this.inputs.get(index)) {
                 return { ...item, arguments: this.inputs.get(index) };

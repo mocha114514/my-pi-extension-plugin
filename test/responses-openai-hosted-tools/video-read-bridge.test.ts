@@ -329,6 +329,84 @@ test("video: done-only ordering, incomplete responses and normally terminated or
     assert.deepEqual(terminated.reads, [`probe:${path}`]);
 });
 
+test("video: sparse terminal reasoning preserves Pi's completed opaque fields on the stateless wire", async t => {
+    const { normalizeContext } = await import("@earendil-works/pi-ai");
+    const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
+    const route: Model<"openai-responses"> = {
+        ...model, api: "openai-responses", baseUrl: "https://fixture.invalid/v1", reasoning: true,
+        contextWindow: 32000, maxTokens: 1024,
+    };
+    const f = await fixture();
+    const id = await f.register();
+    await f.emit("agent_end");
+    await f.start();
+    const summary = [{ type: "summary_text", text: "Public fixture summary" }];
+    const items: Wire[] = [
+        { type: "reasoning", id: "rs_a", status: "completed", summary },
+        { type: "reasoning", id: "rs_b", summary: [] },
+        { type: "reasoning", id: "rs_c", summary: [] },
+        { type: "reasoning", id: "rs_d", summary: [] },
+    ];
+    // Only synthetic handles. A and B arrive on done, C only at completion,
+    // and D never receives a completed handle. Added is not a replay source.
+    const done = [
+        { ...items[0], encrypted_content: "opaque-a" }, { ...items[1], encrypted_content: "opaque-b" },
+        items[2], items[3], metadata(id),
+    ];
+    const output = [
+        items[0], { ...items[1], encrypted_content: null },
+        { ...items[2], encrypted_content: "opaque-c" }, items[3], metadata(id),
+    ];
+    const events = [
+        ...items.map((item, output_index) => ({
+            type: "response.output_item.added", output_index,
+            item: { ...item, status: "in_progress", summary: [], encrypted_content: "partial" },
+        })),
+        ...done.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })).reverse(),
+        { type: "response.completed", response: { id: "resp_sparse", status: "completed", output } },
+    ];
+    const before = f.events.length;
+    const sent: Wire[] = [];
+    const baseline: Wire[] = [];
+    async function round(frames: Wire[]) {
+        const messages = (await f.emit("context_with_system", { messages: f.history }))?.messages ?? f.history;
+        const context = normalizeContext({ messages: messages as Message[] });
+        return streamSimple(route, context, f.bridge.wrapOptions(route, {
+            ...f.original, apiKey: "offline", maxRetries: 0,
+            async onPayload(payload, requested) {
+                baseline.push(structuredClone(payload) as Wire);
+                return f.original.onPayload!(payload, requested);
+            },
+            async fetch(input, init) {
+                sent.push(await new Request(input, init).json() as Wire);
+                return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+                    headers: { "Content-Type": "text/event-stream" },
+                });
+            },
+        })).result();
+    }
+    const first = await round(events);
+    assert.equal(first.stopReason, "stop", first.errorMessage ?? "First response failed");
+    await f.emit("message_end", { message: first });
+    f.history.push(first);
+    assert.equal((await f.finish(first)).continue, true);
+    const reply = [
+        { type: "response.output_item.done", output_index: 0, item: answer },
+        { type: "response.completed", response: { id: "resp_answer", status: "completed", output: [answer] } },
+    ];
+    const last = await round(reply);
+    assert.equal(last.stopReason, "stop", last.errorMessage ?? "Continuation failed");
+    assert.deepEqual(last.content.filter(block => block.type === "text").map(block => block.text), ["Finished."]);
+    assert.deepEqual(f.events.slice(before), [...events, ...reply]);
+    assert.equal(sent[1].store, false);
+    const fields = (body: Wire) => body.input.filter((item: Wire) => item.type === "reasoning");
+    const expected = [done[0], done[1], output[2], items[3]];
+    assert.deepEqual(fields(baseline[1]), expected);
+    const count = (body: Wire) => fields(body).filter((item: Wire) => item.encrypted_content).length;
+    t.diagnostic(`opaque fields: Pi=${count(baseline[1])}, continuation=${count(sent[1])}`);
+    assert.deepEqual(fields(sent[1]), expected);
+});
+
 async function checkEffortSwitch(scenario: "off" | "forged" | "edited") {
     const { normalizeContext } = await import("@earendil-works/pi-ai");
     const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
