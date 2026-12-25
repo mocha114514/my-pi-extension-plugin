@@ -87,7 +87,12 @@ const readSchema = Type.Object({
 }, { additionalProperties: false });
 
 interface ListToolDetails {
+	// Read-only compatibility with tool results saved before compact details.
 	list?: ListState;
+	listId?: string;
+	revision?: number;
+	done?: number;
+	total?: number;
 	listNumber?: number;
 	historical?: boolean;
 }
@@ -97,19 +102,30 @@ interface ListHistoryDetails {
 	currentNumber?: number;
 }
 
+// The state entry already owns the entire document. Tool results also enter
+// history, so keep only the identity and counters used by the compact view.
+function listDetails(state: ListState) {
+	return {
+		listId: state.id,
+		revision: state.revision,
+		done: state.items.filter(item => item.done).length,
+		total: state.items.length,
+	};
+}
+
 function renderResult(
 	result: AgentToolResult<ListToolDetails>,
 	expanded: boolean,
 	theme: Theme,
 	failed: boolean,
 ): Text {
-	const state = result.details?.list;
+	const details = result.details;
+	const progress = details?.list ? listDetails(details.list) : details;
 	const text = expanded || failed
 		? result.content.filter(part => part.type === "text").map(part => part.text).join("\n")
-		: state ? t("list.progress", {
-			done: state.items.filter(item => item.done).length,
-			total: state.items.length,
-		}) : t("list.empty");
+		: progress?.done !== undefined && progress.total !== undefined
+			? t("list.progress", { done: progress.done, total: progress.total })
+			: t("list.empty");
 	return new Text(theme.fg(failed ? "error" : "dim", text), 0, 0);
 }
 
@@ -146,8 +162,7 @@ function requireList(store: ListStore): ListState {
 	return state;
 }
 
-function summary(state: ListState): string {
-	const done = state.items.filter(item => item.done).length;
+function summary(state: ListState, done: number): string {
 	const completion = new Map(state.items.map(item => [item.id, item.done] as const));
 	const ready = state.items.filter(item => !item.done && blockedBy(state, item, completion).length === 0);
 	return [
@@ -236,9 +251,10 @@ export function registerListTools(
 					break;
 			}
 			store.commit(next);
+			const details = listDetails(next);
 			return {
-				content: [{ type: "text", text: summary(next) }],
-				details: { list: next },
+				content: [{ type: "text", text: summary(next, details.done) }],
+				details,
 			};
 		},
 		renderCall: (args, theme) => new Text(theme.fg("accent", `list · ${args.action}`), 0, 0),
@@ -284,7 +300,7 @@ export function registerListTools(
 			return {
 				// Only the chosen view belongs in model-visible content; details serve the UI.
 				content: [{ type: "text", text: state ? selection + formatList(state, view) : "No checklist exists yet." }],
-				details: { list: state, listNumber, historical },
+				details: { ...(state && listDetails(state)), listNumber, historical },
 			};
 		},
 		renderCall: (args, theme) => new Text(theme.fg("accent",
