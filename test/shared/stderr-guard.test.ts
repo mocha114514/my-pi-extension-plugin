@@ -137,6 +137,133 @@ test("split UTF-8, CRLF and partial lines update the modal without inflating toa
 	assert.equal(buffer.getCount(), 2);
 });
 
+test("control sequences never reach a partial display or copy, at any string or UTF-8 split", () => {
+	const controls = [
+		"\x1b[38;5;214m", "\x1b[?25l", "\x1b[2K", "\x1b[1 q", "\x1b(B",
+		"\x1b]8;;fixture-中文\x1b\\", "\x1b]0;title\x07", "\x1b_private\x1b\\",
+		"\x1bPdata\x1b\\", "\x1b^private\x1b\\", "\x1bXprivate\x1b\\",
+		"\u009b31m", "\u009dtitle\u009c", "\u009fpayload\u009c",
+		"\x00\x08\x07\x7f", "\x1b[?25h",
+	];
+	for (const control of controls) {
+		for (const input of [control, Buffer.from(control)]) {
+			for (let cut = 0; cut <= input.length; cut++) {
+				const buffer = new StderrLogBuffer();
+				assert.equal(buffer.append("before"), 1);
+				const row = buffer.getEntries()[0];
+				for (const part of [input.slice(0, cut), input.slice(cut)]) {
+					assert.equal(buffer.append(part), 0);
+					assert.equal(row.plain, "before", `split ${cut} of ${JSON.stringify(control)}`);
+					assert.equal(buffer.toPlainText(), `[${row.timeStr}] before`);
+				}
+				assert.equal(buffer.append("中文 after\n"), 0);
+				assert.equal(row.plain, "before中文 after");
+				assert.equal(row.raw, `before${control}中文 after`);
+				assert.equal(buffer.toPlainText(), `[${row.timeStr}] before中文 after`);
+			}
+		}
+	}
+});
+
+test("CSI ends at its own final byte and preserves the following diagnostic", () => {
+	const buffer = new StderrLogBuffer();
+	buffer.append("start\x1b[?25lmessage\x1b[?25h OK\t中文\r");
+	buffer.append("\nnext\x1b[0m\n");
+	assert.deepEqual(buffer.getEntries().map(entry => entry.plain), ["startmessage OK\t中文", "next"]);
+});
+
+test("a split BEL terminator is captured once; the next standalone bell still forwards backpressure", async t => {
+	const { tui } = fakeTui();
+	const forwarded: unknown[][] = [];
+	const stream = {
+		isTTY: true,
+		write(...args: unknown[]) {
+			forwarded.push(args);
+			const callback = args.at(-1);
+			if (typeof callback === "function") callback();
+			return false;
+		},
+	} as unknown as typeof process.stderr;
+	const buffer = new StderrLogBuffer();
+	const release = installStderrInterceptor(() => tui, buffer, getTheme, stream);
+	t.after(release);
+	const modal = new StderrModalComponent({ tui, buffer, getTheme, onClose() {} });
+	t.after(() => modal.dispose());
+	const completed: string[] = [];
+	for (const bell of ["\x07", new Uint8Array([7])]) {
+		buffer.clear();
+		for (const part of ["left\x1b", "]0;", Buffer.from("private")]) {
+			stream.write(part);
+			assert.doesNotMatch(modal.render(80).join("\n"), /private|\]0;/);
+			assert.equal(buffer.getEntries()[0].plain, "left");
+			assert.equal(buffer.toPlainText(), `[${buffer.getEntries()[0].timeStr}] left`);
+		}
+		const captured = (error?: Error | null) => {
+			assert.equal(error, null);
+			completed.push("captured");
+		};
+		const forwardedBell = () => { completed.push("forwarded"); };
+		assert.equal(stream.write(bell, captured), true);
+		assert.equal(completed.length, 0);
+		await new Promise<void>(resolve => process.nextTick(resolve));
+		assert.equal(forwarded.length, 0);
+		assert.equal(stream.write(bell, forwardedBell), false);
+		assert.deepEqual(forwarded.pop(), [bell, forwardedBell]);
+		assert.deepEqual(completed.splice(0), ["captured", "forwarded"]);
+		stream.write("right\n");
+		assert.equal(buffer.getEntries()[0].plain, "leftright");
+	}
+});
+
+test("oversized controls stay discarded through termination; line and stream boundaries recover", () => {
+	for (const [start, end] of [["\x1b]0;", "\x07"], ["\x1b_", "\x1b\\"], ["\x1b[", "m"]]) {
+		const buffer = new StderrLogBuffer();
+		buffer.append("left" + start);
+		const row = buffer.getEntries()[0];
+		for (let i = 0; i < 80; i++) {
+			buffer.append("1".repeat(1024));
+			assert.equal(row.plain, "left");
+			assert.equal(row.raw, "left");
+			assert.equal(buffer.toPlainText(), `[${row.timeStr}] left`);
+		}
+		for (const char of "222" + end) {
+			buffer.append(char);
+			assert.equal(buffer.toPlainText(), `[${row.timeStr}] left`);
+		}
+		buffer.append("right\n");
+		assert.equal(row.plain, "leftright");
+		assert.equal(row.raw, "leftright");
+		buffer.append("one" + start + "123\r");
+		buffer.append("\ntwo" + start);
+		buffer.endStream();
+		buffer.append("three" + start);
+		assert.deepEqual(buffer.getEntries().map(entry => entry.plain), ["leftright", "one", "two", "three"]);
+		buffer.clear();
+		buffer.append("fresh");
+		assert.equal(buffer.getEntries()[0].plain, "fresh");
+	}
+});
+
+test("split terminators resume within the same write, and discarded rows cannot poison the retained tail", () => {
+	const buffer = new StderrLogBuffer();
+	const parts = [
+		["a\x1b]0;private\x1b", "a"],
+		["\\b\x1b_omitted\x1b", "ab"],
+		["\\c\x1b[31", "abc"],
+		["中文\x1b]more", "abc中文"],
+		["\x18next", "abc中文next"],
+	];
+	for (const [part, expected] of parts) {
+		buffer.append(Buffer.from(part));
+		const [row] = buffer.getEntries();
+		assert.equal(row.plain, expected);
+		assert.equal(buffer.toPlainText(), `[${row.timeStr}] ${expected}`);
+	}
+	buffer.append("\x1b]unfinished");
+	buffer.append("\n" + "retained\n".repeat(1000));
+	assert.equal(buffer.getEntries()[0].plain, "retained");
+});
+
 test("clear and uninstall disconnect partial lines and bytes, even under a later write wrapper", t => {
 	const { tui } = fakeTui();
 	const buffer = new StderrLogBuffer();

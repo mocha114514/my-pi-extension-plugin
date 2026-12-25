@@ -1,13 +1,15 @@
 // Ring buffer holding captured stderr log entries across the current session.
 
 import { StringDecoder } from "node:string_decoder";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { TerminalLogFilter } from "./terminal-filter.ts";
 
 export interface StderrLogEntry {
 	id: number;
 	timestamp: number;
 	timeStr: string;
+	/** Diagnostic text with complete, bounded controls only. Never render this field. */
 	raw: string;
+	/** Display and clipboard text, safe to read even between writes. */
 	plain: string;
 }
 
@@ -28,7 +30,12 @@ export class StderrLogBuffer {
 	private decoder?: StringDecoder;
 	private afterCR = false;
 	private openLine?: StderrLogEntry;
-	private pendingEscape?: { prefix: string; suffix: string };
+	private readonly filter = new TerminalLogFilter();
+
+	/** Only an open OSC/APC makes a standalone bell part of the captured stream. */
+	get expectsBell(): boolean {
+		return this.filter.expectsBell;
+	}
 
 	/** Publish partial lines immediately. Only the first fragment counts as a new log. */
 	append(chunk: string | Uint8Array): number {
@@ -89,23 +96,12 @@ export class StderrLogBuffer {
 	}
 
 	private appendFragment(entry: StderrLogEntry, fragment: string, remainsOpen: boolean): void {
-		// Revisit only an unfinished terminal sequence, not the full growing line.
-		// Keep the stable prefix separately so repeated split colors need no copying.
-		const pending = entry === this.openLine ? this.pendingEscape : undefined;
-		const prefix = pending?.prefix ?? entry.plain;
-		const plain = stripTerminalSequences((pending?.suffix ?? "") + fragment);
-		entry.raw += fragment;
-		entry.plain = prefix + plain;
+		// A new row may follow discarded rows in an oversized batch. Never
+		// apply the previous line's unfinished control to the retained tail.
+		if (entry !== this.openLine) this.filter.reset();
+		this.filter.append(entry, fragment);
 		this.openLine = remainsOpen ? entry : undefined;
-		this.pendingEscape = undefined;
-
-		// Only incomplete CSI/OSC/APC prefixes can be continued by another write.
-		// An unrecognized but complete escape must not pin all subsequent text.
-		if (!remainsOpen) return;
-		const partial = /\x1b(?:\[[0-?]*[ -/]*|(?:\]|_)[^\x1b\x07]*)?$/.exec(plain);
-		if (partial) {
-			this.pendingEscape = { prefix: prefix + plain.slice(0, partial.index), suffix: partial[0] };
-		}
+		if (!remainsOpen) this.filter.reset();
 	}
 
 	private decode(chunk: string | Uint8Array): string {
@@ -133,7 +129,7 @@ export class StderrLogBuffer {
 		this.decoder = undefined;
 		this.afterCR = false;
 		this.openLine = undefined;
-		this.pendingEscape = undefined;
+		this.filter.reset();
 	}
 
 	clear(): void {

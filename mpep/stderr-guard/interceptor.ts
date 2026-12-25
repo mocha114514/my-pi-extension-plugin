@@ -56,10 +56,12 @@ function patchWrite(stderr: typeof process.stderr, capture: Capture | undefined)
 			return Reflect.apply(originalWrite, this, arguments);
 		}
 
-		// Check BEL before decoding so this terminal signal never touches partial UTF-8.
+		// Pass standalone bells through without disturbing a partial UTF-8 character.
+		// A BEL terminating an open control string belongs to the captured stream.
 		const bell = typeof chunk === "string" ? chunk === "\x07" : chunk.length === 1 && chunk[0] === 7;
+		if (bell && !active.buffer.expectsBell) return Reflect.apply(originalWrite, this, arguments);
 		const tui = active.getTui();
-		if (bell || !tui || !isTuiRendering(tui)) return Reflect.apply(originalWrite, this, arguments);
+		if (!tui || !isTuiRendering(tui)) return Reflect.apply(originalWrite, this, arguments);
 
 		const addedCount = active.buffer.append(chunk);
 		if (addedCount > 0 && !isStderrModalActive()) {
