@@ -275,6 +275,29 @@ function paintedClickRow(editor: EditorInternals, event: TuiMouseEvent): number 
 	return box?.lineOffset && event.y === event.screenY - box.rect.y ? event.y + box.lineOffset : event.y;
 }
 
+// Pi 1.11 sends release to the editor before choosing between opening
+// pressedUrl and synthesizing a click. Clear only a hit on the painted chip;
+// the same URL in the transcript must still open. Never capture the press:
+// native drag selection depends on receiving it and clears pressedUrl itself.
+function preferEditorClick(
+	editor: EditorInternals,
+	event: TuiMouseEvent,
+	frame: { layout: ProjectedLayout; offset: number },
+): void {
+	const href = Reflect.get(editor.tui, "pressedUrl");
+	if (!href || event.button !== "left" || event.shift || event.alt || event.ctrl) return;
+	const y = paintedClickRow(editor, event);
+	const x = event.x - editorPadding(editor.paddingX, event.width);
+	if (y <= 0 || y > editor.renderedVisibleLineCount || x < 0) return;
+	const row = frame.layout.rows[frame.offset + y - 1];
+	if (!row) return;
+	const chips = frame.layout.chips[row.logicalLine];
+	const col = row.startCol + offsetAtColumn(editor, row, x, true);
+	if (chips?.some(chip => chip.href === href && col >= chip.start && col < chip.end)) {
+		Reflect.set(editor.tui, "pressedUrl", undefined);
+	}
+}
+
 function installLayers(proto: object, theme: () => PathTheme, layers: (() => void)[]): void {
 	const wrap: typeof wrapMethod = (target, key, around) => {
 		const release = wrapMethod(target, key, around);
@@ -333,9 +356,9 @@ function installLayers(proto: object, theme: () => PathTheme, layers: (() => voi
 	});
 	wrap<EditorInternals, [TuiMouseEvent], TuiMouseEventResult | undefined>(
 		proto, "handleMouse", function (next, event) {
-			// Autocomplete, borders, drag and wheel remain Pi's responsibility.
-			if (event.type !== "click" || event.button !== "left") return next(event);
 			const previous = painted.get(this);
+			if (event.type === "release" && previous) preferEditorClick(this, event, previous);
+			if (event.type !== "click" || event.button !== "left") return next(event);
 			if (previous) {
 				const y = paintedClickRow(this, event);
 				if (y !== event.y) event = { ...event, y };
