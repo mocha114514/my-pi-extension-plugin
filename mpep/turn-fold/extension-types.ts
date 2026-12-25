@@ -13,6 +13,8 @@ export interface ToolRecord {
 	isPartial: boolean;
 	isError: boolean;
 	isExpanded: boolean;
+	/** Even an empty partial result is evidence, unlike a provisional stop diagnostic. */
+	hasResult?: boolean;
 }
 
 export interface ThinkingRecord {
@@ -71,6 +73,7 @@ export interface ToolActivity {
 	type: "tool";
 	key: ToolKey;
 	toolCallId: string;
+	started?: boolean;
 }
 
 export type Activity =
@@ -108,6 +111,10 @@ export interface MessageState {
 	/** Visible block slots, remapped to the final indices after message_end. */
 	blocks: Map<number, ThinkingRecord | ToolActivity | "text">;
 	finished: boolean;
+	/** Pi mutates the message in place, including a provisional cancellation or length stop. */
+	finalStop?: AssistantMessage["stopReason"];
+	/** An earlier message_end handler can drop calls before the UI confirms the final replacement. */
+	unmatchedTools?: ToolActivity[];
 	/** One failure per assistant response, even if message_end or rendering repeats. */
 	error?: ErrorRecord;
 	process?: ProcessFoldState;

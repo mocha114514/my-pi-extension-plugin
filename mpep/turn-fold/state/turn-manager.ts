@@ -1,6 +1,14 @@
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Component } from "@earendil-works/pi-tui";
-import { completeStreamId, latestCall, registerCall, resetToolInstances, startExecution } from "./tool-instances.ts";
+import {
+	completeStreamId,
+	createToolRecord,
+	latestCall,
+	registerCall,
+	resetToolInstances,
+	retireCall,
+	startExecution,
+} from "./tool-instances.ts";
 import { reconcileFinalLayout } from "./final-message-layout.ts";
 import {
 	completeProcessFolds,
@@ -14,6 +22,7 @@ import type {
 	CustomMessageRecord,
 	MessageState,
 	NotificationRecord,
+	ToolActivity,
 	ToolKey,
 	ToolView,
 	TurnState,
@@ -299,31 +308,78 @@ function appendFinalText(state: MessageState): boolean {
 	return true;
 }
 
-/**
- * Pi applies later message_end replacements in place before notifying the TUI.
- * Register new text at that boundary, just as history replay does. Replaying the
- * entire assistant here would also reprocess activities and tool calls.
- */
-export function observeFinalAssistantText(message: AssistantMessage, streamingMessage?: AssistantMessage): void {
-	// An earlier handler may have handed finishAssistant a replacement object. Only
-	// the mounted stream is a safe fallback: timestamps can also match old history.
-	const state = messages.get(message) ?? (streamingMessage && messages.get(streamingMessage));
+/** Apply the last replacement after all extension handlers, before Pi finalizes native rows. */
+export function observeFinalAssistantText(
+	message: AssistantMessage,
+	streamingMessage?: AssistantMessage,
+	withdraw?: (call: ToolActivity) => boolean,
+): MessageState | undefined {
+	// An earlier handler may have returned a different object. Never identify
+	// a mounted stream by timestamp, tool name or a protocol ID alone.
+	const mounted = streamingMessage && messages.get(streamingMessage);
+	const state = messages.get(message) ?? mounted;
 	if (!state?.finished) return;
-	messages.set(message, state);
-	state.message = message;
-	if (!appendFinalText(state)) applyFinalLayout(state);
+	if (mounted !== state || !isRunActive || !withdraw) {
+		finalizeMessage(state, message);
+		return;
+	}
+	finalizeMessage(state, message, (call) => {
+		if (!withdraw(call)) return false;
+		retireCall(call);
+		toolViews.delete(call.key);
+		return true;
+	});
+	return state;
 }
 
-function applyFinalLayout(state: MessageState): void {
-	const { message } = state;
-	const tail = reconcileFinalLayout(state, turnStates, toolCallTurnMap, createGroup);
-	if (activeGroup !== tail) sealActiveGroup();
-	// As in history replay, only an unbroken trailing activity run can accept
-	// the next assistant's work. A cancellation or length stop is a hard cut.
-	if (tail && isRunActive && message.stopReason !== "aborted" && message.stopReason !== "length") {
-		tail.sealed = false;
-		activeGroup = tail;
+function finalizeMessage(
+	state: MessageState,
+	message: AssistantMessage,
+	withdraw?: (call: ToolActivity) => boolean,
+): void {
+	messages.set(message, state);
+	state.message = message;
+	const hardStop = message.stopReason === "aborted" || message.stopReason === "length";
+	const changedStop = state.finished && state.finalStop !== message.stopReason;
+	state.finalStop = message.stopReason;
+	if (changedStop || state.error || message.stopReason === "error" || state.unmatchedTools || !appendFinalText(state)) {
+		const tail = reconcileFinalLayout(state, turnStates, toolCallTurnMap, createGroup, withdraw);
+		if (activeGroup !== tail) sealActiveGroup();
+		// A failed attempt may be retried; only cancellation and truncation cut the run.
+		if (tail && !hardStop && (!state.finished || isRunActive)) {
+			tail.sealed = false;
+			activeGroup = tail;
+		}
 	}
+
+	// The stop reason seen by our handler can itself be replaced. A synthesized
+	// failure is reversible; a real execution or result is never overwritten here.
+	for (const [index, slot] of state.blocks) {
+		if (slot === "text" || slot.type !== "tool" || slot.started) continue;
+		const block = message.content[index];
+		const groupId = toolCallTurnMap.get(slot.key);
+		const tool = groupId === undefined ? undefined : turnStates.get(groupId)?.tools.get(slot.key);
+		if (block?.type !== "toolCall" || !tool || tool.hasResult) continue;
+		tool.name = block.name;
+		tool.args = block.arguments;
+		tool.isError = hardStop || message.stopReason === "error";
+		tool.isPartial = !tool.isError;
+		tool.output = tool.isError ? message.errorMessage || message.stopReason : "";
+	}
+	if (hardStop) sealActiveGroup();
+}
+
+/** Pending notes can arrive after the last delta, just before message_end. */
+function bindPendingActivities(state: MessageState): TurnState | undefined {
+	if (!pendingActivities.length) return;
+	const group = ensureActiveGroup(state);
+	for (const pending of pendingActivities) {
+		pending.group = group;
+		pending.onBind?.(group);
+		group.activities.push(pending.activity);
+	}
+	pendingActivities = [];
+	return group;
 }
 
 /** Only protocol events allocate groups. Rendering never changes activity ownership. */
@@ -349,17 +405,8 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 	trailingCustom.clear();
 	const changed = new Set<TurnState>();
 
-	// Flush any activities (e.g. notifications, custom entries) that arrived before the first token.
-	if (pendingActivities.length > 0) {
-		const group = ensureActiveGroup(state);
-		for (const pending of pendingActivities) {
-			pending.group = group;
-			pending.onBind?.(group);
-			group.activities.push(pending.activity);
-		}
-		pendingActivities = [];
-		changed.add(group);
-	}
+	const pending = bindPendingActivities(state);
+	if (pending) changed.add(pending);
 
 	for (let index = 0; index < message.content.length; index++) {
 		const block = message.content[index];
@@ -410,15 +457,7 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 		} else if (block.type === "toolCall") {
 			const activity = registerCall(block.id);
 			toolCallTurnMap.set(activity.key, group.id);
-			group.tools.set(activity.key, {
-				id: activity.key,
-				name: block.name,
-				args: block.arguments,
-				output: "",
-				isPartial: true,
-				isError: false,
-				isExpanded: false,
-			});
+			group.tools.set(activity.key, createToolRecord(activity.key, block));
 			group.activities.push(activity);
 			state.blocks.set(index, activity);
 		}
@@ -439,6 +478,7 @@ export function updateToolInstance(key: ToolKey | undefined, result: unknown, is
 	if (!tool || !group) return;
 	// Late partial output cannot undo a completed (or interrupted) execution.
 	if (!tool.isPartial && isPartial) return;
+	tool.hasResult = true;
 	tool.isPartial = isPartial;
 	tool.isError = isError;
 	tool.output = getResultText(result);
@@ -482,56 +522,14 @@ export function endLiveCollection(): void {
 export function finishAssistant(message: AssistantMessage): void {
 	// Pi normalizes an extension's replacement only after every message_end handler.
 	if (message.content == null) message = { ...message, content: [] };
-	// An earlier message_end handler can already have replaced the stream.
-	// Match before collecting the final deltas: otherwise a shifted thought
-	// overwrites the deleted one's slot and loses its own expansion state.
-	const stream = messages.get(message) ?? activeMessage;
-	let matchedSlots: number | undefined;
-	if (stream) {
-		for (const [index, slot] of stream.blocks) {
-			if (slot === "text" || slot.type !== "thinking") continue;
-			const block = message.content[index];
-			if (block?.type === "thinking" && block.thinking === slot.output) continue;
-			stream.message = message;
-			applyFinalLayout(stream);
-			matchedSlots = stream.blocks.size;
-			break;
-		}
-	}
-	observeAssistant(message);
-	const state = getMessageState(message);
+	// Match the replacement against the original stream before collecting any
+	// new slots. A shifted block must not mutate the old occupant by position.
+	if (!messages.has(message) && !activeMessage) observeAssistant(message, true);
+	const state = messages.get(message) ?? activeMessage;
 	if (state) {
-		// Only the protocol collector above can register a first-seen tool.
-		// Place such a call at its final slot, not after the answer text.
-		if (matchedSlots !== undefined && state.blocks.size > matchedSlots) applyFinalLayout(state);
+		bindPendingActivities(state)?.refresh?.();
+		finalizeMessage(state, message);
 		state.finished = true;
-		if (message.stopReason === "error") {
-			const output = message.errorMessage || "Unknown error";
-			if (state.error) {
-				state.error.output = output;
-			} else {
-				// An empty failed response still needs a host for its diagnostic. Reuse
-				// the active group across attempts; a real text/user boundary seals it.
-				const group = ensureActiveGroup(state);
-				state.error = { type: "error", output };
-				group.activities.push(state.error);
-				group.refresh?.();
-			}
-		}
-	}
-	if (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "length") {
-		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
-			observeToolResult(
-				block.id,
-				{ content: [{ type: "text", text: message.errorMessage || message.stopReason }] },
-				false,
-				true,
-			);
-		}
-		// A failed attempt is not the end of the run: Pi may automatically retry.
-		// Cancellation and length stops retain their existing boundary behavior.
-		if (message.stopReason !== "error") sealActiveGroup();
 	}
 	activeMessage = undefined;
 }

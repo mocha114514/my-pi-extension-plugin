@@ -1,6 +1,7 @@
-import type { Activity, MessagePart, MessageState, ThinkingRecord, ToolActivity, ToolKey, TurnState } from "../extension-types.ts";
+import type { Activity, ErrorRecord, MessagePart, MessageState, ThinkingRecord, ToolActivity, ToolKey, TurnState } from "../extension-types.ts";
+import { createToolRecord, registerCall } from "./tool-instances.ts";
 
-type BlockActivity = ThinkingRecord | ToolActivity;
+type BlockActivity = ThinkingRecord | ToolActivity | ErrorRecord;
 
 /**
  * Pi replaces the message in place, so the original indices are available only
@@ -10,10 +11,11 @@ type BlockActivity = ThinkingRecord | ToolActivity;
  */
 function matchBlocks(state: MessageState): {
 	slots: MessageState["blocks"];
-	removed: Set<ThinkingRecord>;
+	removed: Set<Activity>;
 } {
 	const thoughts: ThinkingRecord[] = [];
 	const calls = new Map<string, ToolActivity>();
+	for (const call of state.unmatchedTools ?? []) calls.set(call.toolCallId, call);
 	for (const block of state.blocks.values()) {
 		if (block === "text") continue;
 		if (block.type === "thinking") thoughts.push(block);
@@ -21,6 +23,7 @@ function matchBlocks(state: MessageState): {
 	}
 
 	const slots: MessageState["blocks"] = new Map();
+	const seenCalls = new Set<string>();
 	const reserved = new Set<ThinkingRecord>();
 	const pending: { index: number; output: string }[] = [];
 	let ordinal = 0;
@@ -28,9 +31,11 @@ function matchBlocks(state: MessageState): {
 		if (block.type === "text") {
 			if (block.text.trim()) slots.set(index, "text");
 		} else if (block.type === "toolCall") {
-			// Never borrow another response's call or fabricate an execution.
-			const call = calls.get(block.id);
-			if (call) slots.set(index, call);
+			// Match only within this response. A new final slot is a pending call,
+			// never the previous response's result, even for an empty wire ID.
+			if (seenCalls.has(block.id)) continue;
+			seenCalls.add(block.id);
+			slots.set(index, calls.get(block.id) ?? registerCall(block.id));
 			calls.delete(block.id);
 		} else if (block.thinking.trim()) {
 			// Reserve the same reasoning ordinal before searching by text. If A was
@@ -63,6 +68,7 @@ function matchBlocks(state: MessageState): {
 	}
 	// Only records left over from this message's own slots are obsolete.
 	// Neighbouring messages can share the group and even the same output.
+	state.unmatchedTools = calls.size ? [...calls.values()] : undefined;
 	return { slots, removed: new Set(remaining) };
 }
 
@@ -76,6 +82,7 @@ export function reconcileFinalLayout(
 	groups: Map<number, TurnState>,
 	toolOwners: Map<ToolKey, number>,
 	createGroup: (expanded?: boolean) => TurnState,
+	withdraw?: (call: ToolActivity) => boolean,
 ): TurnState | undefined {
 	const inherited = state.inheritedGroupId === undefined ? undefined : groups.get(state.inheritedGroupId);
 	const owned = state.parts.flatMap((part) => {
@@ -88,10 +95,33 @@ export function reconcileFinalLayout(
 	}
 
 	const { slots, removed } = matchBlocks(state);
+	for (const call of state.unmatchedTools ?? []) {
+		const group = sources.get(call);
+		const tool = group?.tools.get(call.key);
+		if (!group || !tool || call.started || tool.hasResult || !withdraw?.(call)) continue;
+		group.tools.delete(call.key);
+		toolOwners.delete(call.key);
+		removed.add(call);
+	}
+	if (withdraw) state.unmatchedTools = undefined;
+
 	const parts: MessagePart[] = [];
 	const runs = new Map<TurnState, BlockActivity[]>();
 	let current = inherited;
 	if (inherited) runs.set(inherited, []);
+	const matched = new Set<Activity>();
+	function place(activity: BlockActivity): TurnState {
+		const source = sources.get(activity);
+		if (!current) {
+			current = source && !runs.has(source) ? source : createGroup(source?.expanded);
+			runs.set(current, []);
+			parts.push({ type: "group", groupId: current.id });
+		}
+		matched.add(activity);
+		runs.get(current)!.push(activity);
+		return current;
+	}
+
 	state.blocks = new Map();
 	for (let index = 0; index < state.message.content.length; index++) {
 		const slot = slots.get(index);
@@ -102,31 +132,31 @@ export function reconcileFinalLayout(
 			current = undefined;
 			continue;
 		}
-
+		const group = place(slot);
+		const block = state.message.content[index];
+		if (slot.type !== "tool" || block.type !== "toolCall") continue;
 		const source = sources.get(slot);
-		if (!current) {
-			current = source && !runs.has(source) ? source : createGroup(source?.expanded);
-			runs.set(current, []);
-			parts.push({ type: "group", groupId: current.id });
-		}
-		runs.get(current)!.push(slot);
-		if (slot.type === "tool" && source && source !== current) {
-			// A result can arrive before or after the replacement. Move the record
-			// itself and retarget future updates, leaving the native view keyed by ID.
-			const id = slot.key;
-			const tool = source.tools.get(id);
-			if (tool) {
-				source.tools.delete(id);
-				current.tools.set(id, tool);
-				toolOwners.set(id, current.id);
-			}
-		}
+		if (source === group) continue;
+		// Move the same record (including any result) or create a new pending
+		// slot. Native views follow their instance key across group boundaries.
+		const tool = source?.tools.get(slot.key) ?? createToolRecord(slot.key, block);
+		source?.tools.delete(slot.key);
+		group.tools.set(slot.key, tool);
+		toolOwners.set(slot.key, group.id);
 	}
 
-	// Only replace the matched slots. Other messages, notifications and custom
-	// views can share the same group and must stay with their existing host.
-	const matched = new Set<Activity>();
-	for (const slot of slots.values()) if (slot !== "text") matched.add(slot);
+	// Only this message's own diagnostic follows the final stop reason. Errors
+	// captured separately by the UI are independent activities, even if identical.
+	if (state.message.stopReason === "error") {
+		const output = state.message.errorMessage || "Unknown error";
+		state.error ??= { type: "error", output };
+		state.error.output = output;
+		place(state.error);
+	} else if (state.error) {
+		removed.add(state.error);
+		state.error = undefined;
+	}
+
 	const prelude: MessagePart[] = [];
 	for (const group of new Set([...owned, ...runs.keys()])) {
 		const run = runs.get(group) ?? [];
@@ -135,7 +165,7 @@ export function reconcileFinalLayout(
 		for (const activity of group.activities) {
 			// A removed slot must not consume the next surviving activity: a
 			// notification between two thoughts stays ahead of the second one.
-			if (activity.type === "thinking" && removed.has(activity)) continue;
+			if (removed.has(activity)) continue;
 			if (!matched.has(activity)) {
 				activities.push(activity);
 			} else if (cursor < run.length) {

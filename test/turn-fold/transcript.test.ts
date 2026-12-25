@@ -420,6 +420,242 @@ test("live reused IDs: streamed slots, a late prior reply and an interrupted cal
 		["first-call", "result-one", "second-call", "result-two", "third-call"]);
 });
 
+// Pi mutates the original assistant after extension handlers, before the UI and
+// persistence see it. Use the actual session replacement and UI dispatch paths.
+async function replacementFixture(t: TestContext) {
+	const fixture = await setup(t);
+	const { host, state, fauxAssistantMessage, replay } = fixture;
+	const { AgentSession } = await import("@earendil-works/pi-coding-agent");
+	const routing = await import("../../mpep/turn-fold/state/tool-instances.ts");
+	const session = Object.create(AgentSession.prototype);
+	const history: ReturnType<typeof entry>[] = [];
+	type Message = ReturnType<typeof fauxAssistantMessage>;
+	host.maybeSuggestBugReport = () => {};
+	state.markRunStart();
+
+	async function stream(message: Message) {
+		state.observeAssistant(message, true);
+		await host.handleEvent({ type: "message_start", message });
+		state.observeAssistant(message);
+		await host.handleEvent({ type: "message_update", message });
+	}
+
+	async function finish(draft: Message, final: Message, early = false) {
+		// The last streamed delta and the provider's final object need not be identical.
+		const message = { ...draft };
+		session._extensionRunner = {
+			async emitMessageEnd(event: { message: Message }) {
+				state.finishAssistant(early ? final : event.message);
+				return final;
+			},
+		};
+		const event = { type: "message_end", message };
+		await session._emitExtensionEvent(event);
+		assert.equal(message.content, final.content);
+		await host.handleEvent(event);
+		history.push(entry(String(history.length), message));
+		return message;
+	}
+
+	async function execute(call: ReturnType<typeof readCall>, output: string) {
+		const { id, name, arguments: args } = call;
+		routing.startExecution(id, args);
+		await host.handleEvent({ type: "tool_execution_start", toolCallId: id, toolName: name, args });
+		const result = { ...readResult(output), toolCallId: id, toolName: name };
+		state.updateToolInstance(routing.finishExecution(id, result), result, false, false);
+		await host.handleEvent({ type: "tool_execution_end", toolCallId: id, result, isError: false });
+		state.updateToolInstance(routing.resultMessageKey(id, result.content), result, false, false);
+		history.push(entry(String(history.length), result));
+	}
+
+	function snapshot() {
+		return history.flatMap(({ message }) => {
+			const assistant = message as Message;
+			if (assistant.role !== "assistant") return [];
+			return state.getMessageState(assistant)!.parts.map(part => {
+				if (part.type === "text") return assistant.content[part.index];
+				const group = state.turnStates.get(part.groupId)!;
+				const activities = group.activities.map(activity => {
+					if (activity.type !== "tool") return activity;
+					assert.equal(state.getTurnId(activity.key), group.id);
+					const tool = group.tools.get(activity.key)!;
+					return [activity.toolCallId, tool.name, tool.args, tool.output, tool.isError, tool.isPartial];
+				});
+				return { activities, count: group.tools.size };
+			});
+		});
+	}
+
+	function compareReplay() {
+		state.endLiveCollection();
+		const live = snapshot();
+		replay(history);
+		assert.deepEqual(live, snapshot());
+	}
+	return { ...fixture, stream, finish, execute, compareReplay, routing };
+}
+
+for (const id of ["repeat", ""]) {
+	test("a final-only tool never takes the prior result for ID " + JSON.stringify(id), async t => {
+		const f = await replacementFixture(t);
+		const first = readCall("earlier-task", id);
+		const prior = f.fauxAssistantMessage(first, { timestamp: 1, stopReason: "toolUse" });
+		await f.stream(prior);
+		await f.finish(prior, { ...prior });
+		await f.execute(first, "earlier-result");
+		const draft = f.fauxAssistantMessage("new task", { timestamp: 2, stopReason: "toolUse" });
+		const added = readCall("later-task", id);
+		await f.stream(draft);
+		await f.finish(draft, { ...draft, content: [...draft.content, added] });
+		await f.execute(added, "later-result");
+		f.state.setAllGlobalExpanded(true);
+		assert.deepEqual(f.output().match(/(?:earlier|later)-(?:task|result)/g), [
+			"earlier-task", "earlier-result", "later-task", "later-result",
+		]);
+		f.compareReplay();
+	});
+}
+
+for (const early of [false, true]) {
+	test((early ? "early" : "late") + " final tool replacement reconciles native rows, order and ownership", async t => {
+		const f = await replacementFixture(t);
+		const first = readCall("first-draft", "one");
+		const removed = readCall("withdrawn", "two");
+		const kept = readCall("retained", "three");
+		const draft = f.fauxAssistantMessage([first, removed, kept], { timestamp: 1, stopReason: "toolUse" });
+		await f.stream(draft);
+		const old = f.host.pendingTools.get(removed.id);
+		assert.ok(old);
+		const changed = readCall("first-final", first.id);
+		const added = readCall("inserted", "four");
+		await f.finish(draft, { ...draft, content: [kept, { type: "text", text: "middle" }, added, changed] }, early);
+		assert.equal(f.host.pendingTools.has(removed.id), false);
+		assert.ok(!f.chat.children.includes(old));
+		assert.equal(f.routing.latestCall(removed.id), undefined);
+		assert.equal(f.state.getTurnId(removed.id), undefined);
+		assert.equal(f.state.toolViews.has(removed.id), false);
+		for (const call of [kept, added, changed]) await f.execute(call, "output-" + call.id);
+		f.state.setAllGlobalExpanded(true);
+		assert.deepEqual(f.output().match(/withdrawn|retained|middle|inserted|first-\w+|output-\w+/g), [
+			"retained", "output-three", "middle", "inserted", "output-four", "first-final", "output-one",
+		]);
+		f.compareReplay();
+	});
+}
+
+for (const [before, after] of [
+	["stop", "error"], ["error", "error"], ["error", "stop"], ["error", "length"], ["error", "aborted"],
+] as const) {
+	test("only the final assistant failure is folded: " + before + " to " + after, async t => {
+		const f = await replacementFixture(t);
+		const draft = f.fauxAssistantMessage("answer", { timestamp: 1, stopReason: before, errorMessage: "draft-error" });
+		await f.stream(draft);
+		const message = await f.finish(draft, { ...draft, stopReason: after, errorMessage: "final-error" });
+		f.state.observeFinalAssistantText(message);
+		f.state.setAllGlobalExpanded(true);
+		const output = f.output();
+		assert.doesNotMatch(output, /draft-error/);
+		assert.equal(output.match(/final-error/g)?.length ?? 0, after === "error" ? 1 : 0);
+		if (after === "length") assert.match(output, /Response was truncated before completion/);
+		if (after === "aborted") assert.match(output, /Operation aborted/);
+		f.compareReplay();
+	});
+}
+
+test("withdrawal keeps a started call, a finished result, a notification and an independent diagnostic", async t => {
+	const f = await replacementFixture(t);
+	const done = readCall("completed-task", "done");
+	const active = readCall("running-task", "running");
+	const draft = f.fauxAssistantMessage([done, active, readCall("unused", "unused")], { timestamp: 1 });
+	await f.stream(draft);
+	await f.execute(done, "independent-result");
+	f.routing.startExecution(active.id, active.arguments);
+	await f.host.handleEvent({ type: "tool_execution_start", toolCallId: active.id, toolName: active.name, args: active.arguments });
+	f.host.showStatus("independent-notice");
+	f.host.showError("independent-error");
+	await f.finish(draft, { ...draft, content: [{ type: "text", text: "done" }] });
+	f.state.setAllGlobalExpanded(true);
+	const output = f.output();
+	assert.match(output, /independent-result/);
+	assert.match(output, /running-task/);
+	assert.match(output, /independent-notice/);
+	assert.match(output, /independent-error/);
+	assert.doesNotMatch(output, /unused/);
+	assert.ok(f.host.pendingTools.has(active.id));
+});
+
+test("a tool withdrawn before the first delta leaves no synthetic failure or route back to the old task", async t => {
+	const f = await replacementFixture(t);
+	const earlier = readCall("old-task");
+	const prior = f.fauxAssistantMessage(earlier, { timestamp: 1, stopReason: "toolUse" });
+	await f.stream(prior);
+	await f.finish(prior, { ...prior });
+	await f.execute(earlier, "old-result");
+	const oneShot = f.fauxAssistantMessage(readCall("never-started"), { timestamp: 2 });
+	f.state.observeAssistant(oneShot, true);
+	await f.host.handleEvent({ type: "message_start", message: oneShot });
+	await f.finish(oneShot, { ...oneShot, content: [{ type: "text", text: "instead" }] });
+	assert.equal(f.routing.latestCall(earlier.id), undefined);
+	const later = readCall("new-task");
+	const next = f.fauxAssistantMessage(later, { timestamp: 3, stopReason: "toolUse" });
+	await f.stream(next);
+	await f.finish(next, { ...next });
+	await f.execute(later, "new-result");
+	f.state.setAllGlobalExpanded(true);
+	assert.deepEqual(f.output().match(/(?:old|new)-(?:task|result)|never-started/g), [
+		"old-task", "old-result", "new-task", "new-result",
+	]);
+	f.compareReplay();
+});
+
+test("a renamed pending call uses the final renderer, not its old native tool definition", async t => {
+	const f = await replacementFixture(t);
+	const call = readCall("provisional-name");
+	const draft = f.fauxAssistantMessage(call, { timestamp: 1, stopReason: "toolUse" });
+	await f.stream(draft);
+	const renamed = { ...readCall("resolved-name"), name: "memory_lookup" };
+	await f.finish(draft, { ...draft, content: [renamed] });
+	await f.execute(renamed, "renamed-output");
+	f.state.setAllGlobalExpanded(true);
+	assert.doesNotMatch(f.output(), /\bread\b|provisional-name/);
+	assert.match(f.output(), /renamed-output/);
+	f.compareReplay();
+});
+
+test("a final replacement keeps a notification queued after the last stream delta", async t => {
+	const f = await replacementFixture(t);
+	const draft = f.fauxAssistantMessage([], { timestamp: 1 });
+	await f.stream(draft);
+	f.host.showStatus("queued-late-notice");
+	await f.finish(draft, { ...draft, content: [{ type: "text", text: "final-answer" }] });
+	f.state.endLiveCollection();
+	f.state.setAllGlobalExpanded(true);
+	assert.deepEqual(f.output().match(/queued-late-notice|final-answer/g), ["queued-late-notice", "final-answer"]);
+});
+
+test("a superseded truncation cannot cut the following assistant away from the final tool", async t => {
+	const f = await replacementFixture(t);
+	const call = readCall("resumed-task");
+	const draft = f.fauxAssistantMessage(call, { timestamp: 1, stopReason: "length" });
+	await f.stream(draft);
+	await f.finish(draft, { ...draft, stopReason: "toolUse" });
+	await f.execute(call, "resumed-result");
+	const next = f.fauxAssistantMessage({ type: "thinking", thinking: "next" }, { timestamp: 2 });
+	await f.stream(next);
+	await f.finish(next, { ...next });
+	f.compareReplay();
+});
+
+test("a final cancellation still reaches the pending native diagnostic after a tool rename", async t => {
+	const f = await replacementFixture(t);
+	const draft = f.fauxAssistantMessage(readCall("interrupted"), { timestamp: 1, stopReason: "error" });
+	await f.stream(draft);
+	const renamed = { ...readCall("interrupted"), name: "memory_lookup" };
+	await f.finish(draft, { ...draft, content: [renamed], stopReason: "aborted" });
+	f.state.setAllGlobalExpanded(true);
+	assert.match(f.output(), /Operation aborted/);
+});
+
 test("expanded thinking reuses Markdown until the stream, width, owner or theme invalidates it", async (t) => {
 	const { host, chat, state, fauxAssistantMessage } = await setup(t);
 	const calls: Array<[string, boolean, number]> = [];

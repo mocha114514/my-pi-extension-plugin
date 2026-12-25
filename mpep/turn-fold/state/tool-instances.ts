@@ -1,8 +1,9 @@
-import type { MessageState, ToolActivity, ToolKey } from "../extension-types.ts";
+import type { ToolCall } from "@earendil-works/pi-ai";
+import type { MessageState, ToolActivity, ToolKey, ToolRecord } from "../extension-types.ts";
 
 // A wire ID identifies a pending call, not a transcript row. The current call
 // advances as messages arrive; mounted renderers and their clicks never do.
-const latest = new Map<string, ToolActivity>();
+const latest = new Map<string, ToolActivity | undefined>();
 const executing = new Map<string, ToolKey>();
 const awaitingMessage = new Map<string, ToolKey>();
 let rendererKeys = new WeakMap<object, ToolKey>();
@@ -25,6 +26,24 @@ export function registerCall(id: string): ToolActivity {
 	const activity: ToolActivity = { type: "tool", toolCallId: id, key };
 	latest.set(id, activity);
 	return activity;
+}
+
+export function createToolRecord(id: ToolKey, block: ToolCall): ToolRecord {
+	return {
+		id,
+		name: block.name,
+		args: block.arguments,
+		output: "",
+		isPartial: true,
+		isError: false,
+		isExpanded: false,
+	};
+}
+
+export function retireCall(activity: ToolActivity): void {
+	// Reserve the wire ID. Deleting it would let a later call reuse an older
+	// transcript key; routing back to the preceding call is equally unsafe.
+	if (latest.get(activity.toolCallId) === activity) latest.set(activity.toolCallId, undefined);
 }
 
 // Some streaming adapters publish an empty ID until a later delta. Keep
@@ -70,8 +89,10 @@ export function rendererKey(state: object): ToolKey | undefined {
 // Route execution events by start and its persisted copy by end, not by the
 // newest assistant slot. Pi starts even failed/invalid calls before ending them.
 export function startExecution(id: string, args?: object): void {
-	const key = latestCall(id);
-	if (key === undefined) return;
+	const call = latest.get(id);
+	if (!call) return;
+	call.started = true;
+	const key = call.key;
 	executing.set(id, key);
 	if (args && typeof args === "object") executionArgs.set(args, key);
 }

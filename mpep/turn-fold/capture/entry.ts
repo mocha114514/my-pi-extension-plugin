@@ -12,6 +12,7 @@ import {
 	observeCustomMessage,
 	observeFinalAssistantText,
 	sealActiveGroup,
+	toolViews,
 } from "../state/turn-manager.ts";
 
 type CustomEntry = Extract<SessionEntry, { type: "custom" }>;
@@ -47,6 +48,11 @@ export function releaseUnboundEntryViews(): void {
 	}
 }
 
+function isPlaceholder(component: ToolExecutionComponent, key: ToolKey): boolean {
+	return rendererKey(Reflect.get(component, "rendererState")) === key &&
+		Reflect.get(component, "executionStarted") === false && Reflect.get(component, "result") === undefined;
+}
+
 const patchSlot = Symbol.for("mpep.turn-fold.entry-capture");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
 
@@ -64,7 +70,7 @@ export function installEntryCapture(): () => void {
 		// every pending row on the next message_end. Retire only this call's
 		// placeholder, never another call that is still waiting for its id.
 		const placeholder = id ? pending.get("") : undefined;
-		if (placeholder && rendererKey(Reflect.get(placeholder, "rendererState")) === latest) {
+		if (placeholder && isPlaceholder(placeholder, latest)) {
 			pending.delete("");
 			host.chatContainer.removeChild(placeholder);
 		}
@@ -76,6 +82,42 @@ export function installEntryCapture(): () => void {
 		pending.delete(id);
 		if (owner === executingKey(id)) displaced.set(owner, component);
 	}
+
+	function finishStreamTools(host: ChatHost, message: AssistantMessage): void {
+		const pending = host.pendingTools;
+		const state = observeFinalAssistantText(message, host.streamingMessage, (call) => {
+			// Pi awaits message_end before starting this response's calls. A one-shot
+			// response has no message_update and therefore never mounted a native row.
+			if (!pending || displaced.has(call.key) || latestCall(call.toolCallId) !== call.key) return false;
+			const component = pending.get(call.toolCallId);
+			if (!component) return !toolViews.has(call.key);
+			if (!isPlaceholder(component, call.key)) return false;
+			pending.delete(call.toolCallId);
+			host.chatContainer.removeChild(component);
+			return true;
+		});
+		if (!state || !pending) return;
+		for (const [index, slot] of state.blocks) {
+			if (slot === "text" || slot.type !== "tool" || slot.started) continue;
+			const block = message.content[index];
+			if (block.type !== "toolCall" || latestCall(block.id) !== slot.key) continue;
+			separatePending(host, block.id);
+			const component = pending.get(block.id);
+			if (!component || !isPlaceholder(component, slot.key)) continue;
+			if (Reflect.get(component, "toolName") !== block.name) {
+				// On abort/error Pi writes its diagnostic to this row instead of starting the tool.
+				if (message.stopReason === "aborted" || message.stopReason === "error") continue;
+				// Renderer definitions are fixed at construction. Let Pi construct the
+				// correct one at execution_start instead of painting stale arguments.
+				pending.delete(block.id);
+				host.chatContainer.removeChild(component);
+				toolViews.delete(slot.key);
+			} else if (Reflect.get(component, "args") !== block.arguments) {
+				component.updateArgs(block.arguments);
+			}
+		}
+	}
+
 	const disposeEvent = wrapMethod<ChatHost, [AgentSessionEvent], Promise<void>>(
 		prototype,
 		"handleEvent",
@@ -110,7 +152,7 @@ export function installEntryCapture(): () => void {
 				}
 			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
-				observeFinalAssistantText(event.message, this.streamingMessage);
+				finishStreamTools(this, event.message);
 			}
 			// A SessionManager append also runs on Pi's boundary-preview clone. Claim
 			// only actual UI events, and leave already replayed entries to the rebuild.
