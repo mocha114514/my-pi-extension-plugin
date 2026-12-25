@@ -41,6 +41,8 @@ interface EditorInternals extends VisualEditor {
 	paddingX: number;
 	lastAction: string | null;
 	preferredVisualCol: number | null;
+	visualLayout?: VisualLayout;
+	actionHandlers?: Map<string, () => void>;
 	autocompleteState: unknown;
 	exitHistoryBrowsing(): void;
 	updateAutocomplete(): void;
@@ -212,7 +214,18 @@ function segmentAt(editor: EditorInternals, line: string, col: number): Intl.Seg
 	return undefined;
 }
 
-function moveVertically(editor: EditorInternals, frame: ProjectedLayout, current: number, target: number): void {
+// Pi identifies app editors by their action map, even across separate module
+// loads. Keep plain embedded editors on their existing non-chip behavior.
+function usesScreenColumns(editor: EditorInternals, layout: VisualLayout): boolean {
+	return !!layout[visualMaps] || editor.actionHandlers instanceof Map;
+}
+
+function moveVertically(
+	editor: EditorInternals,
+	frame: VisualLayout | ProjectedLayout,
+	current: number,
+	target: number,
+): void {
 	const source = frame.rows[current];
 	if (!source || !frame.rows[target] || target === current) return;
 	const sourceColumn = visibleWidth(source.text.slice(0, visualCursorColumn(editor, frame) - source.startCol));
@@ -242,7 +255,9 @@ function moveVertically(editor: EditorInternals, frame: ProjectedLayout, current
 		editor.setCursorCol(targetCol);
 		const actualColumn = visibleWidth(row.text.slice(0, offset));
 		const visualCol = row.startCol + offset;
-		const expandsChip = frame.chips[row.logicalLine]?.some(({ start, end }) => visualCol >= start && visualCol < end);
+		const expandsChip = "chips" in frame && frame.chips[row.logicalLine]?.some(
+			({ start, end }) => visualCol >= start && visualCol < end,
+		);
 		if (actualColumn !== preferred || targetCol !== col || expandsChip) editor.preferredVisualCol = preferred;
 		return;
 	}
@@ -403,22 +418,24 @@ function installLayers(proto: object, theme: () => PathTheme, layers: (() => voi
 			return { handled: true, focus: true };
 		},
 	);
-	// Pi stores a sticky column on Right at the end of the buffer. Its native
-	// value counts hidden path characters; the next vertical move uses cells.
+	// Right at the buffer end is Pi's one horizontal move that sets rather
+	// than clears the preferred column. Keep it in cells, even without chips.
 	wrap<EditorInternals, [number, number], void>(proto, "moveCursor", function (next, dy, dx) {
 		const { lines, cursorLine, cursorCol } = this.state;
 		const atEnd = dx > 0 && !dy && cursorLine === lines.length - 1 && cursorCol === lines[cursorLine]?.length;
 		next(dy, dx);
-		if (!atEnd || !getCapabilities().hyperlinks) return;
-		const view = projections.get(this)?.layout;
-		if (!view?.[visualMaps]) return;
+		if (!atEnd) return;
+		const view = getCapabilities().hyperlinks ? projections.get(this)?.layout : this.visualLayout;
+		if (!view || !usesScreenColumns(this, view)) return;
 		const row = view.rows[this.findCurrentVisualLine(view)];
 		if (row) this.preferredVisualCol = visibleWidth(row.text);
 	});
 	wrap<EditorInternals, [VisualLayout, number, number], void>(
 		proto, "moveToVisualLine", function (next, view, current, target) {
-			if (!view[visualMaps]) return next(view, current, target);
-			moveVertically(this, view as ProjectedLayout, current, target);
+			// Only resolve the destination within Pi's chosen row. The last chip
+			// can expand between two arrows without changing the column's unit.
+			if (!usesScreenColumns(this, view)) return next(view, current, target);
+			moveVertically(this, view, current, target);
 		},
 	);
 }
