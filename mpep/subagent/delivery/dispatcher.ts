@@ -4,13 +4,14 @@ import {
 } from "../rpc/client.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import { AnswerWait } from "./answer-wait.ts";
+import { snapshotTerminal } from "./terminal-snapshot.ts";
 import { committedRunRef } from "../mailbox/run-ref.ts";
 import { COMMAND_WORK_EVENT } from "../rpc/command-work.ts";
 import type { DeleteApprovalBroker } from "../delete-approval/broker.ts";
 import type { SubagentNoticeGuard } from "./notices.ts";
 import type { Instance, InstancePool } from "../pool.ts";
 import {
-	aggregateUsage, extractFinalText, formatToolCallItem, snapshotProgress, terminalStopError, terminalStopReason, truncate,
+	aggregateUsage, formatToolCallItem, snapshotProgress, truncate,
 	type SubagentRenderDetails,
 } from "../ui/render.ts";
 import { finalizeOutcome, HANDLED_NOTICE, readSubmission, TOKEN_LIMIT_NOTICE, withDeliveryLease, type PromptOutcome } from "./outcome.ts";
@@ -230,7 +231,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			const previewLimit = 200;
 			let currentTextItem = "";
 			let previewComplete = false;
-			let lastMessages: unknown;
+			let terminal: ReturnType<typeof snapshotTerminal> | undefined;
 			let done = false;
 			let settleTimer: ReturnType<typeof setTimeout> | undefined;
 			let pollActive = false;
@@ -263,7 +264,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					if (sentAtTurn === turn) {
 						awaitingReplyTurn = true;
 						settledAborted = undefined;
-						lastMessages = undefined;
+						terminal = undefined;
 					}
 					touchActivity();
 					confirmIdle();
@@ -275,11 +276,11 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			const protectAnswer = () => {
 				if (disposition === undefined || settledAborted !== false || promptScopeOpen || pendingWork !== 0 ||
 					commandError || workError || askError || answers.hasPending) return;
-				const reason = terminalStopReason(lastMessages);
+				if (!terminal) return;
+				const { reason, error: failure, output } = terminal;
 				if (reason !== "stop" && reason !== "length" && reason !== "error") return;
-				const failure = terminalStopError(lastMessages);
 				hooks.onCandidate({
-					output: failure ? "" : extractFinalText(lastMessages),
+					output,
 					problem: failure ? `Subagent run ended on a provider error: ${failure}` :
 						"Subagent interrupted before stable idle was confirmed.",
 					truncated: reason === "length" ? true : undefined,
@@ -341,7 +342,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					awaitingReplyTurn = false;
 					ran = true;
 					touchActivity();
-					lastMessages = undefined;
+					terminal = undefined;
 					settledAborted = undefined;
 					// A command handler can await a model turn before replying to prompt.
 					// Its run watchdog must take over before that reply, not after it.
@@ -371,7 +372,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				} else if (event.type === "auto_retry_start") {
 					// The retry may start before the next agent_start arrives.
 					touchActivity();
-					lastMessages = undefined;
+					terminal = undefined;
 					settledAborted = undefined;
 				} else if (event.type === "tool_execution_update" || event.type === "turn_end" ||
 					event.type === "auto_retry_end" || event.type === "compaction_start" ||
@@ -394,7 +395,8 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					// the injected compact-forewarn) resume the child after agent_end.
 					// Accumulate usage per segment; the run truly ends at agent_settled.
 					settledAborted = undefined;
-					lastMessages = event.messages;
+					// Ask and approval waits can outlive this segment indefinitely.
+					terminal = snapshotTerminal(event.messages);
 					const segment = aggregateUsage(event.messages);
 					instance.usage.turns += segment.turns;
 					instance.usage.input += segment.input;
@@ -459,7 +461,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							// No timer runs while parked. A reply, RPC activity, exit or cancellation
 							// will resume or retire this exact prompt, without a new dispatch.
 							if (answers.hasPending && disposition !== undefined && idleStreak >= 2 &&
-								!settledAborted && !commandError && !workError && !terminalStopError(lastMessages)) {
+								!settledAborted && !commandError && !workError && !terminal?.error) {
 								pollActive = false;
 								if (!answers.park()) confirmIdle();
 								return;
@@ -522,8 +524,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				cleanup();
 				// Pi reports provider failures through agent_end. Do not mistake prose
 				// from a prior turn for a successful outcome after a provider failure.
-				const stopReason = terminalStopReason(lastMessages);
-				const stopError = terminalStopError(lastMessages);
+				const stopError = terminal?.error;
 				const aborted = settledAborted === true;
 				const problem = commandError ?? (aborted ? "subagent run was aborted internally before finishing"
 					: stopError ? `subagent run ended on a provider error: ${stopError}` : workError);
@@ -536,13 +537,13 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				}
 				const handled = disposition === "handled";
 				onCompleted({
-					output: stopError || aborted ? "" : extractFinalText(lastMessages),
+					output: aborted ? "" : terminal?.output ?? "",
 					problem,
 					aborted: aborted ? true : undefined,
 					handled: handled ? true : undefined,
 					ran: ran ? true : undefined,
 					mayNudge: ran && !handled ? true : undefined,
-					truncated: stopReason === "length" ? true : undefined,
+					truncated: terminal?.reason === "length" ? true : undefined,
 				});
 				resolve();
 			};
