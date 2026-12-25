@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ContextWithSystemEvent, ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { MpepWebSearchTextContent } from "./citations.ts";
+import { verifiedCitationSource, type MpepWebSearchTextContent } from "./citations.ts";
 import { restoreImageGeneration } from "./image-generation/index.ts";
 
 type Messages = ContextWithSystemEvent["messages"];
@@ -10,12 +10,13 @@ function restoreAssistant(message: AssistantMessage): AssistantMessage {
     const original = restoreImageGeneration(message);
     let changed = false;
     const content = original.content.map(block => {
-        if (block.type !== "text") return block;
-        const { mpepWebSearch, ...text } = block as MpepWebSearchTextContent;
-        if (typeof mpepWebSearch?.sourceText !== "string") return block;
+        if (block.type !== "text" || !("mpepWebSearch" in block)) return block;
         changed = true;
-        // Keep the provider's textSignature paired with its exact original text.
-        return { ...text, text: mpepWebSearch.sourceText };
+        const cited = block as MpepWebSearchTextContent;
+        const source = verifiedCitationSource(cited);
+        const { mpepWebSearch, textSignature, ...current } = cited;
+        // Never associate an edit with the provider's original item ID or phase.
+        return source === undefined ? current : { ...current, text: source, textSignature };
     });
     return changed ? { ...original, content } : original;
 }

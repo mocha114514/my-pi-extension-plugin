@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
 	AssistantMessage,
 	TextContent,
@@ -44,7 +45,9 @@ export interface NormalizedCitationRecord {
  * Preserves unformatted original text alongside read-only citation records.
  */
 export interface MpepWebSearchMetadata {
-	readonly version: 1;
+	readonly version: 1 | 2;
+	/** Required for v2: binds this source and signature to the exact displayed text. */
+	readonly displayDigest?: string;
 	/** Unformatted combined source text before Markdown repair. */
 	readonly sourceText: string;
 	/** Immutable array of normalized citation records. */
@@ -78,25 +81,11 @@ interface ObservedItemData {
 	readonly annotations: readonly RawAnnotationCandidate[];
 }
 
-interface InlineReplacement {
-	readonly startIndex: number;
-	readonly endIndex: number;
-	readonly text: string;
-	readonly url: string;
-	readonly title?: string;
-	readonly replacement: string;
-}
-
 interface ExistingMarkdownLink {
 	readonly start: number;
 	readonly end: number;
 	readonly url?: string;
 	readonly isDefinition?: boolean;
-}
-
-interface FallbackCitation {
-	readonly url: string;
-	readonly title?: string;
 }
 
 interface CodeRegion {
@@ -547,6 +536,101 @@ function hasSurrogatePrefix(text: string, upToIndex: number): boolean {
 	return /[\uD800-\uDFFF]/.test(prefix);
 }
 
+/** The record order preserves both accepted inline spans and first-seen footer URLs. */
+function renderCitations(
+	source: string,
+	records: readonly NormalizedCitationRecord[],
+	sourcesLabel: string,
+	unclosedFence?: string,
+): string {
+	let body = "";
+	let cursor = 0;
+	const seen = new Set<string>();
+	const footer: string[] = [];
+	for (const record of records) {
+		const { url, title, renderedLocation } = record;
+		if (renderedLocation === "appended" && !seen.has(url)) {
+			seen.add(url);
+			footer.push(`- [${escapeMarkdownLabel(title ?? url)}](${url})`);
+		} else if (renderedLocation === "inline") {
+			// Only verified, non-overlapping spans are assigned inline placement.
+			const attribute = title ? ` "${escapeMarkdownTitle(title)}"` : "";
+			body += source.slice(cursor, record.startIndex);
+			body += `[${escapeMarkdownLabel(record.text)}](${url}${attribute})`;
+			cursor = record.endIndex!;
+		}
+	}
+	body += source.slice(cursor);
+	if (!footer.length) return body;
+	if (unclosedFence) {
+		if (!body.endsWith("\n")) body += "\n";
+		body += `${unclosedFence}\n`;
+	}
+	const separator = body.endsWith("\n\n") ? "" : body.endsWith("\n") ? "\n" : "\n\n";
+	return `${body}${separator}${sourcesLabel}:\n${footer.join("\n")}`;
+}
+
+// Length-frame the two texts and compare exact JS code units, including lone
+// surrogates. A digest avoids persisting another copy of the displayed answer.
+function displayDigest(source: string, displayed: string, signature: string | undefined): string {
+	return createHash("sha256")
+		.update(`${source.length}:${displayed.length}:`)
+		.update(source, "utf16le")
+		.update(displayed, "utf16le")
+		.update(signature ?? "", "utf16le")
+		.digest("base64url");
+}
+
+function matchesLegacyDisplay(text: string, metadata: MpepWebSearchMetadata): boolean {
+	const { sourceText, citations } = metadata;
+	let cursor = 0;
+	let appended = false;
+	for (const record of citations) {
+		if (!record || typeof record.text !== "string" || typeof record.url !== "string" ||
+			!Number.isInteger(record.partIndex) || record.partIndex < 0 ||
+			sanitizeUrl(record.rawUrl ?? record.url) !== record.url ||
+			sanitizeTitle(record.rawTitle ?? record.title) !== record.title) return false;
+
+		const { startIndex, endIndex, renderedLocation } = record;
+		if (renderedLocation === "appended") {
+			appended = true;
+			// Unverified annotations intentionally have no offsets in either v1 layout.
+			if (startIndex === undefined && endIndex === undefined) continue;
+		} else if (renderedLocation !== "inline" && renderedLocation !== "already_linked") return false;
+
+		if (startIndex === undefined || endIndex === undefined ||
+			!isValidPartRange(startIndex, endIndex, sourceText.length) ||
+			sourceText.slice(startIndex, endIndex) !== record.text) return false;
+		if (renderedLocation === "inline") {
+			if (startIndex < cursor) return false;
+			cursor = endIndex;
+		}
+	}
+
+	// v1 did not store the locale. Check the shipped labels, never infer one
+	// from an arbitrary suffix supplied by a later context edit.
+	const fence = appended ? analyzeCodeContext(sourceText).unclosedFenceDelimiter : undefined;
+	return text === renderCitations(sourceText, citations, "Sources", fence) ||
+		(appended && text === renderCitations(sourceText, citations, "来源", fence));
+}
+
+/** Never fall back to the legacy renderer for missing or damaged v2 evidence. */
+export function verifiedCitationSource(block: MpepWebSearchTextContent): string | undefined {
+	const { mpepWebSearch: metadata, text, textSignature } = block;
+	if (!metadata || typeof metadata.sourceText !== "string" || typeof text !== "string" ||
+		!Array.isArray(metadata.citations) || !metadata.citations.length || !extractItemIdFromSignature(textSignature)) {
+		return undefined;
+	}
+	if (metadata.version === 2) {
+		return metadata.displayDigest === displayDigest(metadata.sourceText, text, textSignature)
+			? metadata.sourceText : undefined;
+	}
+	if (metadata.version === 1 && metadata.displayDigest === undefined && matchesLegacyDisplay(text, metadata)) {
+		return metadata.sourceText;
+	}
+	return undefined;
+}
+
 /**
  * Collector responsible for capturing provider stream citation annotations
  * and applying Markdown repair to matching AssistantMessage TextContent blocks.
@@ -872,7 +956,6 @@ export class CitationCollector {
 			rawUrl?: string;
 			rawTitle?: string;
 		}> = [];
-		const fallbackList: FallbackCitation[] = [];
 
 		for (const ann of itemData.annotations) {
 			const {
@@ -926,7 +1009,6 @@ export class CitationCollector {
 					rawUrl,
 					rawTitle,
 				}));
-				fallbackList.push({ url, title });
 				continue;
 			}
 
@@ -949,7 +1031,6 @@ export class CitationCollector {
 					rawUrl,
 					rawTitle,
 				}));
-				fallbackList.push({ url, title });
 				continue;
 			}
 
@@ -989,7 +1070,6 @@ export class CitationCollector {
 					rawUrl,
 					rawTitle,
 				}));
-				fallbackList.push({ url, title });
 				continue;
 			}
 
@@ -1011,7 +1091,6 @@ export class CitationCollector {
 			(a, b) => a.startIndex - b.startIndex || a.endIndex - b.endIndex,
 		);
 
-		const acceptedInline: InlineReplacement[] = [];
 		let lastCoveredEnd = -1;
 
 		for (const cand of inlineCandidates) {
@@ -1029,22 +1108,8 @@ export class CitationCollector {
 					rawUrl: cand.rawUrl,
 					rawTitle: cand.rawTitle,
 				}));
-				fallbackList.push({ url: cand.url, title: cand.title });
 				continue;
 			}
-
-			const escapedLabel = escapeMarkdownLabel(cand.text);
-			const titleAttribute = cand.title ? ` "${escapeMarkdownTitle(cand.title)}"` : "";
-			const replacement = `[${escapedLabel}](${cand.url}${titleAttribute})`;
-
-			acceptedInline.push({
-				startIndex: cand.startIndex,
-				endIndex: cand.endIndex,
-				text: cand.text,
-				url: cand.url,
-				title: cand.title,
-				replacement,
-			});
 
 			lastCoveredEnd = cand.endIndex;
 
@@ -1063,54 +1128,12 @@ export class CitationCollector {
 			}));
 		}
 
-		let renderedText = "";
-		let cursor = 0;
-
-		for (const inline of acceptedInline) {
-			renderedText += sourceText.slice(cursor, inline.startIndex);
-			renderedText += inline.replacement;
-			cursor = inline.endIndex;
-		}
-		renderedText += sourceText.slice(cursor);
-
-		if (fallbackList.length > 0) {
-			const seenUrls = new Set<string>();
-			const uniqueFallbacks: FallbackCitation[] = [];
-
-			for (const fallback of fallbackList) {
-				if (!seenUrls.has(fallback.url)) {
-					seenUrls.add(fallback.url);
-					uniqueFallbacks.push(fallback);
-				}
-			}
-
-			if (uniqueFallbacks.length > 0) {
-				const listItems = uniqueFallbacks.map((fb) => {
-					const label = fb.title ?? fb.url;
-					const escapedLabel = escapeMarkdownLabel(label);
-					return `- [${escapedLabel}](${fb.url})`;
-				});
-
-				// Close unclosed fence if output was truncated mid-code block
-				if (codeContext.unclosedFenceDelimiter) {
-					if (!renderedText.endsWith("\n")) {
-						renderedText += "\n";
-					}
-					renderedText += `${codeContext.unclosedFenceDelimiter}\n`;
-				}
-
-				const separator = renderedText.endsWith("\n\n")
-					? ""
-					: renderedText.endsWith("\n")
-						? "\n"
-						: "\n\n";
-
-				renderedText += `${separator}${this.sourcesLabel}:\n${listItems.join("\n")}`;
-			}
-		}
-
+		const renderedText = renderCitations(
+			sourceText, normalizedRecords, this.sourcesLabel, codeContext.unclosedFenceDelimiter,
+		);
 		const metadata: MpepWebSearchMetadata = Object.freeze({
-			version: 1,
+			version: 2,
+			displayDigest: displayDigest(sourceText, renderedText, textBlock.textSignature),
 			sourceText,
 			citations: Object.freeze(normalizedRecords),
 		});
