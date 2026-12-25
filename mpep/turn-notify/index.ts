@@ -1,4 +1,4 @@
-import type { ExtensionAPI, MessageEndEvent, SessionCompactFailedEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionCompactFailedEvent } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../shared/compaction-request.ts";
 import { formatCompactDuration } from "../shared/duration.ts";
@@ -105,35 +105,77 @@ export function createTurnNotify(notify: Notifier, now = Date.now) {
 	};
 }
 
+// Pi 1.11 creates a ModelRegistry facade per runner, even when two sessions
+// share a model runtime, bus or archive. Duplicate factories have distinct APIs.
+interface Observer {
+	owner: symbol;
+	manager: ExtensionContext["sessionManager"];
+	id: string;
+	handler: ReturnType<typeof createTurnNotify>;
+	detach: () => void;
+}
+
+const SLOT = Symbol.for("mpep.turn-notify.runners.v1");
+const shared = globalThis as typeof globalThis & { [SLOT]?: WeakMap<object, Observer | null> };
+const observers = shared[SLOT] ??= new WeakMap<object, Observer | null>();
+
+function runnerKey(ctx: ExtensionContext) {
+	// Direct SDK disposal detaches Pi bus listeners, but a queued dispatch may
+	// still arrive. This getter only checks runner liveness and returns the facade.
+	let registry: ExtensionContext["modelRegistry"];
+	try { registry = ctx.modelRegistry; }
+	catch { return; }
+	return registry ?? ctx.sessionManager;
+}
+
 /** Observe, never claim, the request. Pi can share its bus between sessions. */
 export function registerTurnNotifications(pi: ExtensionAPI, notify: Notifier, now = Date.now): void {
-	const handler = createTurnNotify(notify, now);
-	let detach: (() => void) | undefined;
-	pi.on("session_start", (_event, ctx) => {
-		detach?.();
-		handler.reset();
+	const owner = Symbol();
+	function observe(ctx: ExtensionContext, starting = false) {
+		const key = runnerKey(ctx);
+		if (!key) return;
+		const current = observers.get(key);
+		// SDK runs can precede bindExtensions. Only an explicit start may reopen
+		// a closed binding; late messages must not recreate a notification.
+		if (current === null && !starting) return;
 		const manager = ctx.sessionManager;
-		detach = pi.events.on(COMPACTION_HANDOFF, value => {
+		const id = manager.getSessionId();
+		if (current && current.manager === manager && current.id === id) {
+			return current.owner === owner ? current.handler : undefined;
+		}
+
+		current?.detach();
+		const handler = createTurnNotify(notify, now);
+		const detach = pi.events.on(COMPACTION_HANDOFF, value => {
 			const signal = value as CompactionHandoff;
-			if (signal?.request?.sessionManager !== manager || signal.request.sessionId !== manager.getSessionId()) return;
+			if (signal?.request?.sessionManager !== manager || signal.request.sessionId !== id || manager.getSessionId() !== id) return;
 			handler.handoff(signal);
 		});
+		observers.set(key, { owner, manager, id, handler, detach });
+		return handler;
+	}
+
+	pi.on("session_start", (_event, ctx) => { observe(ctx, true); });
+	pi.on("session_shutdown", (_event, ctx) => {
+		const key = runnerKey(ctx);
+		if (!key) return;
+		const current = observers.get(key);
+		if (current && current.owner !== owner) return;
+		observers.set(key, null);
+		current?.detach();
 	});
-	pi.on("session_shutdown", () => {
-		detach?.();
-		detach = undefined;
-		handler.reset();
+	pi.on("session_tree", (_event, ctx) => observe(ctx)?.reset());
+	pi.on("input", (event, ctx) => observe(ctx)?.input(event.source, event.text));
+	pi.on("before_agent_start", (event, ctx) => {
+		observe(ctx)?.beforeAgentStart(event.messageType === "user" ? event.prompt : undefined);
 	});
-	pi.on("session_tree", handler.reset);
-	pi.on("input", event => handler.input(event.source, event.text));
-	pi.on("before_agent_start", event => handler.beforeAgentStart(event.messageType === "user" ? event.prompt : undefined));
-	pi.on("agent_start", handler.agentStart);
+	pi.on("agent_start", (_event, ctx) => observe(ctx)?.agentStart());
 	// Keep a fallback for runs without a turn boundary. Other message_end
 	// handlers can still replace the reply; turn_end sees the persisted result.
-	pi.on("message_end", handler.messageEnd);
-	pi.on("turn_end", handler.messageEnd);
-	pi.on("session_compact_failed", handler.compactionFailed);
-	pi.on("agent_settled", event => handler.agentSettled(event.aborted));
+	pi.on("message_end", (event, ctx) => observe(ctx)?.messageEnd(event));
+	pi.on("turn_end", (event, ctx) => observe(ctx)?.messageEnd(event));
+	pi.on("session_compact_failed", (event, ctx) => observe(ctx)?.compactionFailed(event));
+	pi.on("agent_settled", (event, ctx) => observe(ctx)?.agentSettled(event.aborted));
 }
 
 /**
