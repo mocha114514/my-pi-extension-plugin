@@ -865,7 +865,7 @@ export function registerChristinaTools(
 				Type.Literal("steer"),
 				Type.Literal("followUp"),
 			], {
-				description: "prompt (default) when idle, steer to interrupt/redirect mid-run, followUp to queue after current run.",
+				description: "prompt (default) when idle, steer to interrupt/redirect mid-run, followUp to queue after the current run (execution is not guaranteed).",
 			})),
 		}, { additionalProperties: false }),
 
@@ -924,10 +924,10 @@ export function registerChristinaTools(
 	registerChristinaTool({
 		name: "christina_status",
 		label: "Christina Status",
-		description: "Read one worker's metadata, exact final output, tree, node, navigation receipt, or unread events. " +
+		description: "Read one worker's metadata, exact final output, tree, node, navigation receipt, abort receipt, or unread events. " +
 			"Summary, output, and unread do not require a live worker. " +
 			"In the summary, currentRunElapsedSeconds (when present) measures time since the current task started, including compaction and retries. " +
-			"Use the returned continuation arguments exactly.",
+			"Use the exact arguments from nextAction to continue.",
 		promptSnippet: "inspect a worker's metadata, report, tree, receipt, or unread events",
 		parameters: Type.Object({
 			workerId: workerIdSchema(),
@@ -936,12 +936,12 @@ export function registerChristinaTools(
 				Type.Literal("node"), Type.Literal("navigation_receipt"), Type.Literal("abort_receipt"), Type.Literal("unread"),
 			])),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Tree: default 100, max 500. Unread: default 10, max 20." })),
-			includeTools: Type.Optional(Type.Boolean({ description: "Tree only: include tool results (default false)." })),
+			includeTools: Type.Optional(Type.Boolean({ description: "Tree only: include tool results (default false). Keep this setting unchanged across pages." })),
 			treeRevision: Type.Optional(Type.String({ description: "Tree revision from nextAction for a continuation." })),
 			entryId: Type.Optional(Type.String({ description: "Exact tree entryId, required for node." })),
-			nodeRevision: Type.Optional(Type.String({ description: "Node revision from nextAction for a continuation." })),
+			nodeRevision: Type.Optional(Type.String({ description: "Node only: required for a nonzero offset. Pass offset and nodeRevision together from nextAction." })),
 			outputId: Type.Optional(Type.String({ description: "Exact completed report ID, required for output." })),
-			receiptId: Type.Optional(Type.String({ description: "Exact live ID for navigation_receipt or abort_receipt." })),
+			receiptId: Type.Optional(Type.String({ description: "Exact receiptId from the same live worker for navigation_receipt (requires part) or abort_receipt (omit part)." })),
 			part: Type.Optional(Type.Union([Type.Literal("draft"), Type.Literal("branch_summary")])),
 			cursor: Type.Optional(Type.String({ pattern: UNREAD_CURSOR.source, description: "Unread nextCursor only." })),
 			offset: Type.Optional(Type.Integer({ minimum: 0, description: "Exact nextOffset; tree uses row indices, text views use UTF-16 positions." })),
@@ -1229,11 +1229,14 @@ export function registerChristinaTools(
 		name: "christina_control",
 		label: "Christina Control",
 		description:
-			"Control one background worker by workerId from christina_worker: abort (stop current run, keep context), abort_retry, compact " +
+			"Control one background worker by workerId from christina_worker: abort (interrupt the run, keep context, " +
+			"cancel undispatched instructions and try to withdraw queued ones), abort_retry, compact " +
 			"(summarize worker context when idle), restart (recover a crashed or unhealthy worker in its saved session), reset (wipe worker history and start fresh), " +
 			"or navigate (move the idle worker's session tree leaf to targetId with expectedSessionId and expectedInstanceId from christina_status view='tree'; " +
 			"conversation history only, never rolls back filesystem changes, and never auto-submits drafts). " +
-			"Use the returned receiptId and navigation_receipt continuation to read truncated text; do not resend an unknown navigation.",
+			"For abort, notDispatched lists local cancellations; only withdrawn confirms remote removals. Only queueCleared=true confirms an empty queue. " +
+			"If promptUnconfirmed is true, delivery remains uncertain. Never resend automatically. For oversized details, follow nextAction to abort_receipt. " +
+			"For navigate, use the returned receiptId and navigation_receipt continuation to read truncated text; do not resend an unknown navigation.",
 		promptSnippet: "abort, compact, restart, reset, or navigate the session tree of one worker by workerId",
 		parameters: Type.Object({
 			workerId: workerIdSchema(),

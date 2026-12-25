@@ -4,12 +4,14 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	getBuiltInPrompts,
 	getDefaultTemplate,
 	parseChristinaConfigText,
 	synchronizeChristinaConfig,
 } from "../../mpep/christina-mode/config.ts";
+import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/christina-mode/tools.ts";
 import { resolveLaunchSettings } from "../../mpep/christina-mode/worker/launch/settings.ts";
 
 const en = getDefaultTemplate("en");
@@ -64,7 +66,21 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]] as c
 	});
 }
 
-test("configured limits affect all three worker instructions, not the number of status views", () => {
+test("configured limits affect worker instructions while both prompts match the registered status views", () => {
+	// Capture the published schema without invoking a tool or starting a worker.
+	const schemas = new Map<string, unknown>();
+	registerChristinaTools({
+		registerTool({ name, parameters }) { schemas.set(name, parameters); },
+	} as ExtensionAPI, {} as ChristinaToolsHost);
+	const schema = schemas.get("christina_status") as {
+		properties: { view: { anyOf: Array<{ const: string }> } };
+	};
+	assert.ok(schema);
+	const views = schema.properties.view.anyOf.map(option => option.const).sort();
+	for (const field of ["workerId", "includeTools", "treeRevision", "entryId", "nodeRevision", "receiptId", "part", "offset"]) {
+		assert.ok(Object.hasOwn(schema.properties, field), `Missing christina_status parameter: ${field}`);
+	}
+
 	const raw = "---\nmax_live_workers: 12\n---\n";
 	for (const locale of ["en", "zh-CN"] as const) {
 		const config = parseChristinaConfigText(raw, "christina-mode.md", undefined, locale);
@@ -74,7 +90,16 @@ test("configured limits affect all three worker instructions, not the number of 
 		assert.match(prompt, /最多同时存活 12 个员工进程|12 worker processes/);
 		assert.match(prompt, /"create".*(?:最多同时存活 12 个|12-worker limit)/);
 		assert.match(prompt, /"wake".*(?:最多同时存活 12 个|12-worker limit)/);
-		assert.match(prompt, /共 6 个视图|6 mutually exclusive views/);
+
+		const section = prompt.split("**`christina_status`")[1]?.split("**`christina_control`")[0];
+		assert.ok(section);
+		const documented = Array.from(section.matchAll(/^\s*- `"(\w+)"`/gm), match => match[1]);
+		assert.deepEqual(documented.sort(), views);
+		assert.match(section, new RegExp(`共 ${views.length} 个视图|${views.length} mutually exclusive views`));
+		assert.match(section, /"tree".*(?:保持 `includeTools` 不变|keep `includeTools` unchanged)/);
+		assert.match(section, /"node".*nextAction.*nextOffset.*offset.*nodeRevision/);
+		assert.match(section, /"abort_receipt".*workerId.*receiptId.*(?:不传|omit) `part`.*nextAction.*nextOffset.*offset/);
+		assert.match(prompt, /"abort".*notDispatched.*withdrawn.*queueCleared.*promptUnconfirmed/);
 	}
 });
 

@@ -58,23 +58,24 @@
    - `mode`：
      - `"prompt"`（默认）：员工空闲（`idle`）时发送新任务或下一轮指令。
      - `"steer"`：员工运行中（`running` / `retrying`）时实时插话纠偏或补充关键信息。
-     - `"followUp"`：排入队列，等员工完成当前任务后按单条顺序逐个处理（`one-at-a-time`），每个排队任务各自独立产出一份报告。
+     - `"followUp"`：将消息排队，等待当前任务结束后逐条处理（`one-at-a-time`）。入队不保证执行或产出报告。
    - **异步机制**：调用后会立即返回，不会阻塞你与上层用户对话。员工完成、报错、异常退出、请求删除审批或触发静默提醒时，对应事件会记入该 `workerId` 的未读记录。前台通知不保证启动新回合；需要时用 `christina_status` 的 `unread` 视图查询。
 
 3. **`christina_status`（查看指定员工的元信息、报告正文、会话树与未读事件）**
    - `workerId`：必填，指定要查看的员工 ID。
-   - `view`（共 6 个视图，各视图参数严格互斥）：
+   - `view`（共 7 个视图，各视图参数严格互斥）：
      - `"summary"`（默认）：纯粹的员工元信息仪表盘（名册/进程状态、当前工具、心跳静默、上下文占用率、轮次、重试/截断报错、待审批入口、迟到导航入口及最近活动；不含输出正文，只附带 `latestOutput` 索引）。已释放或崩溃员工也可离线查看。
      - `"output"`：专用于读取员工交付给你的某次最终报告正文（不掺杂派单原文或工具过程）。必须传入完工通知或 `summary.latestOutput` 给出的精确 `outputId`；单页上限 65,536 字符，超长时按返回的 `nextOffset` / `nextAction` 传为 `offset` 从断点续读全文。已持久化的 `outputId` 在员工释放或重启后仍可读，仅 `reset` 会清除。正文是员工产出的原文。
-     - `"tree"`：查看该员工完整上下文树的单行目录索引（含 `entryId`、分叉结构、当前叶子与 `treeRevision`；设 `includeTools: true` 可展开工具结果；叶子为 `null` / `before-root` 表示位于根节点之前，不代表历史被清空）。目录受整页字节预算限制，续页时按 `nextAction` 同时传回 `offset` 与 `treeRevision`；若树已变更导致版本不匹配，重新从头获取树目录。同一响应还会给出导航用的 `sessionId` 和 `instanceId`。
-     - `"node"`：用 `entryId` 只读查看历史节点，含脱敏后的工具声明正文（树目录里声明只显示名称）。将返回的 `nextOffset` 传为 `offset` 续读。内容是员工会话的历史记录。
+     - `"tree"`：查看该员工完整上下文树的单行目录索引（含 `entryId`、分叉结构、当前叶子与 `treeRevision`；设 `includeTools: true` 可展开工具结果；叶子为 `null` / `before-root` 表示位于根节点之前，不代表历史被清空）。目录受整页字节预算限制，续页时保持 `includeTools` 不变，按 `nextAction` 同时传回 `offset` 与 `treeRevision`；若树已变更导致版本不匹配，重新从头获取树目录。同一响应还会给出导航用的 `sessionId` 和 `instanceId`。
+     - `"node"`：用 `entryId` 只读查看历史节点，含脱敏后的工具声明正文（树目录里声明只显示名称）。续读时按 `nextAction` 将 `nextOffset` 传为 `offset`，并同时传回 `nodeRevision`。内容是员工会话的历史记录。
      - `"navigation_receipt"`：用 `receiptId` 与 `part`（`"draft"` 或 `"branch_summary"`）分页读取同步或迟到导航回执中被截断的草稿（原用户发言文本）或分支摘要，按返回的 `nextOffset` 传为 `offset` 续读。回执仅缓存在当前运行的员工内存中，释放或重启后失效（失效时可改用 `tree` / `node` 查看原历史节点）。回执文本是员工会话的历史原文，不会自动插入或发送。
+     - `"abort_receipt"`：若 `abort` 因撤回明细过长而返回 `receiptId`，在原员工会话仍存活时，用同一 `workerId` 和该 `receiptId` 分页读取，不传 `part`。按 `nextAction` 将 `nextOffset` 传为 `offset` 续读，拼接各页 `workerReceiptText.text` 还原 JSON。
      - `"unread"`：分页查看该员工记录的未读事件（已释放或崩溃也可查）。先省略 `consumeIds` 只读查询；用同一 `workerId`，将 `nextCursor` 传为 `cursor`，如有 `nextOffset` 同时传为 `offset`，读完长事件。处理后，另起一次查询，仅把选中事件的精确 `id` 作为非空、去重的 `consumeIds` 列表传入，不带分页参数。未选中的事件仍保留；不会重放事件。
 
 4. **`christina_control`（控制与恢复指定员工状态）**
    - `workerId`：必填，仅作用于该员工，不影响其他员工。
    - `action`：
-     - `"abort"`：软打断当前任务并保留上下文（仅在上层用户要求、明显跑偏或确认卡死时使用）。
+     - `"abort"`：软打断当前任务并保留上下文（仅在上层用户要求、明显跑偏或确认卡死时使用）。同时取消尚未派发的指令（`notDispatched`），并尝试撤回排队指令。仅 `withdrawn` 所列指令确认已撤回；只有 `queueCleared: true` 才确认队列已清空。若 `promptUnconfirmed` 为真，投递仍不确定。不要自行重发。
      - `"abort_retry"`：终止自动 API 重试循环。
      - `"compact"`：触发该员工执行上下文压缩。
      - `"restart"`：重启崩溃或无响应的进程并恢复其原有会话历史。

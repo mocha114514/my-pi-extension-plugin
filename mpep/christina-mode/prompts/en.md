@@ -58,23 +58,24 @@ Collaborate with your background workers using these 5 tools; except for `christ
    - `mode`:
      - `"prompt"` (default): Send a new task or follow-up when the worker is `idle`.
      - `"steer"`: Interject mid-run while `running` or `retrying` to redirect or supply urgent corrections.
-     - `"followUp"`: Queue a message to execute `one-at-a-time` after the current task settles, producing a separate completion report per queued task.
+     - `"followUp"`: Queue a message for `one-at-a-time` processing after the current task settles. Queuing does not guarantee execution or a report.
    - **Async behavior**: Returns immediately without blocking your conversation with the upstream user. Completion, errors, unexpected exits, deletion approval requests, and silence alerts are recorded for the corresponding `workerId`. A foreground notification does not guarantee a new turn; check the `unread` view of `christina_status` when needed.
 
 3. **`christina_status` (Inspect a specific worker's metadata, output, session tree, and unread events)**
    - `workerId`: Required target worker ID.
-   - `view` (6 mutually exclusive views):
+   - `view` (7 mutually exclusive views):
      - `"summary"` (default): Pure metadata dashboard (roster/process state, active tool, silence seconds, context usage %, turns, retry/bounded error diagnostics, pending approvals, late navigation receipt pointer, and recent activity; excludes output text and carries only a `latestOutput` index). Available even for released or crashed workers.
      - `"output"`: Read only the final deliverable report text from one completed worker run (without prompt echoes or intermediate tool steps). Requires the exact `outputId` from the completion notice or `summary.latestOutput`. Up to 65,536 characters per page; when longer, pass `nextOffset` as `offset` per `nextAction` to read from the checkpoint to completion. Persisted `outputId` reports remain readable after worker release or restart and are cleared only on `reset`. Report text is the worker's own deliverable.
-     - `"tree"`: Compact single-line index of that worker's session tree (`entryId`, branching, current leaf, and `treeRevision`; set `includeTools: true` to include tool results; a `null` / `before-root` leaf means before the root entry, not cleared history). Bounded by response byte budget; when continuing, pass both `offset` and `treeRevision` from `nextAction`, or restart from offset 0 if the tree changes. The same response provides `sessionId` and `instanceId` for navigation.
-     - `"node"`: Read a historical `entryId`, including redacted tool declarations (the tree outline shows declaration names only). Pass `nextOffset` as `offset` to continue. Content is history from the worker session.
+     - `"tree"`: Compact single-line index of that worker's session tree (`entryId`, branching, current leaf, and `treeRevision`; set `includeTools: true` to include tool results; a `null` / `before-root` leaf means before the root entry, not cleared history). Bounded by response byte budget; when continuing, keep `includeTools` unchanged and pass both `offset` and `treeRevision` from `nextAction`, or restart from offset 0 if the tree changes. The same response provides `sessionId` and `instanceId` for navigation.
+     - `"node"`: Read a historical `entryId`, including redacted tool declarations (the tree outline shows declaration names only). To continue, follow `nextAction`: pass `nextOffset` as `offset` together with `nodeRevision`. Content is history from the worker session.
      - `"navigation_receipt"`: Page through a truncated draft (returned historical user prompt text) or branch summary from a synchronous or late navigation receipt using `receiptId` and `part` (`"draft"` or `"branch_summary"`). Pass `nextOffset` as `offset` to continue. Receipts live only in the live worker's memory and expire on release or restart (inspect `tree` / `node` for historical entries if expired). Receipt text is raw history from the worker session and is never inserted or sent automatically.
+     - `"abort_receipt"`: If `abort` returns a `receiptId` for oversized withdrawal details, page through them while the original worker session is live, using the same `workerId` and that `receiptId`; omit `part`. Follow `nextAction` to pass `nextOffset` as `offset` and concatenate `workerReceiptText.text` across pages to recover the JSON.
      - `"unread"`: Page through a worker's recorded unread events, including for released or crashed workers. Omit `consumeIds` for read-only queries. With the same `workerId`, pass `nextCursor` as `cursor` and, when present, `nextOffset` as `offset` to finish a long event. After reviewing, acknowledge only selected exact `id` values in a separate nonempty, distinct `consumeIds` list without pagination arguments. Unselected events remain unread. Events are not replayed.
 
 4. **`christina_control` (Control and recover a specific worker)**
    - `workerId`: Required target worker ID; actions affect only that worker.
    - `action`:
-     - `"abort"`: Softly interrupt the current task while preserving context (only when requested by the upstream user, clearly off-track, or confirmed hung).
+     - `"abort"`: Softly interrupt the current task while preserving context (only when requested by the upstream user, clearly off-track, or confirmed hung). This also cancels undispatched instructions (`notDispatched`) and attempts to withdraw queued ones. Only items in `withdrawn` were confirmed removed; only `queueCleared: true` confirms an empty queue. If `promptUnconfirmed` is true, delivery remains uncertain. Never resend automatically.
      - `"abort_retry"`: Stop automatic API retries.
      - `"compact"`: Trigger context compaction in that worker.
      - `"restart"`: Restart a crashed or unresponsive worker process while restoring its session history.
