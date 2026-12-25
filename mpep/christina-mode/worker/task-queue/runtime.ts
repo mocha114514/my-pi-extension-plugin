@@ -4,6 +4,7 @@ import { AgentSession, type ExtensionContext, type PromptOptions } from "@earend
 import { readAskChannel } from "../../../shared/ask.ts";
 import { wrapMethod } from "../../../shared/method-wrappers.ts";
 import { bindAskHandoff } from "./ask-handoff.ts";
+import { bindSettledPrompts } from "./settled-prompts.ts";
 import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
 import { inspectPiRuntime } from "../launch/pi-runtime.ts";
 
@@ -200,6 +201,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		? bindAskHandoff(session, agent, queue as PendingQueue & { peek(): object[] }, steering, channel, message =>
 			"role" in message && message.role === "user" && shared.deliveries.get(message) === "followUp")
 		: undefined;
+	const settled = bindSettledPrompts(session);
 	const prompts = new AsyncLocalStorage<PromptOptions | undefined>();
 	let held = false;
 	const restorePrompt = wrapMethod<QueueSession, Parameters<AgentSession["prompt"]>, Promise<void>>(
@@ -211,25 +213,36 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 			const submit = () => queueOnly && options
 				? session[queueOnly](text, options.images, { source: "rpc" }).then(result => options.preflightResult?.(result))
 				: next(text, options);
+			// Reserved compaction submissions already have a queue and receipt.
+			// Re-enter this wrapper for the actual deferred preflight, including
+			// the Ask owner check, rather than retaining a stale queue decision.
+			const deferred = !queueOnly && settled?.defer(text, options);
+			if (deferred) return deferred;
+			const checkDeferred = settled?.checkFor(options);
 			const answer = answers?.guardFor(text, options);
-			if (!answer) return prompts.run(options, submit);
+			if (!answer && !checkDeferred) return prompts.run(options, submit);
+			const check = () => {
+				checkDeferred?.();
+				answer?.check();
+			};
 
-			// An input hook can suspend a valid answer across a drain or rebind.
+			// An input hook can suspend a submission across a drain, abort or rebind.
 			// Check again in the same stack as Pi's actual write, before it even
 			// updates the text mirror. A parked answer may start instead of queue.
 			return prompts.run(options, async () => {
-				answer.check();
+				check();
+				const write = !queueOnly ? "_queuePrompt" : queueOnly === "steer" ? "_queueSteer" : "_queueFollowUp";
 				const restoreQueue = wrapMethod<QueueSession, Parameters<QueueSession["_queuePrompt"]>, Promise<void>>(
-					session, queueOnly ? "_queueSteer" : "_queuePrompt", (commit, ...args) => {
+					session, write, (commit, ...args) => {
 						if (prompts.getStore() !== options || (!queueOnly && args[2] !== options)) return commit(...args);
-						answer.check();
-						return answer.recordEnqueue(() => commit(...args));
+						check();
+						return answer ? answer.recordEnqueue(() => commit(...args)) : commit(...args);
 					},
 				);
 				const restoreStart = wrapMethod<QueueSession, Parameters<QueueSession["_startRun"]>, Promise<void>>(
 					session, "_startRun", (commit, trigger, started) => {
 						if (trigger.messageType === "user" && prompts.getStore() === options) {
-							answer.check();
+							check();
 							// An idle start owns a whole run, not just this preflight.
 							restore();
 						}
@@ -246,6 +259,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		},
 	);
 	function dispose() {
+		settled?.dispose();
 		answers?.dispose();
 		restorePrompt();
 	}

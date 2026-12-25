@@ -103,7 +103,14 @@ interface AskTiming {
 	compaction?: "cancel" | "fail";
 }
 
-async function fixture(t: TestContext, scenario: Scenario, timing: AskTiming = {}) {
+interface SettlementTiming {
+	hookPrompt?: "extension" | "rpc";
+	holdBInput?: boolean;
+	holdC?: boolean;
+	holdSettlement?: boolean;
+}
+
+async function fixture(t: TestContext, scenario: Scenario, timing: AskTiming & SettlementTiming = {}) {
 	const ai = await import("@earendil-works/pi-ai");
 	const sdk = await import("@earendil-works/pi-coding-agent");
 	const { installAsk } = await import("../../mpep/ask/runtime.ts");
@@ -135,7 +142,7 @@ async function fixture(t: TestContext, scenario: Scenario, timing: AskTiming = {
 		},
 	};
 	const label = (text: string) => {
-		if (text === "A" || text === "B") return text;
+		if (text === "A" || text === "B" || text === "C") return text;
 		if (questions.some(({ card }) => text === askReplyPrompt("Christina", card, "blue").message)) return "reply";
 		return "context";
 	};
@@ -154,7 +161,7 @@ async function fixture(t: TestContext, scenario: Scenario, timing: AskTiming = {
 		compaction: { enabled: scenario === "ask", reserveTokens: 16_384, keepRecentTokens: 1 },
 		retry: { enabled: scenario === "retry", maxRetries: 1, baseDelayMs: 30_000 },
 	});
-	let holdSettlement = scenario === "settled";
+	let holdSettlement = scenario === "settled" || timing.holdSettlement;
 	const resourceLoader = new sdk.DefaultResourceLoader({
 		cwd, agentDir: cwd, settingsManager,
 		extensionFactories: [registerWorkerTaskBoundaries, pi => {
@@ -169,13 +176,21 @@ async function fixture(t: TestContext, scenario: Scenario, timing: AskTiming = {
 				if (!holdSettlement) return;
 				holdSettlement = false;
 				trace.push("settled:enter");
+				if (timing.hookPrompt) {
+					// A hook must not await work that cannot begin until it returns.
+					await session.prompt("C", {
+						source: timing.hookPrompt, streamingBehavior: "followUp",
+						preflightResult: result => trace.push(`hook:C:${result}`),
+					});
+					trace.push("hook:returned");
+				}
 				await settled.pause();
 				trace.push("settled:leave");
 			});
 			pi.on("input", async event => {
 				const name = label(event.text);
 				trace.push(`input:${name}`);
-				if (timing.holdInput && name === "reply") await input.pause();
+				if ((timing.holdInput && name === "reply") || (timing.holdBInput && name === "B")) await input.pause();
 			});
 		}],
 	});
@@ -290,7 +305,8 @@ async function fixture(t: TestContext, scenario: Scenario, timing: AskTiming = {
 		const waiting = scenario === "ask" && n === 2;
 		const failed = scenario === "retry" && n === 1;
 		if (waiting || failed) await first.pause();
-		if ((timing.holdB && users.at(-1) === "B") || (timing.askOnB && n === 4)) await bRequest.pause();
+		if ((timing.holdB && users.at(-1) === "B") || (timing.holdC && users.at(-1) === "C") ||
+			(timing.askOnB && n === 4)) await bRequest.pause();
 		const message = ai.fauxAssistantMessage(waiting ? "A waiting" : `done:${users.at(-1)}`);
 		if (asking) {
 			message.content = [ai.fauxToolCall("ask", { question: "Which color?" }, { id: `ask-${n}` })];
@@ -614,8 +630,7 @@ for (const kind of ["equal-text steer", "custom follow-up"] as const) {
 	});
 }
 
-// Record the remaining host behaviors without requiring repeated requests or
-// missing responses. Neither observation is a product contract.
+// Cancelling backoff does not abandon the task. Leave continuation policy to Pi.
 for (const timing of ["no B", "B before 429", "B during backoff"] as const) {
 	test(`abort_retry with ${timing}`, { timeout: 15_000 }, async t => {
 		const f = await fixture(t, "retry");
@@ -643,46 +658,234 @@ for (const timing of ["no B", "B before 429", "B during backoff"] as const) {
 	});
 }
 
-for (const timing of ["idle without auth", "settled with auth", "settled without auth"] as const) {
-	test(`prompt preflight while ${timing}`, { timeout: 15_000 }, async t => {
-		const deferred = timing !== "idle without auth";
+function inOrder(trace: string[], ...expected: string[]) {
+	let previous = -1;
+	for (const item of expected) {
+		previous = trace.indexOf(item, previous + 1);
+		assert.notEqual(previous, -1, `missing or out of order: ${item} in ${trace.join(" > ")}`);
+	}
+}
+
+for (const deferred of [false, true]) {
+	test(`auth failure belongs to B ${deferred ? "during settlement" : "while idle"}`, timeout, async t => {
 		const f = await fixture(t, deferred ? "settled" : "idle");
 		if (deferred) await f.reach(f.settled.entered);
-		else await f.run;
+		else {
+			await f.run;
+			await f.revokeKey();
+		}
 		assert.equal(f.session.isIdle, true);
-		if (!deferred) await f.revokeKey();
-		// Only the local waiter needs a virtual clock. Never manufacture an
-		// error response just because its original Pi promise has returned.
-		const { PROMPT_ACK_TIMEOUT_MS } = await import("../../mpep/christina-mode/worker/control/prompt.ts");
-		t.mock.timers.enable({ apis: ["setTimeout"] });
-		const waiter = f.worker.sendInstruction("B", "prompt").then(() => "ok", (error: Error) => error.message);
+		const rejection = assert.rejects(f.worker.sendInstruction("B", "prompt"), /API key/i);
 		await tick();
 		assert.ok(f.rpc.prompts.has("B"));
 		if (deferred) {
 			assert.equal(f.trace.includes("input:B"), false);
+			assert.equal(f.trace.includes("resolved:B"), false);
 			assert.equal(f.rpc.responses.has("B"), false);
-			if (timing === "settled without auth") await f.revokeKey();
+			await f.revokeKey();
 			f.settled.open();
 		}
-		await Promise.all(f.rpc.prompts.values());
-		assert.ok(f.trace.includes("input:B"));
-		const response = f.rpc.responses.get("B");
-		if (!response) t.mock.timers.tick(PROMPT_ACK_TIMEOUT_MS);
-		const result = await waiter;
-		const fenced = f.client.hasOutstandingRemoteCommands();
-		f.trace.push(`B:${response ?? "no response"}`, `fenced:${fenced}`);
-		if (timing === "settled with auth") {
-			assert.equal(result, "ok");
-			assert.equal(response, "started");
-			assert.equal(f.rpc.errors.size, 0);
-			assert.deepEqual(f.starts, ["A", "B"]);
-		} else {
-			assert.deepEqual(f.starts, ["A"]);
-			assert.match([...f.rpc.errors.values()].join(" "), /API key/i);
-			if (!deferred) assert.equal(response, "error");
-			if (response) assert.match(result, /API key/i);
-			else assert.match(result, /timed out.*delivery is unknown/i);
-		}
-		assert.equal(fenced, !response);
+		await Promise.all([f.run, rejection]);
+		assert.deepEqual([...f.rpc.errors.keys()], ["B"]);
+		assert.deepEqual([...f.rpc.responses], [["A", "started"], ["B", "error"]]);
+		assert.deepEqual(f.starts, ["A"]);
+		assert.deepEqual(f.reports, ["done:A"]);
+		assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+		if (deferred) inOrder(f.trace, "B:followUp", "settled:leave", "input:B", "rejected:B", "error:B", "resolved:A");
 	});
 }
+
+test("deferred B ACKs at real start, not at submission or completion; C still queues normally", timeout, async t => {
+	const f = await fixture(t, "settled", { holdB: true });
+	await f.reach(f.settled.entered);
+	const submitted = f.worker.sendInstruction("B", "prompt");
+	await tick();
+	assert.equal(f.rpc.responses.has("B"), false);
+	f.settled.open();
+	await f.reach(f.bRequest.entered);
+	await submitted;
+	assert.equal(f.rpc.responses.get("B"), "started");
+	assert.equal(f.trace.includes("resolved:B"), false);
+	await f.worker.sendInstruction("C", "followUp");
+	assert.equal(f.rpc.responses.get("C"), "queued");
+	f.bRequest.open();
+	await f.run;
+	inOrder(f.trace, "settled:leave", "input:B", "ack:B:started", "start:B", "ack:C:queued", "start:C", "resolved:B", "resolved:A");
+	assert.deepEqual(f.starts, ["A", "B", "C"]);
+	assert.deepEqual(f.reports, ["done:A", "done:B", "done:C"]);
+	assert.equal(f.rpc.errors.size, 0);
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+});
+
+for (const hookPrompt of ["extension", "rpc"] as const) {
+	test(`a hook awaiting its own ${hookPrompt} prompt does not wait for itself or lose its FIFO slot`, timeout, async t => {
+		const f = await fixture(t, "settled", { hookPrompt });
+		await f.reach(f.settled.entered);
+		assert.ok(f.trace.includes("hook:returned"));
+		assert.equal(f.trace.includes("input:C"), false);
+		const result = f.client.prompt("B");
+		f.settled.open();
+		assert.deepEqual(await result, { disposition: "started" });
+		await f.run;
+		assert.deepEqual(f.starts, ["A", "C", "B"]);
+		inOrder(f.trace, "hook:returned", "settled:leave", "hook:C:started", "report:done:C", "ack:B:started");
+		assert.equal(f.rpc.errors.size, 0);
+	});
+}
+
+test("one deferred failure cannot skip a later RPC action in the same drain", timeout, async t => {
+	const f = await fixture(t, "settled");
+	await f.reach(f.settled.entered);
+	const b = assert.rejects(f.client.prompt("B", "followUp"), /API key/i);
+	const c = assert.rejects(f.client.prompt("C", "steer"), /API key/i);
+	await f.revokeKey();
+	f.settled.open();
+	await Promise.all([b, c, f.run]);
+	assert.deepEqual([...f.rpc.errors.keys()], ["B", "C"]);
+	inOrder(f.trace, "input:B", "error:B", "input:C", "error:C", "resolved:A");
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+});
+
+test("a prior failing native action leaves a skipped RPC terminal and never replays it", timeout, async t => {
+	const f = await fixture(t, "settled", { hookPrompt: "extension" });
+	await f.reach(f.settled.entered);
+	const b = assert.rejects(f.client.prompt("B"), /settlement ended before dispatch/);
+	await f.revokeKey();
+	f.settled.open();
+	await Promise.all([b, f.run]);
+	assert.match(f.rpc.errors.get("A")!, /API key/i, "native action C keeps Pi's original error path");
+	assert.equal(f.trace.includes("input:B"), false);
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+});
+
+for (const action of ["abort", "rebind", "shutdown"] as const) {
+	test(`${action} retires only unstarted deferred submissions without replay`, timeout, async t => {
+		const f = await fixture(t, "settled");
+		await f.reach(f.settled.entered);
+		const b = assert.rejects(f.client.prompt("B", "followUp"), /not dispatched/);
+		if (action === "abort") await f.session.abort();
+		if (action === "shutdown") await f.session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+		if (action === "rebind") {
+			await f.session.bindExtensions({ mode: "rpc" });
+			await f.session.bindExtensions({ mode: "rpc" });
+		}
+		await b;
+		assert.equal(f.trace.includes("input:B"), false);
+		const c = action === "shutdown" ? undefined : f.client.prompt("C", "followUp");
+		f.settled.open();
+		await f.run;
+		if (c) assert.deepEqual(await c, { disposition: "started" });
+		assert.deepEqual(f.starts, c ? ["A", "C"] : ["A"]);
+		assert.equal(f.trace.filter(event => event === "error:B").length, 1);
+		assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+	});
+}
+
+for (const action of ["abort", "rebind"] as const) {
+	test(`deferred input suspended across ${action} cannot commit to a new generation`, timeout, async t => {
+		const f = await fixture(t, "settled", { holdBInput: true });
+		await f.reach(f.settled.entered);
+		const b = assert.rejects(f.client.prompt("B", "followUp"), /cancelled or replaced/);
+		f.settled.open();
+		await f.reach(f.input.entered);
+		if (action === "abort") await f.session.abort();
+		else await f.session.bindExtensions({ mode: "rpc" });
+		assert.equal(f.rpc.responses.has("B"), false, "cancellation itself is not a preflight result");
+		f.input.open();
+		await Promise.all([b, f.run]);
+		assert.deepEqual(f.starts, ["A"]);
+		assert.deepEqual([...f.rpc.errors.keys()], ["B"]);
+		assert.equal(f.session.pendingMessageCount, 0);
+	});
+}
+
+test("a changed in-memory session identity cannot inherit the prior session's deferred RPC", timeout, async t => {
+	const f = await fixture(t, "settled");
+	await f.reach(f.settled.entered);
+	const original = f.session.sessionId;
+	const rejected = assert.rejects(f.client.prompt("B", "followUp"), /cancelled or replaced/);
+	f.session.sessionManager.newSession();
+	assert.notEqual(f.session.sessionId, original);
+	f.settled.open();
+	await Promise.all([rejected, f.run]);
+	assert.equal(f.trace.includes("input:B"), false);
+	assert.deepEqual(f.starts, ["A"]);
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+});
+
+for (const cancel of [false, true]) {
+	test(`a concurrent start makes deferred B ${cancel ? "reject a stale enqueue" : "take Pi's normal queue path"}`, timeout, async t => {
+		const f = await fixture(t, "settled", { holdBInput: true, holdC: true });
+		await f.reach(f.settled.entered);
+		const b = f.client.prompt("B", "followUp");
+		f.settled.open();
+		await f.reach(f.input.entered);
+		if (cancel) await f.session.abort();
+		assert.deepEqual(await f.client.prompt("C", "followUp"), { disposition: "started" });
+		await f.reach(f.bRequest.entered);
+		f.input.open();
+		if (cancel) await assert.rejects(b, /cancelled or replaced/);
+		else assert.deepEqual(await b, { disposition: "queued" });
+		assert.deepEqual(f.session.getFollowUpMessages(), cancel ? [] : ["B"]);
+		f.bRequest.open();
+		await Promise.all(f.rpc.prompts.values());
+		assert.deepEqual(f.starts, cancel ? ["A", "C"] : ["A", "C", "B"]);
+		assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+	});
+}
+
+test("local cancellation leaves the remote fence until B's correlated late rejection", timeout, async t => {
+	const f = await fixture(t, "settled");
+	await f.reach(f.settled.entered);
+	const stop = new AbortController();
+	const detached = assert.rejects(f.worker.sendInstruction("B", "prompt", stop.signal), /delivery is unknown/i);
+	await tick();
+	assert.ok(f.rpc.prompts.has("B"));
+	stop.abort();
+	await detached;
+	assert.equal((await f.client.getState()).isStreaming, false);
+	assert.equal(f.client.hasOutstandingRemoteCommands(), true);
+	await assert.rejects(f.worker.sendInstruction("C", "prompt"), /confirmed terminal response/);
+	await f.revokeKey();
+	f.settled.open();
+	await f.run;
+	assert.equal(f.rpc.responses.get("B"), "error");
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+});
+
+test("a missing wire response stays unknown after timeout even when the worker really ran B", timeout, async t => {
+	const f = await fixture(t, "settled");
+	await f.reach(f.settled.entered);
+	const { PROMPT_ACK_TIMEOUT_MS } = await import("../../mpep/christina-mode/worker/control/prompt.ts");
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const flush = f.pauseParent();
+	const timeoutError = assert.rejects(f.worker.sendInstruction("B", "prompt"), /timed out.*delivery is unknown/i);
+	await tick();
+	f.settled.open();
+	await f.run;
+	assert.deepEqual(f.starts, ["A", "B"]);
+	t.mock.timers.tick(PROMPT_ACK_TIMEOUT_MS);
+	await timeoutError;
+	assert.equal(f.client.hasOutstandingRemoteCommands(), true);
+	flush();
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+	assert.deepEqual(f.reports, ["done:A", "done:B"]);
+});
+
+test("an Ask answered in settlement still resumes its original task exactly once", timeout, async t => {
+	const f = await fixture(t, "ask", { holdSettlement: true });
+	await f.reach(f.first.entered);
+	f.first.open();
+	await f.reach(f.compact.entered);
+	f.compact.open();
+	await f.reach(f.settled.entered);
+	const receipt = f.questions[0].deliver("blue");
+	await tick();
+	assert.equal(f.rpc.responses.has("reply"), false);
+	f.settled.open();
+	assert.equal(await receipt, "started");
+	await f.run;
+	assert.deepEqual(f.starts, ["A", "reply"]);
+	assert.deepEqual(f.reports, ["done:reply"]);
+	assert.equal(f.rpc.errors.size, 0);
+});
