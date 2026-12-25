@@ -143,18 +143,38 @@ export class ChristinaOutputStore {
 		return summary;
 	}
 
-	private read<T>(archive: { dir: string; verify(): void }, outputId: string, load: (fd: number) => T): T | undefined {
+	private read<T>(
+		archive: { dir: string; verify(): void },
+		outputId: string,
+		purpose: "output" | "summary",
+		load: (fd: number, size: bigint) => T,
+	): T | undefined {
 		const file = path.join(archive.dir, `${outputId}.jsonl`);
 		const before = stat(file);
 		if (!before) return undefined;
 		const matches = (info: fs.BigIntStats | undefined) => info?.isFile() && info.nlink === 1n &&
 			sameFsIdentity(before, info) && info.size === before.size && info.mtimeNs === before.mtimeNs;
 		if (!matches(before)) throw new Error("Invalid christina output file.");
-		const fd = fs.openSync(file, "r");
-		let output: T;
+		let fd: number;
+		try {
+			fd = fs.openSync(file, "r");
+		} catch (error) {
+			// Only the optional summary hint may be omitted. A failed open
+			// must still leave the exact same private file and slot in place.
+			if (purpose !== "summary" || !matches(stat(file))) throw error;
+			archive.verify();
+			return;
+		}
+		let output: T | undefined;
 		try {
 			if (!matches(fs.fstatSync(fd, { bigint: true }))) throw new Error("Christina output file changed before reading.");
-			output = load(fd);
+			try {
+				output = load(fd, before.size);
+			} catch (error) {
+				// Do not return early: even a broken header needs the post-read
+				// descriptor, path and archive checks. Exact reads stay strict.
+				if (purpose !== "summary") throw error;
+			}
 			if (!matches(fs.fstatSync(fd, { bigint: true })) || !matches(stat(file))) {
 				throw new Error("Christina output file changed while reading.");
 			}
@@ -168,7 +188,7 @@ export class ChristinaOutputStore {
 	getOutput(workerId: string, outputId: string): WorkerOutput | undefined {
 		if (!OUTPUT_ID.test(outputId)) return undefined;
 		const archive = this.open(workerId);
-		return archive && this.read(archive, outputId, fd => {
+		return archive && this.read(archive, outputId, "output", fd => {
 			const { header: { completedAt, sessionId, totalLength, modelTruncated }, bodyStart } = this.readHeader(fd, outputId);
 			const raw = fs.readFileSync(fd, "utf8");
 			// The header's measured byte boundary need not equal its UTF-16 length.
@@ -187,8 +207,12 @@ export class ChristinaOutputStore {
 		const archive = this.open(workerId);
 		if (!archive) return;
 		const id = this.latestId(archive.dir);
-		return id === undefined ? undefined : this.read(archive, id, fd => {
-			const { header: { outputId, completedAt, totalLength, modelTruncated } } = this.readHeader(fd, id);
+		return id === undefined ? undefined : this.read(archive, id, "summary", (fd, size) => {
+			const { header, bodyStart } = this.readHeader(fd, id);
+			const { outputId, completedAt, totalLength, modelTruncated } = header;
+			// A JSON string needs two quotes and at least one byte per UTF-16
+			// unit. Reject definite truncation without loading a report body.
+			if (size < BigInt(bodyStart + 2) + BigInt(totalLength)) return;
 			return { outputId, completedAt, totalLength, ...(modelTruncated ? { modelTruncated } : {}) };
 		});
 	}

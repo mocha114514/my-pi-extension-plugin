@@ -42,6 +42,8 @@ test("outputs require an allocated slot and reject redirected archives and linke
 	const source = join(w1, "outputs", `${outputId}.jsonl`);
 	linkSync(source, join(w2, "hardlink.json"));
 	assert.throws(() => store.getOutput("w1", outputId), /invalid christina output file/i);
+	assert.throws(() => store.getLatestOutput("w1"), /invalid christina output file/i);
+	assert.throws(() => store.getLatestOutput("../w2"), /invalid christina worker ID/i);
 	const redirect = join(root, "workers", "w3");
 	symlinkSync(w2, redirect, process.platform === "win32" ? "junction" : "dir");
 	assert.throws(() => store.persist("w3", completion), /invalid christina output directory/i);
