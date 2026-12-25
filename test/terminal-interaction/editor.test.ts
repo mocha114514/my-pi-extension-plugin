@@ -7,6 +7,7 @@ import {
 	Editor,
 	getKeybindings,
 	getOsc8LinkAtColumn,
+	HStack,
 	KeybindingsManager,
 	type KeybindingsConfig,
 	TUI_KEYBINDINGS,
@@ -20,6 +21,7 @@ import {
 	VStack,
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { patchSelectionCopy } from "../../mpep/path-links/copy.ts";
 import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
 import { decodePathHref } from "../../mpep/path-links/paths.ts";
 import { readEditorLayout, visualMaps } from "../../mpep/shared/editor/visual-map.ts";
@@ -51,7 +53,13 @@ afterEach(() => {
 	else process.env.PI_CODING_AGENT_DIR = previousDir;
 });
 
-function fixture(t: TestContext, overrides: KeybindingsConfig = {}, width = 48, height = 14) {
+function fixture(
+	t: TestContext,
+	overrides: KeybindingsConfig = {},
+	width = 48,
+	height = 14,
+	copyResult?: (text: string) => Promise<boolean | string>,
+) {
 	// The coding agent exports its manager only as a type. Use the actual TUI
 	// key matcher with the relevant app defaults, without loading user settings.
 	const bindings = new KeybindingsManager({
@@ -66,7 +74,10 @@ function fixture(t: TestContext, overrides: KeybindingsConfig = {}, width = 48, 
 	const copied: string[] = [];
 	const tui = new TuiAltScreen(terminal, true, undefined, {
 		copyOnSelect: false,
-		copySelection: async (text) => { copied.push(text); return true; },
+		copySelection: async (text) => {
+			copied.push(text);
+			return copyResult ? copyResult(text) : true;
+		},
 	});
 	const editor = new StylizedDesignEditor(tui, editorTheme, bindings, { paddingX: 1 }, {
 		copyText: async (text) => { copied.push(text); },
@@ -565,6 +576,138 @@ function highlightedText(row: string): string {
 	const inverse = /\x1b\[7m(.*?)\x1b\[27m/g;
 	return [...row.matchAll(inverse)].map((part) => stripTerminalSequences(part[1]!)).join("");
 }
+
+for (const { name, input, width, drag, expected } of [
+	{ name: "soft wrap", input: "abcdefghijklm", width: 12, drag: [8, 1, 3, 2], expected: "hijklm" },
+	{ name: "reverse hard break", input: "  A  \n  B  ", width: 32, drag: [5, 2, 1, 1], expected: "  A  \n  B  " },
+	{ name: "only spaces", input: "A   B", width: 32, drag: [2, 1, 4, 1], expected: "   " },
+	{ name: "folded path", input: "中 " + image + " end", width: 48, drag: [6, 1, 8, 1], expected: image },
+	{ name: "wrapped paste", input: "", width: 14, drag: [2, 2, 3, 2], expected: "x".repeat(1001) },
+] as const) {
+	test("terminal-interaction: automatic copy matches Ctrl+C for " + name, async t => {
+		const { editor, terminal, draw, tui, copied } = fixture(t, {}, width);
+		if (name === "folded path" || name === "reverse hard break") {
+			t.after(installEditorPathChips(pathTheme));
+			t.after(patchSelectionCopy());
+		}
+		tui.setCopyOnSelect(true);
+		editor.setText(input);
+		if (!input) terminal.input!(bracketed(expected));
+		draw();
+		const read = Reflect.get(tui, "getActiveSelectionText");
+		const [x, y, toX, toY] = drag;
+		terminal.drag(x, y, toX, toY);
+		await tick();
+		assert.equal(Reflect.get(tui, "getActiveSelectionText"), read);
+		assert.ok(draw().some(row => highlightedText(row).length > 0), "release preserves native highlighting");
+		assert.deepEqual(copied, [expected]);
+		terminal.input!(ctrlC);
+		await tick();
+		assert.deepEqual(copied, [expected, expected]);
+	});
+}
+
+test("terminal-interaction: automatic copy ignores only padding across a soft break", async t => {
+	const { editor, terminal, tui, draw, copied } = fixture(t, {}, 12);
+	editor.setText("abcdefg hijklm");
+	tui.setCopyOnSelect(true);
+	draw();
+	terminal.drag(9, 1, 0, 2);
+	await tick();
+	assert.deepEqual(copied, []);
+});
+
+test("terminal-interaction: automatic copy uses the final release point and respects Pi's switch", async t => {
+	const { editor, terminal, tui, draw, copied } = fixture(t);
+	editor.setText("abc  def");
+	draw();
+	terminal.drag(1, 1, 5);
+	assert.deepEqual(copied, []);
+	tui.setCopyOnSelect(true);
+	terminal.input!("\x1b[<0;2;2M");
+	terminal.input!("\x1b[<32;3;2M");
+	terminal.input!("\x1b[<0;6;2m");
+	await tick();
+	assert.deepEqual(copied, ["abc  "]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "Zdef");
+});
+
+test("terminal-interaction: automatic copy after a stationary reflow release uses the logical span", async t => {
+	const { terminal, editor, tui, copied, draw } = fixture(t, {}, 32);
+	tui.setCopyOnSelect(true);
+	editor.setText("12345678中甲乙尾");
+	draw();
+	terminal.input!("\x1b[<0;11;2M");
+	terminal.input!("\x1b[<32;14;2M");
+	terminal.columns = 12;
+	draw();
+	terminal.input!("\x1b[<0;14;2m");
+	await tick();
+	assert.deepEqual(copied, ["中甲乙"]);
+});
+
+test("terminal-interaction: automatic copy keeps Pi failure feedback without touching a newer drag", async t => {
+	let finish!: (result: string) => void;
+	const pending = new Promise<string>(resolve => { finish = resolve; });
+	const { terminal, editor, tui, copied, draw } = fixture(t, {}, 48, 14, () => pending);
+	const flash = t.mock.method(tui, "flash");
+	tui.setCopyOnSelect(true);
+	editor.setText("abc  def");
+	draw();
+	terminal.drag(1, 1, 5);
+	tui.setCopyOnSelect(false);
+	terminal.drag(6, 1, 8);
+	finish("synthetic clipboard failure");
+	await tick();
+	assert.equal(flash.mock.calls.at(-1)?.arguments[0], "synthetic clipboard failure");
+	assert.deepEqual(copied, ["abc  "]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "abc  Z");
+});
+
+test("terminal-interaction: automatic copy leaves transcript and overlay text to Pi", async t => {
+	const { editor, terminal, tui, draw, copied } = fixture(t);
+	tui.setCopyOnSelect(true);
+	mountMovingDock(tui, editor);
+	editor.setText("answer  hidden");
+	draw();
+	terminal.drag(0, 0, 5);
+	await tick();
+	assert.deepEqual(copied, ["answer"]);
+	tui.setLayoutRoot(editor);
+	const overlay = tui.showOverlay(new Text("POP", 0, 0), { row: 1, col: 5, width: 3, nonCapturing: true });
+	t.after(() => overlay.hide());
+	assert.match(stripTerminalSequences(draw()[1]!), /POP/);
+	terminal.drag(1, 1, 9);
+	await tick();
+	assert.equal(copied.length, 2);
+	assert.match(copied[1]!, /POP/);
+
+	// The overlay can be dismissed by a mouse handler before the redraw.
+	// Pi still selects the frame that contained the popup.
+	assert.match(stripTerminalSequences(draw()[1]!), /POP/);
+	overlay.hide();
+	terminal.drag(1, 1, 9);
+	await tick();
+	assert.equal(copied.length, 3);
+	assert.match(copied[2]!, /POP/);
+});
+
+test("terminal-interaction: automatic copy never claims a drag crossing the editor's side edge", async t => {
+	const { editor, terminal, tui, draw, copied } = fixture(t);
+	tui.setCopyOnSelect(true);
+	editor.setText("abc");
+	tui.setLayoutRoot(new HStack([
+		{ component: editor, basis: 12, shrink: 0 },
+		{ component: new Text("top\nOTHER", 0, 0), grow: 1 },
+	]));
+	assert.match(stripTerminalSequences(draw()[1]!), /OTHER/);
+	terminal.drag(1, 1, 16);
+	await tick();
+	assert.equal(copied.length, 1);
+	assert.match(copied[0]!, /OTHER/);
+});
 
 test("terminal-interaction: reflow keeps the exact occurrence across a width round trip", async t => {
 	const { editor, terminal, draw, copied } = fixture(t, {}, 18);

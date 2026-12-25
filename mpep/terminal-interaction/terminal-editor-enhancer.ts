@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { watchEditorDrag, type EditorBox, type SelectionPoint } from "./editor-reflow.ts";
+import { watchEditorDrag, type EditorBox, type NativeSelection, type SelectionPoint } from "./editor-reflow.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
 import {
 	editorPadding,
@@ -17,8 +17,6 @@ const PASTE_START = "\x1b[200~";
 const PASTE_MARKER = /^\[paste #\d+(?: (?:\+\d+ lines|\d+ chars))?\]$/;
 const BAR_CURSOR = "\x1b[5 q";
 const DEFAULT_CURSOR = "\x1b[0 q";
-
-type NativeSelection = { start: SelectionPoint; end: SelectionPoint };
 
 // Pi exposes resetting and copying, but not selection coordinates or pre-insertion hooks.
 interface NativeSelectionReader {
@@ -245,8 +243,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		return box;
 	}
 
-	private getEditorSelectionRange(): EditorRange | null {
-		const selection = this.selectionTui.getSelectionBounds?.();
+	private getEditorSelectionRange(selection = this.selectionTui.getSelectionBounds?.()): EditorRange | null {
 		if (!selection) return null;
 		const box = this.editorBoxFor(selection);
 		if (!box) return null;
@@ -547,12 +544,18 @@ export class StylizedDesignEditor extends CustomEditor {
 		else this.services.notifyError?.(message);
 	}
 
+	private selectionText(range: EditorRange | null): string {
+		// An empty buffer interval (e.g. padding across a soft wrap) should
+		// not trigger a clipboard write. Real spaces, including tails, count.
+		return range ? this.insertionInternals.expandPasteMarkers(range.selectedText) : "";
+	}
+
 	private async copySelection(selection: EditorRange | null, cut = false): Promise<void> {
 		const tui = this.selectionTui;
 		const snapshot = this.snapshotSelection(selection);
 		try {
 			if (selection) {
-				const text = this.insertionInternals.expandPasteMarkers(selection.selectedText);
+				const text = this.selectionText(selection);
 				await (this.services.copyText ?? copyToClipboard)(text);
 			} else if (!tui.copyActiveSelectionToClipboard) {
 				this.showClipboardError("copy");
@@ -748,6 +751,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		this.stopDrag = watchEditorDrag(
 			this.tui, this.insertionInternals, box,
 			root => this.findComponentBox(root, this),
+			selection => this.selectionText(this.getEditorSelectionRange(selection)),
 			() => { this.stopDrag = undefined; },
 		);
 	}

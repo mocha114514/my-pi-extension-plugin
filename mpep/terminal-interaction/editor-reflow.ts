@@ -4,6 +4,7 @@ import { wrapMethod } from "../shared/method-wrappers.ts";
 
 type Rect = { x: number; y: number; width: number; height: number };
 export interface EditorBox {
+	component: object & { children?: readonly object[] };
 	rect: Rect;
 	clip: Rect;
 	lineOffset?: number;
@@ -15,6 +16,8 @@ export interface SelectionPoint {
 	boundary?: boolean;
 	scrollView?: object;
 }
+
+export type NativeSelection = { start: SelectionPoint; end: SelectionPoint };
 
 type Mouse = { x: number; y: number; button: number; release: boolean };
 type Editor = VisualEditor & {
@@ -31,6 +34,11 @@ interface SelectionHost {
 	selectionPressActive: boolean;
 	selectionDragged: boolean;
 	pressedUrl?: string;
+	currentLayout?: { root: unknown; width: number };
+	renderedOverlayLayouts?: readonly unknown[];
+	getFocusedComponent?(): object | null;
+	hasOverlay?(): boolean;
+	getSelectionBounds?(): NativeSelection | undefined;
 	resetTextSelection(): void;
 }
 
@@ -132,12 +140,34 @@ function remap(host: SelectionHost, from: Frame, to: Frame, anchor: SelectionPoi
 	return true;
 }
 
+// Native stream selections cover the whole terminal between rows. Even two
+// editor endpoints can therefore include a neighboring pane in a split view.
+function bodySelection(host: SelectionHost, editor: Editor, view: Frame): NativeSelection | undefined {
+	if (!host.selectionDragged || host.selectionPressActive || host.getFocusedComponent?.() !== editor) return;
+	// Dismissal can precede repaint. Pi still reads the composited frame
+	// until both the live and last-painted overlay lists are clear.
+	if (!host.currentLayout || host.hasOverlay?.() !== false || host.renderedOverlayLayouts?.length) return;
+	const selection = host.getSelectionBounds?.();
+	if (!selection) return;
+	const inside = (point?: SelectionPoint) => {
+		if (!point || point.scrollView || point.row < view.top || point.row >= view.bottom) return false;
+		const col = point.col - (point.boundary ? 1 : 0);
+		return col >= view.left && col < view.right;
+	};
+	// Check both raw points and path-snapped bounds after Pi's final mouse-up.
+	if (!inside(host.selectionAnchor) || !inside(host.selectionFocus) ||
+		!inside(selection.start) || !inside(selection.end)) return;
+	if (selection.start.row !== selection.end.row && (view.left !== 0 || view.right !== host.currentLayout.width)) return;
+	return selection;
+}
+
 /** Observe only one editor gesture on the actual fullscreen renderer. */
 export function watchEditorDrag(
 	reference: object,
 	editor: Editor,
 	box: EditorBox,
 	findBox: (root: unknown) => EditorBox | undefined,
+	copyText: (selection: NativeSelection) => string,
 	onStop: () => void,
 ): (() => void) | undefined {
 	const host = reference.valueOf() as SelectionHost;
@@ -155,6 +185,32 @@ export function watchEditorDrag(
 	function stop() {
 		for (const release of releases) release();
 		onStop();
+	}
+
+	// Pi 1.11 calls this private entry only for copy-on-select, after it
+	// checks the switch and resolves the release point. Substitute its one
+	// synchronous read, not the clipboard writer or the public copy command.
+	if (typeof Reflect.get(host, "copySelectionToClipboard") === "function" &&
+		typeof Reflect.get(host, "getActiveSelectionText") === "function") {
+		releases.push(wrapMethod<SelectionHost, [], Promise<boolean>>(host, "copySelectionToClipboard", next => {
+			const selection = bodySelection(host, editor, painted);
+			if (!selection || reference.valueOf() !== host) return next();
+			const current = host.currentLayout && findBox(host.currentLayout.root);
+			if (!current || !unchanged(painted, frame(editor, layout, current))) return next();
+			const { component } = current;
+			if (component !== editor && !(component.children?.length === 1 && component.children[0] === editor)) return next();
+
+			const text = copyText(selection);
+			const restore = wrapMethod(host, "getActiveSelectionText", () => {
+				restore(); // Never expose this drag's text to reentrant or later reads.
+				return text;
+			});
+			try {
+				return next();
+			} finally {
+				restore();
+			}
+		}));
 	}
 
 	// Borrow the exact projected layout Pi already computed. Asking Pi for
