@@ -10,6 +10,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { panelFrame as box } from "../shared/panel-frame.ts";
+import type { PreviewContent } from "./preview-content.ts";
 import {
 	markerRows,
 	navigationBand,
@@ -157,18 +158,21 @@ export class NavigationPanel implements Component {
 
 export class PromptPreview implements Component {
 	private readonly text: string;
+	private readonly current: () => boolean;
+	private wrapped?: { width: number; lines: string[] };
 	private readonly label: string;
 	private readonly maxHeight: number;
 	private readonly theme: () => NavigatorTheme;
 
 	constructor(
-		anchor: TurnAnchor,
+		content: PreviewContent,
 		index: number,
 		maxHeight: number,
 		theme: () => NavigatorTheme,
 		private readonly dismiss: () => void,
 	) {
-		this.text = stripTerminalSequences(anchor.text)
+		this.current = content.current;
+		this.text = stripTerminalSequences(content.text)
 			.replace(/\r\n?/g, "\n")
 			.replace(/\t/g, "    ")
 			.split("\n")
@@ -189,19 +193,25 @@ export class PromptPreview implements Component {
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		if (width < 4) return [];
+		// Pi composites overlays before the adapter receives the completed frame.
+		if (width < 4 || !this.current()) return [];
 		const theme = this.theme();
 		const inner = width - 4;
-		const body = wrapTextWithAnsi(this.text, Math.max(1, inner));
-		const limit = this.maxHeight - 2;
-		const visible = body.slice(0, limit);
-		if (body.length > limit) visible[limit - 1] = truncateToWidth(`${visible[limit - 1]}...`, inner, "...");
+		// Sizing and every streaming frame share this immutable display snapshot.
+		// Retain just the visible rows, not another copy of the transcript layout.
+		if (this.wrapped?.width !== inner) {
+			const body = wrapTextWithAnsi(this.text, Math.max(1, inner));
+			const limit = this.maxHeight - 2;
+			const lines = body.slice(0, limit);
+			if (body.length > limit) lines[limit - 1] = truncateToWidth(lines[limit - 1] + "...", inner, "...");
+			this.wrapped = { width: inner, lines };
+		}
 		const label = truncateToWidth(this.label, width - 2, "");
 		const border = (text: string) => theme.fg(box.color, text);
 		const fill = box.line(Math.max(0, width - 2 - visibleWidth(label)));
 		return [
 			border(box.top(label + fill)),
-			...visible.map((line) => {
+			...this.wrapped.lines.map((line) => {
 				const text = truncateToWidth(line, inner, "");
 				return (
 					border(box.side + " ") +

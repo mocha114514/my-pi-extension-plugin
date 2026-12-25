@@ -14,6 +14,7 @@ import {
 	VStack,
 } from "@earendil-works/pi-tui";
 import { NavigationPanel, type NavigatorTheme, PromptPreview } from "./navigation-panel.ts";
+import { previewContent } from "./preview-content.ts";
 import { readingLayout, type ReadingPosition, type TranscriptFrame } from "./reading-position.ts";
 import { activeTurn, NAVIGATOR_COLUMNS, type TurnAnchor } from "./turn-index.ts";
 
@@ -92,7 +93,7 @@ class ViewportAttachment {
 	private previousPosition: ReadingPosition | undefined;
 	private railHasRoom = true;
 	private panelRect: Rect | undefined;
-	private preview: OverlayHandle | undefined;
+	private preview: { handle: OverlayHandle; current(): boolean } | undefined;
 	private previewTimer: ReturnType<typeof setTimeout> | undefined;
 	private pendingPreview: number | undefined;
 	private selection: { key: number; index: number; top: number } | undefined;
@@ -184,29 +185,29 @@ class ViewportAttachment {
 			this.previousPosition = undefined;
 		}
 		// OSC 133 starts also belong to assistant messages; only trust painted components.
-		for (const { component, row } of leaves) {
-			let text: string | undefined;
-			if (component instanceof UserMessageComponent) {
-				text = (component as unknown as { text?: string }).text;
-				if (typeof text !== "string") return [];
-			} else if (component instanceof SkillInvocationMessageComponent) {
-				const skill = (component as unknown as { skillBlock?: { name: string; userMessage?: string } }).skillBlock;
-				// Pi adds a separate user component for paired skills; that is the turn anchor.
-				if (skill && !skill.userMessage) text = `[skill] ${skill.name}`;
+		for (const leaf of leaves) {
+			const { component } = leaf;
+			if (component instanceof SkillInvocationMessageComponent) {
+				// Paired skills have a separate user component. Never turn skill data into preview text.
+				const skill = Reflect.get(component, "skillBlock");
+				if (!skill || skill.userMessage) continue;
+			} else if (!(component instanceof UserMessageComponent)) continue;
+
+			let key = this.keys.get(component);
+			if (key === undefined) {
+				key = this.nextKey++;
+				this.keys.set(component, key);
 			}
-			if (text !== undefined) {
-				let key = this.keys.get(component);
-				if (key === undefined) {
-					key = this.nextKey++;
-					this.keys.set(component, key);
-				}
-				anchors.push({ key, text, row });
-			}
+			anchors.push({ ...leaf, key });
 		}
 		return anchors;
 	}
 
 	private sync(): void {
+		if (this.preview && !this.preview.current()) {
+			this.panel.leave();
+			this.hidePreview();
+		}
 		const layout = this.internals.currentLayout;
 		if (!layout || layout.primaryScrollView !== this.scrollView) return;
 		const scrollBox = findBox(layout.root, this.scrollView);
@@ -333,18 +334,24 @@ class ViewportAttachment {
 			const width = Math.min(58, rect.x);
 			if (width < 12) return;
 			const maxHeight = Math.min(10, this.tui.terminal.rows);
-			const component = new PromptPreview(anchor, index, maxHeight, this.options.theme, () => {
+			const frame = this.indexedOutput;
+			if (!frame) return;
+			const content = previewContent(this.scrollView, frame, anchor);
+			if (!content) return;
+			const component = new PromptPreview(content, index, maxHeight, this.options.theme, () => {
 				this.hidePreview();
 				this.tui.renderNow();
 			});
 			const height = component.render(width).length;
-			this.preview = this.tui.showOverlay(component, {
+			if (!height) return;
+			const handle = this.tui.showOverlay(component, {
 				width,
 				maxHeight,
 				col: rect.x - width,
 				row: Math.max(0, Math.min(rect.y + row, this.tui.terminal.rows - height)),
 				nonCapturing: true,
 			});
+			this.preview = { handle, current: content.current };
 		}, 160);
 		this.previewTimer.unref();
 	}
@@ -353,7 +360,7 @@ class ViewportAttachment {
 		if (this.previewTimer) clearTimeout(this.previewTimer);
 		this.previewTimer = undefined;
 		this.pendingPreview = undefined;
-		this.preview?.hide();
+		this.preview?.handle.hide();
 		this.preview = undefined;
 	}
 
@@ -367,7 +374,7 @@ class ViewportAttachment {
 		const button = Number(mouse[1]);
 		const x = Number(mouse[2]) - 1;
 		const y = Number(mouse[3]) - 1;
-		const bounds = this.preview?.getBounds();
+		const bounds = this.preview?.handle.getBounds();
 		const insidePreview =
 			bounds !== undefined &&
 			contains({ x: bounds.col, y: bounds.row, width: bounds.width, height: bounds.height }, x, y);
