@@ -28,12 +28,22 @@ export function installStderrInterceptor(
 ): () => void {
 	// Restore the previous guard before capturing the write method to avoid stacking.
 	patches[patchSlot]?.();
-
 	if (stderr.isTTY !== true) return () => {};
 
+	return patchWrite(stderr, { getTui, buffer: stderrBuffer, getTheme });
+}
+
+interface Capture {
+	getTui: () => TUI | undefined;
+	buffer: StderrLogBuffer;
+	getTheme: () => Theme;
+}
+
+// Keep session references in one releasable binding, even when another wrapper
+// retains guardedWrite after uninstall. Never capture the installer's arguments.
+function patchWrite(stderr: typeof process.stderr, capture: Capture | undefined): () => void {
 	const originalDescriptor = Object.getOwnPropertyDescriptor(stderr, "write");
 	const originalWrite = stderr.write;
-	let disposed = false;
 
 	const guardedWrite = function (
 		this: typeof stderr,
@@ -41,18 +51,19 @@ export function installStderrInterceptor(
 		encodingOrCb?: BufferEncoding | WriteCallback,
 		cb?: WriteCallback,
 	): boolean {
-		const tui = !disposed && stderr.isTTY === true ? getTui() : undefined;
-		if (!tui || !isTuiRendering(tui) || (typeof chunk !== "string" && !(chunk instanceof Uint8Array))) {
+		const active = capture;
+		if (!active || stderr.isTTY !== true || (typeof chunk !== "string" && !(chunk instanceof Uint8Array))) {
 			return Reflect.apply(originalWrite, this, arguments);
 		}
 
-		const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-		// A standalone BEL is a terminal signal (including turn-notify's fallback),
-		// not a log line. Preserve the original bytes, callback and backpressure.
-		if (text === "\x07") return Reflect.apply(originalWrite, this, arguments);
-		const addedCount = stderrBuffer.append(text);
+		// Check BEL before decoding so this terminal signal never touches partial UTF-8.
+		const bell = typeof chunk === "string" ? chunk === "\x07" : chunk.length === 1 && chunk[0] === 7;
+		const tui = active.getTui();
+		if (bell || !tui || !isTuiRendering(tui)) return Reflect.apply(originalWrite, this, arguments);
+
+		const addedCount = active.buffer.append(chunk);
 		if (addedCount > 0 && !isStderrModalActive()) {
-			showStderrToast(tui, () => showStderrModal(tui, stderrBuffer, getTheme), addedCount);
+			showStderrToast(tui, () => showStderrModal(tui, active.buffer, active.getTheme), addedCount);
 		}
 
 		const callback = typeof encodingOrCb === "function" ? encodingOrCb : cb;
@@ -63,9 +74,10 @@ export function installStderrInterceptor(
 	stderr.write = guardedWrite;
 
 	const dispose = () => {
-		if (disposed) return;
-		disposed = true;
-		// Do not overwrite a later wrapper. If it retained ours, disposed keeps it a passthrough.
+		if (!capture) return;
+		capture.buffer.endStream();
+		capture = undefined;
+		// Do not overwrite a later wrapper. If it retained ours, it now only forwards writes.
 		if (stderr.write === guardedWrite) {
 			if (originalDescriptor) Object.defineProperty(stderr, "write", originalDescriptor);
 			else Reflect.deleteProperty(stderr, "write");
