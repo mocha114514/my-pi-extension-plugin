@@ -272,7 +272,11 @@ export class DeleteApprovalBroker {
 		// write cannot reuse a grant or redirect it onto a different invocation.
 		this.removePending(entry);
 		if (!entry.respond({ value: JSON.stringify({ decision, reason } satisfies DeleteApprovalDecision) })) {
-			throw new Error(`Deletion request ${requestId} is no longer reachable; no approval was delivered.`);
+			throw new Error(
+				`Deletion request ${requestId} for ${JSON.stringify(truncatePreview(entry.data.instanceId))}: ${decision}. ` +
+				"The decision was consumed, but delivery could not be confirmed. " +
+				"It applies only to that unchanged tool call. Do not resubmit.",
+			);
 		}
 		return { ...entry.data, ownership };
 	}
@@ -500,7 +504,7 @@ export function registerDeleteApprovalTool(
 		async execute(_toolCallId, params, signal, _onUpdate, context) {
 			// Cancelling the supervisor's tool call is not a decision. Leave the
 			// child's request pending for a later, non-cancelled approval call.
-			if (signal?.aborted) throw new Error("Supervisor approval call was cancelled; no decision was delivered.");
+			if (signal?.aborted) throw new Error("Supervisor approval call was cancelled; no decision was submitted.");
 			ensureContext(context);
 			if (params.action === "list") {
 				const pending = broker.list(params.requestId);
@@ -521,7 +525,8 @@ export function registerDeleteApprovalTool(
 			return {
 				content: [{ type: "text" as const, text:
 					`Deletion request ${request.requestId} for ${JSON.stringify(truncatePreview(request.instanceId))}: ${params.action}. ` +
-					"The decision applies only to that unchanged tool call." }],
+					"The decision was submitted to the local transport. Receipt by the child is unconfirmed. " +
+					"It applies only to that unchanged tool call and cannot be resubmitted." }],
 				details: { requestId: request.requestId, instanceId: request.instanceId, decision: params.action, reason: params.reason },
 			};
 		},

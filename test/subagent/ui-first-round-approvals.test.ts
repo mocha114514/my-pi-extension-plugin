@@ -6,11 +6,12 @@ import {
 	encodeDeleteRequest,
 } from "../../mpep/shared/delete-approval.ts";
 import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/rpc/client.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { DeleteApprovalBroker, registerDeleteApprovalTool, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approval/broker.ts";
 
 class FakeClient {
 	alive = true;
+	responseResult = true;
 	private events = new Set<(event: RpcEvent) => void>();
 	private handler?: RpcUIRequestHandler;
 
@@ -43,7 +44,7 @@ class FakeClient {
 			options: ["deny", "approve"],
 		}, response => {
 			replies.push(response);
-			return true;
+			return this.responseResult;
 		});
 		if (!handled) replies.push({ cancelled: true }); // Match the RPC client's fallback.
 		return replies;
@@ -184,6 +185,65 @@ test("only the active winner for this runner can receive deletion approvals", ()
 	client.event("tool_execution_start", "shadowed");
 	assert.equal(decision(client.request("shadowed")), "deny");
 	assert.deepEqual(broker.list(), []);
+});
+
+function receiptFixture() {
+	type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
+	let tool!: Tool;
+	const host = {
+		registerTool(value: Tool) { tool = value; },
+		on() {},
+		getActiveTools: () => [tool.name],
+		getAllTools: () => [tool],
+	} as unknown as ExtensionAPI;
+	const broker = registerDeleteApprovalTool(host, () => {}, () => {});
+	const client = new FakeClient();
+	broker.openRun({ instanceId: "child", agent: "fixture", client, isCurrent: () => "owned" });
+	client.event("agent_start");
+	client.event("turn_start");
+	client.event("tool_execution_start", "call");
+	const replies = client.request("call");
+	const [{ requestId }] = broker.list();
+	const submit = (action: "approve" | "deny", signal?: AbortSignal) => tool.execute(
+		"supervisor-call", { action, requestId, reason: "fixture" }, signal, undefined, {} as ExtensionToolContext,
+	);
+	return { broker, client, replies, requestId, submit };
+}
+
+for (const action of ["approve", "deny"] as const) {
+	test(`ordinary approval receipt: ${action} distinguishes local submission from confirmed receipt`, async () => {
+		for (const accepted of [true, false]) {
+			const { broker, client, replies, requestId, submit } = receiptFixture();
+			client.responseResult = accepted;
+			const prefix = `Deletion request ${requestId} for "child": ${action}. `;
+			if (accepted) {
+				const result = await submit(action);
+				assert.deepEqual(result.content, [{
+					type: "text",
+					text: prefix + "The decision was submitted to the local transport. Receipt by the child is unconfirmed. " +
+						"It applies only to that unchanged tool call and cannot be resubmitted.",
+				}]);
+				assert.deepEqual(result.details, { requestId, instanceId: "child", decision: action, reason: "fixture" });
+			} else {
+				await assert.rejects(submit(action), {
+					message: prefix + "The decision was consumed, but delivery could not be confirmed. " +
+						"It applies only to that unchanged tool call. Do not resubmit.",
+				});
+			}
+			assert.deepEqual(broker.list(), []);
+			await assert.rejects(submit(action), /Unknown or retired/);
+			assert.equal(decision(replies), action, "exactly one response attempt, not evidence of delivery");
+		}
+	});
+}
+
+test("ordinary approval receipt: cancellation before submission leaves the request pending", async () => {
+	const { broker, replies, requestId, submit } = receiptFixture();
+	await assert.rejects(submit("deny", AbortSignal.abort()), {
+		message: "Supervisor approval call was cancelled; no decision was submitted.",
+	});
+	assert.deepEqual(replies, []);
+	assert.equal(broker.list()[0].requestId, requestId);
 });
 
 test("fresh turns can reuse raw IDs without reusing approvals or parent lineage", () => {
