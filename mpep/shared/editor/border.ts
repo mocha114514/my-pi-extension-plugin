@@ -115,7 +115,15 @@ function mountEditor(editor: CustomEditor): BorderMount {
 		const left = values.findLast(value => value.position === "idle-left");
 		// Budget one leading space and the trailing " ──" per label. Leave the
 		// native status/overflow renderer a usable prefix even on narrow screens.
-		const minimum = hidden > 0 ? visibleWidth(` ↑ ${hidden} more `) + 2 : 5;
+		const working = this.workingStatusIndicator;
+		const scrollWidth = hidden > 0 ? visibleWidth(` ↑ ${hidden} more `) : 0;
+		// Pi centers the overflow label. With an embedded indicator it needs
+		// "── " + spinner + two spaces on the left and the same budget on the
+		// right. An idle contribution has an empty spinner; it can yield first.
+		const embedded = editor.embedWorkingStatus && working;
+		const spinnerWidth = hidden && embedded ? visibleWidth(embedded.renderSpinnerInBorder(width)) : 0;
+		const withIndicator = scrollWidth + 2 * (5 + spinnerWidth);
+		const minimum = hidden > 0 ? (embedded ? withIndicator : scrollWidth + 2) : 5;
 		let available = width;
 		const labels = [];
 		for (const contribution of values
@@ -127,17 +135,21 @@ function mountEditor(editor: CustomEditor): BorderMount {
 			available -= size + 4;
 			labels.push({ contribution, label, size });
 		}
-		const idleLabel = !this.workingStatusIndicator && editor.embedWorkingStatus ? left?.label() : undefined;
-		const status: BorderStatus | undefined = idleLabel ? {
+		const showIndicator = hidden === 0 || available >= withIndicator;
+		const idleLabel = showIndicator && !working && editor.embedWorkingStatus ? left?.label() : undefined;
+		const idleStatus: BorderStatus | undefined = idleLabel ? {
 			renderInBorder: space => truncateToWidth(idleLabel, space, ""),
 			renderSpinnerInBorder: () => "",
 		} : undefined;
-		if (status) this.workingStatusIndicator = status;
+		// Fall back to Pi's own plain scroll border if even the spinner would
+		// hide the overflow label. Never change the underlying indicator's lifetime.
+		const status = embedded && !showIndicator ? undefined : working ?? idleStatus;
+		if (status !== working) this.workingStatusIndicator = status;
 		let base: string;
 		try {
 			base = originalRender.call(this, available, hidden);
 		} finally {
-			if (status && this.workingStatusIndicator === status) this.workingStatusIndicator = undefined;
+			if (status !== working && this.workingStatusIndicator === status) this.workingStatusIndicator = working;
 		}
 		if (!labels.length) return base;
 		const clipped = truncateToWidth(base, available, "");
