@@ -1,4 +1,5 @@
 import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { OverlayHandle } from "@earendil-works/pi-tui";
 import {
 	DELETE_CANCEL_PREFIX,
 	decodeDeleteDecision,
@@ -68,11 +69,14 @@ export function askHuman(
 			let choice: Promise<string | undefined>;
 			if (mode === "tui") {
 				let cancelPanel: (() => void) | undefined;
+				let overlay: OverlayHandle | undefined;
 				choice = ui.custom<string | undefined>((tui, theme, keys, done) => {
 					const panel = new DeleteApprovalPanel({
 						prompt,
 						theme,
 						rows: () => tui.terminal.rows,
+						columns: () => tui.terminal.columns,
+						overlay: () => overlay,
 						remainingSeconds: () => Math.max(0, Math.ceil((deadline - Date.now()) / 1_000)),
 						matches: (data, action) => keys.matches(data, action),
 						choose: done,
@@ -92,7 +96,8 @@ export function askHuman(
 						maxHeight: "100%",
 						margin: { left: 1, right: 1 },
 					},
-					onHandle: () => {
+					onHandle: handle => {
+						overlay = handle;
 						// Pi mounts the overlay asynchronously. If approval already
 						// settled, close this dialog as soon as its handle is assigned.
 						closePanel = cancelPanel;

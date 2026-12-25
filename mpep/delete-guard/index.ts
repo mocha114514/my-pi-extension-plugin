@@ -8,6 +8,7 @@ import { t } from "../shared/i18n/index.ts";
 import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
 import { provideManagedGuard } from "./managed-proof.ts";
 import { detectDeletion } from "./detection.ts";
+import { describeRequest, visible } from "./review.ts";
 
 interface RunnerGuard {
 	owner: symbol;
@@ -36,26 +37,10 @@ function detectToolDeletion(pi: ExtensionAPI, toolName: string, input: unknown, 
 	const labels = (globalThis as unknown as Record<symbol, Map<string, string> | undefined>)[MCP_LABELS_SLOT];
 	const recordedLabel = labels?.get(toolName);
 	const info = pi.getAllTools().find((candidate) => candidate.name === toolName);
-	return detectDeletion(toolName, input, cwd, recordedLabel ? [recordedLabel] : [], info);
-}
-
-/** Preserve visible content while preventing command text from controlling the terminal. */
-function visible(text: string): string {
-	return text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, char =>
-		`\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
-}
-
-function describeRequest(request: DeleteApprovalRequest): string {
-	const { command: _command, cmd: _cmd, commands: _commands, script: _script, ...other } = request.arguments;
-	return [
-		t("deleteGuard.tool", { name: request.toolName }),
-		t("deleteGuard.cwd", { path: request.cwd }),
-		t("deleteGuard.rules", { rules: request.reasons.join(", ") }),
-		"",
-		request.command,
-		...(Object.keys(other).length ? ["", t("deleteGuard.arguments"), JSON.stringify(other, null, 2)] : []),
-	].join("\n");
+	return {
+		intent: detectDeletion(toolName, input, cwd, recordedLabel ? [recordedLabel] : [], info),
+		info,
+	};
 }
 
 function managedEntry(): string | undefined {
@@ -218,7 +203,8 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			// has no approver, but still allows ordinary non-deletion calls.
 			if (guard === undefined) return managed ? blocked("Managed deletion guard lost ownership.") : undefined;
 			if (!managed) guard?.warnAboutOrder(ctx);
-			const intent = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
+			const sessionDir = ctx.cwd;
+			const { intent, info } = detectToolDeletion(pi, event.toolName, event.input, sessionDir);
 			if (!intent) {
 				if (managed && guard) observed.add(event);
 				return;
@@ -264,11 +250,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 				if (!ctx.hasUI) return blocked("Deletion blocked: no interactive approval UI is available. Nothing was executed.");
 				const decision = await askHuman(ctx.ui, {
 					title: t("deleteGuard.title"),
-					body: visible([
-						describeRequest(request),
-						"",
-						t("deleteGuard.hint"),
-					].join("\n")),
+					...describeRequest(request, sessionDir, info),
 					labels: {
 						deny: t("deleteGuard.deny"),
 						approve: t("deleteGuard.approve"),
