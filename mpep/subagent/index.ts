@@ -24,6 +24,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
+import { registerSubagentActivity } from "../shared/subagent-activity.ts";
 import { notifyRadiusPayg } from "./radius.ts";
 import { attachRunner } from "./lifecycle/runner.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents/catalog.ts";
@@ -68,6 +69,7 @@ export default function (pi: ExtensionAPI): void {
 	let pool: InstancePool | undefined;
 	let closed = false;
 	let detachRunner: (() => void) | undefined;
+	let detachActivity: (() => void) | undefined;
 	let stopObservingReleases: (() => void) | undefined;
 	const pendingReminders = new Map<string, { instance: Instance; mailbox: string; unreadOnly: boolean }>();
 	// Kept until a successful assistant response. Merely constructing a provider
@@ -106,12 +108,14 @@ export default function (pi: ExtensionAPI): void {
 		const identity = mainSessionIdentity(context.sessionManager.getSessionFile(), context.cwd, context.sessionManager.getSessionId());
 		const key = mainSessionStorageKey(identity);
 		if (!pool || pool.sessionKey !== key) {
+			detachActivity?.();
 			stopObservingReleases?.();
 			cancelStarts();
 			pool?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
 			const next = pool = new InstancePool(key, stageRecoveryReminder, DiscoveryRetry.forSession(key), identity);
+			detachActivity = registerSubagentActivity(context, () => next.hasActiveWork());
 			const observe = (release: ReleasedRetiredLease) => {
 				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "unrelated";
 				const recovered = next.recoverReleasedInstance(release);
@@ -273,7 +277,9 @@ export default function (pi: ExtensionAPI): void {
 				// then elect synchronously without borrowing any cleanup lease.
 				const deadline = performance.now() + NEW_INSTANCE_CLEANUP_WAIT_MS;
 				for (let pending; (pending = currentPool.pendingLeaseCleanup(id, deadline, signal)); ) {
-					await pending;
+					const finishWait = currentPool.trackLeaseWait();
+					try { await pending; }
+					finally { finishWait(); }
 					if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
 					if (closed || pool !== currentPool) {
 						throw new Error("Main session was replaced during subagent lease cleanup. Retry the dispatch.");
@@ -349,7 +355,7 @@ export default function (pi: ExtensionAPI): void {
 				if (!client?.alive || needsReap.has(client)) {
 					if (!agent) throw new Error(`Agent definition "${instance.meta.agent}" no longer exists; cannot respawn.`);
 					if (client) {
-						await client.stopAndConfirm();
+						await currentPool.stopStartupClient(client);
 						verify();
 						currentPool.detachStoppedClient(instance, client);
 						client = undefined;
@@ -417,7 +423,7 @@ export default function (pi: ExtensionAPI): void {
 					if ((spawned || warmMismatch) && client && sameStartup() && currentPool.managesClient(instance)) {
 						verifyRun?.();
 						needsReap.add(client);
-						await client.stopAndConfirm();
+						await currentPool.stopStartupClient(client);
 						verifyRun?.();
 						if (sameStartup() && currentPool.owns(instance)) currentPool.detachStoppedClient(instance, client);
 					}
@@ -980,6 +986,8 @@ export default function (pi: ExtensionAPI): void {
 	const retireSession = () => {
 		closed = true;
 		const retiring = pool;
+		detachActivity?.();
+		detachActivity = undefined;
 		pool = undefined;
 		ctx = undefined;
 		try {

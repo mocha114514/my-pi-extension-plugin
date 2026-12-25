@@ -79,6 +79,7 @@ export const zhCN = {
   "language.auto": "自动",
   "language.requiresUI": "语言选择需要交互模式。",
   "language.busy": "请等待当前回复结束后再切换语言。",
+  "language.deferred": "语言设置已保存。子代理任务或清理尚未结束，新语言将在下次安全重载或重启后生效，不会自动重载。",
   "language.readFailed": "MPEP 语言设置读取失败，请检查 Pi 配置目录中的 mpep-cache/settings.json。",
   "language.saveFailed": "语言设置保存失败，请检查 mpep-cache/settings.json 和目录访问状态。",
   "manager.invalidManifest": "package.json 必须包含有效的对象配置",

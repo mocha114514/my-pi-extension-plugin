@@ -10,7 +10,13 @@ export type { LanguageMode, Locale } from "./detect.ts";
 type Placeholders<S extends string> = S extends `${string}{${infer Name}}${infer Rest}` ? Name | Placeholders<Rest> : never;
 type Arguments<K extends MessageKey> = [Placeholders<(typeof en)[K]>] extends [never]
   ? [] : [values: Record<Placeholders<(typeof en)[K]>, string | number>];
-interface LanguageState { path: string; mode: LanguageMode; locale: Locale; error?: unknown }
+interface LanguageState {
+  path: string;
+  mode: LanguageMode;
+  locale: Locale;
+  error?: unknown;
+  deferred?: boolean;
+}
 
 // Pi can evaluate a shared import once per extension. The symbol keeps those copies
 // synchronized, while reloadLanguageSettings refreshes preferences on /reload.
@@ -27,8 +33,17 @@ export function readLanguageSettingsSnapshot(): LanguageState {
   return { path, mode, locale: resolve(mode), error };
 }
 
-export function reloadLanguageSettings(): LanguageState {
+export function reloadLanguageSettings(source: "registration" | "reload" = "reload"): LanguageState {
+  // An SDK loading another copy is not a reload of the live UI.
+  const live = shared[stateKey];
+  if (source === "registration" && live?.deferred && live.path === settingsPath()) return live;
   return shared[stateKey] = readLanguageSettingsSnapshot();
+}
+
+/** Let the next factory read the file, without changing language during shutdown. */
+export function prepareLanguageReload(): void {
+  const live = shared[stateKey];
+  if (live?.deferred) delete live.deferred;
 }
 
 function state(): LanguageState {
@@ -37,6 +52,13 @@ function state(): LanguageState {
 
 export function getLanguageMode(): LanguageMode { return state().mode; }
 export function getLocale(): Locale { return state().locale; }
+
+/** Retain only a publication guard, never a queued action or a copy of the new preference. */
+export function saveLanguageModeForReload(mode: LanguageMode): void {
+  const live = state();
+  writeLanguageMode(live.path, mode);
+  live.deferred = true;
+}
 
 export function setLanguageMode(mode: LanguageMode): void {
   const path = settingsPath();

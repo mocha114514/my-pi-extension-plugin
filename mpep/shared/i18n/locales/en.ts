@@ -78,6 +78,7 @@ export const en = {
   "language.auto": "Auto",
   "language.requiresUI": "Language selection requires interactive mode.",
   "language.busy": "Wait for the current reply to finish before changing the language.",
+  "language.deferred": "Language preference saved. A subagent task or cleanup is still in progress. The change takes effect on the next safe reload or restart. MPEP will not reload automatically.",
   "language.readFailed": "Could not read MPEP language settings. Check mpep-cache/settings.json in the Pi configuration directory.",
   "language.saveFailed": "Language settings were not saved. Check mpep-cache/settings.json and directory access.",
   "manager.invalidManifest": "package.json must contain a valid configuration object",

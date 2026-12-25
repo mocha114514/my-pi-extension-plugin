@@ -164,6 +164,8 @@ export class InstancePool {
 	private readonly leases = new Map<Instance, InstanceLease>();
 	private readonly unstarted = new WeakMap<Instance, UnstartedMailbox>();
 	private readonly activeStartups = new WeakMap<Instance, Promise<void>>();
+	private leaseWaiters = 0;
+	private readonly startupStops = new WeakSet<RpcSubprocess>();
 	/** Retain the installer and scratch cleanup with the lease, not the tool invocation. */
 	private readonly preflightCleanups = new WeakMap<Instance, UnconfirmedPreflightStop>();
 	private readonly interruptedDispatches = new WeakMap<Instance, InstanceMeta>();
@@ -275,6 +277,37 @@ export class InstancePool {
 		if (this.deleting.has(instance)) return "deleting";
 		if (instance.starting) return "starting";
 		if (instance.foreignResultUnavailable || this.dispatchUnconfirmed(instance)) return "mailbox temporarily unreadable";
+	}
+
+	/** Read only local bookkeeping. A status/list refresh could itself recover or retire a writer. */
+	hasActiveWork(): boolean {
+		if (this.closed) return false;
+		if (this.leaseWaiters) return true;
+		for (const instance of this.leases.keys()) {
+			if (instance.foreignOwner || this.deleting.has(instance)) continue;
+			if (instance.starting || this.activeStartups.has(instance) || this.preflightCleanups.has(instance)) return true;
+			const client = this.guardedClients.get(instance) ?? instance.client;
+			if (client && this.startupStops.has(client)) return true;
+
+			// Waiting for an answer, approval or start receipt still owns the running
+			// dispatch. An unconfirmed abort can already display as recovered instead.
+			const abort = this.pendingAborts.get(instance);
+			if (abort ? abort.phase !== "final" : instance.meta.status === "running") return true;
+		}
+		return false;
+	}
+
+	/** A fresh dispatch can suspend before it has an instance to pass to trackStartup. */
+	trackLeaseWait(): () => void {
+		this.leaseWaiters++;
+		return () => { this.leaseWaiters--; };
+	}
+
+	/** A failed stop can outlive the startup reservation. Track only that attached
+	 * writer, not every idle resident that might need replacing on a future run. */
+	stopStartupClient(client: RpcSubprocess): Promise<void> {
+		this.startupStops.add(client);
+		return client.stopAndConfirm();
 	}
 
 	/** Only an independent cleanup lease delays a fresh election, not a foreign writer. */
