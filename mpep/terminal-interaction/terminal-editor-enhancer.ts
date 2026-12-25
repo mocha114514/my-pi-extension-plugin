@@ -19,7 +19,16 @@ import {
 	type VisualLayout,
 } from "../shared/editor/visual-map.ts";
 import { CustomEditor, copyToClipboard, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Editor, isKeyRelease, matchesKey, type TuiAltScreen, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	Editor,
+	getKeybindings,
+	isKeyRelease,
+	matchesKey,
+	type TuiAltScreen,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 
 const PASTE_START = "\x1b[200~";
 const PASTE_MARKER = /^\[paste #\d+(?: (?:\+\d+ lines|\d+ chars))?\]$/;
@@ -46,6 +55,7 @@ interface EditorInsertionInternals extends VisualEditor {
 	pasteBuffer: string;
 	pasteCounter: number;
 	pastes: Map<number, string>;
+	killRing: { push(text: string, options: { prepend: boolean; accumulate: boolean }): void };
 	pushUndoSnapshot(): void;
 	cancelAutocomplete(): void;
 	exitHistoryBrowsing(): void;
@@ -698,6 +708,54 @@ export class StylizedDesignEditor extends CustomEditor {
 			.join("/");
 	}
 
+	// A shortcut can replace the draft or move focus before Pi reaches the
+	// action. A matching range alone does not establish ownership of the drag.
+	private captureDraftSelection() {
+		const renderer = this.tui.valueOf();
+		const ownsDraft = () => {
+			if (this.tui.valueOf() !== renderer) return false;
+			if (this.internalSelection) return this.focused && !this.tui.hasOverlay();
+			return !!this.drag?.ownsSelection();
+		};
+		if (!ownsDraft()) return;
+		const range = this.getActiveEditorRange();
+		if (!range) return;
+		const snapshot = this.snapshotSelection(range);
+		return {
+			range,
+			native: snapshot.native,
+			current: () => ownsDraft() && this.isCurrentSelection(snapshot),
+		};
+	}
+
+	private observeSelectionKill(data: string) {
+		// Use the TUI editor's bindings only to scope the hook. Pi still decides
+		// whether a shortcut, completion, or earlier editing action wins.
+		const kb = getKeybindings();
+		const method = kb.matches(data, "tui.editor.deleteToLineStart") ? "deleteToStartOfLine"
+			: kb.matches(data, "tui.editor.deleteWordBackward") ? "deleteWordBackwards" : undefined;
+		if (!method || typeof Reflect.get(this, method) !== "function") return;
+
+		// Screen padding can have native bounds but no selected draft text.
+		const draft = this.captureDraftSelection();
+		if (!draft) return;
+		const restore = wrapMethod(this, method, () => {
+			restore();
+			// Never fall back to deleting at a different cursor after a stale selection.
+			const editor = this.insertionInternals;
+			if (!draft.current() || typeof editor.killRing?.push !== "function") return;
+			// Resolve live paste IDs before deletion retires them. An explicit
+			// selection starts its own kill, even immediately after a native kill.
+			const text = this.selectionText(draft.range);
+			if (!text) return;
+			this.deleteSelectionRange(draft.range, { notify: false });
+			editor.killRing.push(text, { prepend: true, accumulate: false });
+			editor.lastAction = "kill";
+			this.onChange?.(this.getText());
+		});
+		return restore;
+	}
+
 	// Pi copies actions into this instance's map directly. Matching a binding
 	// is not proof of dispatch: extensions, history and earlier actions can
 	// all win. Observe the first matching display handler in Pi's map order
@@ -708,16 +766,8 @@ export class StylizedDesignEditor extends CustomEditor {
 			if (action !== "app.tools.expand" && action !== "app.thinking.toggle") continue;
 			if (!this.editorKeybindings.matches(data, action)) continue;
 
-			const renderer = this.tui.valueOf();
-			const ownsDraft = () => {
-				if (this.tui.valueOf() !== renderer) return false;
-				if (this.internalSelection) return this.focused && !this.tui.hasOverlay();
-				return !!this.drag?.ownsSelection();
-			};
-			if (!ownsDraft()) return;
-			const range = this.getActiveEditorRange();
-			if (!range) return;
-			const snapshot = this.snapshotSelection(range);
+			const draft = this.captureDraftSelection();
+			if (!draft) return;
 			let executed = false;
 			const observe = () => {
 				restore(); // A nested dispatch must see the real handler.
@@ -730,8 +780,8 @@ export class StylizedDesignEditor extends CustomEditor {
 			handlers.set(action, observe);
 			return {
 				restore,
-				native: snapshot.native,
-				keep: () => executed && ownsDraft() && this.isCurrentSelection(snapshot),
+				native: draft.native,
+				keep: () => executed && draft.current(),
 			};
 		}
 	}
@@ -745,11 +795,13 @@ export class StylizedDesignEditor extends CustomEditor {
 		this.version++;
 		const hasDraft = internal ? !native : inEditor && this.drag;
 		const toggle = hasDraft ? this.observeDisplayToggle(data) : undefined;
+		const restoreKill = hasDraft ? this.observeSelectionKill(data) : undefined;
 		try {
 			// Keep the selection through dispatch. The insertion hooks above consume
 			// it only when Pi actually inserts, not for commands or rejected input.
 			super.handleInput(data);
 		} finally {
+			restoreKill?.();
 			toggle?.restore();
 		}
 		if (toggle?.keep()) return;

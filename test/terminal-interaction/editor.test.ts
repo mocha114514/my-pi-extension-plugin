@@ -598,6 +598,203 @@ test("terminal-interaction: Ctrl+A invalidates yank-pop before it can delete an 
 	assert.equal(editor.getText(), "bc");
 });
 
+for (const [name, key] of [["Ctrl+W", "\x17"], ["Ctrl+U", "\x15"]] as const) {
+	test("terminal-interaction: selection kill " + name + " uses the drag, not the old cursor", t => {
+		const { editor, terminal, tui, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+		editor.setText("a b cd");
+		draw();
+		terminal.click(4, 1);
+		const changes: string[] = [];
+		editor.onChange = text => { changes.push(text); };
+		const kill = () => {
+			draw();
+			terminal.drag(5, 1, 6);
+			assert.deepEqual(editor.getCursor(), { line: 0, col: 3 });
+			terminal.input!(key);
+			assert.equal(editor.getText(), "a b ");
+			assert.deepEqual(editor.getCursor(), { line: 0, col: 4 });
+			assert.equal(tui.hasActiveSelection(), false);
+		};
+		kill();
+		assert.deepEqual(changes, ["a b "]);
+		terminal.input!("\x1a");
+		assert.equal(editor.getText(), "a b cd");
+		assert.deepEqual(editor.getCursor(), { line: 0, col: 3 });
+		kill();
+		terminal.input!("\x19");
+		assert.equal(editor.getText(), "a b cd");
+		assert.deepEqual(copied, []);
+	});
+
+	test("terminal-interaction: selection kill " + name + " includes all lines of Ctrl+A", t => {
+		const { editor, terminal, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+		const draft = "first \n\n中间\nlast word";
+		editor.setText(draft);
+		for (const restore of ["\x1a", "\x19"]) {
+			terminal.input!(ctrlA);
+			terminal.input!(key);
+			assert.equal(editor.getText(), "");
+			assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
+			terminal.input!(restore);
+			assert.equal(editor.getText(), draft);
+		}
+		assert.deepEqual(copied, []);
+	});
+}
+
+test("terminal-interaction: selection kill starts a fresh entry but unselected kills still accumulate", t => {
+	const { editor, terminal, draw } = fixture(t);
+	editor.setText("ab cd ef");
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "ab cd ");
+	terminal.input!("\x15");
+	assert.equal(editor.getText(), "");
+	terminal.input!("\x19");
+	assert.equal(editor.getText(), "ab cd ef");
+	terminal.input!("\x17");
+	draw();
+	terminal.drag(1, 1, 2);
+	terminal.input!("\x15");
+	assert.equal(editor.getText(), " cd ");
+	terminal.input!("\x19");
+	assert.equal(editor.getText(), "ab cd ");
+	terminal.input!("\x1by");
+	assert.equal(editor.getText(), "ef cd ", "the previous kill remains a separate entry");
+});
+
+test("terminal-interaction: selection kill leaves an empty padding drag to Pi", t => {
+	const { editor, terminal, draw } = fixture(t, {}, 12);
+	editor.setText("abcdefg hijklm");
+	draw();
+	terminal.drag(9, 1, 10); // Beyond the space on the first visual row.
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "abcdefg ");
+	terminal.input!("\x19");
+	assert.equal(editor.getText(), "abcdefg hijklm");
+});
+
+test("terminal-interaction: selection kill follows remapped actions, not the default keys", t => {
+	const { editor, terminal } = fixture(t, {
+		"tui.editor.deleteWordBackward": "ctrl+g",
+		"tui.editor.deleteToLineStart": "ctrl+r",
+	});
+	for (const key of ["\x17", "\x15", "\x07", "\x12"]) {
+		editor.setText("first\nlast word");
+		terminal.input!(ctrlA);
+		terminal.input!(key);
+		assert.equal(editor.getText(), key === "\x17" || key === "\x15" ? "first\nlast word" : "");
+	}
+});
+
+test("terminal-interaction: selection kill defers to a shortcut and an earlier native deletion", t => {
+	const { editor, terminal, draw } = fixture(t, { "tui.editor.deleteToLineEnd": "ctrl+w" });
+	editor.setText("a b cd");
+	let calls = 0;
+	editor.onExtensionShortcut = data => {
+		if (data !== "\x15") return false;
+		calls++;
+		return true;
+	};
+	terminal.input!(ctrlA);
+	terminal.input!("\x15");
+	assert.equal(calls, 1);
+	assert.equal(editor.getText(), "a b cd");
+	draw();
+	terminal.click(4, 1);
+	terminal.drag(5, 1, 6);
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "a b", "delete to line end includes the space before cd");
+});
+
+test("terminal-interaction: selection kill cannot use a draft replaced during shortcut dispatch", t => {
+	const { editor, terminal, draw } = fixture(t);
+	editor.setText("a b cd");
+	draw();
+	terminal.drag(5, 1, 6);
+	editor.onExtensionShortcut = () => {
+		editor.setText("new draft");
+		return false;
+	};
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "new draft");
+	editor.onExtensionShortcut = undefined;
+	terminal.input!("\x19");
+	assert.equal(editor.getText(), "new draft", "a stale kill must not populate the ring");
+});
+
+test("terminal-interaction: selection kill leaves transcript ownership and overlay keys alone", t => {
+	const { editor, terminal, tui, draw, copied } = fixture(t);
+	mountMovingDock(tui, editor);
+	editor.setText("unsent draft");
+	terminal.input!(ctrlA);
+	draw();
+	terminal.drag(0, 0, 5);
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "unsent ", "no editor selection: Pi deletes a word");
+	assert.ok(tui.hasActiveSelection());
+	const received: string[] = [];
+	const overlay = tui.showOverlay({
+		render: () => ["menu"],
+		invalidate() {},
+		handleInput(data: string) { received.push(data); },
+	});
+	t.after(() => overlay.hide());
+	draw();
+	terminal.input!("\x15");
+	assert.deepEqual(received, ["\x15"]);
+	assert.equal(editor.getText(), "unsent ");
+	assert.deepEqual(copied, []);
+});
+
+test("terminal-interaction: selection kill does not take a completion menu key", async t => {
+	const { editor, terminal } = fixture(t, { "tui.select.down": "ctrl+w" });
+	editor.setAutocompleteProvider({
+		getSuggestions: async () => ({ prefix: "a", items: ["ab", "ac"].map(value => ({ value, label: value })) }),
+		applyCompletion() { return assert.fail("navigation must not commit a suggestion"); },
+	});
+	editor.setText("draft a");
+	terminal.input!("\t");
+	await tick();
+	assert.ok(editor.isShowingAutocomplete());
+	terminal.input!(ctrlA);
+	terminal.input!("\x17");
+	assert.ok(editor.isShowingAutocomplete());
+	assert.equal(editor.getText(), "draft a");
+});
+
+test("terminal-interaction: selection kill yanks the complete folded path, not the label", t => {
+	const { editor, terminal, draw, copied } = fixture(t);
+	t.after(installEditorPathChips(pathTheme));
+	const draft = "AA " + image + " tail";
+	editor.setText(draft);
+	draw();
+	terminal.drag(8, 1, 6);
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "AA  tail");
+	terminal.input!("\x19");
+	assert.equal(editor.getText(), draft);
+	assert.deepEqual(copied, []);
+});
+
+test("terminal-interaction: selection kill restores a wrapped paste by undo and yanks its real text", t => {
+	const { editor, terminal, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 14);
+	const payload = "x".repeat(1001);
+	terminal.input!(bracketed(payload));
+	terminal.input!(bracketed(" tail"));
+	const marked = editor.getText();
+	assert.match(marked, /^\[paste #1 1001 chars\] tail$/);
+	for (const restore of ["\x1a", "\x19"]) {
+		draw();
+		terminal.drag(2, 2, 5);
+		terminal.input!("\x15");
+		assert.equal(editor.getText(), " tail");
+		terminal.input!(restore);
+		assert.equal(editor.getExpandedText(), payload + " tail");
+		if (restore === "\x1a") assert.equal(editor.getText(), marked);
+	}
+	assert.deepEqual(copied, []);
+});
+
 function bracketed(text: string): string {
 	return `\x1b[200~${text}\x1b[201~`;
 }
