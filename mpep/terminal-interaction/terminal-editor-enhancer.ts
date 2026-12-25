@@ -198,6 +198,10 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	private resetEditorSelection(): void {
 		this.clearInternalSelection();
+		this.resetNativeEditorSelection();
+	}
+
+	private resetNativeEditorSelection(): void {
 		const selection = this.selectionTui.getSelectionBounds?.();
 		if (selection && this.editorBoxFor(selection)) this.selectionTui.resetTextSelection?.();
 	}
@@ -725,6 +729,9 @@ export class StylizedDesignEditor extends CustomEditor {
 		// A wheel passed to chat or consumed at the edge leaves pending clipboard
 		// requests valid. Only a real scroll can remap screen selection coordinates.
 		this.version++;
+		// Native drags belong to the last painted cells. Clear them before those
+		// cells map to different buffer rows. Ctrl+A uses logical offsets instead.
+		this.resetNativeEditorSelection();
 		internals.scrollOffset = newOffset;
 
 		// Drag the cursor along by one line when the scroll would push it out of the viewport.

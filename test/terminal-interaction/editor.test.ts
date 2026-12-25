@@ -227,6 +227,40 @@ test("terminal-interaction: wheel on ordinary and projected rows, with and witho
 	assert.equal(editor.getCursor().line, 4);
 });
 
+test("terminal-interaction: a real wheel move cannot retarget a drag to the path under its old cells", t => {
+	const { editor, tui, terminal, draw } = fixture(t);
+	t.after(installEditorPathChips(pathTheme));
+	const lines = [image, "draft", "two", "three", "four", "five"];
+	editor.setText(lines.join("\n"));
+	assert.equal(stripTerminalSequences(draw()[1]!).trim(), "draft");
+	terminal.drag(2, 1, 3);
+	assert.ok(tui.hasActiveSelection());
+	terminal.input!("\x1b[<65;3;2M"); // Down at the bottom edge: no displacement.
+	assert.ok(tui.hasActiveSelection());
+	terminal.input!("\x1b[<64;3;2M"); // Up one row: the same cells now cover sample.png.
+	const { line, col } = editor.getCursor();
+	assert.equal(line, 4);
+	// Do not repaint between the wheel and the keystroke.
+	terminal.input!("Z");
+	lines[line] = lines[line]!.slice(0, col) + "Z" + lines[line]!.slice(col);
+	assert.equal(editor.getText(), lines.join("\n"));
+	assert.equal(tui.hasActiveSelection(), false);
+});
+
+test("terminal-interaction: scrolling the editor leaves a transcript drag intact", async t => {
+	const { editor, tui, terminal, draw, copied } = fixture(t);
+	const chat = new ScrollView(new Text("answer", 0, 0), { primary: true });
+	tui.setLayoutRoot(new VStack([{ component: chat, basis: 4 }, editor]));
+	editor.setText("a\nb\nc\nd\ne\nf");
+	draw();
+	terminal.drag(0, 0, 5);
+	terminal.input!("\x1b[<64;3;6M");
+	assert.equal(editor.getCursor().line, 4);
+	draw();
+	assert.ok(await tui.copyActiveSelectionToClipboard());
+	assert.deepEqual(copied, ["answer"]);
+});
+
 for (const action of ["paste", "cut"]) {
 	test("terminal-interaction: no-op wheel keeps pending " + action + ", actual scroll invalidates it", async (t) => {
 		const { editor, draw, copied } = fixture(t);
