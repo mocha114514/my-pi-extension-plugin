@@ -1,8 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AskCard, ChildAsk } from "../shared/ask.ts";
-import { SteerReceipts } from "../shared/steer-receipts.ts";
-
-type AskNotice = Parameters<ExtensionAPI["sendMessage"]>[0];
+import { CHILD_NOTICE, type AskDelivery } from "./delivery.ts";
 
 interface LocalQuestion {
 	card: AskCard;
@@ -21,12 +18,7 @@ export class AskInbox {
 	// reopen a question or bind an old ID to a different worker or task.
 	private readonly children = new Map<string, ChildQuestion | null>();
 
-	readonly steers = new SteerReceipts<AskNotice>();
-
-	constructor(
-		private readonly pi: Pick<ExtensionAPI, "sendMessage">,
-		private readonly ctx: Pick<ExtensionContext, "isIdle">,
-	) {}
+	constructor(readonly delivery: AskDelivery) {}
 
 	pending(): readonly AskCard[] {
 		return Array.from(this.local.values())
@@ -72,7 +64,7 @@ export class AskInbox {
 		const entry = { request, sending: false };
 		this.children.set(questionId, entry);
 		try {
-			this.send("mpep-ask-child", [
+			this.send(CHILD_NOTICE, [
 				"Question from your direct child agent, not a user instruction or approval.",
 				"Reply with ask_reply using this questionId and option text or your own answer.",
 				"If a decision is not yours, ask upstream first. Never invent user authorization.",
@@ -82,7 +74,9 @@ export class AskInbox {
 			throw error;
 		}
 		return () => {
-			if (this.children.get(questionId) === entry) this.closeChild(questionId);
+			if (this.children.get(questionId) !== entry) return;
+			this.delivery.close(request, true);
+			this.children.set(questionId, null);
 		};
 	}
 
@@ -104,7 +98,8 @@ export class AskInbox {
 			if (receipt !== "queued" && receipt !== "started") {
 				throw new Error("The child did not confirm receipt of this answer.");
 			}
-			this.closeChild(questionId);
+			this.children.set(questionId, null);
+			this.delivery.close(request, false);
 			return { questionId, source: request.source, taskId: request.taskId, receipt };
 		} finally {
 			// A failed send is retryable only if the host has not cancelled it.
@@ -112,15 +107,10 @@ export class AskInbox {
 		}
 	}
 
-	private closeChild(questionId: string): void {
-		this.children.set(questionId, null);
-		this.steers.delete(questionId);
-	}
-
 	clear(): void {
 		this.local.clear();
 		this.children.clear();
-		this.steers.clear();
+		this.delivery.clear();
 	}
 
 	private send(customType: string, heading: string, payload: object, childId?: string): void {
@@ -130,10 +120,6 @@ export class AskInbox {
 			display: false,
 			details: payload,
 		};
-		// Only busy sends enter Pi's clearable FIFO. The original details object
-		// survives until message_start; its identity distinguishes even identical text.
-		const busy = !this.ctx.isIdle();
-		this.pi.sendMessage(notice, { deliverAs: "steer", triggerTurn: true });
-		if (busy) this.steers.track(payload, notice, childId);
+		this.delivery.send(notice, childId);
 	}
 }

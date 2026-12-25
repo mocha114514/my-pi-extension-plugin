@@ -7,6 +7,7 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { installAsk } from "../../mpep/ask/runtime.ts";
+import { COMPACTION_HANDOFF } from "../../mpep/shared/compaction-request.ts";
 import {
 	askChildEnv, createAskCard, createAskChannel, getAskBridge, readChildAsk,
 	type AskCard, type ChildAsk,
@@ -25,7 +26,9 @@ type View = {
 function setup(t: TestContext, mode: Context["mode"] = "tui", channel?: string) {
 	let sessionId = "first";
 	let idle = true;
+	const controller = new AbortController();
 	const ctx = {
+		get signal() { return idle ? undefined : controller.signal; },
 		mode, hasUI: true, isIdle: () => idle, sessionManager: { getSessionId: () => sessionId },
 	} as unknown as Context;
 	type Handler = (event: object, context: Context) => unknown;
@@ -71,7 +74,7 @@ function setup(t: TestContext, mode: Context["mode"] = "tui", channel?: string) 
 	}
 	const setIdle = (value: boolean) => { idle = value; };
 	start();
-	return { pi, start, shutdown, dispose, ask, reply, call, views, tools, notices, emit, context, setIdle };
+	return { pi, ctx, start, shutdown, dispose, ask, reply, call, views, tools, notices, emit, context, setIdle };
 }
 
 function child(deliver: ChildAsk["deliver"]): ChildAsk {
@@ -306,4 +309,106 @@ test("Ask: only live child questions survive dequeue, retries and same-session U
 	start("another");
 	assert.deepEqual(context(), []);
 	assert.equal(notices.length, 3);
+});
+
+test("Ask: a queued compaction holds a whole answer batch and only live questions until resume", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { pi, ctx, ask, views: [view], notices, emit, setIdle } = setup(t);
+	const bridge = getAskBridge(pi)!;
+	const request = { sessionManager: ctx.sessionManager, sessionId: ctx.sessionManager.getSessionId() };
+	setIdle(false);
+	pi.events.emit(COMPACTION_HANDOFF, { kind: "hold", request });
+	await ask("A?");
+	await ask("B?");
+	for (const card of view.read()) view.confirm(card.questionId, card.question);
+	const cancel = bridge.register(child(async () => "started"))!;
+	const live = child(async () => "queued");
+	assert.ok(bridge.register(live));
+	setIdle(true);
+	emit("agent_settled", { aborted: false });
+	t.mock.timers.tick(200);
+	assert.equal(notices.length, 0, "the idle-to-compaction gap is reserved");
+	setIdle(false);
+	emit("session_before_compact");
+	cancel();
+	emit("session_compact", { willRetry: false });
+	pi.events.emit(COMPACTION_HANDOFF, { kind: "resume", request, text: "continue" });
+	t.mock.timers.tick(200);
+	assert.equal(notices.length, 0, "terminal event is not controller teardown");
+	emit("agent_start");
+	emit("turn_start");
+	assert.deepEqual(notices.map(n => n.customType), ["mpep-ask-answers", "mpep-ask-child"]);
+	assert.match(String(notices[0].content), /A[?].*B[?]/);
+	assert.ok(String(notices[1].content).includes(live.card.questionId));
+	t.mock.timers.tick(500);
+	assert.equal(notices.length, 2);
+});
+
+test("Ask: cancelled navigation and failed compaction release held answers only in the owning session", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const path of ["tree", "failure", "retire"] as const) {
+		const { ask, views: [view], notices, emit, setIdle, start, shutdown } = setup(t);
+		setIdle(false);
+		emit(path === "failure" ? "session_before_compact" : "session_before_tree");
+		await ask("Pending?");
+		view.confirm(view.read()[0].questionId, "answer");
+		if (path === "failure") emit("session_compact_failed", { aborted: true });
+		t.mock.timers.tick(300);
+		assert.equal(notices.length, 0);
+		if (path === "retire") {
+			shutdown();
+			start("new session");
+		}
+		// A cancelled navigation does not emit session_tree.
+		setIdle(true);
+		t.mock.timers.tick(500);
+		assert.equal(notices.length, path === "retire" ? 0 : 1);
+	}
+});
+
+test("Ask: only Pi's actual length recovery replays a temporarily projected answer", async t => {
+	for (const path of ["retry", "settled", "continued", "failed"] as const) {
+		const { ask, views: [view], notices, emit, context, setIdle } = setup(t);
+		setIdle(false);
+		await ask("Which one?");
+		view.confirm(view.read()[0].questionId, "A");
+		emit("turn_end", { context: { pendingMessages: [] } });
+		assert.equal(context()[0].content, notices[0].content);
+		emit("message_end", { message: { role: "assistant", stopReason: "length" } });
+		if (path === "retry") {
+			emit("session_compact", { reason: "overflow", willRetry: true });
+			emit("agent_start");
+			assert.equal(context()[0].content, notices[0].content);
+			emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
+		} else if (path === "failed") {
+			emit("session_compact_failed", { reason: "overflow", willRetry: false });
+		}
+		if (path !== "continued") emit("agent_settled", { aborted: false });
+		assert.deepEqual(context(), []);
+		assert.equal(notices.length, 1);
+	}
+});
+
+test("Ask: a withdrawn FIFO notice is hidden by route, not by text or by ID alone", t => {
+	const { pi, notices, emit, setIdle } = setup(t);
+	setIdle(false);
+	const bridge = getAskBridge(pi)!;
+	const revoke = bridge.register(child(async () => "queued"))!;
+	const delivered = bridge.register(child(async () => "started"))!;
+	const [first, second] = notices.map(n => ({ ...n, role: "custom", timestamp: 1 }));
+	revoke();
+	emit("message_start", { message: first });
+	emit("message_start", { message: second });
+	delivered(); // Revocation after delivery must not erase existing conversation.
+	const others = [
+		second,
+		{ ...first, customType: "other-plugin" },
+		{ ...first, details: { ...first.details as object, taskId: "different" } },
+		{ ...first, role: "user" },
+	];
+	const messages = structuredClone([first, ...others]);
+	for (let i = 0; i < 2; i++) {
+		assert.deepEqual(emit("context", { messages }), { messages: others });
+	}
+	assert.deepEqual(messages, [first, ...others]);
 });

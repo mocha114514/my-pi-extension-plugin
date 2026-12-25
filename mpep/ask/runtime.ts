@@ -1,7 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { askResultDetails, createAskCard, provideAskBridge, readAskChannel } from "../shared/ask.ts";
+import { COMPACTION_HANDOFF, type CompactionHandoff } from "../shared/compaction-request.ts";
 import { AskInbox } from "./core.ts";
+import { AskDelivery } from "./delivery.ts";
 import type { installAskWidget } from "./widget.ts";
 
 interface Binding {
@@ -39,7 +41,10 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			retire();
 			const manager = ctx.sessionManager;
 			const sessionId = manager.getSessionId();
-			const inbox = new AskInbox(pi, ctx);
+			const delivery: AskDelivery = new AskDelivery(pi, ctx, () =>
+				current?.inbox.delivery === delivery && manager.getSessionId() === sessionId,
+			);
+			const inbox = new AskInbox(delivery);
 			// Serving children does not require an upward channel of our own.
 			const unpublish = provideAskBridge(pi, request => {
 				if (current?.inbox !== inbox || manager.getSessionId() !== sessionId) return;
@@ -124,28 +129,39 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		},
 	});
 
-	const receipts = (ctx: ExtensionContext) => current && matches(current, ctx) ? current.inbox.steers : undefined;
+	const delivery = (ctx: ExtensionContext) => current && matches(current, ctx) ? current.inbox.delivery : undefined;
 	const subscriptions = [
 		pi.on("session_start", (_event, ctx) => start(ctx)),
 		pi.on("session_shutdown", retire),
-		pi.on("turn_start", (_event, ctx) => receipts(ctx)?.startTurn()),
-		pi.on("message_start", ({ message }, ctx) => {
-			// The actual head may belong to another extension in one-at-a-time mode.
-			if (message.role === "custom") receipts(ctx)?.observeStart(message, message.details);
+		pi.events.on(COMPACTION_HANDOFF, value => {
+			const signal = value as CompactionHandoff;
+			if (!current || signal?.request?.sessionManager !== current.manager ||
+				signal.request.sessionId !== current.sessionId) return;
+			current.inbox.delivery.observeHandoff(signal);
 		}),
-		pi.on("turn_end", (event, ctx) => receipts(ctx)?.observeQueue(event.context.pendingMessages)),
-		pi.on("agent_before_settle", (event, ctx) => receipts(ctx)?.observeQueue(event.context.pendingMessages)),
-		pi.on("context", ({ messages }, ctx) => {
-			// Recover only on an existing request. Never restart a run stopped by Escape
-			// or append another history entry. A failed request gets another chance.
-			const missing = receipts(ctx)?.projectMissing();
-			if (!missing?.length) return;
-			const recovered = missing.map(notice => ({ ...notice, role: "custom" as const, timestamp: Date.now() }));
-			return { messages: [...messages, ...recovered] };
+		pi.on("session_before_tree", (_event, ctx) => delivery(ctx)?.beforeTree()),
+		pi.on("session_tree", (_event, ctx) => delivery(ctx)?.treeReady()),
+		pi.on("session_before_compact", (_event, ctx) => delivery(ctx)?.beforeCompact()),
+		pi.on("session_compact", (event, ctx) => delivery(ctx)?.compactEnded(event.willRetry)),
+		pi.on("session_compact_failed", (_event, ctx) => delivery(ctx)?.compactEnded(false)),
+		pi.on("before_agent_start", (event, ctx) => {
+			// An admitted user prompt also proves a cancelled navigation has ended.
+			if (event.messageType === "user") delivery(ctx)?.treeReady();
 		}),
+		pi.on("agent_start", (_event, ctx) => delivery(ctx)?.resume()),
+		pi.on("turn_start", (_event, ctx) => {
+			const outbox = delivery(ctx);
+			outbox?.steers.startTurn();
+			outbox?.resume();
+		}),
+		pi.on("message_start", ({ message }, ctx) => delivery(ctx)?.observeStart(message)),
+		pi.on("turn_end", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
+		pi.on("agent_before_settle", (event, ctx) => delivery(ctx)?.steers.observeQueue(event.context.pendingMessages)),
+		pi.on("context", ({ messages }, ctx) => delivery(ctx)?.project(messages)),
 		pi.on("message_end", ({ message }, ctx) => {
-			if (message.role === "assistant") receipts(ctx)?.finishProjection(message.stopReason);
+			if (message.role === "assistant") delivery(ctx)?.finishProjection(message.stopReason);
 		}),
+		pi.on("agent_settled", (_event, ctx) => delivery(ctx)?.settleLength()),
 	];
 	return () => {
 		for (const unsubscribe of subscriptions) unsubscribe();
