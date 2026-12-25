@@ -36,7 +36,9 @@ const TRUNCATE_LENGTH = 160;
 const COLLAPSED_ITEM_COUNT = 8;
 
 export function truncate(text: string, maxLength = TRUNCATE_LENGTH): string {
-	const firstLine = text.split("\n")[0] ?? "";
+	const prefix = text.slice(0, maxLength + 1);
+	const newline = prefix.indexOf("\n");
+	const firstLine = newline === -1 ? prefix : prefix.slice(0, newline);
 	if (firstLine.length <= maxLength) return firstLine;
 	return `${firstLine.slice(0, maxLength)}...`;
 }

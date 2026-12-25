@@ -7,7 +7,7 @@ import {
 	askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel,
 	type AskBridge, type AskCard, type ChildAsk,
 } from "../../mpep/shared/ask.ts";
-import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
+import { RpcFrameTooLargeError, RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { framePrompt, framePromptSeal } from "../../mpep/subagent/rpc/command-work.ts";
 import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
 import { terminalResultMeta } from "../../mpep/subagent/mailbox/result.ts";
@@ -80,7 +80,9 @@ function fixture(t: TestContext, structured = false) {
 		dir: ".", client, displayItems: [], usage: emptyUsage(), finalOutput: "",
 	};
 	const pool = new InstancePool("ask-routing");
-	t.mock.method(pool, "ownershipState", () => "owned");
+	type Ownership = ReturnType<InstancePool["ownershipState"]>;
+	let ownership: Ownership = "owned";
+	t.mock.method(pool, "ownershipState", () => ownership);
 	t.mock.method(pool, "list", () => [instance]);
 	t.mock.method(pool, "finishDelivery", (_item: Instance, result: Parameters<InstancePool["finishDelivery"]>[1]) => {
 		instance.meta = terminalResultMeta(instance.meta, result);
@@ -114,7 +116,8 @@ function fixture(t: TestContext, structured = false) {
 	respond(prompts[0]!, { disposition: "started" });
 	send({ type: "agent_start" });
 	return {
-		instance, pending, prompts, notices, cancelled, lifetime, pool, generations, approvals, send, respond,
+		client, instance, pending, prompts, notices, cancelled, lifetime, pool, generations, approvals, send, respond,
+		setOwnership: (state: Ownership) => { ownership = state; },
 		counts: () => ({ probes, seals, kills: kills.mock.callCount() }),
 		ask(card: AskCard, extra: object = {}, route = channel) {
 			send({ type: "tool_execution_end", toolName: "ask", isError: false,
@@ -171,6 +174,82 @@ test("only registered questions from the actual child hold its original dispatch
 	assert.deepEqual(run.cancelled, []);
 	await assert.rejects(registered.deliver("replay"));
 });
+
+test("deferred Ask registration holds idle settlement and reuses the original question exactly once", async t => {
+	const run = fixture(t);
+	const card = createAskCard("deferred");
+	run.setOwnership("retry");
+	run.ask(card);
+	run.ask(card);
+	run.end("not final");
+	await run.tick(24);
+	assert.equal(run.pending.size, 0);
+	assert.equal(run.counts().seals, 0);
+	assert.equal(run.instance.delivery?.staged, undefined);
+	assert.equal(run.instance.meta.status, "running");
+	run.setOwnership("owned");
+	await run.tick();
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	assert.equal(run.pending.size, 1);
+	assert.equal(await run.answer(card, "started"), "started");
+	run.pending.delete(card.questionId); // The shared inbox consumes the positive receipt.
+	run.start();
+	run.ask(card);
+	run.end("delivered");
+	await run.tick();
+	assert.equal(run.pending.size, 0);
+	assert.equal(run.instance.finalOutput, "delivered");
+});
+
+for (const disposition of ["queued", "started"] as const) {
+	test(`Ask needs ownership before sending, but a confirmed ${disposition} cannot be sent again on retry`, async t => {
+		const run = fixture(t);
+		const card = createAskCard("answer");
+		run.ask(card);
+		const request = run.pending.get(card.questionId)!;
+		run.setOwnership("retry");
+		await assert.rejects(request.deliver("first"), /No answer was sent/);
+		assert.equal(run.counts().probes, 0);
+		run.setOwnership("owned");
+		const verifying = request.deliver("second");
+		run.setOwnership("retry");
+		await assert.rejects(verifying, /No answer was sent/);
+		assert.equal(run.prompts.length, 1);
+		run.setOwnership("owned");
+		const accepted = request.deliver("third");
+		await flush();
+		assert.equal(run.prompts.length, 2);
+		run.setOwnership("retry");
+		run.respond(run.prompts[1]!, { disposition });
+		assert.equal(await accepted, disposition);
+		run.setOwnership("owned");
+		await assert.rejects(request.deliver("replay"), /no longer available/);
+		assert.equal(run.prompts.length, 2);
+		run.start();
+		run.end("final");
+		await run.tick();
+		assert.equal(run.instance.finalOutput, "final");
+	});
+}
+
+for (const reason of ["cancelled", "superseded", "lost", "provider closed"]) {
+	test(`deferred questions cannot migrate after the original dispatch is ${reason}`, async t => {
+		const run = fixture(t);
+		run.setOwnership("retry");
+		run.ask(createAskCard("deferred"));
+		run.end("not a result");
+		if (reason === "cancelled") run.instance.delivery!.cancel.abort();
+		if (reason === "superseded") run.generations.set(run.instance, 2);
+		if (reason === "lost") run.setOwnership("lost");
+		if (reason === "provider closed") run.lifetime.abort();
+		await run.tick(1);
+		run.setOwnership("owned");
+		await run.tick(3);
+		assert.equal(run.pending.size, 0);
+		assert.equal(run.prompts.length, 1);
+		assert.equal(run.instance.finalOutput, "");
+	});
+}
 
 test("natural idle parks without probes or sealing; each answer wakes only its own question", async t => {
 	const run = fixture(t);
@@ -249,6 +328,24 @@ test("a new generation supersedes delivery during async verification; approvals 
 	await run.tick();
 	assert.equal(run.pending.size, 0);
 	assert.deepEqual(run.notices, []);
+});
+
+test("oversized frame interrupts an open question without exposing RPC content or stderr", async t => {
+	const run = fixture(t);
+	const card = createAskCard("private question");
+	run.ask(card);
+	run.end("not yet confirmed");
+	await run.tick();
+	const wire = run.client as unknown as { handleClose(code: null, error: Error): void };
+	Object.assign(run.client, { buffer: "private frame", stderrTail: ["private stderr"] });
+	wire.handleClose(null, new RpcFrameTooLargeError());
+	await run.instance.runPromise;
+	assert.deepEqual(run.cancelled, [card.questionId]);
+	assert.equal(run.instance.meta.status, "recovered");
+	assert.equal(run.instance.finalOutput, "");
+	assert.match(run.instance.meta.lastError!, /RPC stdout frame exceeded the 67108864-character limit/);
+	assert.match(run.notices.join(""), /interrupted.*frame exceeded/);
+	assert.doesNotMatch([run.instance.meta.lastError, ...run.notices].join(""), /private|not yet confirmed|has completed/);
 });
 
 test("a retired provider cancels live registrations instead of reporting a successful result", async t => {

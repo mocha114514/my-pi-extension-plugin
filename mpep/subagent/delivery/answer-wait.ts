@@ -1,4 +1,5 @@
-import { readChildAsk, type AskBridge, type AskReceipt } from "../../shared/ask.ts";
+import type { InstancePool } from "../pool.ts";
+import { readChildAsk, type AskBridge, type AskCard, type AskReceipt } from "../../shared/ask.ts";
 import { RpcSessionMismatchError, type RpcEvent, type RpcSubprocess } from "../rpc/client.ts";
 
 interface PromptScope {
@@ -9,6 +10,7 @@ interface PromptScope {
 	signal: AbortSignal;
 	lookup?: () => AskBridge | undefined;
 	isCurrent(): boolean;
+	ownership(): ReturnType<InstancePool["ownershipState"]>;
 	display(waiting: boolean): void;
 	turn(): number;
 	resume(sentAtTurn?: number): void;
@@ -20,6 +22,7 @@ interface PromptScope {
  * that asked them. The shared provider owns their content and parent notices. */
 export class AnswerWait {
 	private readonly pending = new Map<string, (cancel: boolean) => void>();
+	private readonly deferred = new Map<string, { card: AskCard; bridge: AskBridge }>();
 	private readonly seen = new Set<string>();
 	private parked = false;
 	private closed = false;
@@ -27,29 +30,59 @@ export class AnswerWait {
 	constructor(private readonly scope: PromptScope) {}
 
 	get hasPending(): boolean {
-		return this.pending.size !== 0;
+		return this.pending.size !== 0 || this.deferred.size !== 0;
 	}
 
 	observe(event: RpcEvent): void {
 		// An invalidated parent can reject a synchronous sendMessage from
 		// register(). Do not let a provider error escape the JSONL reader.
-		try { this.register(event); }
-		catch (error) {
+		try {
+			const { client, taskId, signal, lookup } = this.scope;
+			if (!lookup || !taskId || this.closed || signal.aborted) return;
+			const card = readChildAsk(event, client.askChannel);
+			if (!card || this.seen.has(card.questionId) || this.deferred.has(card.questionId) || !this.scope.isCurrent()) return;
+			const bridge = lookup();
+			if (!bridge || bridge.signal.aborted) {
+				this.scope.interrupted("Parent Ask provider is no longer available.");
+				return;
+			}
+			// The tool result is not replayed. Keep its original provider and block
+			// settlement until this dispatch can prove ownership again.
+			if (!this.hasPending) signal.addEventListener("abort", this.cancel, { once: true });
+			this.deferred.set(card.questionId, { card, bridge });
+			this.retryRegistrations();
+		} catch (error) {
 			this.scope.interrupted(`Could not route the subagent question: ${String(error)}`);
 		}
 	}
 
-	private register(event: RpcEvent): void {
+	/** Reuse the run watchdog; never park it with an unregistered question. */
+	retryRegistrations(): void {
+		for (const [id, { card, bridge }] of this.deferred) {
+			if (!this.scope.isCurrent() || !this.scope.client.alive) return this.cancel();
+			if (!this.canSend()) return;
+			this.deferred.delete(id);
+			try {
+				this.register(card, bridge);
+			} catch (error) {
+				this.scope.interrupted(`Could not route the subagent question: ${String(error)}`);
+			}
+			if (!this.hasPending) this.scope.signal.removeEventListener("abort", this.cancel);
+		}
+	}
+
+	private canSend(): boolean {
+		const ownership = this.scope.ownership();
+		if (ownership === "lost") this.cancel();
+		return ownership === "owned";
+	}
+
+	private register(card: AskCard, bridge: AskBridge): void {
 		const { client, source, taskId, signal, lookup, promptId } = this.scope;
-		if (!lookup || !taskId || this.closed || signal.aborted) return;
-		const card = readChildAsk(event, client.askChannel);
-		if (!card || this.seen.has(card.questionId) || !this.scope.isCurrent()) return;
-		const bridge = lookup();
-		if (!bridge || bridge.signal.aborted) {
+		if (!taskId || !lookup || bridge.signal.aborted || lookup() !== bridge) {
 			this.scope.interrupted("Parent Ask provider is no longer available.");
 			return;
 		}
-
 		const id = card.questionId;
 		let sending = false;
 		const live = () => !this.closed && !signal.aborted && !bridge.signal.aborted &&
@@ -63,15 +96,25 @@ export class AnswerWait {
 		};
 		const deliver = async (answer: string): Promise<AskReceipt> => {
 			if (!live() || sending) throw new Error("The subagent question is no longer available for a reply.");
+			const verifyOwnership = () => {
+				if (!this.canSend()) throw new Error("Cannot verify ownership of the original subagent question. No answer was sent.");
+			};
+			verifyOwnership();
 			sending = true;
 			try {
 				// The process may have been idle indefinitely. Verify its bound session
 				// and recheck the dispatch after the asynchronous RPC boundary.
 				await client.getState();
 				if (!live() || lookup() !== bridge) throw new Error("The original subagent question is no longer active.");
+				verifyOwnership();
 				const sentAtTurn = this.scope.turn();
 				const receipt = await client.replyToAsk(promptId, card, answer);
-				if (!live()) throw new Error("The original subagent task ended during reply delivery.");
+				// A positive receipt is final for this dispatch, even when storage is
+				// temporarily unreadable. It is not authorization for another write.
+				if (!live() || this.scope.ownership() === "lost") {
+					if (!this.closed) this.cancel();
+					throw new Error("The original subagent task ended during reply delivery.");
+				}
 				// The shared Ask tool removes a successfully answered card itself.
 				// Keep it pending through preflight, including failed/unknown receipts.
 				this.remove(id, false, sentAtTurn);
@@ -91,7 +134,6 @@ export class AnswerWait {
 			cancel();
 			return;
 		}
-		if (!this.pending.size) signal.addEventListener("abort", this.cancel, { once: true });
 		this.pending.set(id, revoke => {
 			bridge.signal.removeEventListener("abort", onLost);
 			if (revoke) cancel();
@@ -103,17 +145,18 @@ export class AnswerWait {
 		const detach = this.pending.get(id);
 		if (!detach) return;
 		this.pending.delete(id);
-		if (!this.pending.size) this.scope.signal.removeEventListener("abort", this.cancel);
+		if (!this.hasPending) this.scope.signal.removeEventListener("abort", this.cancel);
 		detach(cancel);
 		this.active();
 		this.scope.resume(sentAtTurn);
 	}
 
 	/** Park the watchdog only after stable natural idle. RPC events remain attached. */
-	park(): void {
-		if (this.parked || !this.hasPending) return;
+	park(): boolean {
+		if (this.deferred.size || !this.hasPending) return false;
 		this.parked = true;
 		this.scope.display(true);
+		return true;
 	}
 
 	active(): boolean {
@@ -136,6 +179,7 @@ export class AnswerWait {
 		this.scope.signal.removeEventListener("abort", this.cancel);
 		for (const detach of this.pending.values()) detach(true);
 		this.pending.clear();
+		this.deferred.clear();
 		this.active();
 	}
 }

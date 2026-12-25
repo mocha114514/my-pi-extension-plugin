@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-	lostRpcContact, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess, RpcTransportError,
+	lostRpcContact, RpcFrameTooLargeError, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess, RpcTransportError,
 } from "../rpc/client.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import { AnswerWait } from "./answer-wait.ts";
@@ -97,7 +97,8 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					await runPrompt(instance, message, undefined, onUpdate, {
 						dispatchSignal: delivery.cancel.signal,
 						taskId: delivery.dispatchId,
-						isCurrent: () => current() && instance.meta.status === "running" && currentPool.ownershipState(instance) === "owned",
+						isCurrent: () => current() && instance.meta.status === "running",
+						ownership: () => currentPool.ownershipState(instance),
 						setWaiting: waiting => currentPool.setWaitingAnswer(instance, delivery, waiting),
 						onCandidate: next => {
 							// A structured body lives outside the assistant message. Stage its
@@ -178,6 +179,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			dispatchSignal: AbortSignal;
 			taskId: string | undefined;
 			isCurrent(): boolean;
+			ownership(): ReturnType<InstancePool["ownershipState"]>;
 			setWaiting(waiting: boolean): void;
 			onSent(): void;
 			onSettled(preflightRejected: boolean): void;
@@ -201,7 +203,9 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			// exact command this serialized prompt invoked can explain its receipt.
 			const commandPath = task.startsWith("/") ? `command:${task.slice(1).split(" ", 1)[0]}` : undefined;
 			let commandError: string | undefined;
+			const previewLimit = 200;
 			let currentTextItem = "";
+			let previewComplete = false;
 			let lastMessages: unknown;
 			let done = false;
 			let settleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -223,7 +227,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			let awaitingReplyTurn = false;
 			const answers = new AnswerWait({
 				client, promptId, source: instance.meta.id, taskId: hooks.taskId,
-				signal: hooks.dispatchSignal, isCurrent: hooks.isCurrent,
+				signal: hooks.dispatchSignal, isCurrent: hooks.isCurrent, ownership: hooks.ownership,
 				lookup: controls.askBridge, display: hooks.setWaiting,
 				interrupted: reason => { askError ??= reason; },
 				mismatch: error => retire(error),
@@ -276,6 +280,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			});
 			const pushToolItem = (text: string) => {
 				currentTextItem = "";
+				previewComplete = false;
 				instance.displayItems.push({ type: "toolCall", text });
 			};
 			const report = (note: string) => {
@@ -320,10 +325,16 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					touchActivity();
 					const delta = (event.assistantMessageEvent as { type?: string; delta?: string } | undefined);
 					if (delta?.type === "text_delta" && typeof delta.delta === "string") {
-						currentTextItem += delta.delta;
+						// Keep one lookahead character to distinguish exactly-full from
+						// truncated lines. Only agent_end supplies the delivery payload.
+						if (!previewComplete) {
+							const prefix = currentTextItem + delta.delta.slice(0, previewLimit + 1 - currentTextItem.length);
+							previewComplete = prefix.length > previewLimit || prefix.includes("\n");
+							currentTextItem = previewComplete ? truncate(prefix, previewLimit) : prefix;
+						}
 						const last = instance.displayItems[instance.displayItems.length - 1];
-						if (last?.type === "text") last.text = truncate(currentTextItem, 200);
-						else instance.displayItems.push({ type: "text", text: truncate(currentTextItem, 200) });
+						if (last?.type === "text") last.text = currentTextItem;
+						else instance.displayItems.push({ type: "text", text: currentTextItem });
 						report("subagent running");
 					}
 				} else if (event.type === "tool_execution_start") {
@@ -400,6 +411,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							pollActive = false;
 							return;
 						}
+						answers.retryRegistrations();
 						if (waitForApproval()) return;
 						const probeActivity = activity;
 						try {
@@ -423,7 +435,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							if (answers.hasPending && disposition !== undefined && idleStreak >= 2 &&
 								!settledAborted && !commandError && !workError && !terminalStopError(lastMessages)) {
 								pollActive = false;
-								answers.park();
+								if (!answers.park()) confirmIdle();
 								return;
 							}
 							if (!delivered && disposition !== undefined && idleStreak >= 20) {
@@ -532,7 +544,9 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				if (cause && !lostRpcContact(cause)) hooks.onCandidate(undefined);
 				done = true;
 				cleanup();
-				reject(new Error(`subagent process exited mid-run (code ${code}). ${client.stderrText()}`.trim()));
+				// Only this local protocol failure has a safe, specific explanation.
+				if (cause instanceof RpcFrameTooLargeError) reject(cause);
+				else reject(new Error(`subagent process exited mid-run (code ${code}). ${client.stderrText()}`.trim()));
 			});
 
 			const onAbort = () => {

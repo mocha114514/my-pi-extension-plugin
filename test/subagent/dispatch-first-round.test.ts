@@ -92,6 +92,35 @@ test("a quiet accepted prompt survives ten minutes of busy RPC; length delivers 
 	assert.match(run.notices.join(""), /truncated/i);
 });
 
+test("stream previews stop at the first newline or overflow and reset between tools", async t => {
+	const run = dispatchFixture(t);
+	run.start(false);
+	const stream = (delta: string) => run.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
+	const tool = () => run.emit({ type: "tool_execution_start", toolName: "fixture" });
+	const preview = () => run.instance.displayItems.at(-1)?.text;
+	const full = "a".repeat(200);
+	stream(full);
+	assert.equal(preview(), full);
+	stream("\nmore");
+	stream("ignored");
+	assert.equal(preview(), full);
+	tool();
+	stream(full.slice(1));
+	stream("ab\n");
+	stream("more".repeat(10_000));
+	assert.equal(preview(), full + "...");
+	tool();
+	stream("first\n" + "next\n".repeat(10_000));
+	stream("more");
+	assert.equal(preview(), "first");
+	run.finish("stop");
+	await Promise.resolve();
+	await run.tick(500);
+	await run.tick(500);
+	await run.instance.runPromise;
+	assert.equal(run.instance.finalOutput, "partial answer");
+});
+
 test("progress callbacks retain their text and usage after subsequent child events", async t => {
 	const run = dispatchFixture(t);
 	const progress: { displayItems: unknown; usage: unknown }[] = [];

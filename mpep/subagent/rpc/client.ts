@@ -111,6 +111,13 @@ export class RpcTransportError extends Error {
 
 class RpcProtocolError extends RpcTransportError {}
 
+/** Locally generated diagnostic only. Never include the frame or child stderr. */
+export class RpcFrameTooLargeError extends RpcProtocolError {
+	constructor() {
+		super(`Subagent interrupted: an incomplete RPC stdout frame exceeded the ${MAX_RPC_LINE_CHARS}-character limit.`);
+	}
+}
+
 /** Lost contact alone cannot invalidate a previously authenticated answer. */
 export function lostRpcContact(error: unknown): boolean {
 	return error instanceof RpcTransportError && !(error instanceof RpcProtocolError);
@@ -506,10 +513,7 @@ export class RpcSubprocess {
 				if (this.buffer.length > MAX_RPC_LINE_CHARS) {
 					this.buffer = "";
 					this.bufferScanOffset = 0;
-					const protocolError = new RpcProtocolError(
-						`pi RPC protocol error: stdout frame exceeded ${MAX_RPC_LINE_CHARS} characters without newline.`,
-					);
-					this.handleClose(null, protocolError);
+					this.handleClose(null, new RpcFrameTooLargeError());
 					this.kill();
 					return;
 				}
