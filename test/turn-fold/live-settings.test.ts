@@ -16,7 +16,7 @@ async function setup(t: TestContext) {
 	const { resolve } = await import("import-meta-resolve");
 	const agent = resolve("@earendil-works/pi-coding-agent", pathToFileURL("package.json").href);
 	const { KeybindingsManager } = await import(new URL("./core/keybindings.js", agent).href);
-	const { Container, getKeybindings, setKeybindings } = await import("@earendil-works/pi-tui");
+	const { Container, getKeybindings, setKeybindings, visibleWidth } = await import("@earendil-works/pi-tui");
 	const { fauxAssistantMessage: assistant } = await import("@earendil-works/pi-ai");
 	const { default: turnFold } = await import("../../mpep/turn-fold/index.ts");
 	const f = transcriptFixture();
@@ -81,6 +81,17 @@ async function setup(t: TestContext) {
 		f.tui.renderNow();
 		return f.screen().map(line => line.replace(/┃$/, "").trimEnd()).filter(Boolean).join("\n");
 	}
+	function click(label: string, count = 1) {
+		f.tui.renderNow();
+		const lines = f.screen().slice(0, f.transcript.viewportHeight);
+		const y = lines.findIndex(line => line.includes(label));
+		assert.ok(y >= 0, `missing ${label} in ${lines.map(line => line.trimEnd()).join("|")}`);
+		const x = visibleWidth(lines[y].slice(0, lines[y].indexOf(label)));
+		for (let i = 0; i < count; i++) {
+			f.terminal.mouse(0, x, y);
+			f.terminal.mouse(0, x, y, true);
+		}
+	}
 	function toggle(id: "show-link-urls" | "cacheMisses" | "cacheWarming" | "compactionCosts") {
 		const value = () => id === "show-link-urls" ? settings.getShowLinkUrls() : settings.getNotices()[id];
 		const before = value();
@@ -126,7 +137,7 @@ async function setup(t: TestContext) {
 		handlers.get("agent_settled")?.({});
 	}
 	persist({ role: "user", content: "first-question", timestamp: 1 });
-	return { ...f, host, assistant, entries, persist, replay, input, screen, toggle, send, start, run, settle };
+	return { ...f, host, assistant, entries, persist, replay, input, screen, click, toggle, send, start, run, settle };
 }
 
 test("Ctrl+O/T update the attached streaming component synchronously without replay", async t => {
@@ -146,6 +157,100 @@ test("Ctrl+O/T update the attached streaming component synchronously without rep
 	assert.match(f.screen(), /live-thought/);
 	assert.equal(f.chat.children, children);
 	assert.ok(f.chat.children.includes(row));
+});
+
+const thought = (thinking: string) => ({ type: "thinking" as const, thinking });
+
+for (const choice of ["default", "before first reply", "during reply", "collapse again"] as const) {
+	test(`new process matches Pi's expansion on settlement and replay: ${choice}`, async t => {
+		const f = await setup(t);
+		await f.run();
+		if (choice === "before first reply") f.input("\x0f");
+		const work = [text("process-step"), thought("details")];
+		await f.start(f.assistant(work, { timestamp: 2 }));
+		if (choice === "during reply" || choice === "collapse again") f.input("\x0f");
+		if (choice === "collapse again") f.host.setToolsExpanded(false);
+		const expanded = choice === "before first reply" || choice === "during reply";
+		assert.equal(f.host.toolOutputExpanded, expanded);
+		const message = f.assistant([...work, text("answer-42")], { timestamp: 2 });
+		await f.send("message_end", { message });
+		f.settle();
+
+		// Pi's transient status is not in history. Compare the actual disclosure and its contents.
+		const visible = () => f.screen().match(/[▶▼] Cooking process|process-step|Thinking\.\.\.|details|answer-42/g);
+		const live = visible();
+		f.replay();
+		const replay = visible();
+		assert.deepEqual(replay, expanded
+			? ["▼ Cooking process", "process-step", "Thinking...", "answer-42"]
+			: ["▶ Cooking process", "answer-42"]);
+		assert.deepEqual(live, replay);
+	});
+}
+
+test("a new process inherits global expansion without reopening a manually closed earlier one", async t => {
+	const f = await setup(t);
+	f.persist(f.assistant([thought("old-details"), text("old-answer")], { timestamp: 2 }));
+	f.persist({ role: "user", content: "second-question", timestamp: 3 });
+	await f.run();
+	f.input("\x0f");
+	assert.match(f.screen(), /▼ Cooking process/);
+	f.click("Cooking process", 2);
+	assert.match(f.screen(), /▶ Cooking process/);
+	const message = f.assistant([thought("new-details"), text("new-answer")], { timestamp: 4 });
+	await f.start(message);
+	f.click("Thinking...");
+	assert.match(f.screen(), /new-details/);
+	await f.send("message_end", { message });
+	f.settle();
+	assert.deepEqual(f.screen().match(/[▶▼] Cooking process|\w+-(?:details|answer)/g), [
+		"▶ Cooking process", "old-answer", "▼ Cooking process", "new-details", "new-answer",
+	]);
+});
+
+test("Ctrl+T closes prior individual thoughts only on entering hidden mode", async t => {
+	const f = await setup(t);
+	f.persist(f.assistant([thought("first-secret"), text("between"), thought("second-secret"), text("final-answer")]));
+	f.replay();
+	f.input("\x0f");
+	f.click("Thinking...");
+	f.click("Thinking...");
+	const visible = () => f.screen().match(/\w+-secret|Thinking\.\.\.|between|final-answer/g);
+	assert.deepEqual(visible(), ["first-secret", "between", "second-secret", "final-answer"]);
+	f.input("\x14");
+	assert.equal(f.host.hideThinkingBlock, true);
+	assert.deepEqual(visible(), ["Thinking...", "between", "Thinking...", "final-answer"]);
+
+	f.click("Thinking...");
+	f.host.updateThinkingBlockVisibility(); // Same setting, not another hide transition.
+	f.chat.invalidate();
+	f.terminal.columns = 54;
+	assert.deepEqual(visible(), ["first-secret", "between", "Thinking...", "final-answer"]);
+	f.input("\x14");
+	assert.match(f.screen(), /first-secret/);
+	f.input("\x14");
+	assert.doesNotMatch(f.screen(), /first-secret|second-secret/);
+});
+
+test("Pi's settings selector hides an open live thought without vetoing a later click or delta", async t => {
+	const f = await setup(t);
+	await f.run();
+	const message = f.assistant(thought("live-secret"), { timestamp: 2 });
+	const row = await f.start(message);
+	f.host.setToolsExpanded(true);
+	f.click("Thinking...");
+	assert.match(f.screen(), /live-secret/);
+	f.host.showSettingsSelector();
+	f.host.editorContainer.children[0].getSettingsList().selectItem("hide-thinking");
+	f.input("\r");
+	f.input("\x1b");
+	assert.equal(f.host.hideThinkingBlock, true);
+	assert.doesNotMatch(f.screen(), /live-secret/);
+	f.click("Thinking...");
+	const update = f.assistant(thought("live-secret-more"), { timestamp: 2 });
+	await f.send("message_update", { message: update });
+	assert.equal(f.host.streamingComponent, row);
+	assert.match(f.screen(), /live-secret-more/);
 });
 
 for (const setting of ["show-link-urls", "cacheWarming"] as const) {
@@ -181,9 +286,12 @@ test("a final error, independent status and diagnostic survive a display change"
 	f.toggle("cacheWarming");
 	await f.send("message_end", { message: { ...draft, stopReason: "error", errorMessage: "provider-error" } });
 	assert.match(f.screen(), /visible-warning/);
-	assert.deepEqual(f.screen().match(/independent-status|independent-error|provider-error/g), [
-		"independent-status", "independent-error", "provider-error",
-	]);
+	const diagnostics = () => f.screen().match(/independent-status|independent-error|provider-error/g);
+	const expected = ["independent-status", "independent-error", "provider-error"];
+	assert.deepEqual(diagnostics(), expected);
+	f.settle();
+	assert.doesNotMatch(f.screen(), /Cooking process/);
+	assert.deepEqual(diagnostics(), expected);
 });
 
 test("a pending call and an executing row keep their identity, partial result and reused ID", async t => {
@@ -216,6 +324,7 @@ test("a pending call and an executing row keep their identity, partial result an
 	const expected = ["old-task", "old-result", "new-task", "new-result"];
 	assert.deepEqual(marks(), expected);
 	f.settle();
+	assert.deepEqual(marks(), expected);
 	f.replay();
 	assert.ok(!f.chat.children.includes(pending));
 	assert.deepEqual(marks(), expected);

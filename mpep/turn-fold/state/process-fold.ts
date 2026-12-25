@@ -5,10 +5,10 @@ const processes = new Set<ProcessFoldState>();
 const pending = new Set<ProcessFoldState>();
 let active: ProcessFoldState | undefined;
 
-export function registerProcessFoldMessage(message: MessageState): void {
+export function registerProcessFoldMessage(message: MessageState, expanded: boolean): void {
 	if (message.process) return;
 	if (!active) {
-		active = { messages: [], expanded: false };
+		active = { messages: [], expanded };
 		processes.add(active);
 		pending.add(active);
 	}
@@ -62,7 +62,6 @@ export function completeProcessFolds(): void {
 		if (!anchor) continue;
 		markFoldChange();
 		process.fold = { anchorMessageId: anchor.id, finalMessageId: last.id, finalPartIndex };
-		process.expanded = false;
 		for (const message of process.messages) message.refresh?.();
 	}
 	pending.clear();
@@ -77,9 +76,12 @@ export function toggleProcessFold(process: ProcessFoldState): void {
 
 export function setAllProcessFoldsExpanded(expanded: boolean): void {
 	for (const process of processes) {
-		if (!process.fold || process.expanded === expanded) continue;
-		markFoldChange();
+		if (process.expanded === expanded) continue;
+		// Pending processes inherit changes made during the reply. Settlement only
+		// adds the disclosure; it must not reset the choice or touch earlier folds.
 		process.expanded = expanded;
+		if (!process.fold) continue;
+		markFoldChange();
 		for (const message of process.messages) message.refresh?.();
 	}
 }

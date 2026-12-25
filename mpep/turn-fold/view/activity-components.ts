@@ -1,8 +1,10 @@
 import { t } from "../../shared/i18n/index.ts";
+import { wrapMethod } from "../../shared/method-wrappers.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	AssistantMessageComponent,
 	CustomMessageComponent,
+	InteractiveMode,
 	type MarkdownTransformer,
 	ToolExecutionComponent,
 } from "@earendil-works/pi-coding-agent";
@@ -253,6 +255,7 @@ interface AssistantSlice {
 
 interface AssistantSliceCache {
 	state: MessageState;
+	hideThinkingBlock: boolean;
 	outputPad: number;
 	slices: Map<number, AssistantSlice>;
 }
@@ -290,6 +293,17 @@ export function installActivityComponents(): () => void {
 	};
 	Object.defineProperty(assistantPrototype, "setExpanded", { configurable: true, writable: true, value: setExpanded });
 
+	// Keep the native child broadcast in order with tool updates. Before the first
+	// assistant mounts, no child receives it, so also observe Pi's committed value.
+	const mode = InteractiveMode.prototype;
+	const disposeExpansion = typeof Reflect.get(mode, "setToolsExpanded") === "function"
+		? wrapMethod<{ toolOutputExpanded: boolean }, [boolean], void>(mode, "setToolsExpanded", function (next, value) {
+			const previous = this.toolOutputExpanded;
+			next(value);
+			if (previous !== this.toolOutputExpanded) setAllGlobalExpanded(this.toolOutputExpanded);
+		})
+		: undefined;
+
 	const update = function (this: AssistantMessageComponent, message: AssistantMessage, streaming?: boolean): void {
 		const state = getMessageState(message);
 		if (!state) {
@@ -309,15 +323,27 @@ export function installActivityComponents(): () => void {
 		const diagnostics = [...internals.contentContainer.children];
 		internals.contentContainer.clear();
 		internals.lastMessage = message;
-		for (const block of state.blocks.values()) {
-			if (block !== "text" && block.type === "thinking") thinkingOwners.set(block, internals);
-		}
 		let cache = sliceCaches.get(this);
+		// Follow Pi's actual transition on the source message, not the group host.
+		// While hidden, an explicit click must survive later deltas and redraws.
+		const enteringHidden = cache?.state === state && !cache.hideThinkingBlock && internals.hideThinkingBlock;
+		for (const block of state.blocks.values()) {
+			if (block === "text" || block.type !== "thinking") continue;
+			if (enteringHidden) block.isExpanded = false;
+			thinkingOwners.set(block, internals);
+		}
 		// Pi constructs Markdown with its output padding. A new message or a
 		// changed padding must not inherit the old slice's native Markdown slots.
 		if (!cache || cache.state !== state || cache.outputPad !== internals.outputPad) {
-			cache = { state, outputPad: internals.outputPad, slices: new Map() };
+			cache = {
+				state,
+				hideThinkingBlock: internals.hideThinkingBlock,
+				outputPad: internals.outputPad,
+				slices: new Map(),
+			};
 			sliceCaches.set(this, cache);
+		} else {
+			cache.hideThinkingBlock = internals.hideThinkingBlock;
 		}
 		const previousSlices = cache.slices;
 		const slices = new Map<number, AssistantSlice>();
@@ -490,6 +516,7 @@ export function installActivityComponents(): () => void {
 	CustomMessageComponent.prototype.render = customRender;
 
 	return () => {
+		disposeExpansion?.();
 		thinkingCache = new WeakMap();
 		if (assistantPrototype.updateContent === update) assistantPrototype.updateContent = originalUpdate;
 		if (assistantPrototype.invalidate === invalidateAssistant) assistantPrototype.invalidate = originalAssistantInvalidate;
