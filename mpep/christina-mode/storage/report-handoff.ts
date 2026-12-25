@@ -8,8 +8,8 @@ import {
 	commitReportFile, decodeReport, reportBytes, reportPin, statReportPath, syncReportDirectory, withReportFile,
 } from "./report-files.ts";
 import {
-	collectReport, mailboxFile, reportIdentity, reportSlotPin,
-	type ReportGrant, type ReportIdentity, type TerminalReport,
+	collectReport, inspectReportCandidate, mailboxFile, reportIdentity, reportSlotPin,
+	type ReportCandidate, type ReportGrant, type ReportIdentity, type TerminalReport,
 } from "./report-mailbox.ts";
 import { pinReportTranscript } from "./report-source.ts";
 import { ChristinaUnreadEvents, type ChristinaUnreadEvent } from "./unread-events.ts";
@@ -165,6 +165,17 @@ export class ReportInbox {
 			fs.unlinkSync(file);
 		}
 		syncReportDirectory(slot);
+	}
+
+	/** Read-only evidence for the original lease owner. A complete response is
+	 * not a terminal decision, an unread notice or authorization to run again. */
+	candidate(identity: ReportIdentity): ReportCandidate | undefined {
+		const saved = this.load(identity.reportId, identity);
+		if (saved?.record.state !== "waiting") return;
+		const { grant } = saved.record;
+		const response = inspectReportCandidate(this.verify(grant), grant);
+		this.assertOwner();
+		return response;
 	}
 
 	/** All crash cuts replay the same destination and unread ID. A lost pipe

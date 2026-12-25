@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { workerOrdinal } from "../paths.ts";
@@ -64,11 +64,14 @@ export function mailboxFile(slot: string, identity: ReportIdentity): string {
 	return path.join(slot, `.report-${reportIdentity(identity).reportId}.pending`);
 }
 
-function validateGrant(slot: string, grant: ReportGrant): string {
+function validateGrant(slot: string, grant: ReportGrant, current: ReportIdentity): string {
 	const identity = reportIdentity(grant.identity);
 	if (grant.version !== 1 || typeof grant.key !== "string" || !/^[a-f0-9]{64}$/.test(grant.key) ||
 		grant.slotPin !== reportSlotPin(slot, identity)) {
 		throw new Error("Unsupported or stale report grant.");
+	}
+	if (JSON.stringify(reportIdentity(current)) !== JSON.stringify(identity)) {
+		throw new Error("Report belongs to another worker instance or task.");
 	}
 	return mailboxFile(slot, identity);
 }
@@ -94,13 +97,30 @@ function canonicalTerminal(value: TerminalReport): TerminalReport {
 	throw new Error("Not a terminal report.");
 }
 
-function seal(grant: ReportGrant, payload: string): string {
+function seal(grant: ReportGrant, payload: string, domain = "christina-report-v1"): string {
 	return createHmac("sha256", Buffer.from(grant.key, "hex"))
-		.update("christina-report-v1\n")
+		.update(domain + "\n")
 		.update(JSON.stringify(reportIdentity(grant.identity)))
 		.update("\n")
 		.update(payload)
 		.digest("hex");
+}
+
+function exactReference(
+	slot: string, grant: ReportGrant, entry: ReportEntry | undefined, text: string, truncated: boolean,
+): ReportReference | undefined {
+	if (!grant.transcript || !entry || !text.trim()) return;
+	try {
+		const source = readReportEntry(slot, grant.identity.sessionId, grant.transcript, entry, truncated, true);
+		if (source.text === text) return source.reference;
+	} catch { /* No durable, exact match: publish one self-contained copy instead. */ }
+}
+
+function referenceText(slot: string, grant: ReportGrant, entry: ReportReference, truncated: boolean): string {
+	if (!grant.transcript) throw new Error("Invalid report reference.");
+	const { text, reference } = readReportEntry(slot, grant.identity.sessionId, grant.transcript, entry, truncated, false);
+	if (!text.trim() || reference.digest !== entry.digest) throw new Error("Report source changed.");
+	return text;
 }
 
 /** The caller supplies its own slot and current binding, not a path in a
@@ -113,20 +133,12 @@ export function publishReport(
 	result: TerminalReport,
 	entry?: ReportEntry,
 ): "inline" | "reference" {
-	const file = validateGrant(slot, grant);
-	if (JSON.stringify(reportIdentity(current)) !== JSON.stringify(reportIdentity(grant.identity))) {
-		throw new Error("Report belongs to another worker instance or task.");
-	}
+	const file = validateGrant(slot, grant, current);
 	const terminal = canonicalTerminal(result);
 	const body: Body = { terminal };
-	if (grant.transcript && entry && "text" in terminal && terminal.text.trim()) {
-		try {
-			const source = readReportEntry(slot, current.sessionId, grant.transcript, entry, terminal.kind === "length", true);
-			if (source.text === terminal.text) {
-				body.reference = source.reference;
-				terminal.text = "";
-			}
-		} catch { /* No durable, exact match: publish one self-contained copy instead. */ }
+	if ("text" in terminal) {
+		body.reference = exactReference(slot, grant, entry, terminal.text, terminal.kind === "length");
+		if (body.reference) terminal.text = "";
 	}
 	const payload = JSON.stringify(body);
 	const bytes = Buffer.from(`${seal(grant, payload)}\n${payload}`);
@@ -137,14 +149,14 @@ export function publishReport(
 			throw new Error("Conflicting or incomplete report publication.");
 		}
 	});
-	validateGrant(slot, grant);
+	validateGrant(slot, grant, current);
 	return body.reference ? "reference" : "inline";
 }
 
 /** Reading a complete frame can race the producer's fsync. Sync before using
  * it ourselves as well. No prefix or malformed frame is a completion. */
-export function collectReport(slot: string, grant: ReportGrant): { terminal: TerminalReport; seal: string } | undefined {
-	const file = validateGrant(slot, grant);
+function readMailbox(slot: string, grant: ReportGrant): string | undefined {
+	const file = validateGrant(slot, grant, grant.identity);
 	const raw = withReportFile(file, grant.filePin, true, (fd, size) => {
 		if (!size) return;
 		fs.fsyncSync(fd);
@@ -152,19 +164,216 @@ export function collectReport(slot: string, grant: ReportGrant): { terminal: Ter
 		if (fs.fstatSync(fd).size !== size) throw new Error("Report publication in progress.");
 		return decodeReport(bytes);
 	});
+	validateGrant(slot, grant, grant.identity);
+	return raw;
+}
+
+export function collectReport(slot: string, grant: ReportGrant): { terminal: TerminalReport; seal: string } | undefined {
+	const raw = readMailbox(slot, grant);
 	if (raw === undefined) return;
+	if (raw.startsWith("C")) {
+		const frame = candidateFrame(grant, raw);
+		if (!frame.confirmation) return;
+		return readConfirmation(slot, grant, frame);
+	}
 	const payload = raw.slice(65);
 	const signature = seal(grant, payload);
 	if (raw[64] !== "\n" || raw.slice(0, 64) !== signature) throw new Error("Incomplete or invalid report seal.");
 	const body = JSON.parse(payload) as Body;
 	const terminal = canonicalTerminal(body.terminal);
 	if (body.reference !== undefined) {
-		if (!grant.transcript || !("text" in terminal) || terminal.text !== "") throw new Error("Invalid report reference.");
-		const { text, reference } = readReportEntry(slot, grant.identity.sessionId, grant.transcript, body.reference,
-			terminal.kind === "length", false);
-		if (!text.trim() || reference.digest !== body.reference.digest) throw new Error("Report source changed.");
-		terminal.text = text;
+		if (!("text" in terminal) || terminal.text !== "") throw new Error("Invalid report reference.");
+		terminal.text = referenceText(slot, grant, body.reference, terminal.kind === "length");
 	}
-	validateGrant(slot, grant);
+	validateGrant(slot, grant, grant.identity);
 	return { terminal, seal: signature };
+}
+
+/** Evidence of one complete assistant response, NOT a task outcome. In
+ * particular a provider error can be retried and a length stop can continue.
+ * There is no output ID, notice, boundary or timing verdict in this shape. */
+export interface ReportCandidate {
+	stopReason: "stop" | "length" | "error" | "aborted";
+	text: string;
+	errorMessage?: string;
+}
+
+export type ReportConfirmation = Pick<TerminalReport, "kind" | "boundary" | "completedAt" | "elapsedSeconds">;
+
+/** Only the live producer gets this attempt-specific handle. Reopening the
+ * inbox returns evidence, never a way to certify it or resume execution. */
+export interface CandidateHandle {
+	readonly storage: "inline" | "reference";
+	retire(current: ReportIdentity): void;
+	confirm(current: ReportIdentity, decision: ReportConfirmation): void;
+}
+
+type CandidateBody = { attempt: string; response: ReportCandidate; reference?: ReportReference };
+type CandidateFrame = { signature: string; body: CandidateBody | null; confirmation: string };
+
+function responseEvidence(value: ReportCandidate): ReportCandidate {
+	const { stopReason, text, errorMessage } = value;
+	if ((stopReason !== "stop" && stopReason !== "length" && stopReason !== "error" && stopReason !== "aborted") ||
+		typeof text !== "string" || (errorMessage !== undefined && typeof errorMessage !== "string") ||
+		Object.keys(value).some(key => key !== "stopReason" && key !== "text" && key !== "errorMessage")) {
+		throw new Error("Invalid report candidate.");
+	}
+	return { stopReason, text, ...(errorMessage !== undefined ? { errorMessage } : {}) };
+}
+
+// Same pre-created inode as v1, distinct framing and seal domains:
+//   C<seal> LF <one JSON value, padded to the old byte size> LF [<seal> LF <decision>]
+// A signed null is a retired attempt. Erase the old text without granting
+// truncate, rename or create rights. Never accumulate a log of earlier turns.
+const CANDIDATE_DOMAIN = "christina-candidate-v1";
+const CONFIRM_DOMAIN = "christina-confirm-v1";
+
+function candidateFrame(grant: ReportGrant, raw: string): CandidateFrame {
+	const end = raw.indexOf("\n", 66);
+	if (raw[0] !== "C" || raw[65] !== "\n" || end < 0) throw new Error("Incomplete or conflicting candidate.");
+	const payload = raw.slice(66, end);
+	const signature = seal(grant, payload, CANDIDATE_DOMAIN);
+	if (raw.slice(1, 65) !== signature) throw new Error("Invalid candidate seal.");
+	const body = JSON.parse(payload) as CandidateBody | null;
+	return { signature, body, confirmation: raw.slice(end + 1) };
+}
+
+function materialize(slot: string, grant: ReportGrant, body: CandidateBody): ReportCandidate {
+	const response = responseEvidence(body.response);
+	if (body.reference) {
+		if (response.text !== "" || (response.stopReason !== "stop" && response.stopReason !== "length")) {
+			throw new Error("Invalid candidate reference.");
+		}
+		response.text = referenceText(slot, grant, body.reference, response.stopReason === "length");
+	}
+	return response;
+}
+
+function adjudicate(response: ReportCandidate, decision: ReportConfirmation): TerminalReport {
+	const { kind } = decision;
+	// A real abort may supersede any attempt, including a failure in backoff.
+	// No other decision may reinterpret the response or supply replacement text.
+	if (Object.keys(decision).some(key => !["kind", "boundary", "completedAt", "elapsedSeconds"].includes(key))) {
+		throw new Error("Unexpected report confirmation fields.");
+	}
+	if (kind === "aborted") return canonicalTerminal({ ...decision, kind });
+	if (kind === "failed" && response.stopReason === "error") {
+		const error = response.errorMessage?.trim() || "provider error (no errorMessage reported)";
+		return canonicalTerminal({ ...decision, kind, error });
+	}
+	if ((kind === "finished" && response.stopReason === "stop") || (kind === "length" && response.stopReason === "length")) {
+		return canonicalTerminal({ ...decision, kind, text: response.text });
+	}
+	throw new Error("Confirmation does not match the report candidate.");
+}
+
+function confirmationSeal(grant: ReportGrant, signature: string, payload: string): string {
+	return seal(grant, signature + "\n" + payload, CONFIRM_DOMAIN);
+}
+
+function readConfirmation(slot: string, grant: ReportGrant, frame: CandidateFrame) {
+	const { body, signature, confirmation } = frame;
+	const payload = confirmation.slice(65);
+	const tag = confirmationSeal(grant, signature, payload);
+	if (!body || confirmation[64] !== "\n" || confirmation.slice(0, 64) !== tag) {
+		throw new Error("Incomplete or invalid candidate confirmation.");
+	}
+	const terminal = adjudicate(materialize(slot, grant, body), JSON.parse(payload));
+	validateGrant(slot, grant, grant.identity);
+	return { terminal, seal: tag };
+}
+
+/** Even a torn confirmation cannot destroy the independently sealed response.
+ * This reader supplies evidence only. collectReport verifies the entire suffix
+ * before it can authorize any foreground side effect. */
+export function inspectReportCandidate(slot: string, grant: ReportGrant): ReportCandidate | undefined {
+	const raw = readMailbox(slot, grant);
+	if (!raw?.startsWith("C")) return;
+	const { body, signature, confirmation } = candidateFrame(grant, raw);
+	if (!body) return;
+	if (confirmation[64] === "\n" && confirmation.slice(0, 64) === confirmationSeal(grant, signature, confirmation.slice(65))) return;
+	const response = materialize(slot, grant, body);
+	validateGrant(slot, grant, grant.identity);
+	return response;
+}
+
+function writeAndVerify(fd: number, offset: number, bytes: Buffer): void {
+	for (let written = 0; written < bytes.length;) {
+		const n = fs.writeSync(fd, bytes, written, bytes.length - written, offset + written);
+		if (!n) throw new Error("Incomplete candidate write.");
+		written += n;
+	}
+	fs.fsyncSync(fd);
+	if (fs.fstatSync(fd).size !== offset + bytes.length || !reportBytes(fd, offset, bytes.length).equals(bytes)) {
+		throw new Error("Conflicting or incomplete candidate write.");
+	}
+}
+
+function writeCandidate(fd: number, size: number, grant: ReportGrant, body: CandidateBody | null): string {
+	const json = JSON.stringify(body);
+	const padding = Math.max(0, size - 67 - Buffer.byteLength(json));
+	const payload = json + " ".repeat(padding);
+	const signature = seal(grant, payload, CANDIDATE_DOMAIN);
+	writeAndVerify(fd, 0, Buffer.from("C" + signature + "\n" + payload + "\n"));
+	return signature;
+}
+
+/** Retain only a seal, not a second long-lived copy of the assistant text.
+ * Check the exact signed attempt, even after a same-text retry in this task. */
+function candidateHandle(slot: string, grant: ReportGrant, signature: string, storage: CandidateHandle["storage"]): CandidateHandle {
+	function change(current: ReportIdentity, action: "retire" | ReportConfirmation) {
+		const file = validateGrant(slot, grant, current);
+		withReportFile(file, grant.filePin, true, (fd, size) => {
+			const frame = candidateFrame(grant, decodeReport(reportBytes(fd, 0, size)));
+			if (!frame.body || frame.signature !== signature) throw new Error("Stale report candidate.");
+			if (action === "retire") {
+				if (frame.confirmation) throw new Error("Cannot retire a confirmed or torn report.");
+				writeCandidate(fd, size, grant, null);
+				return;
+			}
+			// Revalidate the source before publishing. Append only the small
+			// decision, never rewrite the evidence during this crash window.
+			const terminal = adjudicate(materialize(slot, grant, frame.body), action);
+			const { kind, boundary, completedAt, elapsedSeconds } = terminal;
+			const payload = JSON.stringify({ kind, boundary, completedAt, elapsedSeconds });
+			const suffix = confirmationSeal(grant, signature, payload) + "\n" + payload;
+			if (frame.confirmation) {
+				if (frame.confirmation !== suffix) throw new Error("Conflicting report confirmation.");
+				fs.fsyncSync(fd);
+				return;
+			}
+			writeAndVerify(fd, size, Buffer.from(suffix));
+		});
+		validateGrant(slot, grant, current);
+	}
+	return {
+		storage,
+		retire: current => change(current, "retire"),
+		confirm(current, decision) {
+			if (!decision || typeof decision !== "object") throw new Error("Missing report confirmation.");
+			change(current, decision);
+		},
+	};
+}
+
+/** Called once per complete response, never for partials or tool narration.
+ * There is a single producer per grant. Advancing to a new attempt requires
+ * explicitly retiring its predecessor with the previous live handle. */
+export function stageReportCandidate(
+	slot: string, grant: ReportGrant, current: ReportIdentity, value: ReportCandidate, entry?: ReportEntry,
+): CandidateHandle {
+	const file = validateGrant(slot, grant, current);
+	const response = responseEvidence(value);
+	const reference = response.stopReason === "stop" || response.stopReason === "length"
+		? exactReference(slot, grant, entry, response.text, response.stopReason === "length") : undefined;
+	if (reference) response.text = "";
+	const signature = withReportFile(file, grant.filePin, true, (fd, size) => {
+		if (size) {
+			const prior = candidateFrame(grant, decodeReport(reportBytes(fd, 0, size)));
+			if (prior.body !== null || prior.confirmation) throw new Error("Report mailbox already occupied.");
+		}
+		return writeCandidate(fd, size, grant, { attempt: randomUUID(), response, reference });
+	});
+	validateGrant(slot, grant, current);
+	return candidateHandle(slot, grant, signature, reference ? "reference" : "inline");
 }
