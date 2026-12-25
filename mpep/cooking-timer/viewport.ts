@@ -32,8 +32,8 @@ export function selectViewportTurn(
 	const tui = reference.valueOf() as TUI & {
 		currentLayout?: { root: LayoutBox; primaryScrollView?: ScrollView };
 	};
-	// Regular terminals own their scrollback, so only the latest duration is known.
-	if (tui.mode !== "fullscreen") return turns.findLast((turn) => timingForTurn(turn) !== undefined);
+	// Regular terminals own their scrollback. An unfinished last round has no label.
+	if (tui.mode !== "fullscreen") return turns.at(-1);
 	const layout = tui.currentLayout;
 	const scroll = layout?.primaryScrollView;
 	if (!layout || !scroll) return undefined;

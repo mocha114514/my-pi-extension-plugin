@@ -12,7 +12,12 @@ const TIMING_LABELS = {
 	aborted: "timer.aborted",
 } as const;
 
-export function createCookedWidget(tui: TUI, ctx: ExtensionContext, working: () => boolean): Component & { dispose(): void; refresh(): void } {
+export function createCookedWidget(
+	tui: TUI,
+	ctx: ExtensionContext,
+	working: () => boolean,
+	onDispose?: () => void,
+): Component & { dispose(): void; refresh(): void } {
 	let text = "";
 	let reserveRow = false;
 	let pending = false;
@@ -68,7 +73,9 @@ export function createCookedWidget(tui: TUI, ctx: ExtensionContext, working: () 
 			tui.requestRender();
 		},
 		dispose() {
+			if (disposed) return;
 			disposed = true;
+			onDispose?.();
 			branch = undefined;
 			text = "";
 			viewport.dispose();
