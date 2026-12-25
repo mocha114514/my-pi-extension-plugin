@@ -14,6 +14,7 @@ import {
 	type DeleteApprovalRequest,
 } from "../../../shared/delete-approval.ts";
 import type { RpcUIResponder } from "../../rpc-client.ts";
+import type { DirectApprovalCall, DirectApprovalLifetime, DirectRetirement } from "./lifetime.ts";
 import type { PendingApprovalEntry, PendingWorkerApproval, SubagentApprovalSource } from "../types.ts";
 
 // The foreground tool accepts opaque request IDs. Keep the two queues disjoint
@@ -24,6 +25,8 @@ export function isRelayApprovalId(id: string): boolean {
 }
 
 interface ApprovalEntry extends PendingApprovalEntry {
+	/** Exact invocation that owned the direct select, not a reusable tool ID. */
+	call?: DirectApprovalCall;
 	/** Stable text and the exclusive end of its contiguous delivered prefix. */
 	detailText?: string;
 	deliveredThrough: number;
@@ -138,6 +141,7 @@ export class WorkerApprovalBroker {
 	tryCaptureDeletePrompt(
 		message: Record<string, unknown>,
 		respond: RpcUIResponder,
+		lifetime?: DirectApprovalLifetime,
 	): PendingWorkerApproval | undefined {
 		if (
 			message.method !== "select" ||
@@ -160,8 +164,10 @@ export class WorkerApprovalBroker {
 			return undefined;
 		}
 
+		const call = lifetime?.resolve(request);
+		if (call === false) return;
 		this.seenCalls.add(request.toolCallId);
-		return this.capture(request, respond);
+		return this.capture(request, respond, undefined, call);
 	}
 
 	/** Called only by the separate channel after validating its relay envelope. */
@@ -169,7 +175,12 @@ export class WorkerApprovalBroker {
 		return this.capture(request, respond, source);
 	}
 
-	private capture(request: DeleteApprovalRequest, respond: RpcUIResponder, source?: SubagentApprovalSource): PendingWorkerApproval {
+	private capture(
+		request: DeleteApprovalRequest,
+		respond: RpcUIResponder,
+		source?: SubagentApprovalSource,
+		call?: DirectApprovalCall,
+	): PendingWorkerApproval {
 		const requestId = source ? RELAY_ID_PREFIX + randomUUID() : randomUUID();
 		const data: PendingWorkerApproval = {
 			requestId,
@@ -177,7 +188,7 @@ export class WorkerApprovalBroker {
 			...(source ? { source } : {}),
 			request,
 		};
-		this.pending.set(requestId, { data, respond, deliveredThrough: 0 });
+		this.pending.set(requestId, { data, respond, call, deliveredThrough: 0 });
 		this.pendingRevision++;
 		return structuredClone(data);
 	}
@@ -239,6 +250,19 @@ export class WorkerApprovalBroker {
 		this.remove(requestId);
 		if (!entry.inFlight) void entry.respond({ cancelled: true }).catch(() => undefined);
 		return true;
+	}
+
+	/** An ancestor or task ending revokes undecided descendants, not a write
+	 * already in progress. Only the exact tool end retains its existing right
+	 * to release that invocation's write fence. */
+	retireDirect(retirement: DirectRetirement): void {
+		for (const [id, entry] of this.pending) {
+			if (entry.data.source) continue;
+			if (entry.inFlight) {
+				if (entry.call !== retirement) continue;
+			} else if (retirement !== "boundary" && !entry.call?.retired) continue;
+			this.cancelRequest(id);
+		}
 	}
 
 	cancel(toolCallId?: string): boolean {

@@ -8,6 +8,7 @@ import type { WorkerCompletionOutput } from "../../storage/output-store.ts";
 import { readChildAsk, type AskBridge } from "../../../shared/ask.ts";
 import { WorkerQuestions, type DispatchAnswer } from "./ask.ts";
 import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./tasks.ts";
+import { DirectApprovalLifetime, type DirectRetirement } from "../approvals/lifetime.ts";
 import type { WorkerTaskBoundary } from "../task-queue/boundaries.ts";
 import {
 	HEARTBEAT_TICK_MS, MAX_ACTIVITY_ITEMS, MAX_SETTLE_RETRIES, RPC_PROBE_INTERVAL_MS, SETTLE_CONFIRM_MS,
@@ -82,7 +83,7 @@ export interface WorkerActivityPort {
 	meta(): WorkerMeta;
 	persistMeta(): void;
 	refreshIdentity(state: Record<string, unknown>): boolean;
-	cancelPendingApprovals(toolCallId?: string): void;
+	cancelPendingApprovals(toolCallId?: string, retirement?: DirectRetirement): void;
 	clearSeenApprovals(): void;
 	approvalSize(): number;
 	approvalRevision(): number;
@@ -100,6 +101,7 @@ export interface WorkerActivityPort {
 
 /** Tracks the live run and its observational probes; does not own, launch or replace the client. */
 export class WorkerActivity {
+	readonly directApprovals = new DirectApprovalLifetime();
 	status: WorkerStatus = "starting";
 	activeTools = new Map<string, string>();
 	private syntheticToolSeq = 0;
@@ -233,6 +235,7 @@ export class WorkerActivity {
 	}
 
 	prepareForLaunch(): void {
+		this.directApprovals.resetClient();
 		this.lastCompactionRequest = 0;
 		this.retainedQueue = undefined;
 		this.requested = undefined;
@@ -494,6 +497,18 @@ export class WorkerActivity {
 		}
 	}
 
+	private closeDirectTurn(): void {
+		this.directApprovals.closeTurn();
+		if (this.port.approvalSize()) this.port.cancelPendingApprovals(undefined, "boundary");
+	}
+
+	private beginDirectTurn(): void {
+		// Do not orphan a previous tree if Pi proceeds without a turn_end.
+		if (this.directApprovals.hasOpenTree) this.closeDirectTurn();
+		this.directApprovals.beginTurn();
+		this.port.clearSeenApprovals();
+	}
+
 	handleRpcEvent(client: ChristinaRpcClient, event: { type: string; [key: string]: unknown }): void {
 		// Pi can resume before the post-compaction get_state reply. Routed requests
 		// may even compact after turn_start, just before the assistant starts.
@@ -539,8 +554,8 @@ export class WorkerActivity {
 				// messages emitted via `message_end` while idle).
 				if (event.type === "turn_start") {
 					// A provider may reuse call IDs in the next turn of this same run.
-					// Only direct-call deduplication resets; relay IDs remain independent.
-					this.port.clearSeenApprovals();
+					// Only direct calls reset; relay IDs remain independent.
+					this.beginDirectTurn();
 					this.runGeneration += 1;
 				} else if (event.type === "message_end") {
 					const role = (event.message as { role?: unknown } | undefined)?.role;
@@ -552,6 +567,7 @@ export class WorkerActivity {
 				break;
 			}
 			case "turn_end": {
+				this.closeDirectTurn();
 				this.runGeneration += 1;
 				this.touchHeartbeat();
 				const msg = event.message as Record<string, unknown> | undefined;
@@ -592,6 +608,9 @@ export class WorkerActivity {
 				const callKey = typeof event.toolCallId === "string"
 					? event.toolCallId
 					: `tool-${++this.syntheticToolSeq}`;
+				if (typeof event.toolCallId === "string") {
+					this.directApprovals.start(event.toolCallId, event.parentToolCallId);
+				}
 				this.activeTools.set(callKey, summary);
 				this.pushActivity({ type: "toolCall", text: summary });
 				this.port.hooks.onStateChange();
@@ -609,7 +628,8 @@ export class WorkerActivity {
 				}
 				if (typeof event.toolCallId === "string") {
 					this.activeTools.delete(event.toolCallId);
-					this.port.cancelPendingApprovals(event.toolCallId);
+					const ended = this.directApprovals.end(event.toolCallId, event.parentToolCallId);
+					if (ended !== false) this.port.cancelPendingApprovals(event.toolCallId, ended);
 				} else {
 					this.activeTools.clear();
 				}
@@ -672,7 +692,7 @@ export class WorkerActivity {
 				this.tasks.agentEnded(event.messages);
 				this.sawAgentEnd = true;
 				this.updateUsageFromMessages(event.messages);
-				this.port.cancelPendingApprovals();
+				this.closeDirectTurn();
 				this.port.clearSeenApprovals();
 				break;
 			}
@@ -823,6 +843,15 @@ export class WorkerActivity {
 		if (this.receivedSettlement) return;
 		if (input.kind === "compaction") return this.handleCompactionBoundary(input);
 		const completedAt = Date.now();
+		const previousSession = this.tasks.settledResult().sessionId;
+		if (this.tasks.currentStartedAt !== undefined && (
+			input.kind === "followUp" || (previousSession !== undefined && previousSession !== input.sessionId)
+		)) {
+			// A delivered follow-up may run inside the same agent segment. Neither
+			// a queued message nor a compaction/retry is itself a task handoff.
+			this.closeDirectTurn();
+			this.beginDirectTurn();
+		}
 		if (this.questions && (this.questions.sessionId !== input.sessionId ||
 			(this.checkReplacement && input.kind === "start"))) {
 			this.revokeQuestions();
@@ -854,6 +883,7 @@ export class WorkerActivity {
 	): void {
 		if (this.receivedSettlement) return;
 		this.receivedSettlement = true;
+		this.closeDirectTurn();
 		// Keep the task start visible until idle is confirmed or a new task starts.
 		const task = this.tasks.settledResult();
 		// An abort request can race a natural finish or be rejected. Prefer Pi's

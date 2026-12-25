@@ -29,6 +29,7 @@ import { ABORT_QUEUE_COMMAND } from "./task-queue/withdrawal.ts";
 import { WorkerAbort, type WorkerAbortResult } from "./control/abort.ts";
 import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-queue/boundaries.ts";
 import { isRelayApprovalId, WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals/broker.ts";
+import type { DirectRetirement } from "./approvals/lifetime.ts";
 import { WorkerRelayApprovals } from "./approvals/relay.ts";
 import { planWorkerLaunch } from "./launch/plan.ts";
 import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch/settings.ts";
@@ -102,7 +103,7 @@ export class ChristinaWorkerManager {
 		meta: () => this.meta,
 		persistMeta: () => { this.writeMeta(this.meta); },
 		refreshIdentity: state => this.refreshIdentity(state),
-		cancelPendingApprovals: toolCallId => this.cancelPendingApprovals(toolCallId),
+		cancelPendingApprovals: (id, retirement) => this.cancelPendingApprovals(id, retirement),
 		clearSeenApprovals: () => this.approvals.clearSeen(),
 		approvalSize: () => this.approvals.size,
 		approvalRevision: () => this.approvals.revision,
@@ -668,7 +669,7 @@ export class ChristinaWorkerManager {
 			this.activity.touchHeartbeat();
 			return true;
 		}
-		const captured = this.approvals.tryCaptureDeletePrompt(message, respond);
+		const captured = this.approvals.tryCaptureDeletePrompt(message, respond, this.activity.directApprovals);
 		if (!captured) {
 			return false;
 		}
@@ -724,8 +725,9 @@ export class ChristinaWorkerManager {
 		});
 	}
 
-	private cancelPendingApprovals(toolCallId?: string): void {
-		this.approvals.cancel(toolCallId);
+	private cancelPendingApprovals(toolCallId?: string, retirement?: DirectRetirement): void {
+		if (retirement) this.approvals.retireDirect(retirement);
+		else this.approvals.cancel(toolCallId);
 		if (this.approvals.size === 0 && this.status === "waiting_approval") {
 			this.activity.setStatus(this.client?.alive ? "running" : "crashed");
 			if (this.client?.alive) this.activity.scheduleSettleConfirm(this.client);
