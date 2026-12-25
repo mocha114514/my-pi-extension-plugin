@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { isContextOverflow, isRetryableAssistantError, type Model, type StreamOptions } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { MediaReader } from "../../shared/media/types.ts";
 import type { HostedToolsModel } from "../config.ts";
 import type { HostedVideoBridge } from "../request-routing.ts";
+import type { VideoCallReader } from "./executor.ts";
 import {
     registerAttachment,
     sameModel,
@@ -28,8 +28,8 @@ const marker = "mpep.video-continuation";
 
 // Probing and track reads are separate awaits. An edit during one of them
 // must take effect before the next decoder starts, not just at the next turn.
-function checkedReader(media: MediaReader, check: () => void): MediaReader {
-    return {
+function checkedReader(media: VideoCallReader, check: () => void): VideoCallReader {
+    const guarded: VideoCallReader = {
         probe(...args) {
             check();
             return media.probe(...args);
@@ -43,6 +43,28 @@ function checkedReader(media: MediaReader, check: () => void): MediaReader {
             return media.readAudio(...args);
         },
     };
+    const readTracks = media.readTracks?.bind(media);
+    if (readTracks) {
+        // The combined reader owns the awaits between stages. Revalidate the
+        // grant at its selection and frame checkpoints as well as on return.
+        guarded.readTracks = async (path, select, signal) => {
+            check();
+            const result = await readTracks(path, source => {
+                check();
+                const tracks = select(source);
+                return {
+                    ...tracks,
+                    validateFrames(frames) {
+                        check();
+                        tracks.validateFrames?.(frames);
+                    },
+                };
+            }, signal);
+            check();
+            return result;
+        };
+    }
+    return guarded;
 }
 
 interface Request extends AttachmentBatch {

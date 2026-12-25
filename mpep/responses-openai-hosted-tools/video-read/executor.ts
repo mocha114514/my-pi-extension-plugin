@@ -5,12 +5,13 @@ import {
     type MediaFrame,
     type MediaProbe,
     type MediaReader,
+    type TrackReader,
+    type TrackSelection,
 } from "../../shared/media/index.ts";
 import {
     parseVideoCall,
     type VideoCall,
     type VideoCallOutput,
-    type VideoFrameOutput,
     type VideoMetadataOutput,
     type VideoReadCall,
     type VideoReadOutput,
@@ -32,6 +33,14 @@ const MIN_AUDIO_SECONDS = 0.0125;
 const unavailable = "Video unavailable.";
 const smallerRead = "Video read too large. Request a shorter interval, fewer frames or a smaller size.";
 const cannotRead = "Cannot read the requested video interval.";
+const blocked = "Video frames disabled by images.blockImages.";
+
+export type VideoCallReader = MediaReader & Partial<TrackReader>;
+
+// Only local validation messages may become protocol diagnostics. Access
+// revoked after decoding started must stop the continuation, not issue a result.
+class ReadDiagnostic extends Error {}
+class FrameAccessRevoked extends Error {}
 
 export function videoMetadata(info: MediaProbe): VideoMetadataOutput["output"] {
     const { durationSeconds, width, height, sourceFps, hasAudio } = info;
@@ -48,27 +57,24 @@ function inlineLength(mime: string, bytes: number): number {
     return `data:${mime};base64,`.length + 4 * Math.ceil(bytes / 3);
 }
 
-function encodeFrames(
+function frameBytes(
     frames: readonly MediaFrame[],
     start: number,
     end: number,
     limit: number,
-): VideoFrameOutput[] | string {
-    if (!frames.length || frames.length > limit) return cannotRead;
+): number {
+    if (!frames.length || frames.length > limit) throw new ReadDiagnostic(cannotRead);
     let previous = -1;
     let total = 0;
     for (const { timestampSeconds, mimeType, data } of frames) {
         if (!Number.isFinite(timestampSeconds) || timestampSeconds < start || timestampSeconds >= end ||
             timestampSeconds <= previous || !Buffer.isBuffer(data) || !data.length ||
-            (mimeType !== "image/jpeg" && mimeType !== "image/png")) return cannotRead;
+            (mimeType !== "image/jpeg" && mimeType !== "image/png")) throw new ReadDiagnostic(cannotRead);
         previous = timestampSeconds;
         total += inlineLength(mimeType, data.length);
-        if (total > MAX_INLINE_BYTES) return smallerRead;
+        if (total > MAX_INLINE_BYTES) throw new ReadDiagnostic(smallerRead);
     }
-    return frames.map(({ timestampSeconds, mimeType, data }) => ({
-        timestamp_seconds: timestampSeconds,
-        image_url: `data:${mimeType};base64,${data.toString("base64")}`,
-    }));
+    return total;
 }
 
 /**
@@ -111,53 +117,104 @@ function validWav(clip: MediaAudio, start: number, end: number): boolean {
         samples <= Math.ceil((end - start) * rate);
 }
 
-async function readInterval(
-    call: VideoReadCall,
-    path: string,
-    info: VideoMetadataOutput["output"],
-    reader: MediaReader,
-    signal?: AbortSignal,
-): Promise<VideoReadOutput["output"]> {
+interface IntervalPlan {
+    tracks: TrackSelection;
+    end: number;
+    frameLimit: number;
+}
+
+function planInterval(call: VideoReadCall, info: VideoMetadataOutput["output"]): IntervalPlan {
     const start = call.start_seconds;
     const end = Math.min(call.end_seconds, info.duration_seconds);
     const seconds = end - start;
-    if (seconds <= 0) return "Requested interval is outside the video.";
-    if (seconds > MAX_SECONDS) return smallerRead;
-    const wantsAudio = call.modalities.some(modality => modality === "audio");
-    const audio = wantsAudio && info.has_audio;
-    if (!call.frames && !audio) return "Video has no audio track.";
+    if (seconds <= 0) throw new ReadDiagnostic("Requested interval is outside the video.");
+    if (seconds > MAX_SECONDS) throw new ReadDiagnostic(smallerRead);
+    const audio = call.modalities.some(modality => modality === "audio") && info.has_audio;
+    if (!call.frames && !audio) throw new ReadDiagnostic("Video has no audio track.");
     // Subtracting large timestamps can round an exactly 12.5 ms span down.
-    if (audio && end < start + MIN_AUDIO_SECONDS) return "Request at least 12.5 ms of audio.";
+    if (audio && end < start + MIN_AUDIO_SECONDS) throw new ReadDiagnostic("Request at least 12.5 ms of audio.");
 
     const interval = { startSeconds: start, endSeconds: end };
-    let frames: VideoFrameOutput[] | undefined;
+    const tracks: TrackSelection = {};
+    if (audio) tracks.audio = interval;
+    let frameLimit = 0;
     if (call.frames) {
         const { fps, crop, size } = call.frames;
         if (crop && (crop.x + crop.width > info.width || crop.y + crop.height > info.height)) {
-            return "Crop is outside the video frame.";
+            throw new ReadDiagnostic("Crop is outside the video frame.");
         }
         const { width, height } = size ?? crop ?? info;
-        const count = frameSlotCount(interval, fps);
-        if (fps > MAX_FPS || count > MAX_FRAMES || width > MAX_EDGE || height > MAX_EDGE ||
-            width * height * count > MAX_TOTAL_PIXELS) return smallerRead;
-
-        // The reader crops in source pixels before resizing. Compression belongs
-        // to the original response item, not the decoder or the image encoder.
-        const images = await reader.readFrames(path, { ...interval, ...call.frames }, signal);
-        signal?.throwIfAborted();
-        const encoded = encodeFrames(images, start, end, count);
-        if (typeof encoded === "string") return encoded;
-        frames = encoded;
+        frameLimit = frameSlotCount(interval, fps);
+        if (fps > MAX_FPS || frameLimit > MAX_FRAMES || width > MAX_EDGE || height > MAX_EDGE ||
+            width * height * frameLimit > MAX_TOTAL_PIXELS) throw new ReadDiagnostic(smallerRead);
+        tracks.frames = { ...interval, ...call.frames };
     }
-    if (!audio) return frames ? { frames } : cannotRead;
+    return { tracks, end, frameLimit };
+}
 
-    const clip = await reader.readAudio(path, interval, signal);
-    signal?.throwIfAborted();
-    const frameBytes = frames?.reduce((total, frame) => total + frame.image_url.length, 0) ?? 0;
-    if (frameBytes + inlineLength("audio/wav", clip.data.length) > MAX_INLINE_BYTES) return smallerRead;
-    if (!validWav(clip, start, end)) return cannotRead;
-    const result = { start_seconds: start, audio_url: `data:audio/wav;base64,${clip.data.toString("base64")}` };
-    return frames ? { frames, audio: result } : { audio: result };
+async function readSelected(
+    reader: VideoCallReader,
+    path: string,
+    select: (source: MediaProbe) => TrackSelection,
+    signal?: AbortSignal,
+) {
+    // Never fall back after a readTracks failure: it may be a revision mismatch.
+    if (reader.readTracks) return reader.readTracks(path, select, signal);
+
+    // Original injected readers have separate methods and no revision contract.
+    const source = await reader.probe(path, signal);
+    const tracks = select(source);
+    const frames = tracks.frames ? await reader.readFrames(path, tracks.frames, signal) : [];
+    if (tracks.frames) tracks.validateFrames?.(frames);
+    const audio = tracks.audio && await reader.readAudio(path, tracks.audio, signal);
+    return { source, frames, audio };
+}
+
+async function readInterval(
+    call: VideoReadCall,
+    path: string,
+    reader: VideoCallReader,
+    signal?: AbortSignal,
+    imagesBlocked?: () => boolean,
+): Promise<VideoReadOutput["output"]> {
+    const start = call.start_seconds;
+    let plan: IntervalPlan | undefined;
+    function checkAccess() {
+        signal?.throwIfAborted();
+        if (call.frames && imagesBlocked?.()) throw new FrameAccessRevoked(blocked);
+    }
+
+    const { frames: images, audio: clip } = await readSelected(reader, path, source => {
+        signal?.throwIfAborted();
+        if (call.frames && imagesBlocked?.()) throw new ReadDiagnostic(blocked);
+        const selected = planInterval(call, videoMetadata(source));
+        plan = selected;
+        if (selected.tracks.frames) {
+            selected.tracks.validateFrames = frames => {
+                checkAccess();
+                // Reject invalid or over-budget frames before starting the audio decoder.
+                frameBytes(frames, start, selected.end, selected.frameLimit);
+            };
+        }
+        return selected.tracks;
+    }, signal);
+    checkAccess();
+    if (!plan || !!plan.tracks.audio !== !!clip || (!call.frames && images.length)) return cannotRead;
+
+    // Validate the actual returned buffers even for injected readers that skip
+    // the checkpoint. Encode only after the last revision and combined size check.
+    const bytes = call.frames ? frameBytes(images, start, plan.end, plan.frameLimit) : 0;
+    if (clip) {
+        if (bytes + inlineLength("audio/wav", clip.data.length) > MAX_INLINE_BYTES) return smallerRead;
+        if (!validWav(clip, start, plan.end)) return cannotRead;
+    }
+    const frames = call.frames && images.map(({ timestampSeconds, mimeType, data }) => ({
+        timestamp_seconds: timestampSeconds,
+        image_url: `data:${mimeType};base64,${data.toString("base64")}`,
+    }));
+    if (!clip) return frames ? { frames } : cannotRead;
+    const audio = { start_seconds: start, audio_url: `data:audio/wav;base64,${clip.data.toString("base64")}` };
+    return frames ? { frames, audio } : { audio };
 }
 
 /**
@@ -169,7 +226,7 @@ async function readInterval(
 export async function executeVideoCall(
     item: VideoCall,
     sources: AuthorizedVideos,
-    reader: MediaReader,
+    reader: VideoCallReader,
     signal?: AbortSignal,
     imagesBlocked?: () => boolean,
 ): Promise<VideoCallOutput> {
@@ -193,25 +250,22 @@ export async function executeVideoCall(
             if (call.type === "video_read_call") return readResult(unavailable);
             throw new Error(unavailable);
         }
-        // A read may return a diagnostic, but never substitute audio for a mixed
-        // request. The effective setting can also change while probing the file.
-        const denyFrames = () => call.type === "video_read_call" && call.frames && imagesBlocked?.();
-        const blocked = "Video frames disabled by images.blockImages.";
-        if (denyFrames()) return readResult(blocked);
-        const info = videoMetadata(await reader.probe(path, signal));
-        signal?.throwIfAborted();
         if (call.type === "video_metadata_call") {
+            const info = videoMetadata(await reader.probe(path, signal));
+            signal?.throwIfAborted();
             return { type: "video_metadata_call_output", execution: "client", call_id: call.call_id, output: info };
         }
-        if (denyFrames()) return readResult(blocked);
-        const output = await readInterval(call, path, info, reader, signal);
+        // A denied mixed read must not silently turn into an audio-only result.
+        if (call.frames && imagesBlocked?.()) return readResult(blocked);
+        const output = await readInterval(call, path, reader, signal, imagesBlocked);
         signal?.throwIfAborted();
         return readResult(output);
-    } catch {
+    } catch (error) {
         // Cancellation is control flow, never an instruction to send a diagnostic.
         // Do not propagate decoder errors (including their cause, path or stderr).
         signal?.throwIfAborted();
         if (call.type === "video_metadata_call") throw new Error(unavailable);
-        return readResult(cannotRead);
+        if (error instanceof FrameAccessRevoked) throw error;
+        return readResult(error instanceof ReadDiagnostic ? error.message : cannotRead);
     }
 }

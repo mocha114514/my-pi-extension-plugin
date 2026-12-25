@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import test from "node:test";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
+import { resolve } from "node:path";
+import test, { type TestContext } from "node:test";
 
 // Use only synthetic readers; no media file or decoder process is needed.
 const protocol = () => import("../../mpep/responses-openai-hosted-tools/video-read/protocol.ts");
@@ -192,4 +196,111 @@ test("video: cancellation is propagated, never converted into a tool output", as
     await assert.rejects(executeVideoCall(read, sources, reader, controller.signal), { name: "AbortError" });
     await assert.rejects(executeVideoCall(meta, sources, reader, controller.signal), { name: "AbortError" });
     assert.deepEqual(calls.map(call => call[0]), ["probe", "frames"]);
+});
+
+// Exercise the shared reader's actual probe, revision checks, packet parser and
+// WAV assembly. Only the filesystem and the two process pipes are synthetic.
+async function trackFixture(t: TestContext) {
+    const { createReader } = await import("../../mpep/shared/media/reader.ts");
+    const binaries = { ffprobe: resolve("stub-probe"), ffmpeg: resolve("stub-decode") };
+    const metadata = Buffer.from(JSON.stringify({
+        format: { duration: "3" },
+        streams: [
+            { index: 0, codec_type: "video", width: 640, height: 360, avg_frame_rate: "30/1" },
+            { index: 1, codec_type: "audio", sample_rate: "8000", channels: 1 },
+        ],
+    }));
+    const steps: string[] = [];
+    let revision = 1;
+    const controls = { after: (_step: string) => {}, replace: () => { revision++; } };
+    t.mock.method(fs, "realpath", async () => resolve(path));
+    t.mock.method(fs, "lstat", async () => ({ isFile: () => true, ino: revision }));
+    t.mock.method(childProcess, "spawn", (binary: string, args: string[]) => {
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+        const step = binary === binaries.ffprobe ? "probe" : args.includes("-vf") ? "frames" : "audio";
+        steps.push(step);
+        queueMicrotask(() => {
+            if (step === "frames") child.stderr.emit("data", Buffer.from("2 1/1 4\n"));
+            child.stdout.emit("data", step === "probe" ? metadata : step === "frames" ? image(2).data : Buffer.alloc(200));
+            controls.after(step);
+            child.emit("close", 0);
+        });
+        return child;
+    });
+    return { reader: createReader(async () => binaries), steps, controls };
+}
+
+test("video tracks: one shared probe per mixed, frame-only or audio-only read", async t => {
+    const { executeVideoCall } = await executor();
+    const { reader, steps } = await trackFixture(t);
+    const frame = { timestamp_seconds: 2, image_url: "data:image/jpeg;base64,/9j/2Q==" };
+    const clip = { start_seconds: 2, audio_url: `data:audio/wav;base64,${wav().toString("base64")}` };
+    for (const [call, expected, stages] of [
+        [read, { frames: [frame], audio: clip }, ["probe", "frames", "audio"]],
+        [{ ...read, modalities: ["frames"] }, { frames: [frame] }, ["probe", "frames"]],
+        [audio, { audio: clip }, ["probe", "audio"]],
+    ] as [Call, object, string[]][]) {
+        steps.length = 0;
+        const result = await executeVideoCall(call, sources, reader);
+        t.diagnostic(`${call.type === "video_read_call" && call.modalities.join("+")}: ${steps.join(" -> ")}`);
+        assert.deepEqual(result.output, expected);
+        assert.deepEqual(steps, stages);
+    }
+});
+
+for (const replaceAfter of ["probe", "frames", "audio"]) {
+    test(`video tracks: replacement after ${replaceAfter} returns no mixed or partial media`, async t => {
+        const { executeVideoCall } = await executor();
+        const { reader, steps, controls } = await trackFixture(t);
+        controls.after = step => { if (step === replaceAfter) controls.replace(); };
+        const result = await executeVideoCall(read, sources, reader);
+        assert.equal(result.output, "Cannot read the requested video interval.");
+        const stages = ["probe", "frames", "audio"];
+        assert.deepEqual(steps, stages.slice(0, stages.indexOf(replaceAfter) + 1));
+    });
+}
+
+test("video tracks: keep geometry, duration, cancellation and image checks at asynchronous boundaries", async t => {
+    const { executeVideoCall } = await executor();
+    const { reader, steps, controls } = await trackFixture(t);
+    for (const call of [
+        { ...read, frames: { fps: 2, crop: { x: 639, y: 0, width: 2, height: 1 } } },
+        { ...read, frames: { fps: 120, size: { width: 4096, height: 4096 } } },
+        { ...audio, end_seconds: 2.01 },
+    ]) {
+        assert.equal(typeof (await executeVideoCall(call, sources, reader)).output, "string");
+        assert.deepEqual(steps.splice(0), ["probe"]);
+    }
+    let blocked = false;
+    controls.after = step => { if (step === "probe") blocked = true; };
+    const denied = await executeVideoCall(read, sources, reader, undefined, () => blocked);
+    assert.match(String(denied.output), /blockImages/);
+    assert.deepEqual(steps.splice(0), ["probe"]);
+    const controller = new AbortController();
+    controls.after = step => { if (step === "frames") controller.abort(); };
+    await assert.rejects(executeVideoCall(read, sources, reader, controller.signal), { name: "AbortError" });
+    assert.deepEqual(steps, ["probe", "frames"]);
+});
+
+test("video tracks: validate frames before audio, then enforce the combined inline budget", async () => {
+    const { executeVideoCall } = await executor();
+    const call = { ...read, start_seconds: 0, end_seconds: 2, frames: { fps: 64 } };
+    // Reuse one small buffer for all 128 slots. At 147438 bytes each, the
+    // encoded images fit by 128 bytes, but the WAV no longer fits alongside.
+    for (const bytes of [147456, 147438]) {
+        const data = Buffer.alloc(bytes);
+        const frames = Array.from({ length: 128 }, (_, i) => ({ ...image(i / 64), data }));
+        let audioReads = 0;
+        const { reader, calls } = fixture();
+        reader.readTracks = async (_file, select) => {
+            const selection = select(source);
+            selection.validateFrames?.(frames);
+            audioReads++;
+            return { source, frames, audio: { startSeconds: 0, mimeType: "audio/wav", data: wav() } };
+        };
+        const result = await executeVideoCall(call, sources, reader);
+        assert.match(String(result.output), /too large/);
+        assert.equal(audioReads, bytes === 147456 ? 0 : 1);
+        assert.deepEqual(calls, [], "do not retry a failed track read through legacy methods");
+    }
 });

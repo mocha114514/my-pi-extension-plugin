@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import type { AssistantMessage, Message, Model, StreamOptions } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
-import type { MediaReader } from "../../mpep/shared/media/types.ts" with { "resolution-mode": "import" };
+import type { MediaReader, TrackReader } from "../../mpep/shared/media/types.ts" with { "resolution-mode": "import" };
 
 // Deliberately loose at the wire boundary: installed Pi/SDK types have no native video items.
 type Wire = Record<string, any>;
@@ -62,7 +62,7 @@ async function fixture() {
     const enabled = (item?: { api: string; id: string }) => item?.api === model.api && flags.video_read;
     const videoTools = installVideoTools(pi, () => ({ forModel: m => ({ ...flags, video_read: enabled(m) }) }));
     const reads: string[] = [];
-    const media: MediaReader = {
+    const media: MediaReader & Partial<TrackReader> = {
         async probe(file) {
             reads.push(`probe:${file}`);
             return { durationSeconds: 4, width: 640, height: 360, sourceFps: 30, hasAudio: false };
@@ -815,6 +815,47 @@ for (const phase of ["pending", "probe", "agent retry", "provider retry"]) {
         const before = [...f.reads];
         await assert.rejects(f.request(), /history/);
         assert.deepEqual(f.reads, phase === "probe" ? [...before, `probe:${path}`] : before);
+    });
+}
+
+for (const change of ["none", "omit after probe", "omit after frames", "block after frames", "omit after audio"]) {
+    test(`video tracks: production bridge forwards one guarded mixed read (${change})`, async () => {
+        const { wavFromPcm } = await import("../../mpep/shared/media/audio/read.ts");
+        const f = await fixture();
+        const id = await f.register();
+        const [receipt] = receipts(f);
+        await f.request();
+        await f.finish(await f.reply([{ ...read(id), modalities: ["frames", "audio"] }]));
+        const stages: string[] = [];
+        const omit = () => f.manager.appendContextEdit(receipt.id, null);
+        f.media.readTracks = async (file, select, signal) => {
+            stages.push("probe");
+            const source = { ...await f.media.probe(file, signal), hasAudio: true };
+            if (change === "omit after probe") omit();
+            const selection = select(source);
+            assert.deepEqual(selection.frames, { startSeconds: 1, endSeconds: 2, fps: 1 });
+            assert.deepEqual(selection.audio, { startSeconds: 1, endSeconds: 2 });
+            stages.push("frames");
+            const frames = await f.media.readFrames(file, selection.frames!, signal);
+            if (change === "omit after frames") omit();
+            if (change === "block after frames") f.images.blockImages = true;
+            selection.validateFrames?.(frames);
+            stages.push("audio");
+            const audio = { startSeconds: 1, mimeType: "audio/wav", data: wavFromPcm(Buffer.alloc(200), 8000, 1) };
+            if (change === "omit after audio") omit();
+            return { source, frames, audio };
+        };
+        if (change === "none") {
+            const output = (await f.request()).input.at(-1).output;
+            assert.match(output.audio.audio_url, /^data:audio\/wav/);
+            assert.match(output.frames[0].image_url, /^data:image\/jpeg/);
+        } else {
+            await assert.rejects(f.request(), change === "block after frames" ? /blockImages/ : /history/);
+        }
+        const expected = change.endsWith("probe") ? ["probe"] : change.endsWith("frames")
+            ? ["probe", "frames"] : ["probe", "frames", "audio"];
+        assert.deepEqual(stages, expected);
+        assert.equal(f.reads.filter(step => step.startsWith("probe:")).length, 2, "attachment plus one native probe");
     });
 }
 
