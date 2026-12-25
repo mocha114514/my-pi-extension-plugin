@@ -8,7 +8,8 @@
 	var matchesLabel = document.getElementById('matches');
 	var hiddenToggle = document.getElementById('toggle-hidden');
 	var showHiddenMessages = false;
-	var autoOpened = [];
+	var autoOpened = new Set();
+	var manualFolds = new Set();
 
 	function text(key, fallback) {
 		return L[key] || fallback;
@@ -134,9 +135,17 @@
 	}
 
 	// ── disclosures ──────────────────────────────────────────────────────────
+	function setByUser(fold, open) {
+		// Even an explicit expand-all on an already open fold takes ownership.
+		// Respect that choice through query edits until the search is cleared.
+		autoOpened.delete(fold);
+		if (searchInput.value) manualFolds.add(fold);
+		fold.setAttribute('data-open', open ? '1' : '0');
+	}
+
 	function setAll(open) {
 		transcript.querySelectorAll('[data-fold]').forEach(function (fold) {
-			fold.setAttribute('data-open', open ? '1' : '0');
+			setByUser(fold, open);
 		});
 	}
 
@@ -145,7 +154,7 @@
 		if (!head) return;
 		var fold = head.parentElement;
 		if (!fold || !fold.hasAttribute('data-fold')) return;
-		fold.setAttribute('data-open', fold.getAttribute('data-open') === '1' ? '0' : '1');
+		setByUser(fold, fold.getAttribute('data-open') !== '1');
 	});
 
 	document.querySelectorAll('.bar button[data-act]').forEach(function (button) {
@@ -181,7 +190,8 @@
 			var node = walker.currentNode;
 			if (!node.nodeValue || node.parentElement.closest('.copy, .hint, script, style')) continue;
 			body += node.nodeValue;
-			if (marks.length < maxMarks) nodes.push(node);
+			// Later matches still need their containing folds even without a mark.
+			if (marks.length < maxMarks || root.hasAttribute('data-fold')) nodes.push(node);
 		}
 		pattern.lastIndex = 0;
 		var match = pattern.exec(body);
@@ -189,11 +199,12 @@
 
 		// Split a match spanning several text nodes without flattening the markup.
 		var offset = 0;
-		for (var i = 0; i < nodes.length && match && marks.length < maxMarks; i++) {
+		for (var i = 0; i < nodes.length && match; i++) {
 			var target = nodes[i];
 			var value = target.nodeValue;
 			var end = offset + value.length;
-			if (match.index < end) {
+			if (match.index < end) revealMatch(target, root);
+			if (match.index < end && marks.length < maxMarks) {
 				var fragment = document.createDocumentFragment();
 				var cursor = 0;
 				while (match && match.index < end && marks.length < maxMarks) {
@@ -211,14 +222,26 @@
 				if (cursor < value.length) fragment.appendChild(document.createTextNode(value.slice(cursor)));
 				target.parentNode.replaceChild(fragment, target);
 			}
+			// After the mark budget runs out, advance past matches contained in
+			// this node, but retain one spanning the next node's disclosure chain.
+			if (marks.length === maxMarks && i + 1 < nodes.length) {
+				while (match && match.index + match[0].length <= end) match = pattern.exec(body);
+			}
 			offset = end;
 		}
 		return true;
 	}
 
-	function openSearchMatch(fold) {
-		fold.setAttribute('data-open', '1');
-		autoOpened.push(fold);
+	function revealMatch(target, root) {
+		// Only a direct .body is hidden by its fold. The fold's own heading
+		// and the final answer are visible without opening that fold.
+		for (var node = target.parentElement; node && node !== root; node = node.parentElement) {
+			if (!node.classList.contains('body')) continue;
+			var fold = node.parentElement;
+			if (!fold.hasAttribute('data-fold') || fold.getAttribute('data-open') !== '0' || manualFolds.has(fold)) continue;
+			fold.setAttribute('data-open', '1');
+			autoOpened.add(fold);
+		}
 	}
 
 	function applySearch() {
@@ -226,7 +249,8 @@
 		var pattern = query ? new RegExp(query.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu') : null;
 		clearMarks();
 		autoOpened.forEach(function (fold) { fold.setAttribute('data-open', '0'); });
-		autoOpened = [];
+		autoOpened.clear();
+		if (!query) manualFolds.clear();
 		// Keep terminal-hidden messages out of both the transcript and search until enabled.
 		var hits = 0;
 		Array.prototype.forEach.call(transcript.children, function (block) {
@@ -235,10 +259,7 @@
 			var excluded = !showHiddenMessages && block.hasAttribute('data-hidden-message');
 			var found = !excluded && (!pattern || searchBlock(block, pattern));
 			block.hidden = !found;
-			if (!found || !query) return;
-			hits += 1;
-			if (block.matches('[data-fold][data-open="0"]')) openSearchMatch(block);
-			block.querySelectorAll('[data-fold][data-open="0"]').forEach(openSearchMatch);
+			if (found && query) hits += 1;
 		});
 		matchesLabel.textContent = !query ? '' : hits
 			? text('matches', '{count}').replace('{count}', String(hits))
