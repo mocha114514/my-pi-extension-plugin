@@ -71,9 +71,9 @@ interface RowRef {
 
 interface FramePieceCopy {
 	kind: "frame";
-	row: number;
 	id: number;
 	src: number;
+	source: string | undefined;
 	part: number;
 	partCount: number;
 	full: boolean;
@@ -424,6 +424,17 @@ function wrapPrefix(line: string, parsed: ParsedMarkers, selectionStart = 0): st
 	return width > 0 ? stripTerminalSequences(sliceByColumn(line, start, width, true)) : "";
 }
 
+/** Locate the last source cell without counting the frame's right padding. */
+function codeTailEnd(line: string, inner: { start: number; end: number }, source: string): number | undefined {
+	// Pi can drop spaces at soft breaks, so match the final fragment from the right.
+	// Ignore whitespace only for matching; measure the original suffix, spaces included.
+	const body = sliceByColumn(line, inner.start, inner.end - inner.start, true);
+	const text = stripTerminalSequences(body).trimEnd();
+	const content = source.trimEnd();
+	if (!text || !content.endsWith(text)) return undefined;
+	return inner.start + visibleWidth(source.slice(content.length - text.length));
+}
+
 function planBlocks(
 	lines: readonly string[],
 	rows: readonly RowRef[],
@@ -436,6 +447,19 @@ function planBlocks(
 
 	const highlight = new Map<number, HighlightAction>();
 	const pieces: CopyPiece[] = [];
+	const sources = new Map<number, string[] | undefined>();
+	const sourceFor = (row: number, id: number, src: number): string | undefined => {
+		if (!sources.has(id)) {
+			const found = findMarkedAbove(
+				lines,
+				row,
+				(parsed) => parsed.frame?.id === id && parsed.frameSource !== undefined,
+			);
+			sources.set(id, found?.frameSource);
+		}
+		return sources.get(id)?.[src];
+	};
+
 	for (const row of rows) {
 		const frame = row.parsed.frame;
 		const inner = frameInner(row.parsed);
@@ -453,8 +477,6 @@ function planBlocks(
 			}
 			highlight.set(row.row, { kind: "span", start, end });
 			if (!copy) continue;
-			const slice = expandCopiedText(sliceByColumn(row.line, start, end - start, true)).trimEnd();
-			const full = stream.start <= inner.start && stream.end >= inner.end;
 			// Prose inside a bubble or other frame still rejoins, but the slice stays
 			// inside the border. The frame marker is the line prefix, so the wrap
 			// payload must not pick the bars back up.
@@ -469,19 +491,26 @@ function planBlocks(
 					full: start <= wrap.origin && end >= wrap.origin + visibleWidth(visibleWrapPart(row.line, row.parsed)),
 					start,
 					end,
-					slice,
+					slice: expandCopiedText(sliceByColumn(row.line, start, end - start, true)).trimEnd(),
 				});
 				continue;
 			}
+			const source = sourceFor(row.row, frame.id, frame.src);
+			const tailEnd = source !== undefined && frame.partCount > 1 && frame.part === frame.partCount - 1
+				? codeTailEnd(row.line, inner, source)
+				: undefined;
+			const contentEnd = Math.min(inner.end, tailEnd ?? inner.end);
+			const width = Math.max(0, Math.min(end, contentEnd) - start);
+			const slice = expandCopiedText(sliceByColumn(row.line, start, width, true));
 			pieces.push({
 				kind: "frame",
-				row: row.row,
 				id: frame.id,
 				src: frame.src,
+				source,
 				part: frame.part,
 				partCount: frame.partCount,
-				full,
-				slice,
+				full: start === inner.start && end >= contentEnd,
+				slice: tailEnd === undefined ? slice.trimEnd() : slice,
 			});
 			continue;
 		}
@@ -547,9 +576,9 @@ function planSingleFrameRow(
 	};
 }
 
-function groupIsComplete(group: readonly FramePieceCopy[], source: string[] | undefined): boolean {
+function groupIsComplete(group: readonly FramePieceCopy[]): boolean {
 	const first = group[0];
-	if (!first || !source || source.length <= first.src || group.length !== first.partCount) return false;
+	if (!first || group.length !== first.partCount) return false;
 	return group.every(
 		(piece, index) => piece.full && piece.part === index && piece.src === first.src && piece.id === first.id,
 	);
@@ -635,18 +664,6 @@ function rejoinWrapGroup(
 }
 
 function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]): string[] {
-	const sources = new Map<number, string[] | undefined>();
-	const sourceFor = (piece: FramePieceCopy): string[] | undefined => {
-		const cached = sources.get(piece.id);
-		if (cached !== undefined || sources.has(piece.id)) return cached;
-		const found = findMarkedAbove(
-			lines,
-			piece.row,
-			(parsed) => parsed.frame?.id === piece.id && parsed.frameSource !== undefined,
-		)?.frameSource;
-		sources.set(piece.id, found);
-		return found;
-	};
 	// Bind the source to this occurrence. Pi may reuse marked rows in later
 	// blocks, so a matching ID alone is not a position in the document.
 	const wrapTextFor = (piece: WrapPieceCopy): string | undefined => {
@@ -710,9 +727,8 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 			group.push(next);
 			index += 1;
 		}
-		const source = sourceFor(piece);
-		if (groupIsComplete(group, source) && source) {
-			collapsed.push(expandCopiedText(source[piece.src] ?? "").replace(/\r$/, ""));
+		if (piece.source !== undefined && groupIsComplete(group)) {
+			collapsed.push(expandCopiedText(piece.source).replace(/\r$/, ""));
 			continue;
 		}
 		for (const part of group) collapsed.push(part.slice);
