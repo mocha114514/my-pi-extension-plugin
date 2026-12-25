@@ -17,8 +17,8 @@ import {
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { createProcessFoldBody, createProcessFoldHeader, createProcessFoldSeparator } from "./process-fold-components.ts";
-import type { MessageState, ThinkingRecord, ToolView } from "../extension-types.ts";
-import { bindRenderer, rendererKey } from "../state/tool-instances.ts";
+import type { MessageState, ThinkingRecord } from "../extension-types.ts";
+import { bindRenderer } from "../state/tool-instances.ts";
 import { transformMarkdown } from "./markdown-transform.ts";
 import {
 	createRenderedMouseRegion,
@@ -267,7 +267,7 @@ export function installActivityComponents(): () => void {
 	const previousExpanded = Object.getOwnPropertyDescriptor(assistantPrototype, "setExpanded");
 	const sliceCaches = new WeakMap<AssistantMessageComponent, AssistantSliceCache>();
 	const refreshes = new WeakMap<AssistantMessageComponent, () => void>();
-	const nativeToolViews = new WeakMap<ToolExecutionComponent, ToolView>();
+	const mountedTools = new WeakSet<ToolExecutionComponent>();
 	const setExpanded = function (this: AssistantMessageComponent, value: boolean): void {
 		setAllGlobalExpanded(value);
 	};
@@ -403,35 +403,29 @@ export function installActivityComponents(): () => void {
 	assistantPrototype.invalidate = invalidateAssistant;
 
 	const display = function (this: ToolExecutionComponent): void {
-		// Bind before Pi invokes renderCall/renderResult, including the first
-		// constructor paint. Their context.state is this component's rendererState.
+		// Publish each component only on its first binding. A replayed component
+		// or a retired empty-id placeholder may still receive a late invalidation.
+		if (mountedTools.has(this)) return originalDisplay.call(this);
 		const { rendererState, toolCallId } = this as unknown as ToolInternals;
-		// An old component can invalidate asynchronously after a replay reset.
-		// Never rebind its discarded renderer to a new call with the same ID.
-		const id = nativeToolViews.has(this)
-			? rendererKey(rendererState)
-			: bindRenderer(rendererState, toolCallId);
+		// Bind before Pi invokes renderCall/renderResult with this rendererState.
+		const id = bindRenderer(rendererState, toolCallId);
 		originalDisplay.call(this);
 		if (id === undefined) return;
 		const turnId = toolCallTurnMap.get(id);
 		if (turnId === undefined) return;
-		let view = nativeToolViews.get(this);
-		if (!view) {
-			const region = createRenderedMouseRegion({
-				render: (width) => originalRender.call(this, width),
-				handleMouse: (event) => originalMouse.call(this, event),
-				invalidate: () => this.invalidate(),
-			}, (event, line) => handleBlankTurnClick(event, line, toolCallTurnMap.get(id) ?? turnId));
-			// Native mouse dispatch runs first and retains its exact target/box
-			// coordinates. The fallback covers padding outside the child regions.
-			view = Object.assign(region, { setExpanded: (value: boolean) => originalExpanded.call(this, value) });
-			nativeToolViews.set(this, view);
-		}
-		toolViews.set(id, view);
+		const region = createRenderedMouseRegion({
+			render: (width) => originalRender.call(this, width),
+			handleMouse: (event) => originalMouse.call(this, event),
+			invalidate: () => this.invalidate(),
+		}, (event, line) => handleBlankTurnClick(event, line, toolCallTurnMap.get(id) ?? turnId));
+		// Native mouse dispatch runs first and retains its exact target/box
+		// coordinates. The fallback covers padding outside the child regions.
+		mountedTools.add(this);
+		toolViews.set(id, Object.assign(region, { setExpanded: (value: boolean) => originalExpanded.call(this, value) }));
 	};
 	toolInternals.updateDisplay = display;
 	const render = function (this: ToolExecutionComponent, width: number): readonly string[] {
-		return nativeToolViews.has(this) ? [] : originalRender.call(this, width);
+		return mountedTools.has(this) ? [] : originalRender.call(this, width);
 	};
 	toolPrototype.render = render;
 

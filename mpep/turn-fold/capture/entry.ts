@@ -23,7 +23,7 @@ interface EntryComponent extends Component {
 interface ChatHost {
 	streamingMessage?: AssistantMessage;
 	pendingTools?: Map<string, ToolExecutionComponent>;
-	chatContainer: { children: Component[] };
+	chatContainer: { children: Component[]; removeChild(component: Component): void };
 	entriesRenderedByBoundaryCompaction: Set<string>;
 }
 
@@ -56,12 +56,24 @@ export function installEntryCapture(): () => void {
 	// A missing result can leave Pi's native component in pendingTools. Detach
 	// only the superseded instance, keeping it reachable for an in-flight reply.
 	function separatePending(host: ChatHost, id: string): void {
-		const component = host.pendingTools?.get(id);
+		const pending = host.pendingTools;
+		const latest = latestCall(id);
+		if (!pending || latest === undefined) return;
+
+		// Pi creates a new component under the completed id, but still finalizes
+		// every pending row on the next message_end. Retire only this call's
+		// placeholder, never another call that is still waiting for its id.
+		const placeholder = id ? pending.get("") : undefined;
+		if (placeholder && rendererKey(Reflect.get(placeholder, "rendererState")) === latest) {
+			pending.delete("");
+			host.chatContainer.removeChild(placeholder);
+		}
+
+		const component = pending.get(id);
 		if (!component) return;
 		const owner = rendererKey(Reflect.get(component, "rendererState"));
-		const latest = latestCall(id);
-		if (owner === undefined || latest === undefined || owner === latest) return;
-		host.pendingTools!.delete(id);
+		if (owner === undefined || owner === latest) return;
+		pending.delete(id);
 		if (owner === executingKey(id)) displaced.set(owner, component);
 	}
 	const disposeEvent = wrapMethod<ChatHost, [AgentSessionEvent], Promise<void>>(

@@ -318,6 +318,57 @@ test("replay binds repeated IDs to each native renderer, including a missing rep
 	}
 });
 
+for (const completion of ["delta", "final message"]) {
+	test(`a streamed empty tool ID completed by ${completion} cannot reclaim the finished view`, async t => {
+		const { state, host, output, chat, fauxAssistantMessage } = await setup(t);
+		const routing = await import("../../mpep/turn-fold/state/tool-instances.ts");
+		state.markRunStart();
+		const block = readCall("draft-placeholder", "");
+		const message = fauxAssistantMessage(block, { timestamp: 1, stopReason: "toolUse" });
+		state.observeAssistant(message, true);
+		await host.handleEvent({ type: "message_start", message });
+		state.observeAssistant(message);
+		await host.handleEvent({ type: "message_update", message });
+		const placeholder = host.pendingTools.get("");
+		assert.ok(placeholder);
+
+		// OpenAI-compatible streams may supply the id after the first argument delta.
+		const call = readCall("finished-path");
+		message.content = [call];
+		if (completion === "delta") {
+			state.observeAssistant(message);
+			await host.handleEvent({ type: "message_update", message });
+		}
+		state.finishAssistant(message);
+		await host.handleEvent({ type: "message_end", message });
+		routing.startExecution(call.id, call.arguments);
+		await host.handleEvent({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+		const result = readResult("completed-output");
+		state.updateToolInstance(routing.finishExecution(call.id, result), result, false, false);
+		await host.handleEvent({ type: "tool_execution_end", toolCallId: call.id, result, isError: false });
+		state.updateToolInstance(routing.resultMessageKey(call.id, result.content), result, false, false);
+		const key = routing.latestCall(call.id);
+		assert.ok(key);
+		const finished = state.toolViews.get(key);
+		assert.ok(finished);
+
+		// Pi runs setArgsComplete on EVERY remaining pending component, not just
+		// the ones introduced by this next assistant message.
+		const next = fauxAssistantMessage({ type: "text", text: "done" }, { timestamp: 2 });
+		state.observeAssistant(next, true);
+		await host.handleEvent({ type: "message_start", message: next });
+		state.finishAssistant(next);
+		await host.handleEvent({ type: "message_end", message: next });
+		assert.equal(state.toolViews.get(key), finished);
+		assert.equal(host.pendingTools.size, 0);
+		assert.ok(!chat.children.includes(placeholder));
+		placeholder.invalidate(); // A late invalidation must not publish the detached view again.
+		assert.equal(state.toolViews.get(key), finished);
+		state.setAllGlobalExpanded(true);
+		assert.deepEqual(output().match(/draft-placeholder|finished-path|completed-output/g), ["finished-path", "completed-output"]);
+	});
+}
+
 test("live reused IDs: streamed slots, a late prior reply and an interrupted call stay separate", async (t) => {
 	const { state, host, output, chat, fauxAssistantMessage } = await setup(t);
 	const routing = await import("../../mpep/turn-fold/state/tool-instances.ts");
