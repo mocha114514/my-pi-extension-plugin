@@ -722,6 +722,11 @@ export class InstancePool {
 		this.completeKeep(instance);
 	}
 
+	/** Same mailbox and lease checks as a direct read, without committing a read receipt. */
+	assertPreviewable(instance: Instance): void {
+		this.requireLease(instance, "check");
+	}
+
 	markRead(instance: Instance): void {
 		const lease = this.requireLease(instance, "check");
 		const { meta } = instance;

@@ -640,6 +640,14 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 
+	// Pi 1.11 exposes parentToolCallId on tool_call, not on the execute context.
+	// The validated input object is passed through to execute. Key by that object
+	// so concurrent calls stay independent and blocked calls leave no retained IDs.
+	const previews = new WeakSet<object>();
+	pi.on("tool_call", event => {
+		if (event.toolName === "subagent_check" && event.parentToolCallId !== undefined) previews.add(event.input);
+	});
+
 	pi.registerTool({
 		name: "subagent_check",
 		label: "Check Subagent Result",
@@ -658,8 +666,11 @@ export default function (pi: ExtensionAPI): void {
 			const currentPool = ensurePool(context, params.instance);
 			const instance = resolveInstance(currentPool, params.instance);
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
-			// Also verifies ownership for progress checks without consuming a running mailbox.
-			if (!instance.foreignOwner) currentPool.markRead(instance);
+			const preview = previews.delete(params);
+			if (!instance.foreignOwner) {
+				if (preview) currentPool.assertPreviewable(instance);
+				else currentPool.markRead(instance);
+			}
 			const runTiming = instance.starting ? "Starting: this task has not been dispatched or timed yet."
 				: formatRunTiming(currentPool.metaWithRunTiming(instance));
 			const mcpDiagnostics = instance.client?.mcpDiagnostics() ?? [];
@@ -749,9 +760,12 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			const isError = Boolean(lastError);
+			const guidance = preview
+				? "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged."
+				: decisionInstruction(instance.meta.id);
 			return {
 				isError,
-				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}` + decisionInstruction(instance.meta.id) }],
+				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}${guidance}` }],
 				details: {
 					instanceId: instance.meta.id,
 					agent: instance.meta.agent,

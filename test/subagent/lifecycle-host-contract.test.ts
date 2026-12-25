@@ -59,15 +59,15 @@ function capturePool(t: TestContext) {
 		const pool = recover.mock.calls.at(-1)?.this as InstancePool;
 		assert.ok(pool, "session_start initialized the extension pool");
 		const storage = pool as unknown as {
-			requireLease(): object;
+			requireLease(item: Instance, retry?: string): object;
 			persistMeta(item: Instance, lease: object, meta: Instance["meta"]): Instance["meta"];
 			admitDrop(item: Instance): Promise<boolean>;
 			probeIdentity(): undefined;
 			probeLegacy(): never[];
 			discoverKey(): undefined;
 		};
-		t.mock.method(storage, "requireLease", () => ({}));
-		t.mock.method(storage, "persistMeta", (_item: Instance, _lease: object, meta: Instance["meta"]) => meta);
+		const lease = t.mock.method(storage, "requireLease", () => ({}));
+		const persist = t.mock.method(storage, "persistMeta", (_item: Instance, _lease: object, meta: Instance["meta"]) => meta);
 		t.mock.method(storage, "discoverKey", () => undefined);
 		t.mock.method(storage, "probeLegacy", () => []);
 		t.mock.method(storage, "probeIdentity", () => undefined);
@@ -86,7 +86,7 @@ function capturePool(t: TestContext) {
 			instances.set(canonicalId(id), item);
 			return item;
 		}
-		return { pool, candidates, instances, insert };
+		return { pool, candidates, instances, insert, lease, persist };
 	};
 }
 
@@ -126,75 +126,156 @@ test("host lookup prefers exact IDs, accepts unique hyphenated suffixes and refu
 });
 
 const body = "fixture-mailbox-body";
-for (const scenario of ["direct", "outer failure", "cancel", "only failure"] as const) {
-	test(`Pi host check: ${scenario}`, async t => {
-		const { root } = sandbox(t);
-		const opened = capturePool(t);
-		const { session, faux } = await memoryPi(t, root, [
-			extension, createCodemodeExtension({ models: false, mode: scenario === "only failure" ? "only" : undefined }),
-		]);
-		const { pool, candidates, insert, instances } = opened();
-		const item = insert("worker-result");
-		item.meta.status = "awaiting_decision";
-		item.meta.unread = true;
-		item.finalOutput = body;
-		await pool.sweepUndecided();
-		assert.equal(candidates.mock.callCount(), 0, "unread control");
-		const active = session.getActiveToolNames();
-		assert.ok(active.includes("subagent_check"));
-		assert.ok(!active.includes("codemode"));
-		const nested = scenario !== "direct";
-		if (nested) session.setActiveToolsByName([...active, "codemode"]);
+type ScriptMode = "inactive" | "on" | "only";
 
-		let nestedRead = false;
-		let aborted: boolean | undefined;
-		let modelSawBody = false;
-		let declared: string[] = [];
-		let outerError: boolean | undefined;
-		session.subscribe(event => {
-			if (event.type === "agent_settled") aborted = event.aborted;
-			if (event.type !== "tool_execution_end") return;
-			if (event.toolName === "codemode") outerError = event.isError;
-			if (event.toolName === "subagent_check" && event.parentToolCallId) {
-				nestedRead = !event.isError && JSON.stringify(event.result.content).includes(body);
+async function resultHost(t: TestContext, mode: ScriptMode) {
+	const { root } = sandbox(t);
+	const opened = capturePool(t);
+	const { session, faux } = await memoryPi(t, root, [
+		extension, createCodemodeExtension({ models: false, mode: mode === "only" ? "only" : undefined }),
+	]);
+	const storage = opened();
+	const item = storage.insert("worker-result");
+	item.meta.status = "awaiting_decision";
+	item.meta.unread = true;
+	item.finalOutput = body;
+	const active = session.getActiveToolNames();
+	assert.ok(active.includes("subagent_check"));
+	assert.ok(!active.includes("codemode"));
+	if (mode !== "inactive") session.setActiveToolsByName([...active, "codemode"]);
+	const params = { instance: item.meta.id };
+	const direct = () => fauxToolCall("subagent_check", params);
+	const script = (fail = false) => fauxToolCall("codemode", {
+		code: `const result = await tools.subagent_check(${JSON.stringify(params)});
+			${fail ? "throw Error('outer failure');" : "return result;"}`,
+	});
+	return { ...storage, session, faux, item, direct, script };
+}
+
+for (const mode of ["inactive", "on", "only"] as const) {
+	for (const scenario of ["direct", "success", "failure", "cancel"] as const) {
+		if (scenario === "direct" ? mode === "only" : mode === "inactive") continue;
+		test(`Pi check, codemode ${mode}: ${scenario}`, async t => {
+			const { session, faux, pool, item, candidates, lease, persist, direct, script } = await resultHost(t, mode);
+			const nested = scenario !== "direct";
+			const before = { ...item.meta };
+			await pool.sweepUndecided();
+			assert.equal(candidates.mock.callCount(), 0, "unread control");
+			let aborted: boolean | undefined;
+			let outerError: boolean | undefined;
+			let declared: string[] = [];
+			let modelSawBody = false;
+			let check: { nested: boolean; text: string; payload: string; failed: boolean } | undefined;
+			session.subscribe(event => {
+				if (event.type === "agent_settled") aborted = event.aborted;
+				if (event.type !== "tool_execution_end") return;
+				if (event.toolName === "codemode") outerError = event.isError;
+				if (event.toolName !== "subagent_check") return;
+				check = {
+					nested: event.parentToolCallId !== undefined, failed: event.isError,
+					text: JSON.stringify(event.result.content), payload: event.result.details?.finalOutput,
+				};
 				if (scenario === "cancel") void session.abort();
+			});
+			faux.setResponses([
+				context => {
+					declared = getCurrentTools(context.messages).map(tool => tool.name);
+					const call = nested ? script(scenario === "failure") : direct();
+					return fauxAssistantMessage(call, { stopReason: "toolUse" });
+				},
+				context => {
+					modelSawBody = JSON.stringify(context.messages).includes(body);
+					return fauxAssistantMessage("done");
+				},
+			]);
+			await session.prompt("Inspect the synthetic mailbox.", { source: "rpc" });
+			const results = session.messages.filter(message => message.role === "toolResult");
+			const contents = JSON.stringify(results.map(result => result.content));
+			assert.equal(declared.includes("codemode"), mode !== "inactive");
+			assert.equal(declared.includes("subagent_check"), mode !== "only");
+			assert.equal(aborted, scenario === "cancel");
+			assert.ok(check, contents);
+			assert.equal(check.failed, false);
+			assert.equal(check.nested, nested);
+			assert.equal(check.payload, body);
+			assert.ok(check.text.includes(body));
+			assert.ok(lease.mock.calls.some(({ arguments: [target, op] }) => target === item && op === "check"));
+			const returned = !nested || scenario === "success";
+			assert.equal(modelSawBody, returned);
+			assert.equal(contents.includes(body), returned);
+			if (!nested) {
+				assert.match(check.text, /REQUIRED:.*subagent_decide/);
+				assert.equal(item.meta.unread, false);
+				assert.equal(item.meta.readMailbox, before.dispatchId);
+				assert.equal(candidates.mock.calls[0]?.arguments[0], item);
+			} else {
+				assert.equal(outerError, scenario !== "success");
+				if (scenario === "failure") assert.match(contents, /outer failure/);
+				assert.match(check.text, /preview only/i);
+				assert.doesNotMatch(check.text, /REQUIRED:|dropped automatically/);
+				assert.equal(persist.mock.callCount(), 0);
+				assert.deepEqual(item.meta, before);
+				assert.equal(candidates.mock.callCount(), 0);
 			}
 		});
-		const params = { instance: item.meta.id };
-		const code = `const result = await tools.subagent_check(${JSON.stringify(params)});
-			if (!result.includes('fixture-mailbox-' + 'body')) throw Error('missing result');
-			throw Error('outer failure');`;
-		const call = nested ? fauxToolCall("codemode", { code }) : fauxToolCall("subagent_check", params);
-		faux.setResponses([
-			context => {
-				declared = getCurrentTools(context.messages).map(tool => tool.name);
-				return fauxAssistantMessage(call, { stopReason: "toolUse" });
-			},
-			context => {
-				modelSawBody = JSON.stringify(context.messages).includes(body);
-				return fauxAssistantMessage("done");
-			},
-		]);
-		await session.prompt("Inspect the synthetic mailbox.", { source: "rpc" });
-		const results = session.messages.filter(message => message.role === "toolResult");
-		const contents = JSON.stringify(results.map(result => result.content));
-		const sweep = candidates.mock.calls.some(entry => entry.arguments[0] === item);
-		t.diagnostic(JSON.stringify({
-			declared: declared.filter(name => ["codemode", "subagent_check"].includes(name)),
-			nestedRead, outerError, aborted, requests: faux.state.callCount, modelSawBody,
-			toolContentHasBody: contents.includes(body), unread: item.meta.unread, sweep,
-		}));
-		assert.equal(declared.includes("codemode"), nested);
-		assert.equal(declared.includes("subagent_check"), scenario !== "only failure");
-		assert.equal(aborted, scenario === "cancel");
-		assert.equal(nestedRead, nested, contents);
-		if (!nested) {
-			assert.ok(modelSawBody && sweep, "a direct check exposes the result and reaches sweep admission");
-		} else {
-			assert.ok(!modelSawBody && !contents.includes(body), "nested tool output is not an independent model result");
-			if (scenario !== "cancel") assert.match(contents, /outer failure/);
+	}
+}
+
+test("a subsequent direct check consumes the same result independently of its preview", async t => {
+	const { session, faux, item, script, direct, candidates, persist } = await resultHost(t, "on");
+	const payload = JSON.stringify({ summary: "first line\nsecond line", count: 3 }, null, 2);
+	item.finalOutput = payload;
+	const reads: { nested: boolean; unread?: boolean; output: string }[] = [];
+	session.subscribe(event => {
+		if (event.type !== "tool_execution_end" || event.toolName !== "subagent_check") return;
+		reads.push({
+			nested: event.parentToolCallId !== undefined,
+			unread: item.meta.unread,
+			output: event.result.details?.finalOutput,
+		});
+	});
+	faux.setResponses([
+		fauxAssistantMessage(script(), { stopReason: "toolUse" }),
+		fauxAssistantMessage(direct(), { stopReason: "toolUse" }),
+		fauxAssistantMessage("done"),
+	]);
+	await session.prompt("Preview, then check directly.", { source: "rpc" });
+	assert.deepEqual(reads, [
+		{ nested: true, unread: true, output: payload },
+		{ nested: false, unread: false, output: payload },
+	]);
+	assert.equal(persist.mock.callCount(), 1);
+	assert.equal(candidates.mock.callCount(), 1);
+});
+
+test("a preview cannot bypass the check lease or disclose a rejected mailbox", async t => {
+	const { session, faux, item, script, lease, persist, candidates } = await resultHost(t, "only");
+	lease.mock.mockImplementation(() => { throw new Error("synthetic lease lost"); });
+	faux.setResponses([fauxAssistantMessage(script(), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+	await session.prompt("Inspect the unavailable result.", { source: "rpc" });
+	const messages = JSON.stringify(session.messages);
+	assert.match(messages, /synthetic lease lost/);
+	assert.ok(!messages.includes(body));
+	assert.equal(item.meta.unread, true);
+	assert.equal(persist.mock.callCount(), 0);
+	assert.equal(candidates.mock.callCount(), 0);
+});
+
+for (const state of ["read", "kept", "recovered"] as const) {
+	test(`a script preserves an existing ${state} mailbox and its sweep eligibility`, async t => {
+		const { session, faux, script, item, candidates, persist } = await resultHost(t, "on");
+		if (state !== "read") item.meta.status = state;
+		if (state !== "recovered") {
+			item.meta.unread = false;
+			item.meta.readMailbox = item.meta.dispatchId;
 		}
-		instances.clear();
+		const before = { ...item.meta };
+		faux.setResponses([fauxAssistantMessage(script(), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+		await session.prompt("Inspect the existing result.", { source: "rpc" });
+		assert.ok(JSON.stringify(session.messages).includes(body));
+		assert.deepEqual(item.meta, before);
+		assert.equal(persist.mock.callCount(), 0);
+		assert.equal(candidates.mock.callCount(), state === "read" ? 1 : 0);
 	});
 }
 
