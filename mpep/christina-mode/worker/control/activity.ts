@@ -14,6 +14,7 @@ import {
 	sanitizeControlText, truncateLine, type ChristinaWorkerHooks, type WorkerActivityItem, type WorkerMeta, type WorkerStatus,
 } from "../types.ts";
 
+const TEXT_PREVIEW_LIMIT = 200;
 const MAX_STATS_HYDRATION_RETRIES = 6;
 const HEARTBEAT_FAILURE = "Worker stopped responding to RPC health probes.";
 
@@ -109,9 +110,12 @@ export class WorkerActivity {
 	private heartbeatProbe?: object;
 	private silenceWarnedForRun = false;
 	private currentTextItem = "";
+	private previewComplete = false;
 	recentItems: WorkerActivityItem[] = [];
 	finalOutput = "";
-	lastMessages: unknown;
+	// Keep the terminal error in the existing retry/reset shape, never a
+	// reference to the RPC batch, its assistant object or any content blocks.
+	lastMessages: [{ role: "assistant"; stopReason: "error"; errorMessage: string; content: [] }] | undefined;
 	contextTokens: number | null = 0;
 	contextWindow: number | undefined;
 	turns = 0;
@@ -464,6 +468,32 @@ export class WorkerActivity {
 		return values.length === 1 ? latest : `${latest} (+${values.length - 1} more)`;
 	}
 
+	private resetTextPreview(): void {
+		this.currentTextItem = "";
+		this.previewComplete = false;
+	}
+
+	/** Match truncateLine's UTF-16 and LF semantics. A line of exactly 200
+	 * units still fits, so wait for one more non-LF unit before truncating.
+	 * Copy only those units: a substring of one large delta can retain its
+	 * entire backing string. WorkerTasks obtains the full report separately. */
+	private appendTextPreview(delta: string): void {
+		if (this.previewComplete) return;
+		for (let i = 0; i < delta.length; i++) {
+			const unit = delta[i];
+			if (unit === "\n") {
+				this.previewComplete = true;
+				return;
+			}
+			this.currentTextItem += unit;
+			if (this.currentTextItem.length > TEXT_PREVIEW_LIMIT) {
+				this.currentTextItem = truncateLine(this.currentTextItem, TEXT_PREVIEW_LIMIT);
+				this.previewComplete = true;
+				return;
+			}
+		}
+	}
+
 	handleRpcEvent(client: ChristinaRpcClient, event: { type: string; [key: string]: unknown }): void {
 		// Pi can resume before the post-compaction get_state reply. Routed requests
 		// may even compact after turn_start, just before the assistant starts.
@@ -493,7 +523,7 @@ export class WorkerActivity {
 				this.activeTools.clear();
 				this.retryAttempt = undefined;
 				this.retryReason = undefined;
-				this.currentTextItem = "";
+				this.resetTextPreview();
 				this.finalOutput = "";
 				this.lastMessages = undefined;
 				this.port.meta().lastError = undefined;
@@ -545,20 +575,17 @@ export class WorkerActivity {
 				this.touchHeartbeat();
 				const delta = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
 				if (delta?.type === "text_delta" && typeof delta.delta === "string") {
-					this.currentTextItem += delta.delta;
-					const last = this.recentItems[this.recentItems.length - 1];
-					if (last?.type === "text") {
-						last.text = truncateLine(this.currentTextItem, 200);
-					} else {
-						this.pushActivity({ type: "text", text: truncateLine(this.currentTextItem, 200) });
-					}
+					this.appendTextPreview(delta.delta);
+					const last = this.recentItems.at(-1);
+					if (last?.type === "text") last.text = this.currentTextItem;
+					else this.pushActivity({ type: "text", text: this.currentTextItem });
 					this.port.hooks.onStateChange();
 				}
 				break;
 			}
 			case "tool_execution_start": {
 				this.touchHeartbeat();
-				this.currentTextItem = "";
+				this.resetTextPreview();
 				const toolName = String(event.toolName ?? "tool");
 				const args = (event.args ?? {}) as Record<string, unknown>;
 				const summary = formatToolCallSummary(toolName, args);
@@ -638,7 +665,10 @@ export class WorkerActivity {
 			case "agent_end": {
 				this.touchHeartbeat();
 				this.activeTools.clear();
-				this.lastMessages = event.messages;
+				const error = terminalStopError(event.messages);
+				this.lastMessages = error === undefined ? undefined : [
+					{ role: "assistant", stopReason: "error", errorMessage: error, content: [] },
+				];
 				this.tasks.agentEnded(event.messages);
 				this.sawAgentEnd = true;
 				this.updateUsageFromMessages(event.messages);
@@ -804,7 +834,7 @@ export class WorkerActivity {
 		this.checkReplacement = false;
 		const previous = this.tasks.boundary(input, completedAt);
 		if (!previous) return;
-		this.currentTextItem = "";
+		this.resetTextPreview();
 		this.touchHeartbeat();
 		// A delivered follow-up owns the worker now. Never route a late reply
 		// into it or publish the previous task's waiting text as a report.
@@ -832,7 +862,7 @@ export class WorkerActivity {
 		if (stop === "failed" && !aborted) task.error ??= "Requested compaction did not resume the task.";
 		// During retry backoff the last assistant still describes the failed attempt.
 		// Only a confirmed full abort supersedes it, never abort_retry or intent alone.
-		// settledResult() is a snapshot; retain the original messages and retry log.
+		// Change only the settlement snapshot, not the terminal error or retry log.
 		if (this.abortRequested && reportedAborted === true && this.retryAttempt !== undefined) {
 			task.error = undefined;
 		}
@@ -1033,13 +1063,13 @@ export class WorkerActivity {
 		this.invalidateSettlement();
 		if (clearOutput) {
 			// Leave real activity intact if a session_tree handler already started a new turn.
-			if (this.status === "error" && this.port.meta().lastError === terminalStopError(this.lastMessages)) {
+			if (this.status === "error" && this.port.meta().lastError === this.lastMessages?.[0].errorMessage) {
 				this.port.meta().lastError = undefined;
 				this.setStatus("idle");
 			}
 			this.lastMessages = undefined;
 			this.finalOutput = "";
-			this.currentTextItem = "";
+			this.resetTextPreview();
 			this.recentItems = [];
 		}
 		this.contextTokens = null;
