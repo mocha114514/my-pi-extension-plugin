@@ -1,16 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { COMPACTION_HANDOFF, type CompactionHandoff, type CompactionRequest } from "../../shared/compaction-request.ts";
 import { SteerReceipts } from "../../shared/steer-receipts.ts";
+import { NOTICE_TYPE, QueuedNotices, type Notice, type SubagentNoticeGuard } from "./queued-notices.ts";
+
+export type { SubagentNoticeGuard } from "./queued-notices.ts";
 
 const REQUEST_COMPACTION = "request_compaction";
-const NOTICE_TYPE = "mpep-subagent-notice";
-
-export interface SubagentNoticeGuard {
-	key: string;
-	isLive(): boolean;
-}
-
-type Notice = { content: string; guard?: SubagentNoticeGuard };
 
 // Pi 1.11 omits a recoverable length response *before* trying to prepare
 // compaction. If preparation returns nothing, neither compaction hook fires.
@@ -41,6 +36,7 @@ export function installSubagentNotices(
 	let treeTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const steers = new SteerReceipts<Notice>();
+	const queued = new QueuedNotices();
 	const send = (notices: Notice[]) => {
 		try {
 			const context = getContext();
@@ -54,6 +50,7 @@ export function installSubagentNotices(
 			// Active steers enqueue synchronously; idle triggers and silent appends
 			// do not use the clearable queue and must never be replayed here.
 			if (ticket) {
+				queued.track(ticket, notices);
 				for (const notice of notices) steers.track(ticket, notice, notice.guard?.key);
 			}
 		} catch {
@@ -92,6 +89,7 @@ export function installSubagentNotices(
 	let pendingLength: { entryId?: string; leaf?: string; recovering?: boolean } | undefined;
 	const finishProjection = (context: ExtensionContext, accepted: boolean) => {
 		pendingLength = undefined;
+		queued.finish(accepted);
 		if (accepted) steers.finishProjection("stop");
 		else steers.deferProjection();
 		finishRecoveryProjection?.(context, accepted);
@@ -103,6 +101,7 @@ export function installSubagentNotices(
 		finishProjection(context, !retry);
 	};
 	pi.on("message_end", ({ message }, context) => {
+		if (message.role === "custom") return queued.consume(message);
 		if (message.role !== "assistant" || !getContext()) return;
 		if (message.stopReason === "length") pendingLength = {};
 		else finishProjection(context, message.stopReason !== "error" && message.stopReason !== "aborted");
@@ -121,22 +120,15 @@ export function installSubagentNotices(
 	});
 	pi.on("context", (event, context) => {
 		resolveLength(context);
-		if (!steers.size || !getContext()) return;
-		const lines: string[] = [];
-		for (const notice of steers.projectMissing()) {
-			if (!notice.guard || notice.guard.isLive()) lines.push(notice.content);
-		}
-		// Request-only: no extra turn on interruption and no new history entry.
-		if (!lines.length) return;
-		return {
-			messages: [...event.messages, {
-				role: "custom" as const,
-				customType: NOTICE_TYPE,
-				display: false,
-				content: lines.join("\n"),
-				timestamp: Date.now(),
-			}],
-		};
+		if (!getContext()) return;
+		const missing = steers.projectMissing().filter(row => !row.guard || row.guard.isLive());
+		const messages = queued.project(event.messages, missing);
+		if (messages !== event.messages) return { messages };
+	});
+	pi.on("context_with_system", event => {
+		if (!getContext()) return;
+		const messages = queued.project(event.messages);
+		if (messages !== event.messages) return { messages };
 	});
 
 	// Boundary compaction drafts do not emit session_compact. Observe (never
@@ -300,6 +292,7 @@ export function installSubagentNotices(
 		interTurn = undefined;
 		compactionInFlight = false;
 		steers.clear();
+		queued.clear();
 		held.clear();
 	};
 	return { queue, clear };
