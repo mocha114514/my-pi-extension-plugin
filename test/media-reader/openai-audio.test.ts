@@ -117,6 +117,37 @@ test("Responses keeps interleaved client video and metadata pairs outside ordina
 	assert.equal(applyResponsesAudio(collision, ordinary), collision);
 });
 
+test("Responses crosses only known hosted items within a video and audio batch", () => {
+	const read = { type: "function_call", name: "read_media", call_id: "call_read", id: readId.split("|")[1] };
+	const web = { type: "web_search_call", id: "ws_1", status: "completed" };
+	const image = { type: "image_generation_call", id: "ig_1", status: "completed", result: "mock" };
+	const video = { type: "video_read_call", execution: "client", call_id: "video", video_id: "vid" };
+	const result = { type: "function_call_output", call_id: "call_read", output: "audio" };
+	const videoResult = { type: "video_read_call_output", execution: "client", call_id: "video", output: {} };
+	const slots = [[plan[0][0]]];
+	const input = [read, image, video, web, videoResult, result];
+	const original = structuredClone(input);
+	assert.deepEqual(applyResponsesAudio({ input }, slots), { input: [
+		read, image, video, web, videoResult,
+		{ ...result, output: [
+			{ type: "input_text", text: "audio" },
+			{ type: "input_audio", audio_url: "data:audio/wav;base64,AQI=" },
+		] },
+	] });
+	assert.deepEqual(input, original);
+
+	for (const boundary of [
+		{ ...image, type: "unknown_call" }, { ...web, execution: "client" }, { ...web, call_id: "call_read" },
+		{ role: "user", content: [] }, { type: "message", role: "assistant", content: [] },
+		{ type: "unknown", role: "assistant" }, { type: "configuration_update" },
+	]) {
+		const payload = { input: [read, image, boundary, video, web, videoResult, result] };
+		assert.equal(applyResponsesAudio(payload, slots), payload);
+	}
+	const collision = { input: [read, image, video, web, { ...videoResult, call_id: "call_read" }, result] };
+	assert.equal(applyResponsesAudio(collision, slots), collision);
+});
+
 test("Chat uses Pi's replay IDs and inserts one labeled user attachment after all tools, preserving images and user text", () => {
 	const { model, context, options } = fixture();
 	const compat = { requiresToolResultName: true } as Parameters<typeof convertMessages>[2];

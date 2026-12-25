@@ -103,6 +103,16 @@ function isResult(item: Item, protocol: Protocol): boolean {
 		&& (item.type === "video_read_call_output" || item.type === "video_metadata_call_output");
 }
 
+// The video bridge replays raw hosted items between client calls. Only known
+// server outputs are slot-free; a message or unknown item ends the call span.
+function isSlotFreeOutput(item: Item): boolean {
+	if (item.role !== undefined || item.call_id !== undefined ||
+		(item.execution !== undefined && item.execution !== "server")) return false;
+	if (item.type === "reasoning") return true;
+	if (typeof item.id !== "string" || !item.id) return false;
+	return item.type === "web_search_call" || item.type === "image_generation_call";
+}
+
 function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 	const batches: Batch[] = [];
 	for (let i = 0; i < items.length; i++) {
@@ -120,7 +130,7 @@ function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 				const next = items[start];
 				if (isResponsesCall(next)) calls.push(next);
 				else if (isVideoCall(next)) videoCalls.push(next);
-				else if (next.role !== "assistant" && next.type !== "reasoning") break;
+				else if (!isSlotFreeOutput(next)) break;
 			}
 		}
 		let end = start;
