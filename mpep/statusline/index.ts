@@ -5,7 +5,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { t } from "../shared/i18n/index.ts";
+import { getLocale, t } from "../shared/i18n/index.ts";
 import { setEditorStatusSlot } from "../shared/editor/status-row.ts";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { showGitPreview } from "./git/preview.ts";
@@ -17,6 +17,7 @@ import {
 	GitStatusTracker,
 	type GitStatusDisplay,
 	type GitStatusSnapshot,
+	type GitStatusSource,
 	type GitStatusToken,
 } from "../shared/git/status.ts";
 
@@ -31,8 +32,8 @@ const ORANGE = "\x1b[38;5;214m"; // Context warning (>80%)
 const RED_BRIGHT = "\x1b[91m"; // Context danger (>95%) and git merge conflicts
 const RESET = "\x1b[0m";
 
-/** Repaint cadence for the token/context counters; independent of the git probe. */
-const REFRESH_INTERVAL_MS = 1000;
+/** Reconcile asynchronous changes that have no dedicated extension event. */
+const CHECK_INTERVAL_MS = 1000;
 /** How often the git area re-probes on its own. A round ending or a single click skips the wait. */
 const GIT_REFRESH_INTERVAL_MS = 10_000;
 /** How long the "refreshed" marker stays visible after an on-demand refresh. */
@@ -101,8 +102,11 @@ function buildDivergenceTokens(snapshot: GitStatusSnapshot): GitStatusToken[] {
 
 export default function (pi: ExtensionAPI) {
 	if (!isPluginEnabled("statusline")) return;
-	/** Tracker of the currently mounted footer; null while the statusline is unmounted. */
-	let activeTracker: GitStatusTracker | null = null;
+	registerStatusline(pi);
+}
+
+export function registerStatusline(pi: ExtensionAPI, source?: GitStatusSource) {
+	let active: { tracker: GitStatusTracker; dispose(): void } | undefined;
 	const sessionUsage = createSessionUsageCache();
 	const modelStatus = createModelStatusCache();
 	const billingLabel = installRadiusBilling(pi);
@@ -119,13 +123,33 @@ export default function (pi: ExtensionAPI) {
 			let gitRegion: { start: number; end: number } | null = null;
 			let closePreview: (() => void) | undefined;
 
+			let disposed = false;
+			let markerTimer: ReturnType<typeof setTimeout> | undefined;
+			let markedAt = 0;
+			let gitState = JSON.stringify([ctx.cwd, null]);
 			const tracker = new GitStatusTracker({
+				source,
 				intervalMs: GIT_REFRESH_INTERVAL_MS,
 				getCwd: () => ctx.cwd,
-				onUpdate: () => tui.requestRender(),
+				onUpdate() {
+					if (disposed) return;
+					// Probes return a new object even when all visible counters are unchanged.
+					const next = JSON.stringify([tracker.getProjectRoot(ctx.cwd), tracker.getSnapshot()]);
+					const refreshedAt = tracker.getLastManualRefreshAt();
+					if (next === gitState && refreshedAt === markedAt) return;
+					gitState = next;
+					if (refreshedAt !== markedAt) {
+						markedAt = refreshedAt;
+						clearTimeout(markerTimer);
+						markerTimer = setTimeout(() => {
+							markerTimer = undefined;
+							if (!disposed) tui.requestRender();
+						}, GIT_REFRESH_MARKER_MS);
+						markerTimer.unref();
+					}
+					tui.requestRender();
+				},
 			});
-			activeTracker = tracker;
-			tracker.start();
 
 			const modelSlot = setEditorStatusSlot(
 				ui,
@@ -152,21 +176,48 @@ export default function (pi: ExtensionAPI) {
 				tracker.refresh();
 			});
 
-			// Repaint once per second so asynchronous token and git readings become visible.
-			const refreshTimer = setInterval(() => {
+			// Compare against the last painted values, not the last poll: a transient
+			// change might have been rendered and then reverted between ticks.
+			// The model cache also tracks session, leaf and routed context-window changes.
+			const readInputs = () => {
+				const status = modelStatus.read(ctx);
+				const sessionName = ctx.sessionManager.getSessionName();
+				const billing = billingLabel(ctx);
+				const extStatuses = footerData.getExtensionStatuses();
+				const keys: unknown[] = [
+					status, sessionName, billing, ctx.cwd, getLocale(),
+					status.selected?.id, status.selected?.provider, status.selected?.reasoning,
+					ctx.thinkingLevel, footerData.getAvailableProviderCount() > 1,
+				];
+				// Pi mutates its status map in place.
+				for (const [key, value] of extStatuses) keys.push(key, value);
+				return { status, sessionName, billing, extStatuses, keys };
+			};
+			let painted: unknown[] | undefined;
+			const checkTimer = setInterval(() => {
+				if (disposed || !painted) return;
+				const { keys } = readInputs();
+				if (keys.length === painted.length && painted.every((value, i) => value === keys[i])) return;
+				painted = undefined;
 				tui.requestRender();
-			}, REFRESH_INTERVAL_MS);
-			refreshTimer.unref();
+			}, CHECK_INTERVAL_MS);
+			checkTimer.unref();
 
+			const dispose = () => {
+				if (disposed) return;
+				disposed = true;
+				clearInterval(checkTimer);
+				clearTimeout(markerTimer);
+				closePreview?.();
+				tracker.stop();
+				if (active?.tracker === tracker) active = undefined;
+				unsubBranch();
+				modelSlot.dispose();
+			};
+			active = { tracker, dispose };
+			tracker.start();
 			return {
-				dispose() {
-					closePreview?.();
-					tracker.stop();
-					if (activeTracker === tracker) activeTracker = null;
-					unsubBranch();
-					clearInterval(refreshTimer);
-					modelSlot.dispose();
-				},
+				dispose,
 				invalidate() {},
 				render(width: number): string[] {
 					// ── 1. Aggregate cumulative tokens and cost from the whole session ──
@@ -189,7 +240,9 @@ export default function (pi: ExtensionAPI) {
 					const cumulativeStr = tokenParts.length > 0 ? tokenParts.join(" ") : "↑0 ↓0";
 
 					// ── 2. Context window stats (compact k format with alert colors) ──
-					const contextUsage = modelStatus.read(ctx).context;
+					const { status, sessionName, billing, extStatuses, keys } = readInputs();
+					painted = keys;
+					const contextUsage = status.context;
 					const usedTokens = contextUsage?.tokens;
 					const maxTokens = contextUsage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 					const pct = contextUsage?.percent;
@@ -207,12 +260,11 @@ export default function (pi: ExtensionAPI) {
 					}
 
 					// ── 3. Line 1: project root [• session name]          git (right) ──
-					const sessionName = ctx.sessionManager.getSessionName();
 					const line1Left = sessionName
 						? `${GREEN}${tracker.getProjectRoot(ctx.cwd)}${RESET} ${GRAY}•${RESET} ${BLUE}${sessionName}${RESET}`
 						: `${GREEN}${tracker.getProjectRoot(ctx.cwd)}${RESET}`;
 					const snapshot = tracker.getSnapshot();
-					const markerVisible = Date.now() - tracker.getLastManualRefreshAt() < GIT_REFRESH_MARKER_MS;
+					const markerVisible = markerTimer !== undefined;
 					const gitText = buildGitText(
 						snapshot ? formatGitStatus(snapshot, t("status.gitDetached")) : null,
 						snapshot ? buildDivergenceTokens(snapshot) : [],
@@ -229,7 +281,6 @@ export default function (pi: ExtensionAPI) {
 						`${YELLOW}${cacheParts.join(" ")}${RESET}`,
 						`${contextColor}${contextText}${RESET}`,
 					];
-					const billing = billingLabel(ctx);
 					if (cost || billing) {
 						usageParts.push(`${YELLOW}$${cost.toFixed(3)}${billing ? ` ${billing}` : ""}${RESET}`);
 					}
@@ -241,7 +292,6 @@ export default function (pi: ExtensionAPI) {
 					const lines = [line1, line2];
 
 					// Support text set by other extensions via ctx.ui.setStatus
-					const extStatuses = footerData.getExtensionStatuses();
 					if (extStatuses.size > 0) {
 						const sorted = Array.from(extStatuses.entries())
 							.sort(([a], [b]) => a.localeCompare(b))
@@ -276,12 +326,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// An append followed by navigation can restore the cached leaf before a render.
+	pi.on("session_shutdown", () => active?.dispose());
 	pi.on("session_tree", invalidateStats);
 	pi.on("session_compact", invalidateStats);
 	pi.on("model_select", modelStatus.invalidate);
 
 	// A finished round usually means files just changed, so probe without waiting for the next poll.
 	pi.on("agent_settled", () => {
-		activeTracker?.refresh();
+		active?.tracker.refresh();
 	});
 }
