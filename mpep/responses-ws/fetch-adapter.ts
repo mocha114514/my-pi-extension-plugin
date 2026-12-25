@@ -349,18 +349,20 @@ function payloadOf(
 	return undefined;
 }
 
-// A failed response travels as data, not as an SDK exception. Pi can display
-// error.code/message or incomplete_details.reason. Scrub only diagnostics,
-// preserving the original event, response ID, output items and terminal type.
+// Pi uses these protocol values to classify the stop. A short credential can
+// match part of an enum; only free-form diagnostic values need scrubbing.
+const stopReasons = new Set(["max_output_tokens", "content_filter", "max_messages", "steered"]);
+
 function scrubDiagnostic(value: object | null | undefined, lease: WsLease) {
 	if (!value) return value;
-	return Object.fromEntries(Object.entries(value).map(([key, field]) => [
-		key, typeof field === "string" ? lease.redactErrorMessage(field) : field,
-	]));
+	return Object.fromEntries(Object.entries(value).map(([key, field]) => {
+		if (typeof field !== "string" || (key === "reason" && stopReasons.has(field))) return [key, field];
+		return [key, lease.redactErrorMessage(field)];
+	}));
 }
 
 function sseFrame(message: ResponseMessage, lease: WsLease): string {
-	if (message.type === "response.failed" && message.response) {
+	if ((message.type === "response.failed" || message.type === "response.incomplete") && message.response) {
 		const response = {
 			...message.response,
 			error: scrubDiagnostic(message.response.error, lease),

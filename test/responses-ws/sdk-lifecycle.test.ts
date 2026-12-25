@@ -62,7 +62,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
         return socket;
     });
 
-    function request() {
+    function request(apiKey = "offline-test-token") {
         const fetch = createWsFetch(pool, {
             provider: model.provider, sessionId: "fixture", signal: owner.signal, env: { no_proxy: "*" },
         }, async () => {
@@ -70,7 +70,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
             throw new Error("Unexpected HTTP fallback");
         });
         return streamSimple(model, normalizeContext({ messages: [] }), {
-            apiKey: "offline-test-token", signal: owner.signal, maxRetries: 0, fetch,
+            apiKey, signal: owner.signal, maxRetries: 0, fetch,
             onProviderStreamEvent: event => { events.push(event); },
         }).result();
     }
@@ -116,6 +116,29 @@ test("WS SDK: nested and flat refusals keep Pi's provider retry classification",
         }
     }
     assert.equal(f.counts.http, 0);
+});
+
+test("WS SDK: scrub incomplete diagnostics but preserve Pi stop reasons and output", async t => {
+    const incomplete = (reason: string) => ({
+        type: "response.incomplete", response: {
+            id: "resp_1", status: "incomplete", incomplete_details: { reason },
+            output: [{ type: "message", id: "msg_1", content: [{ type: "output_text", text: "offline-test-token" }] }],
+        },
+    });
+    const f = await fixture(t, incomplete("rejected offline-test-token"));
+    const rejected = await f.request();
+    assert.equal(rejected.errorMessage, "Response incomplete: rejected [redacted]");
+    assert.equal(rejected.rawStopReason, "incomplete.rejected [redacted]");
+    assert.deepEqual(f.events, [incomplete("rejected [redacted]")]);
+
+    // Even a short credential matching part of an enum must not change Pi's classification.
+    for (const reason of ["max_output_tokens", "content_filter", "max_messages", "steered"]) {
+        f.frames.splice(0, f.frames.length, incomplete(reason));
+        const message = await f.request(reason.split("_")[0]);
+        assert.equal(message.rawStopReason, `incomplete.${reason}`);
+        assert.equal(message.stopReason, reason === "max_output_tokens" ? "length" : "error");
+        assert.deepEqual(f.events.at(-1), incomplete(reason));
+    }
 });
 
 test("WS SDK: scrub failed terminal errors without changing normal output", async t => {
