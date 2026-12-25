@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { watchEditorDrag, type EditorBox, type SelectionPoint } from "./editor-reflow.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
 import {
 	editorPadding,
@@ -17,11 +18,12 @@ const PASTE_MARKER = /^\[paste #\d+(?: (?:\+\d+ lines|\d+ chars))?\]$/;
 const BAR_CURSOR = "\x1b[5 q";
 const DEFAULT_CURSOR = "\x1b[0 q";
 
-type SelectionPoint = { row: number; col: number; boundary?: boolean; scrollView?: object };
 type NativeSelection = { start: SelectionPoint; end: SelectionPoint };
 
 // Pi exposes resetting and copying, but not selection coordinates or pre-insertion hooks.
 interface NativeSelectionReader {
+	selectionAnchor?: SelectionPoint;
+	selectionFocus?: SelectionPoint;
 	getSelectionBounds?(): NativeSelection | undefined;
 	getActiveSelectionText?(): string | undefined;
 }
@@ -33,6 +35,7 @@ interface SelectionLayout extends VisualLayout {
 }
 
 interface EditorInsertionInternals extends VisualEditor {
+	getPaddingX(): number;
 	isInPaste: boolean;
 	pasteBuffer: string;
 	pasteCounter: number;
@@ -70,11 +73,6 @@ interface ClipboardRequest {
 
 const clipboardContext = new AsyncLocalStorage<ClipboardRequest>();
 
-interface EditorBox {
-	rect: { x: number; y: number; width: number; height: number };
-	lineOffset?: number;
-}
-
 interface EditorRange {
 	startLine: number;
 	startCol: number;
@@ -107,6 +105,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	private internalSelection: InternalSelection | null = null;
 	private latestClipboardRequest: symbol | undefined;
 	private pasteReplacement?: { range: EditorRange; previousCounter: number };
+	private stopDrag?: () => void;
 	private version = 0;
 	private disposed = false;
 
@@ -205,6 +204,7 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	dispose(): void {
 		this.disposed = true;
+		if (this.stopDrag) this.resetNativeEditorSelection();
 		this.cancelExit();
 		this.internalSelection = null;
 		this.latestClipboardRequest = undefined;
@@ -224,7 +224,10 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	private resetNativeEditorSelection(): void {
 		const selection = this.selectionTui.getSelectionBounds?.();
-		if (selection && this.editorBoxFor(selection)) this.selectionTui.resetTextSelection?.();
+		if (this.stopDrag || (selection && this.editorBoxFor(selection))) {
+			this.stopDrag?.();
+			this.selectionTui.resetTextSelection?.();
+		}
 	}
 
 	// Only trust an actual editor hit. Matching a selected substring elsewhere
@@ -382,6 +385,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	 */
 	private clearActiveSelection(): void {
 		this.internalSelection = null;
+		this.stopDrag?.();
 		this.selectionTui.resetTextSelection?.();
 		this.tui.requestRender();
 	}
@@ -494,6 +498,17 @@ export class StylizedDesignEditor extends CustomEditor {
 		return col;
 	}
 
+	private selectionIdentity(range: EditorRange | null): NativeSelection | undefined {
+		const tui = this.selectionTui;
+		// Chip expansion can replace the displayed points and soft wraps can
+		// change native copy text. Check the raw gesture plus the exact buffer
+		// range instead; leave transcript and Ctrl+A validation unchanged.
+		if (range && !this.internalSelection && tui.selectionAnchor && tui.selectionFocus) {
+			return { start: tui.selectionAnchor, end: tui.selectionFocus };
+		}
+		return tui.getSelectionBounds?.();
+	}
+
 	private snapshotSelection(range: EditorRange | null): SelectionSnapshot {
 		return {
 			version: this.version,
@@ -501,8 +516,8 @@ export class StylizedDesignEditor extends CustomEditor {
 			buffer: this.getText(),
 			expandedBuffer: this.getExpandedText(),
 			internal: this.internalSelection,
-			native: this.selectionTui.getSelectionBounds?.(),
-			nativeText: this.selectionTui.getActiveSelectionText?.(),
+			native: this.selectionIdentity(range),
+			nativeText: range && !this.internalSelection ? undefined : this.selectionTui.getActiveSelectionText?.(),
 			range,
 		};
 	}
@@ -512,10 +527,10 @@ export class StylizedDesignEditor extends CustomEditor {
 		if (cursor.line !== snapshot.cursor.line || cursor.col !== snapshot.cursor.col) return false;
 		if (this.disposed || snapshot.version !== this.version || snapshot.buffer !== this.getText() ||
 			snapshot.expandedBuffer !== this.getExpandedText() || snapshot.internal !== this.internalSelection) return false;
-		const native = this.selectionTui.getSelectionBounds?.();
-		if (native?.start !== snapshot.native?.start || native?.end !== snapshot.native?.end ||
-			this.selectionTui.getActiveSelectionText?.() !== snapshot.nativeText) return false;
 		const before = snapshot.range;
+		const native = this.selectionIdentity(before);
+		if (native?.start !== snapshot.native?.start || native?.end !== snapshot.native?.end) return false;
+		if ((!before || this.internalSelection) && this.selectionTui.getActiveSelectionText?.() !== snapshot.nativeText) return false;
 		const now = this.getActiveEditorRange();
 		if (!before || !now) return before === now;
 		return before.startLine === now.startLine && before.startCol === now.startCol &&
@@ -584,6 +599,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		super.handleInput(data);
 		if (internal === this.internalSelection) this.clearInternalSelection();
 		if (inEditor && this.selectionTui.getSelectionBounds?.()?.start === native?.start) {
+			this.stopDrag?.();
 			this.selectionTui.resetTextSelection?.();
 		}
 	}
@@ -717,11 +733,23 @@ export class StylizedDesignEditor extends CustomEditor {
 			}
 			return baseResult;
 		}
-		// Press/drag/release stay unhandled for the renderer's native selection, but a fresh press
-		// still collapses the internal selection.
-		if (event.type === "press") this.clearInternalSelection();
-		if (event.type !== "wheel" || !event.wheelDelta) return undefined;
-		return this.scrollByWheel(event.wheelDelta);
+		if (event.type === "wheel" && event.wheelDelta) return this.scrollByWheel(event.wheelDelta);
+		if (event.type !== "press") return;
+		this.clearInternalSelection();
+		if (event.button !== "left") return;
+
+		// Pi creates its native anchor after dispatch. Observe an editor body
+		// press without consuming it or taking over clicks and transcript drags.
+		this.stopDrag?.();
+		const box = this.editorBox();
+		if (!box) return;
+		const y = event.screenY - box.rect.y + (box.lineOffset ?? 0);
+		if (y < 1 || y > this.insertionInternals.renderedVisibleLineCount) return;
+		this.stopDrag = watchEditorDrag(
+			this.tui, this.insertionInternals, box,
+			root => this.findComponentBox(root, this),
+			() => { this.stopDrag = undefined; },
+		);
 	}
 
 	/**

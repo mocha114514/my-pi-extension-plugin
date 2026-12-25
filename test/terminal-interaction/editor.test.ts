@@ -566,6 +566,221 @@ function highlightedText(row: string): string {
 	return [...row.matchAll(inverse)].map((part) => stripTerminalSequences(part[1]!)).join("");
 }
 
+test("terminal-interaction: reflow keeps the exact occurrence across a width round trip", async t => {
+	const { editor, terminal, draw, copied } = fixture(t, {}, 18);
+	editor.setText("aaaaaaaaaaXYbbbbCDxx");
+	draw();
+	terminal.drag(1, 2, 2);
+	terminal.columns = 12;
+	assert.equal(highlightedText(draw()[2]!), "CD");
+	terminal.input!(ctrlC);
+	await tick();
+	assert.deepEqual(copied, ["CD"]);
+
+	editor.setText("aaaaaaaaaaCDbbbbCDxx");
+	draw();
+	terminal.drag(8, 2, 7);
+	terminal.columns = 18;
+	assert.equal(highlightedText(draw()[2]!), "CD");
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "aaaaaaaaaaCDbbbbZxx");
+});
+
+test("terminal-interaction: rejoining soft rows preserves a one-cell drag but never turns padding into text", t => {
+	const { editor, tui, terminal, draw } = fixture(t, {}, 12);
+	editor.setText("abcdefg hijklm");
+	draw();
+	// The first visual row ends with the space after g. The two cells
+	// beyond it are padding, not the h and i of the next visual row.
+	terminal.drag(9, 1, 10);
+	terminal.columns = 24;
+	draw();
+	assert.equal(tui.hasActiveSelection(), false);
+	terminal.columns = 12;
+	draw();
+	terminal.drag(8, 1, 9);
+	terminal.columns = 24;
+	draw();
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "abcdefgZhijklm");
+});
+
+test("terminal-interaction: reflow maps both cells of Chinese text and preserves a newly wrapped selection", t => {
+	const { editor, terminal, draw } = fixture(t, {}, 32);
+	editor.setText("12345678中甲乙尾");
+	draw();
+	terminal.drag(10, 1, 13); // Second cell of 中 through the first cell of 乙.
+	terminal.columns = 12;
+	const rows = draw();
+	assert.equal(highlightedText(rows[1]!).trimEnd(), "中");
+	// Pi highlights from screen column zero on continuation rows. The
+	// padding is visible in the frame but must never enter the buffer range.
+	assert.equal(highlightedText(rows[2]!), " 甲乙");
+	terminal.input!(bracketed("新"));
+	assert.equal(editor.getText(), "12345678新尾");
+});
+
+function mountMovingDock(tui: TuiAltScreen, editor: Editor) {
+	const chat = new ScrollView(new Text("answer", 0, 0), { primary: true });
+	const dock = new Container();
+	dock.addChild(editor);
+	tui.setLayoutRoot(new VStack([{ component: chat, basis: 0, grow: 1 }, dock]));
+}
+
+test("terminal-interaction: moving the dock keeps the selected line for cut and a fresh drag", async t => {
+	const { editor, tui, terminal, draw, copied } = fixture(t);
+	mountMovingDock(tui, editor);
+	editor.setText("first\nsecond\nthird");
+	draw();
+	terminal.drag(1, 11, 3);
+	terminal.rows--;
+	assert.equal(highlightedText(draw()[10]!), "sec");
+	terminal.input!(ctrlX);
+	await tick();
+	assert.deepEqual(copied, ["sec"]);
+	assert.equal(editor.getText(), "first\nond\nthird");
+	draw();
+	terminal.drag(3, 9, 1);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "Zst\nond\nthird");
+});
+
+test("terminal-interaction: reflow before mouse-up keeps the drag anchor for further motion", t => {
+	const { editor, terminal, draw } = fixture(t, {}, 18);
+	editor.setText("aaaaaaaaaaXYbbbbCDxx");
+	draw();
+	terminal.input!("\x1b[<0;2;3M");
+	terminal.input!("\x1b[<32;3;3M");
+	terminal.columns = 12;
+	assert.equal(highlightedText(draw()[2]!), "CD");
+	terminal.input!("\x1b[<32;10;3M");
+	terminal.input!("\x1b[<0;10;3m");
+	terminal.input!("\x1b[3~");
+	assert.equal(editor.getText(), "aaaaaaaaaaXYbbbbx");
+});
+
+test("terminal-interaction: stationary mouse-up after reflow copies the original drag, not the former cells", async t => {
+	const { editor, terminal, tui, draw, copied } = fixture(t, {}, 41);
+	tui.setCopyOnSelect(true);
+	editor.setPaddingX(0);
+	const prefix = "a".repeat(30) + "XY" + "b".repeat(8);
+	editor.setText(prefix + "CD");
+	draw();
+	terminal.input!("\x1b[<0;1;3M");
+	terminal.input!("\x1b[<32;2;3M");
+	terminal.columns = 31;
+	draw();
+	terminal.input!("\x1b[<0;2;3m");
+	await tick();
+	assert.deepEqual(copied, ["CD"]);
+	terminal.input!("Z");
+	assert.equal(editor.getText(), prefix + "Z");
+});
+
+test("terminal-interaction: a pending paste survives a soft wrap but not a replacement drag", async t => {
+	const { editor, terminal, draw } = fixture(t, {}, 32);
+	editor.onPasteImage = () => { setImmediate(() => editor.insertTextAtCursor("new")); };
+	editor.setText("12345678中甲乙尾");
+	draw();
+	terminal.drag(13, 1, 10);
+	terminal.input!(ctrlV);
+	terminal.columns = 12;
+	draw();
+	await tick();
+	assert.equal(editor.getText(), "12345678new尾");
+
+	draw();
+	terminal.drag(1, 1, 2);
+	terminal.input!(ctrlV);
+	terminal.columns = 32;
+	draw();
+	terminal.drag(1, 1, 2);
+	await tick();
+	assert.equal(editor.getText(), "12345678new尾");
+});
+
+test("terminal-interaction: steady frames reuse Pi's layout and detach when the editor disappears", t => {
+	const { editor, tui, terminal, draw } = fixture(t);
+	editor.setText("original");
+	const apply = Reflect.get(tui, "applySelection");
+	let reads = 0;
+	t.after(wrapMethod<Editor, [number], unknown>(editor, "getVisualLayout", (next, width) => {
+		reads++;
+		return next(width);
+	}));
+	draw();
+	const baseline = reads;
+	assert.ok(baseline > 0);
+	terminal.drag(1, 1, 3);
+	reads = 0;
+	draw();
+	draw();
+	assert.equal(reads, 2 * baseline, "no extra full-buffer layout queries while selected");
+	tui.setLayoutRoot(new Text("other\n replacement", 0, 0));
+	assert.equal(highlightedText(draw()[1]!), "");
+	assert.equal(tui.hasActiveSelection(), false);
+	assert.equal(Reflect.get(tui, "applySelection"), apply);
+});
+
+test("terminal-interaction: clipped-out text cannot retarget native copy or a pending paste", async t => {
+	const { editor, tui, terminal, draw, copied } = fixture(t, {}, 48, 24);
+	editor.setText("first\nsecond\nthird\nfour\nfive\nsix\nlast");
+	draw();
+	terminal.drag(1, 1, 3);
+	editor.onPasteImage = () => { setImmediate(() => editor.insertTextAtCursor("wrong")); };
+	terminal.input!(ctrlV);
+	terminal.rows = 14;
+	assert.equal(highlightedText(draw()[1]!), "");
+	assert.equal(tui.hasActiveSelection(), false);
+	assert.equal(await tui.copyActiveSelectionToClipboard(), false);
+	await tick();
+	assert.deepEqual(copied, []);
+	terminal.input!("!");
+	assert.equal(editor.getText(), "first\nsecond\nthird\nfour\nfive\nsix\nlast!");
+});
+
+test("terminal-interaction: a folded path follows a moved dock without snapping to the previous screen", t => {
+	const { editor, tui, terminal, draw } = fixture(t, {}, 72);
+	t.after(installEditorPathChips(pathTheme));
+	mountMovingDock(tui, editor);
+	editor.setText("unrelated text\n中 " + image + " end\n" + image);
+	draw();
+	terminal.drag(6, 11, 8);
+	terminal.rows++;
+	assert.equal(highlightedText(draw()[12]!), "sample.png");
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "unrelated text\n中 Z end\n" + image);
+});
+
+test("terminal-interaction: a rewrapped paste marker remains atomic when replaced", t => {
+	const { editor, terminal, draw } = fixture(t, {}, 14);
+	terminal.input!(bracketed("x".repeat(1001)));
+	terminal.input!(bracketed(" tail"));
+	draw();
+	terminal.drag(2, 2, 3);
+	terminal.columns = 48;
+	draw();
+	terminal.input!(bracketed("ok"));
+	assert.equal(editor.getExpandedText(), "ok tail");
+});
+
+test("terminal-interaction: moving the dock leaves transcript drags and logical select-all alone", async t => {
+	const { editor, tui, terminal, draw, copied } = fixture(t);
+	mountMovingDock(tui, editor);
+	editor.setText("unsent draft");
+	draw();
+	terminal.drag(0, 0, 5);
+	terminal.rows--;
+	draw();
+	assert.ok(await tui.copyActiveSelectionToClipboard());
+	assert.deepEqual(copied, ["answer"]);
+	terminal.input!(ctrlA);
+	terminal.columns = 10;
+	draw();
+	terminal.input!("Z");
+	assert.equal(editor.getText(), "Z");
+});
+
 test("terminal-interaction: partial chip drags paint, copy and cut one whole path without its neighbours", async (t) => {
 	const { editor, terminal, draw, copied } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 72);
 	t.after(installEditorPathChips(pathTheme));
