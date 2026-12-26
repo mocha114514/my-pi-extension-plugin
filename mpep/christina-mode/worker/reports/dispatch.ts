@@ -3,7 +3,7 @@ import type { ReportInbox, ReportSettlement } from "../../storage/report-handoff
 import type { ReportIdentity, TerminalReport } from "../../storage/report-mailbox.ts";
 import { ContinuationDesk, type HandoffChannel } from "./continuation.ts";
 import {
-	HANDOFF_COMMAND, HANDOFF_NOTICE, REPORT_HANDOFF, REPORT_UUID, type HandoffRequest,
+	HANDOFF_COMMAND, HANDOFF_NOTICE, REPORT_HANDOFF, REPORT_UUID, type HandoffRequest, type ReportBatch,
 	openFrame, protect, reportBindingKey, reportOrigin, REPORT_ORIGIN, REPORT_PROBE, REPORT_PROMPT,
 	type ReportAnswer, type ReportHello, type ReportOrigin, type ReportOwner, type ReportReady, type ReportReceipt,
 } from "./protocol.ts";
@@ -22,6 +22,8 @@ export interface ReportDispatchOwner extends ReportOwner {
 	archive?: string;
 	sessionFile?: string;
 	attached?(): boolean;
+	/** A lifecycle edge, never evidence of eligibility or an instruction to issue. */
+	observeHandoff?(change: (pause: boolean) => void): void;
 	/** Optional on a retained v2 owner. Capture at dispatch, not at the later ACK. */
 	captureOriginBranch?(): (() => boolean) | undefined;
 	/** Lease, manager generation, client and original worker session. */
@@ -39,6 +41,8 @@ export class ReportDispatch {
 	#handoff = false;
 	#turn = 0;
 	#desk?: ContinuationDesk;
+	#waiting?: { batch: ReportBatch; blocked: boolean };
+	#lastRequest = 0;
 	#origin?: {
 		value: ReportOrigin;
 		branch: () => boolean;
@@ -90,6 +94,7 @@ export class ReportDispatch {
 			throw new Error("Unverified report negotiation.");
 		}
 		this.#phase = "active";
+		if (this.supportsHandoff) this.owner.observeHandoff?.(pause => this.handoffChanged(pause));
 		return true;
 	}
 
@@ -99,16 +104,59 @@ export class ReportDispatch {
 
 	get supportsHandoff(): boolean { return this.supportsOrigins && this.#handoff; }
 
+	/** Retain one selector only until grant publication. The worker still
+	 * owns the original membership. Re-enter the normal challenge, never
+	 * replay a verification, a grant or a take, even if a write failed. */
+	private handoffChanged(pause = false) {
+		const waiting = this.#waiting;
+		if (!waiting || !this.#desk || !this.supportsHandoff) return;
+		if (pause) {
+			waiting.blocked = true;
+			this.#desk.pause();
+		} else if (waiting.blocked) {
+			try {
+				this.check(true);
+				this.#desk.receive({ ...waiting.batch, kind: "request" });
+			} catch { /* A detached or retired owner has no authority to resume. */ }
+		}
+	}
+
+	/** A previous continuation can still be settling when the next request
+	 * arrives. The desk then rejects it before even consulting eligible().
+	 * Remember only a fresh authenticated selector, never the incoming frame.
+	 * The high-water mark also fences duplicates after withdrawal or write. */
+	private observeRequest(request: HandoffRequest) {
+		if (!this.owner.observeHandoff || (request.kind !== "request" && request.kind !== "withdraw")) return;
+		const origin = this.selectOrigin(request.origin);
+		const { sequence, batchId, previous } = request;
+		if (!origin || previous !== origin.reportId || !Number.isSafeInteger(sequence) ||
+			typeof batchId !== "string" || !REPORT_UUID.test(batchId)) return;
+		if (request.kind === "withdraw") {
+			const batch = this.#waiting?.batch;
+			if (batch?.sequence === sequence && batch.batchId === batchId) this.#waiting = undefined;
+		} else if (sequence > this.#lastRequest) {
+			this.#lastRequest = sequence;
+			this.#waiting = { batch: { origin: origin.value, previous, sequence, batchId }, blocked: true };
+		}
+	}
+
 	private openDesk() {
 		const channel = this.channel!;
 		return new ContinuationDesk({
 			inbox: this.owner.inbox,
 			eligible: (batch, taking, accepted) => {
 				const origin = this.#origin;
-				if (!origin || this.#pending.size || this.#starting) return false;
-				try { if (!channel.ready(taking)) return false; }
-				catch { return false; }
+				if (!origin) return false;
 				const state = this.matchOrigin(batch.origin);
+				let ready = false;
+				try { ready = !this.#pending.size && !this.#starting && channel.ready(taking); }
+				catch { /* A busy manager can only deny. */ }
+				const waiting = this.#waiting;
+				if (!taking && waiting && waiting.batch.batchId === batch.batchId &&
+					waiting.batch.sequence === batch.sequence && (!ready || state !== "settled")) {
+					waiting.blocked = true;
+				}
+				if (!ready) return false;
 				return accepted !== undefined
 					? state === "active" && origin.reportId === accepted && this.#task === accepted && !origin.witness?.boundary
 					: state === "settled" && origin.reportId === batch.previous && origin.witness?.boundary === "settled";
@@ -125,6 +173,8 @@ export class ReportDispatch {
 				this.#task = identity.reportId;
 			},
 			send: reply => {
+				if (reply.kind === "grant") this.#waiting = undefined;
+				if (reply.kind === "verify" && this.#waiting?.batch.batchId === reply.batchId) this.#waiting.blocked = false;
 				let frame: string;
 				try { frame = protect(this.#key, "handoff:down", reply); }
 				catch { return "unwritten"; }
@@ -134,6 +184,8 @@ export class ReportDispatch {
 	}
 
 	private retireOrigin() {
+		this.#waiting = undefined;
+		this.#lastRequest = 0;
 		this.#desk?.dispose();
 		this.#desk = undefined;
 		this.#origin?.witness?.dispose();
@@ -151,10 +203,7 @@ export class ReportDispatch {
 		for (const id of this.#pending.keys()) this.forget(id);
 	}
 
-	/** Match both independently held selectors. The ordinary task cursor can
-	 * disappear at started(B); only taken(B) displaces the logical origin.
-	 * A detached foreground retains its evidence but cannot use it. */
-	matchOrigin(value: ReportOrigin): "active" | "settled" | undefined {
+	private selectOrigin(value: ReportOrigin) {
 		const origin = this.#origin;
 		if (!this.supportsOrigins || !origin) return;
 		const expected = origin.value;
@@ -162,6 +211,15 @@ export class ReportDispatch {
 			value.workerId !== expected.workerId || value.instanceId !== expected.instanceId ||
 			value.storageKey !== expected.storageKey || value.mainSessionId !== expected.mainSessionId ||
 			value.sessionId !== expected.sessionId) return;
+		return origin;
+	}
+
+	/** Match both independently held selectors. The ordinary task cursor can
+	 * disappear at started(B); only taken(B) displaces the logical origin.
+	 * A detached foreground retains its evidence but cannot use it. */
+	matchOrigin(value: ReportOrigin): "active" | "settled" | undefined {
+		const origin = this.selectOrigin(value);
+		if (!origin) return;
 		try {
 			this.check();
 			if (!this.owner.attached?.()) return;
@@ -246,8 +304,9 @@ export class ReportDispatch {
 			try {
 				this.check();
 				if (this.supportsHandoff && this.#desk) {
-					const frame = openFrame(this.#key, "handoff:up", encoded.slice(HANDOFF_NOTICE.length));
-					this.#desk.receive(frame as HandoffRequest);
+					const request = openFrame(this.#key, "handoff:up", encoded.slice(HANDOFF_NOTICE.length)) as HandoffRequest;
+					this.observeRequest(request);
+					this.#desk.receive(request);
 				}
 			} catch { /* No fallback, cancellation or replay on unknown delivery. */ }
 			return;
@@ -312,6 +371,7 @@ export class ReportDispatch {
 			} else if (receipt.kind === "unused" || receipt.kind === "withdrawn") this.owner.inbox.cancelUndispatched(identity);
 			else throw new Error();
 			this.forget(receipt.id);
+			if (receipt.kind !== "taken") this.handoffChanged();
 		} catch { this.invalidate(); }
 	}
 
@@ -348,7 +408,8 @@ export class ReportDispatch {
 					try { branch = this.owner.captureOriginBranch?.(); }
 					catch { /* Missing branch evidence cannot grant a continuation or break R1. */ }
 				}
-				this.#desk?.pause();
+				if (this.#waiting) this.handoffChanged(true);
+				else this.#desk?.pause();
 				this.#pending.set(id, { identity: grant.identity, branch, witness: live?.witness });
 			}
 			return { line: JSON.stringify({ type: REPORT_PROMPT, id, frame }) + "\n", cancel };

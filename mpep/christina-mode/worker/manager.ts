@@ -128,13 +128,20 @@ export class ChristinaWorkerManager {
 			if (this.hooks.onRunCompletion) return this.hooks.onRunCompletion(event, output);
 			return () => this.hooks.onWakeup(event);
 		},
-		hooks: { onStateChange: () => this.hooks.onStateChange(), onWakeup: event => this.hooks.onWakeup(event) },
+		hooks: {
+			onStateChange: () => {
+				this.hooks.onStateChange();
+				if (this.status === "idle" || this.status === "error") this.refreshReportHandoff();
+			},
+			onWakeup: event => this.hooks.onWakeup(event),
+		},
 	});
 	private get status(): WorkerStatus { return this.activity.status; }
 	private set status(value: WorkerStatus) { this.activity.status = value; }
 
 	private meta: WorkerMeta;
 	private client: ChristinaRpcClient | undefined;
+	private reportHandoff?: (pause: boolean) => void;
 	private approvalRequired = false;
 	private lastStderr: string | undefined;
 	private disposed = false;
@@ -537,8 +544,12 @@ export class ChristinaWorkerManager {
 			// Startup is already committed. A caller losing interest after spawn
 			// must not leave a half-negotiated client usable as a legacy one.
 			if (owner) {
-				await client.negotiateReports(owner, this.generationAbort.signal,
-					taking => this.allowReportHandoff(client, taking));
+				await client.negotiateReports({
+					...owner,
+					observeHandoff: change => {
+						if (owner.current()) this.reportHandoff = change;
+					},
+				}, this.generationAbort.signal, taking => this.allowReportHandoff(client, taking));
 			}
 			this.startingClient = undefined;
 			await this.refreshStateFromRpc(client);
@@ -784,6 +795,7 @@ export class ChristinaWorkerManager {
 		for (const detach of this.detachListeners) detach();
 		this.detachListeners = [];
 		const client = this.client;
+		this.reportHandoff = undefined;
 		this.client = undefined;
 		return client;
 	}
@@ -881,7 +893,14 @@ export class ChristinaWorkerManager {
 			return await fn();
 		} finally {
 			this.activeRequests--;
+			this.refreshReportHandoff();
 		}
+	}
+
+	/** Recheck a blocked offer only at a real lifecycle edge. The original
+	 * dispatch revalidates its lease, branch, client and settlement itself. */
+	refreshReportHandoff(pause = false): void {
+		if (!this.disposed) this.reportHandoff?.(pause);
 	}
 
 	/** The mutation queue reserves synchronously. Sample it at each step,
@@ -1034,6 +1053,7 @@ export class ChristinaWorkerManager {
 			throw new Error(message);
 		} finally {
 			this.idleRelease = undefined;
+			this.refreshReportHandoff();
 			if (this.backgroundRpcAllowed(client)) {
 				if (attempt.resumeSettlement) this.activity.scheduleSettleConfirm(client);
 				// Reconciliation owns the stats sample and its retry. A second timer can
@@ -1094,7 +1114,8 @@ export class ChristinaWorkerManager {
 		const signal = this.generationAbort.signal;
 		void this.mutations.run(async () => {
 			await this.syncAskRoute(client, signal);
-		}, signal).catch(() => { /* Retry at dispatch, not on a timer. */ });
+		}, signal).catch(() => { /* Retry at dispatch, not on a timer. */ })
+			.finally(() => this.refreshReportHandoff());
 	}
 
 	private syncAskRoute(client: ChristinaRpcClient, signal: AbortSignal): Promise<void> | undefined {
@@ -1114,6 +1135,7 @@ export class ChristinaWorkerManager {
 	}
 
 	private advanceGeneration(): number {
+		this.reportHandoff = undefined;
 		this.revokeQuestions();
 		this.relays.disconnect();
 		this.navigationReceipts.clear();
@@ -1220,7 +1242,7 @@ export class ChristinaWorkerManager {
 			this.activity.touchHeartbeat();
 			markDispatched();
 			return send(client, opSignal);
-		});
+		}).finally(() => this.refreshReportHandoff());
 	}
 
 	private assertNoNavigation(): void {

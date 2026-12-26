@@ -18,7 +18,20 @@ export type RecordSubagentSource = (
 
 type Capture = (context: ExtensionContext) => RecordSubagentSource | undefined;
 
+/** Supplied only to the original tool's notice queue on a negotiated
+ * worker. Neither a report selector nor a write handle crosses this link. */
+export interface CompletionRoute {
+	inspect(guard: object): "stale" | "hold" | "steer" | "idle";
+	reserve(guards: readonly object[], offered: () => void): (() => void) | undefined;
+	run(
+		guards: readonly object[], notice: Parameters<AgentSession["sendCustomMessage"]>[0], signal: AbortSignal,
+	): Promise<"unavailable" | "withdrawn" | "unconfirmed" | "claimed">;
+}
+
+type Connect = (route: CompletionRoute) => { changed(): void; dispose(): void };
+
 interface Reader {
+	connect?: Connect;
 	read(guard: object): SubagentSource | undefined;
 	dispose(): void;
 }
@@ -35,7 +48,7 @@ const slot = Symbol.for("mpep.subagent-continuation-source.v1");
 const host = globalThis as typeof globalThis & { [slot]?: WeakMap<object, Subscribe> };
 
 /** Register once per actual tool, before Pi wraps its execute method. */
-export function registerSubagentSources(definition: { execute: unknown }) {
+export function registerSubagentSources(definition: { execute: unknown }, connect?: Connect) {
 	const execute = definition.execute;
 	let active: Capture | undefined;
 
@@ -65,6 +78,7 @@ export function registerSubagentSources(definition: { execute: unknown }) {
 		};
 		active = capture;
 		return {
+			connect,
 			// Neither a copied guard nor its public key can retrieve a source.
 			read(guard) {
 				try { return sources.get(guard)?.(); }

@@ -236,6 +236,10 @@ export class FleetSession {
 		(this.noticeIds ??= new WeakMap()).set(notice, event.id);
 		if (!manager) {
 			if (scope.current() && scope.attached() && this.bindingCommitted) this.binding?.wake(notice);
+			if (terminal) {
+				const resident = this.roster.managers().find(worker => this.roster.owns(workerId, worker));
+				resident?.refreshReportHandoff?.();
+			}
 			return;
 		}
 		if (!terminal) return;
@@ -548,7 +552,10 @@ export class FleetSession {
 	detach(): void {
 		this.binding = undefined;
 		this.bindingCommitted = false;
-		for (const manager of this.roster.managers()) manager.revokeQuestions?.();
+		for (const manager of this.roster.managers()) {
+			manager.refreshReportHandoff?.(true);
+			manager.revokeQuestions?.();
+		}
 	}
 
 	takeNotices(): ChristinaNoticeEvent[] {
@@ -587,7 +594,10 @@ export class FleetSession {
 	commitBinding(): void {
 		this.bindingCommitted = true;
 		// Before commit, even a healthy replacement provider is intentionally invisible.
-		for (const manager of this.roster.managers()) manager.refreshAskAvailability?.();
+		for (const manager of this.roster.managers()) {
+			manager.refreshAskAvailability?.();
+			manager.refreshReportHandoff?.();
+		}
 		for (const notice of this.takeNotices()) this.binding?.wake(notice);
 	}
 

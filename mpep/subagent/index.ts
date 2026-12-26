@@ -74,6 +74,7 @@ export default function (pi: ExtensionAPI): void {
 	let detachRunner: (() => void) | undefined;
 	let detachActivity: (() => void) | undefined;
 	let stopObservingReleases: (() => void) | undefined;
+	let stopObservingMail: (() => void) | undefined;
 	const pendingReminders = new Map<string, { instance: Instance; mailbox: string; unreadOnly: boolean }>();
 	// Kept until a successful assistant response. Merely constructing a provider
 	// request does not acknowledge a transient, non-persisted context message.
@@ -113,12 +114,14 @@ export default function (pi: ExtensionAPI): void {
 		if (!pool || pool.sessionKey !== key) {
 			detachActivity?.();
 			stopObservingReleases?.();
+			stopObservingMail?.();
 			cancelStarts();
 			pool?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
 			const next = pool = new InstancePool(key, stageRecoveryReminder, DiscoveryRetry.forSession(key), identity);
 			detachActivity = registerSubagentActivity(context, () => next.hasActiveWork());
+			stopObservingMail = next.onChange(mailChanged);
 			const observe = (release: ReleasedRetiredLease) => {
 				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "unrelated";
 				const recovered = next.recoverReleasedInstance(release);
@@ -145,11 +148,14 @@ export default function (pi: ExtensionAPI): void {
 	// Always use this runtime's own Ask provider, including inside a Christina worker.
 	// Deletion approval has a distinct foreground relay and is never an Ask route.
 	const askBridge = () => !closed && ctx && pi.events ? getAskBridge(pi, ctx) : undefined;
-	const runInBackground = createRunDispatcher({
+	// Classify at the actual producer, not by text or a shared delivery key.
+	// A terminal mailbox selects the protected path; it grants no authority.
+	const dispatcher = (instance: Instance) => createRunDispatcher({
 		askBridge,
 		activePool: () => closed ? undefined : pool,
 		deleteApprovals, generations, needsReap, pendingPrompts,
-		queueNotice: (content, guard) => queueNotice(content, guard),
+		queueNotice: (content, guard) => queueNotice(content, guard,
+			instance.meta.status !== "running" && instance.meta.unread === true),
 	});
 
 	const INSTANCE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -412,6 +418,7 @@ export default function (pi: ExtensionAPI): void {
 				commitDispatch(currentPool, instance, next);
 				// Cold writer callbacks now check the committed dispatch, not its predecessor.
 				verifyRun = undefined;
+				const runInBackground = dispatcher(instance);
 				runInBackground(instance, next.hasStructuredOutput === true, task, currentPool);
 			} catch (error) {
 				if (startup.cleanupFailure) throw startup.cleanupFailure; // A retry failed; keep the original owner.
@@ -477,7 +484,7 @@ export default function (pi: ExtensionAPI): void {
 		renderCall: (args, theme) => renderSubagentCall(args as Record<string, unknown>, theme),
 		renderResult: (result, { expanded }, theme) => renderSubagentResult(result, { expanded }, theme),
 	});
-	const captureSource = registerSubagentSources(subagent);
+	const captureSource = registerSubagentSources(subagent, route => connectMail(route));
 	pi.registerTool(subagent);
 
 	pi.registerTool({
@@ -881,7 +888,9 @@ export default function (pi: ExtensionAPI): void {
 
 	// ---- Session lifecycle: recovery scan, reminder injection, sweep, cleanup ----
 
-	const { queue: queueNotice, clear: resetNoticeQueue } = installSubagentNotices(
+	const {
+		queue: queueNotice, clear: resetNoticeQueue, connect: connectMail, changed: mailChanged,
+	} = installSubagentNotices(
 		pi, () => closed ? undefined : ctx, finishRecoveryProjection,
 	);
 
@@ -1001,6 +1010,8 @@ export default function (pi: ExtensionAPI): void {
 		try {
 			cancelStarts();
 			stopObservingReleases?.();
+			stopObservingMail?.();
+			stopObservingMail = undefined;
 			retiring?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session shut down or reloaded.");

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { bindSubagentSources } from "../../../shared/subagent-continuation.ts";
+import type { bindSubagentSources, CompletionRoute } from "../../../shared/subagent-continuation.ts";
 import { withReportFile } from "../../storage/report-files.ts";
 import { mailboxFile, reportIdentity, reportSlotPin, type ReportIdentity } from "../../storage/report-mailbox.ts";
 import type { bindAskHandoff } from "../task-queue/ask-handoff.ts";
@@ -24,10 +24,12 @@ interface WorkerOwner extends Pick<ReportEmissionPort, "slot" | "entry"> {
 type SourceReader = NonNullable<ReturnType<typeof bindSubagentSources>> & {
 	current(ctx: ExtensionContext): boolean;
 	pin(): () => boolean;
+	settling?(): boolean;
 };
 
 type Activation = {
 	admit: Admit;
+	run?: CompletionRoute["run"];
 	current(): boolean;
 	observeSources?(remember: (token: object) => boolean): SourceReader | undefined;
 };
@@ -63,6 +65,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		let sources: SourceReader | undefined;
 		let origin: { value: ReportOrigin; branch: () => boolean; reportId: string } | undefined;
 		let handoff: WorkerContinuations | undefined;
+		let queue: ReturnType<NonNullable<SourceReader["connect"]>> | undefined;
 		let turn = 0;
 		const ordinary = new Set<string>();
 		const children = new WeakMap<object, ReportOrigin>();
@@ -92,6 +95,29 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				if (!child || children.get(child.token) !== origin.value) return;
 				return Object.freeze({ origin: origin.value, child, active: !!active });
 			} catch { return; }
+		}
+
+		function completionRoute(run: CompletionRoute["run"]): CompletionRoute {
+			return {
+				inspect(guard) {
+					const source = readOrigin(guard);
+					if (!source || !handoff) return "stale";
+					if (parked || sealing || ordinary.size || sources?.settling?.() || holds.compaction()) return "hold";
+					if (source.active) return ctx.isIdle() ? "hold" : "steer";
+					return ctx.isIdle() && !ctx.hasPendingMessages() && !holds.answers?.unanswered ? "idle" : "hold";
+				},
+				// Before an offer the queue observes a passive candidate, not a
+				// running turn. No session reservation, waiter or timer is held.
+				// run() reopens this exact ordered set: with an assignment already
+				// present WorkerContinuations returns its handle without a new send.
+				reserve(guards, offered) {
+					const handle = handoff?.request(guards);
+					if (!handle) return;
+					const detach = handle.onChange(offered);
+					return () => { detach(); handle.withdraw(); };
+				},
+				run,
+			};
 		}
 
 		function createHandoff() {
@@ -167,6 +193,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 					drainedThrough: handoff && !ordinary.size ? lastRequest : undefined,
 				});
 			}
+			queue?.changed();
 			return active;
 		}
 
@@ -214,6 +241,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 						}
 						retireAssignment();
 					}
+					queue?.changed();
 					return waiting ? "waiting" : "terminal";
 				},
 				entry: owner.entry,
@@ -226,8 +254,9 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			if (hello.origin === REPORT_ORIGIN && owner.archive) {
 				sources = target.observeSources?.(remember);
 				if (sources) proof.origin = REPORT_ORIGIN;
-				if (sources && hello.handoff === REPORT_HANDOFF) {
+				if (sources && hello.handoff === REPORT_HANDOFF && (!target.run || sources.connect)) {
 					handoff = createHandoff();
+					if (target.run) queue = sources.connect?.(completionRoute(target.run));
 					proof.handoff = REPORT_HANDOFF;
 				}
 			}
@@ -281,6 +310,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			const unused = () => {
 				ordinary.delete(id);
 				if (grant) notify({ kind: "unused", id, reportId });
+				queue?.changed();
 			};
 			binding.target.admit({
 				mode: streamingBehavior, unused,
@@ -323,6 +353,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				try {
 					if (handoff && binding && current()) {
 						handoff.receive(openFrame(binding.key, "handoff:down", command.frame) as HandoffReply);
+						queue?.changed();
 					}
 				} catch { /* Never forward controls or expose their contents to Pi. */ }
 				return true;
@@ -362,11 +393,12 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				try { return !!sources && current() && sources.current(next); }
 				catch { return false; }
 			},
-			unidentified() { handoff?.retire(); origin = undefined; },
+			unidentified() { handoff?.retire(); origin = undefined; queue?.changed(); },
 			branch() {
 				if (!binding || closed) return;
 				active = currentId = sealing = origin = undefined;
 				handoff?.retire();
+				queue?.changed();
 				ordinary.clear();
 				expiredAskReports.clear();
 				parked = false;
@@ -400,10 +432,13 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				if (delivery?.kind === "task" && current()) {
 					ordinary.delete(delivery.id);
 					notify({ kind: "withdrawn", id: delivery.id, reportId: delivery.assignment.identity.reportId });
+					queue?.changed();
 				}
 			},
 			dispose() {
 				closed = true;
+				queue?.dispose();
+				queue = undefined;
 				handoff?.retire();
 				ordinary.clear();
 				active = binding = currentId = sealing = origin = undefined;

@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { COMPACTION_HANDOFF, matchesCompaction, type CompactionHandoff, type CompactionRequest } from "../../shared/compaction-request.ts";
 import { SteerReceipts } from "../../shared/steer-receipts.ts";
+import { completionQueue } from "./continuations.ts";
 import { NOTICE_TYPE, QueuedNotices, type Notice, type SubagentNoticeGuard } from "./queued-notices.ts";
 
 export type { SubagentNoticeGuard } from "./queued-notices.ts";
@@ -58,7 +59,14 @@ export function installSubagentNotices(
 		}
 	};
 
+	const completions = completionQueue(
+		queued,
+		() => treeTimer !== undefined || compactionInFlight || compactionQueued || checkingCalls.size > 0 || !getContext(),
+		() => !!activeRun,
+		send,
+	);
 	const flush = () => {
+		completions.changed();
 		if (treeTimer !== undefined || compactionInFlight || checkingCalls.size || !held.size || !getContext()) return;
 		const notices = [...held.values()];
 		held.clear();
@@ -66,9 +74,10 @@ export function installSubagentNotices(
 		if (live.length) send(live);
 	};
 
-	const queue = (content: string, guard?: SubagentNoticeGuard) => {
+	const queue = (content: string, guard?: SubagentNoticeGuard, completed = false) => {
 		if (!getContext() || (guard && !guard.isLive())) return;
 		if (guard) steers.delete(guard.key); // A newer wake supersedes this request's previous one.
+		if (completed && guard && completions.accept(content, guard)) return;
 		if (treeTimer !== undefined || compactionInFlight || checkingCalls.size) {
 			// A recovered ownership notice replaces an undelivered earlier notice for
 			// the same request. Recheck cancellation/decision at the point of delivery.
@@ -82,6 +91,9 @@ export function installSubagentNotices(
 		if (message.role === "user") return steers.observeStart(message);
 		if (message.role !== "custom") return;
 		steers.observeStart(message, message.customType === NOTICE_TYPE ? message.details : undefined);
+		// A confirmed custom take has a writer now. Results arriving while
+		// the batch was in flight can join this turn through normal steering.
+		completions.flush();
 	});
 	// A projection exists only in the provider request. A length response is
 	// provisional until Pi decides whether it will keep that attempt. Share
@@ -278,6 +290,7 @@ export function installSubagentNotices(
 		activeRun ??= {};
 		steers.startTurn();
 		flushOnResumedTurn();
+		completions.flush();
 	});
 
 	const clear = () => {
@@ -290,9 +303,10 @@ export function installSubagentNotices(
 		activeRun = undefined;
 		interTurn = undefined;
 		compactionInFlight = false;
+		completions.clear();
 		steers.clear();
 		queued.clear();
 		held.clear();
 	};
-	return { queue, clear };
+	return { queue, clear, connect: completions.connect, changed: completions.changed };
 }

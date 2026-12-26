@@ -190,6 +190,9 @@ function observeOrigins(queue: Queue, target: ReportTarget, ctx: ExtensionContex
 	}
 	return {
 		read: reader.read,
+		connect: reader.connect,
+		settling: () => Reflect.get(session, "_isEmittingAgentSettled") === true ||
+			Reflect.get(session, "_promptPreflightCount") !== 0,
 		current: (next: ExtensionContext) => current(next) && branch.current(),
 		pin: branch.pin,
 		dispose() { reader.dispose(); branch.dispose(); },
@@ -213,6 +216,10 @@ export function registerWorkerTaskBoundaries(
 	let reports: ReturnType<typeof bindReportEmission> | undefined;
 	let requests: ReturnType<typeof bindRequests> | undefined;
 	let continuation: Binding["continuation"] | undefined;
+	const run: RunContinuation = (guards, notice, signal) => {
+		if (!continuation || !receiver || !reports) return Promise.resolve("unavailable");
+		return continuation.run(receiver, reports, guards, notice, signal);
+	};
 	pi.on("session_start", (_event, ctx) => {
 		// Rebinding the UI does not replace a live reservation. Pi resolves
 		// ctx.ui lazily; the separate withdrawal listener still renews its token.
@@ -253,6 +260,7 @@ export function registerWorkerTaskBoundaries(
 				port.ready();
 				return {
 					admit,
+					run: !reportPort && readInstanceId ? run : undefined,
 					current: () => queue.reportSession(ctx)?.transport === target.transport,
 					observeSources: remember => observeOrigins(queue, target, ctx, remember),
 				};
@@ -316,10 +324,6 @@ export function registerWorkerTaskBoundaries(
 		notify(ctx, boundary);
 	});
 
-	// Private integration point only. Ordinary custom sends and source
-	// notifications do not call this adapter or acquire a report writer.
-	connect?.((guards, notice, signal) => {
-		if (!continuation || !receiver || !reports) return Promise.resolve("unavailable");
-		return continuation.run(receiver, reports, guards, notice, signal);
-	});
+	// Direct test hosts may observe the same adapter without a managed launch.
+	connect?.(run);
 }
