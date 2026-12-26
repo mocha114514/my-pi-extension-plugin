@@ -2,7 +2,7 @@ import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptCo
 import type { ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { expectResponsesAttempt, type ResponsesReceipt } from "../../shared/responses-observation.ts";
 import { authIdentity, cacheHint, cacheProof, type CacheHint, type CacheProof } from "./cache.ts";
-import { identify, matchesSnapshotModel, verifyCreate, type SnapshotModel } from "./evidence.ts";
+import { identify, matchesSnapshotModel, verifyCreate, type MainEffort, type SnapshotModel } from "./evidence.ts";
 import { inspectBranch, type SnapshotScope } from "./origin.ts";
 import { finalReply, matchesOutput, observeReply, sameReply, type Reply } from "./reply.ts";
 import { copyData, fingerprint, omittedReply, project, publicTail, requireEvidence, type Transcript } from "./transcript.ts";
@@ -24,6 +24,8 @@ export interface SentRequest {
     readonly url: string;
     readonly method: string;
     readonly body: string;
+    /** Per-invocation evidence, consumed before publishing any snapshot. */
+    readonly effort?: MainEffort;
     /** The provider-specific layer wrapped the original Pi payload callback. */
     readonly decorated: boolean;
 }
@@ -234,7 +236,7 @@ export class ResponsesSnapshots {
             const actual = { ...physical, messages: physical.messages.filter(message => !omittedReply(message)) };
             verifyCreate(sent.model, actual, sent.body, {
                 beforeTools: candidate.beforeTools, decorated: sent.decorated, hosted: candidate.hosted, native: candidate.native,
-            });
+            }, { effort: sent.effort });
             const body = JSON.parse(sent.body);
             candidate.cacheProof = cacheProof(candidate.cacheHint, candidate.id, candidate.registry, sent, body);
             if (sent.fetch !== globalThis.fetch) {

@@ -20,6 +20,7 @@ function comparator(encode: Prepare): Prepare {
 		// its read set and an independent copy of the already public projection.
 		const projection = ai.normalizeContext({ messages: structuredClone(context.messages) });
 		return encode(shape as ai.Model<"openai-responses">, projection, new Set(providers), {
+			configurationUpdateEffort: options?.configurationUpdateEffort,
 			supportsMidConvoSystemMessages: options?.supportsMidConvoSystemMessages,
 			supportsAdditionalTools: options?.supportsAdditionalTools,
 			supportsToolSearch: options?.supportsToolSearch,

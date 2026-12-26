@@ -3,6 +3,7 @@ import type {
     ExtensionAPI, ExtensionContext, MessageUpdateEvent, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { RequestOverlay } from "../../shared/request-overlay.ts";
+import { captureMainEffort } from "../request/evidence.ts";
 import { ResponsesSnapshots, sessionAccess, type SnapshotAccess, type SnapshotScope } from "../request/snapshot.ts";
 import { requireEvidence, type Transcript } from "../request/transcript.ts";
 
@@ -112,6 +113,7 @@ export function observeMain(pi: ExtensionAPI, ctx: ExtensionContext) {
             try {
                 if (ctx.signal !== attempt.signal || original.sessionId !== manager.getSessionId()) return { context, options };
                 attempt.prepared = true;
+                const effort = captureMainEffort(model, original, options);
                 const prior = options.onPayload;
                 const call = options.fetch ?? globalThis.fetch;
                 const onPayload: StreamOptions["onPayload"] = (payload, route) => {
@@ -125,7 +127,7 @@ export function observeMain(pi: ExtensionAPI, ctx: ExtensionContext) {
                         source.observePost(attempt.ticket, {
                             model, context, signal: attempt.signal, fetch: call, init,
                             url: String(input), method: init.method, body: init.body,
-                            decorated: prior !== original.onPayload,
+                            effort, decorated: prior !== original.onPayload,
                         }));
                     return call(input, init);
                 };

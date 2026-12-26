@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { normalizeContext, type Api, type Model } from "@earendil-works/pi-ai";
+import {
+    clampThinkingLevel, getCurrentTools, getSupportedThinkingLevels, normalizeContext,
+    type Api, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type Tool,
+} from "@earendil-works/pi-ai";
 import { prepareResponsesPrompt } from "../responses-sdk.ts";
 import { injectHostedTools } from "../../responses-openai-hosted-tools/payload.ts";
 import { copyData, fingerprint, requireEvidence, requirePublicString, type Projection } from "./transcript.ts";
@@ -33,6 +36,104 @@ export function matchesSnapshotModel(expected: SnapshotModel, model: Model<Api>)
     } catch {
         return false;
     }
+}
+
+export interface MainEffort {
+    readonly level: ModelThinkingLevel;
+    readonly signIn: boolean;
+}
+
+/** Capture Pi's simple request before any payload hook. The session can
+ * change while the SDK is awaiting a hook. Never retain auth or options. */
+export function captureMainEffort(
+    model: Model<Api>, original: SimpleStreamOptions, options: SimpleStreamOptions,
+): MainEffort | undefined {
+    const enabled = (model as Model<"openai-responses">).compat?.supportsMidConvoEffort;
+    if (enabled === undefined || enabled === false) return;
+    requireEvidence(enabled === true && model.reasoning === true);
+    const { reasoning, apiKey } = original;
+    requireEvidence(reasoning === options.reasoning && apiKey === options.apiKey);
+    // clampThinkingLevel also clamps invalid strings. Reject them first.
+    requireEvidence(reasoning === undefined || ["minimal", "low", "medium", "high", "xhigh", "max"].includes(reasoning));
+    const clamped = clampThinkingLevel(model, reasoning ?? "off");
+    for (const request of [original, options]) {
+        requireEvidence(!("reasoningEffort" in request) && !("reasoningSummary" in request));
+    }
+    // Pi applies sampling fields last, including the model's per-level map.
+    // Even a matching override is not evidence of the native transformation.
+    for (const params of [
+        model.samplingParams, model.samplingParamsByThinkingLevel?.[clamped],
+        original.samplingParams, options.samplingParams,
+    ]) {
+        if (params) requireEvidence(!("input" in params) && !("reasoning" in params) && !("include" in params));
+    }
+    const signIn = model.provider === "openai" && model.baseUrl === "https://api.openai.com/v1" &&
+        apiKey !== undefined && !apiKey.startsWith("sk-");
+    // streamSimple only clamps a requested effort. An absent option stays
+    // off even for a model that doesn't expose off in its level picker.
+    return Object.freeze({ level: reasoning === undefined ? "off" : clamped, signIn });
+}
+
+/** Pi 1.11 uses a constant top-level baseline for dynamic effort. The
+ * actual controls come from this invocation and the checked history, never
+ * from the baseline or from configuration_update items on the wire. */
+function verifyMainEffort(
+    model: Model<Api>, messages: Projection["messages"], body: Record<string, unknown>, proof?: MainEffort,
+): string | undefined {
+    requireEvidence(proof && typeof proof.signIn === "boolean");
+    const { level, signIn } = proof;
+    const map = model.thinkingLevelMap;
+    const supported = getSupportedThinkingLevels(model).filter(value => value !== "off");
+    const values = new Set(supported.map(value => map?.[value] ?? value));
+    for (const value of values) requirePublicString(value);
+    for (const message of messages) {
+        if (message.role === "assistant" && message.providerThinkingLevel !== undefined) {
+            requireEvidence(values.has(message.providerThinkingLevel));
+        }
+    }
+
+    const active = level !== "off";
+    const include = active || model.provider === "xai" ? ["reasoning.encrypted_content"] : undefined;
+    requireEvidence(isDeepStrictEqual(body.include, include));
+    if (!active) {
+        const off = model.provider === "github-copilot" || map?.off === null ? undefined : { effort: map?.off ?? "none" };
+        if (off) requirePublicString(off.effort);
+        requireEvidence(isDeepStrictEqual(body.reasoning, off));
+        return;
+    }
+    requireEvidence(supported.includes(level));
+    const effort = map?.[level] ?? level;
+    requireEvidence(isDeepStrictEqual(body.reasoning, { effort: signIn ? effort : "medium", summary: "auto" }));
+    return signIn ? undefined : effort;
+}
+
+/** The branch attests the final declarations. Replay Pi's remove-then-add
+ * deltas as well: a tool added later, or a different definition with the
+ * same name, cannot establish the identity of an earlier call. */
+function verifyFunctionHistory(messages: Projection["messages"], supportsGrammar: boolean): void {
+    const attested = new Map(getCurrentTools(messages).map(tool => [tool.name, tool]));
+    const effective = new Map<string, Tool>();
+    for (const message of messages) {
+        if (message.role === "system") {
+            for (const tool of message.toolsRemoved ?? []) effective.delete(tool.name);
+            for (const tool of message.toolsAdded ?? []) effective.set(tool.name, tool);
+            continue;
+        }
+        if (message.role !== "assistant") continue;
+        for (const block of message.content) {
+            if (block.type !== "toolCall") continue;
+            // Pi represents custom calls as toolCall too. Check the original
+            // item ID and declaration before the encoder can reinterpret it.
+            requireEvidence(message.stopReason === "toolUse" && /^[^|]+\|fc_[^|]+$/.test(block.id));
+            const tool = effective.get(block.name);
+            requireEvidence(tool && isDeepStrictEqual(tool, attested.get(block.name)));
+            const sampling = tool.constrainedSampling;
+            requireEvidence(sampling === undefined || sampling === false || sampling.type === "json_schema" ||
+                (sampling.type === "grammar" && !supportsGrammar));
+        }
+    }
+    // project() already validated inert public JSON and a unique, matching
+    // result for each call. Leave both intact for the full wire comparison.
 }
 
 // The provider's own allowlist determines how historical tool-call IDs are encoded.
@@ -105,7 +206,9 @@ function verifyTools(ordinary: unknown[], actual: unknown, proof: ToolEvidence):
 /** Compare against the actual serialized create, never an intermediate onPayload
  * object. Unknown projections, stateful continuation and extra capabilities fail
  * closed. Never save or replay the raw body. This encoder performs no I/O. */
-export function verifyCreate(model: Model<Api>, view: Projection, serialized: string, proof: ToolEvidence): void {
+export function verifyCreate(
+    model: Model<Api>, view: Projection, serialized: string, proof: ToolEvidence, main?: { effort?: MainEffort },
+): void {
     const { messages, reasoning } = view;
     requireEvidence(typeof serialized === "string");
     const body = JSON.parse(serialized);
@@ -117,7 +220,15 @@ export function verifyCreate(model: Model<Api>, view: Projection, serialized: st
     // Otherwise Pi folds later systems into the head, potentially dropping revoked
     // sections or removed declarations that would still exist in the snapshot.
     requireEvidence(midSystem || messages.filter(message => message.role === "system").length <= 1);
+    // The independent side request has no main options and must encode no
+    // updates, even when the public history contains provider level metadata.
+    let configurationUpdateEffort: string | undefined;
+    if (main && compat?.supportsMidConvoEffort) {
+        configurationUpdateEffort = verifyMainEffort(model, messages, body, main.effort);
+        verifyFunctionHistory(messages, compat.supportsOpenAIGrammarTools ?? false);
+    }
     const expected = prepareResponsesPrompt(model, normalizeContext({ messages }), nativeIds, {
+        configurationUpdateEffort,
         supportsMidConvoSystemMessages: midSystem,
         supportsAdditionalTools: compat?.supportsAdditionalTools ?? false,
         supportsToolSearch: compat?.supportsToolSearch ?? false,
