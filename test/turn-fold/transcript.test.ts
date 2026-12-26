@@ -768,6 +768,67 @@ test("a final replacement keeps a notification queued after the last stream delt
 	assert.deepEqual(f.output().match(/queued-late-notice|final-answer/g), ["queued-late-notice", "final-answer"]);
 });
 
+test("a status after the last text delta cannot hide a direct answer at settlement", async t => {
+	const f = await replacementFixture(t);
+	const draft = f.fauxAssistantMessage("direct-answer", { timestamp: 1 });
+	await f.stream(draft);
+	f.host.showExtensionNotify("late-notice", "info");
+	await f.finish(draft, { ...draft });
+	f.state.endLiveCollection();
+
+	const rows = () => f.output().match(/direct-answer|late-notice/g);
+	assert.deepEqual(rows(), ["direct-answer"]);
+	f.state.setAllGlobalExpanded(true);
+	assert.deepEqual(rows(), ["direct-answer", "late-notice"]);
+	f.state.setAllGlobalExpanded(false);
+	assert.deepEqual(rows(), ["direct-answer"]);
+});
+
+test("a display notification between answer slices stays in order without promoting earlier work", async t => {
+	const f = await replacementFixture(t);
+	const { toggleProcessFold } = await import("../../mpep/turn-fold/state/process-fold.ts");
+	const draft = f.fauxAssistantMessage([
+		{ type: "text", text: "work-before" },
+		{ type: "thinking", thinking: "reasoning" },
+		{ type: "text", text: "answer-one" },
+	], { timestamp: 1 });
+	await f.stream(draft);
+	f.host.showStatus("old-notice");
+	f.host.showStatus("new-notice");
+	const next = { ...draft, content: [...draft.content, { type: "text" as const, text: "answer-two" }] };
+	f.state.observeAssistant(next);
+	await f.host.handleEvent({ type: "message_update", message: next });
+	const message = await f.finish(next, { ...next });
+	f.state.endLiveCollection();
+
+	const process = f.state.getMessageState(message)!.process!;
+	const rows = () => f.output().match(/work-before|answer-\w+|\w+-notice/g);
+	assert.deepEqual(rows(), ["answer-one", "answer-two"]);
+	toggleProcessFold(process);
+	f.state.setAllGlobalExpanded(true);
+	assert.deepEqual(rows(), ["work-before", "answer-one", "new-notice", "answer-two"]);
+	toggleProcessFold(process);
+	assert.deepEqual(rows(), ["answer-one", "answer-two"]);
+});
+
+test("a notice followed by a real tool remains a process boundary", async t => {
+	const f = await replacementFixture(t);
+	const draft = f.fauxAssistantMessage("work-before", { timestamp: 1 });
+	await f.stream(draft);
+	f.host.showStatus("tool-notice");
+	const call = readCall("real-tool");
+	const next = { ...draft, content: [...draft.content, call] };
+	f.state.observeAssistant(next);
+	await f.host.handleEvent({ type: "message_update", message: next });
+	await f.finish(next, { ...next, content: [...next.content, { type: "text", text: "final-answer" }] });
+	f.state.endLiveCollection();
+
+	const rows = () => f.output().match(/work-before|tool-notice|real-tool|final-answer/g);
+	assert.deepEqual(rows(), ["final-answer"]);
+	f.state.setAllGlobalExpanded(true);
+	assert.deepEqual(rows(), ["work-before", "tool-notice", "real-tool", "final-answer"]);
+});
+
 test("a superseded truncation cannot cut the following assistant away from the final tool", async t => {
 	const f = await replacementFixture(t);
 	const call = readCall("resumed-task");

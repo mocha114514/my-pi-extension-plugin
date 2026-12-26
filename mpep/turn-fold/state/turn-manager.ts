@@ -392,7 +392,7 @@ export function observeAssistant(message: AssistantMessage, start = false): void
 			blocks: new Map(),
 			finished: false,
 		};
-		registerProcessFoldMessage(state, liveState.globalExpanded);
+		registerProcessFoldMessage(state, liveState.globalExpanded, turnStates);
 		const candidates = timestamps.get(message.timestamp) ?? [];
 		candidates.push(state);
 		timestamps.set(message.timestamp, candidates);
