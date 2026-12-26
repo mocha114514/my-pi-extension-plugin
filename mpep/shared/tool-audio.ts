@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
 	validateToolArguments, type AssistantMessage, type NestedToolCallRecord, type ToolCall, type ToolResultMessage,
@@ -23,6 +23,130 @@ export function captureAudioSession(manager: Manager) {
 	};
 }
 
+type ResponsesItem = Record<string, unknown>;
+
+// Pi 1.11 creates a fresh Jiti graph per extension. Share only the versioned
+// protocol, not an index of sessions or receipts. Both the private symbol and
+// the class brand must come from the same evaluation of this factory.
+function createReplayProtocol() {
+	const key = Symbol("aligned Responses output");
+
+	class ReplaySpan {
+		readonly #offset: number;
+		readonly #items: WeakRef<ResponsesItem>[];
+		readonly #digest: string;
+		// The same aligned prefix can be emitted on a retry or a later round.
+		// A receipt is never a grant for another request reusing the same IDs.
+		readonly #requests = new WeakMap<ResponsesItem[], { start: number; batch: WeakRef<ResponsesItem>[] }>();
+		readonly #resultCount: number;
+
+		constructor(output: ResponsesItem[], first: number, resultCount: number) {
+			this.#offset = first;
+			this.#resultCount = resultCount;
+			this.#items = output.map(item => new WeakRef(item));
+			this.#digest = digest(output);
+		}
+
+		static bind(output: ResponsesItem[], first: number, resultCount: number) {
+			const anchor = { ...output[first] };
+			const copy = output.with(first, anchor);
+			Object.defineProperty(anchor, key, { value: new ReplaySpan(copy, first, resultCount) });
+			return copy;
+		}
+
+		static receipt(item: ResponsesItem) {
+			const descriptor = Object.getOwnPropertyDescriptor(item, key);
+			if (!descriptor) return;
+			const value: unknown = descriptor.value;
+			return value !== null && typeof value === "object" && #items in value ? value : false;
+		}
+
+		static issue(original: ResponsesItem[], input: ResponsesItem[]) {
+			for (const [index, item] of original.entries()) {
+				const receipt = ReplaySpan.receipt(item);
+				if (!receipt) continue;
+				const start = index - receipt.#offset;
+				const end = start + receipt.#items.length + receipt.#resultCount;
+				if (start < 0 || end > input.length || original.length !== input.length) continue;
+				if (receipt.#items.some((ref, i) => ref.deref() !== original[start + i])) continue;
+
+				// Only the bridge may copy an image for its encoding guard. Capture
+				// the actual outgoing identities, including the contiguous result run.
+				const batch = input.slice(start, end).map(value => new WeakRef(value));
+				receipt.#requests.set(input, { start, batch });
+			}
+		}
+
+		static check(items: ResponsesItem[], first: number) {
+			const receipt = ReplaySpan.receipt(items[first]);
+			if (!receipt) return receipt;
+			const request = receipt.#requests.get(items);
+			if (!request || request.start + receipt.#offset !== first) return false;
+			const { start, batch } = request;
+			const end = start + receipt.#items.length;
+			const resultsEnd = start + batch.length;
+			if (resultsEnd > items.length || batch.some((ref, i) => ref.deref() !== items[start + i])) return false;
+			if (digest(items.slice(start, end)) !== receipt.#digest) return false;
+			return { start, end, resultsEnd };
+		}
+	}
+
+	function digest(items: ResponsesItem[]): string {
+		// Do not copy or hash image data, opaque reasoning or native results.
+		const hash = createHash("sha256");
+		for (const item of items) {
+			if (item.type === "message" || item.type === "function_call" || item.type === "custom_tool_call" ||
+				item.type === "video_read_call" || item.type === "video_metadata_call") hash.update(JSON.stringify(item));
+		}
+		return hash.digest("base64");
+	}
+
+	Object.freeze(ReplaySpan);
+	return Object.freeze({ version: 1, bind: ReplaySpan.bind, issue: ReplaySpan.issue, check: ReplaySpan.check });
+}
+
+const REPLAY_SLOT = Symbol.for("mpep.media.replay-span.v1");
+
+function sharedReplayProtocol(): ReturnType<typeof createReplayProtocol> | undefined {
+	const slot = Object.getOwnPropertyDescriptor(globalThis, REPLAY_SLOT);
+	if (!slot) {
+		const value = createReplayProtocol();
+		Object.defineProperty(globalThis, REPLAY_SLOT, { value });
+		return value;
+	}
+	// Never overwrite an incompatible installation or invoke an accessor.
+	const value = slot.value;
+	if (slot.configurable || slot.writable || slot.enumerable || !value || typeof value !== "object" ||
+		!Object.isFrozen(value)) return;
+	const fields = Object.getOwnPropertyDescriptors(value);
+	if (fields.version?.value === 1 && typeof fields.bind?.value === "function" &&
+		typeof fields.issue?.value === "function" && typeof fields.check?.value === "function") return value;
+}
+
+const replay = sharedReplayProtocol();
+
+/** Called only after the video bridge has matched the entire visible projection. */
+export function bindReplaySpan(output: ResponsesItem[], first: number, resultCount: number) {
+	return replay?.bind(output, first, resultCount) ?? output;
+}
+
+/** Scope the proof to the actual guarded array, never Pi's baseline or transcript. */
+export function issueReplaySpans(original: ResponsesItem[], input: ResponsesItem[]): void {
+	replay?.issue(original, input);
+}
+
+export function checkReplaySpan(input: ResponsesItem[], first: number) {
+	return replay?.check(input, first);
+}
+
+/** Pi omits native calls, so a video-first gap becomes leading text. Keep
+ * only a fingerprint of those ordered blocks, never another transcript. */
+export function responsesPrefixDigest(blocks: string[]): string | undefined {
+	if (!blocks.length) return;
+	const visible = blocks.map(text => text.replace(/[\uD800-\uDFFF]/gu, ""));
+	return createHash("sha256").update(JSON.stringify(visible)).digest("base64");
+}
+
 /** The only audio state carried by a Pi message. No bytes, paths or replay permissions. */
 export type ToolAudioRef = {
 	version: 1;
@@ -36,6 +160,8 @@ export interface ToolAudioSlot {
 	clips: readonly MediaAudio[];
 	/** Present only for a unique result at this call's original batch position. */
 	positionalResult?: "success" | "error";
+	/** Leading public text belongs to the first slot when Pi omits native calls. */
+	assistantPrefixDigest?: string;
 	/** Text blocks after this call, up to the next call in the same assistant message. */
 	assistantTextAfter?: string[];
 	/** When present, one originating call ID per clip, in the same order. */
@@ -654,14 +780,18 @@ export function createToolAudioStore(
 				});
 				// Responses splits a single assistant turn into separate wire items.
 				// Preserve the exact gaps, not a blanket permission to cross messages.
-				if (replay && access.model.api === "openai-responses" && content.length > calls.length) {
+				if (replay && access.model.api === "openai-responses" && content.length > calls.length &&
+					batch.some(slot => slot.clips.length)) {
+					const leading: string[] = [];
 					let index = -1;
 					for (const block of content) {
 						if (block.type === "toolCall") index++;
-						else if (block.type === "text" && index >= 0) {
-							(batch[index].assistantTextAfter ??= []).push(block.text);
+						else if (block.type === "text") {
+							if (index >= 0) (batch[index].assistantTextAfter ??= []).push(block.text);
+							else leading.push(block.text);
 						}
 					}
+					if (leading.length) batch[0].assistantPrefixDigest = responsesPrefixDigest(leading);
 				}
 				batches.push(batch);
 			});

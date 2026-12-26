@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { MediaReader } from "../../shared/media/types.ts";
+import { bindReplaySpan, issueReplaySpans } from "../../shared/tool-audio.ts";
 import { executeVideoCall, type AuthorizedVideos } from "./executor.ts";
 import { parseVideoCall, videoReference, type VideoCall } from "./protocol.ts";
 import { matchesProjection } from "./projection.ts";
@@ -70,7 +71,11 @@ export function guardVideoPayload(
         },
     });
     const copy = output && part >= 0 ? { ...item, output: output.with(part, guarded) } : guarded;
-    return { ...payload, input: payload.input.with(index, copy) };
+    const input = payload.input.with(index, copy);
+    // The bridge rechecks the live grants before reaching this point. Bind
+    // only the outgoing copy; stored prefixes can outlive a single request.
+    if (checkGrants) issueReplaySpans(payload.input, input);
+    return { ...payload, input };
 }
 
 export function alignmentError(): Error {
@@ -485,7 +490,15 @@ export async function prepareVideoRequest(
         if (rounds > MAX_VIDEO_ROUNDS) throw new Error("Video continuation limit reached.");
         for (const id of [...previous.ids, ...previous.added]) if (!sources.has(id)) throw alignmentError();
         const { wire, ordinary, tail } = align(previous, payload, effortMode);
-        input = [...wire, ...previous.output];
+        // Only this validated span may use the raw provider's message shape.
+        // Bind before awaiting any media read; do not tag Pi's baseline or stream items.
+        let output = previous.output;
+        if (ordinary.size && output.some(item => item.type === "message")) {
+            const first = output.findIndex(item => native(item) || item.type === "function_call" ||
+                item.type === "custom_tool_call");
+            output = bindReplaySpan(output, first, previous.calls.length);
+        }
+        input = [...wire, ...output];
         for (const call of previous.calls) {
             if ("video_id" in call) {
                 input.push({ ...await executeVideoCall(call, sources, reader, signal, imagesBlocked) });

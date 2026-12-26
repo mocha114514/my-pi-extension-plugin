@@ -1,4 +1,7 @@
-import type { ApplyToolAudio, ToolAudioPlan, ToolAudioSlot } from "../../shared/tool-audio.ts";
+import {
+	checkReplaySpan, responsesPrefixDigest,
+	type ApplyToolAudio, type ToolAudioPlan, type ToolAudioSlot,
+} from "../../shared/tool-audio.ts";
 import { createWavEncoding, matchesWav, type WavEncoding } from "./wav-encoding.ts";
 
 type Item = Record<string, unknown>;
@@ -8,6 +11,8 @@ interface Batch {
 	calls: readonly unknown[];
 	/** Candidate Responses text blocks, indexed by the preceding ordinary call. */
 	textAfter: readonly string[][];
+	textBefore?: string[];
+	invalid?: boolean;
 	/** Client video calls share the wire batch but have no slots in Pi's audio plan. */
 	videoCalls: readonly Item[];
 	/** Contiguous tool results in the original request, exclusive of end. */
@@ -120,17 +125,32 @@ function isSlotFreeOutput(item: Item): boolean {
 	return item.type === "web_search_call" || item.type === "image_generation_call";
 }
 
-// Pi 1.11 emits one completed output_text item per assistant text block.
-// Shape alone never authorizes a crossing: matchBatch checks the original gap.
-function assistantText(item: Item): string | undefined {
+// Pi emits a single unannotated output_text per text block. Only a validated
+// replay can supply the provider's original parts instead of that projection.
+function assistantText(item: Item, replay: boolean): string | undefined {
 	if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed"
-		|| typeof item.id !== "string" || !item.id || item.id.length > 64
+		|| typeof item.id !== "string" || !item.id || (!replay && item.id.length > 64)
 		|| (item.phase !== undefined && item.phase !== "commentary" && item.phase !== "final_answer")
-		|| !isItemList(item.content) || item.content.length !== 1) return;
+		|| !isItemList(item.content) || !item.content.length) return;
 	if (Object.keys(item).some(key => !["type", "role", "status", "id", "phase", "content"].includes(key))) return;
-	const [block] = item.content;
-	if (block.type === "output_text" && typeof block.text === "string" && Array.isArray(block.annotations)
-		&& !block.annotations.length && Object.keys(block).length === 3) return block.text;
+	if (!replay) {
+		const [block] = item.content;
+		if (item.content.length === 1 && block.type === "output_text" && typeof block.text === "string" &&
+			Array.isArray(block.annotations) && !block.annotations.length && Object.keys(block).length === 3) return block.text;
+		return;
+	}
+	for (const part of item.content) {
+		if (part.type !== "output_text" || typeof part.text !== "string" || !Array.isArray(part.annotations)
+			|| (part.logprobs !== undefined && !Array.isArray(part.logprobs))
+			|| Object.keys(part).some(key => !["type", "text", "annotations", "logprobs"].includes(key))) return;
+	}
+	return item.content.map(part => part.text).join("").replace(/[\uD800-\uDFFF]/gu, "");
+}
+
+function matchesText(expected: string[] = [], actual: string[] = []): boolean {
+	// Like Pi's sanitizeSurrogates, remove only unpaired UTF-16 surrogates.
+	return actual.length === expected.length && expected.every((text, i) =>
+		text.replace(/[\uD800-\uDFFF]/gu, "") === actual[i]);
 }
 
 function collectBatches(items: Item[], protocol: Protocol): Batch[] {
@@ -139,6 +159,9 @@ function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 		const item = items[i];
 		const calls: unknown[] = [];
 		const textAfter: string[][] = [];
+		let textBefore: string[] | undefined;
+		let invalid = false;
+		let resultsEnd: number | undefined;
 		const videoCalls: Item[] = [];
 		let start = i + 1;
 		if (protocol === "chat") {
@@ -146,21 +169,36 @@ function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 			calls.push(...item.tool_calls);
 		} else {
 			if (!isResponsesCall(item) && !isVideoCall(item)) continue;
-			// Video replay keeps the assistant's original call order, then emits all results.
-			for (start = i; start < items.length; start++) {
+			// A verified span can start before the first call. Account for ALL
+			// leading text in the same assistant, never a previous message.
+			const replay = checkReplaySpan(items, i);
+			if (replay) {
+				textBefore = [];
+				resultsEnd = replay.resultsEnd;
+			}
+			const limit = replay ? replay.end : items.length;
+			for (start = replay ? replay.start : i; start < limit; start++) {
 				const next = items[start];
 				if (isResponsesCall(next)) calls.push(next);
 				else if (isVideoCall(next)) videoCalls.push(next);
 				else if (!isSlotFreeOutput(next)) {
-					const text = assistantText(next);
-					if (!calls.length || text === undefined) break;
-					(textAfter[calls.length - 1] ??= []).push(text);
+					const text = assistantText(next, !!replay);
+					if (text === undefined) {
+						if (!replay) break;
+						// Count the remaining slots for later turns, but never attach across this item.
+						invalid = true;
+					} else if (calls.length) (textAfter[calls.length - 1] ??= []).push(text);
+					else if (textBefore) textBefore.push(text);
+					else break;
 				}
 			}
+			if (!replay && (replay === false || (videoCalls.length && textAfter.length))) invalid = true;
 		}
 		let end = start;
 		while (end < items.length && isResult(items[end], protocol)) end++;
-		if (calls.length) batches.push({ calls, textAfter, videoCalls, start, end });
+		// A proven span cannot borrow a result from the next batch.
+		if (resultsEnd !== undefined && end !== resultsEnd) invalid = true;
+		if (calls.length) batches.push({ calls, textBefore, textAfter, videoCalls, start, end, invalid });
 		i = end - 1;
 	}
 	return batches;
@@ -169,7 +207,8 @@ function collectBatches(items: Item[], protocol: Protocol): Batch[] {
 /** Check all slots, including silent ones. Results may finish in a different order. */
 function matchBatch(items: Item[], batch: Batch, slots: ToolAudioPlan[number], protocol: Protocol): Attachment[] {
 	const { calls, videoCalls, start, end } = batch;
-	if (calls.length !== slots.length || end - start !== calls.length + videoCalls.length) return [];
+	if (batch.invalid || calls.length !== slots.length || end - start !== calls.length + videoCalls.length) return [];
+	if (batch.textBefore && responsesPrefixDigest(batch.textBefore) !== slots[0]?.assistantPrefixDigest) return [];
 	if (!slots.some(slot => slot.clips.length)) return [];
 	if (new Set(slots.map(slot => slot.toolCallId)).size !== slots.length) return [];
 
@@ -204,11 +243,7 @@ function matchBatch(items: Item[], batch: Batch, slots: ToolAudioPlan[number], p
 			if (!matchesChatCall(call, slot)) return [];
 		} else {
 			if (!matchesResponsesCall(call, slot) || result.type !== `${call.type}_output`) return [];
-			const expected = slot.assistantTextAfter ?? [];
-			const actual = batch.textAfter[index] ?? [];
-			// Like Pi's sanitizeSurrogates, remove only unpaired UTF-16 surrogates.
-			if (actual.length !== expected.length || expected.some((text, i) =>
-				text.replace(/[\uD800-\uDFFF]/gu, "") !== actual[i])) return [];
+			if (!matchesText(slot.assistantTextAfter, batch.textAfter[index])) return [];
 		}
 		const content = protocol === "chat" ? result.content : result.output;
 		if (typeof content !== "string" && !isItemList(content)) return [];
