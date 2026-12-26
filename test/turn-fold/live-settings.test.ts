@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import type { ExtensionAPI, ToolRenderers } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 
 const call = (path: string, id = "reuse") => ({ type: "toolCall" as const, name: "read", id, arguments: { path } });
 const text = (value: string) => ({ type: "text" as const, text: value });
@@ -9,35 +9,65 @@ const result = (value: string, toolCallId = "reuse") => ({
 	role: "toolResult", toolCallId, toolName: "read", content: [text(value)], isError: false, timestamp: 10,
 });
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, tools?: "native" | "regular" | "fullscreen") {
 	// Load Pi only after the memory terminal fixture has isolated its theme and profile.
 	const { transcriptFixture, theme } = await import("../shared/transcript-fixture.ts");
-	const { InteractiveMode, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+	const { InteractiveMode, SettingsManager, ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
+	const originalContext = Reflect.get(ToolExecutionComponent.prototype, "getRenderContext");
 	const { resolve } = await import("import-meta-resolve");
 	const agent = resolve("@earendil-works/pi-coding-agent", pathToFileURL("package.json").href);
 	const { KeybindingsManager } = await import(new URL("./core/keybindings.js", agent).href);
-	const { Container, getKeybindings, setKeybindings, visibleWidth } = await import("@earendil-works/pi-tui");
+	const { Container, getKeybindings, setKeybindings, stripTerminalSequences, TuiMainScreen, visibleWidth } =
+		await import("@earendil-works/pi-tui");
 	const { fauxAssistantMessage: assistant } = await import("@earendil-works/pi-ai");
 	const { default: turnFold } = await import("../../mpep/turn-fold/index.ts");
 	const f = transcriptFixture();
 	const keys = getKeybindings();
 	const handlers = new Map<string, (event: object) => void>();
-	t.after(() => {
+	let resolveTool: Parameters<ExtensionAPI["registerToolRenderer"]>[0] | undefined;
+	const main = tools === "native" || tools === "regular" ? new TuiMainScreen(f.terminal, false) : undefined;
+	const tui = main ?? f.tui;
+	if (main) {
 		f.tui.stop({ preserveScreen: true });
+		for (const child of f.tui.children) main.addChild(child);
+		main.start();
+	}
+	t.after(() => {
+		tui.stop({ preserveScreen: true });
 		handlers.get("session_shutdown")?.({});
 		setKeybindings(keys);
+		assert.equal(Reflect.get(ToolExecutionComponent.prototype, "getRenderContext"), originalContext);
 	});
-	turnFold({ on: handlers.set.bind(handlers), registerToolRenderer() {} } as unknown as ExtensionAPI);
-	assert.ok(handlers.has("message_start"));
+	if (tools !== "native") {
+		turnFold({
+			on(name: string, handler: (event: object) => void) {
+				const previous = handlers.get(name);
+				handlers.set(name, event => { previous?.(event); handler(event); });
+			},
+			registerToolRenderer(resolve) { resolveTool = resolve; },
+		} as ExtensionAPI);
+		assert.ok(handlers.has("message_start"));
+	}
 
 	f.terminal.rows = 48;
 	f.chat.clear();
 	f.document.removeChild(f.document.children[0]);
-	const [, pendingMessagesContainer, , , editorContainer] = f.tui.children;
+	const [, pendingMessagesContainer, , , editorContainer] = tui.children;
 	assert.ok(editorContainer instanceof Container);
-	const [editor] = editorContainer.children;
 	const keybindings = new KeybindingsManager();
 	setKeybindings(keybindings);
+	const copied: string[] = [];
+	if (tools) {
+		const { editorTheme } = await import("../path-links/terminal.ts");
+		const { StylizedDesignEditor } = await import("../../mpep/terminal-interaction/terminal-editor-enhancer.ts");
+		const draft = new StylizedDesignEditor(tui, editorTheme, keybindings, { paddingX: 1 }, {
+			copyText: async value => { copied.push(value); },
+		});
+		editorContainer.clear();
+		editorContainer.addChild(draft);
+		t.after(() => draft.dispose());
+	}
+	const [editor] = editorContainer.children;
 	Reflect.set(editor, "keybindings", keybindings);
 
 	// Actual InteractiveMode input, selector, event and replay methods; no agent or tools run.
@@ -45,7 +75,13 @@ async function setup(t: TestContext) {
 	const session = {
 		isStreaming: false, autoCompactionEnabled: true, steeringMode: "all", followUpMode: "all",
 		modelRuntime: { getAvailableSnapshot: () => [], getModel: () => undefined },
-		extensionRunner: { getMessageRenderer: () => undefined, getEntryRenderer: () => undefined },
+		getToolDefinition: () => undefined,
+		extensionRunner: {
+			getMessageRenderer: () => undefined, getEntryRenderer: () => undefined,
+			resolveToolRenderers(name: string, base: () => ToolRenderers | undefined) {
+				return resolveTool ? resolveTool(name, base) : base();
+			},
+		},
 	};
 	const entries: object[] = [];
 	const history = () => entries;
@@ -59,7 +95,7 @@ async function setup(t: TestContext) {
 		settingsManager: { value: settings },
 	});
 	Object.assign(host, {
-		isInitialized: true, ui: f.tui, renderer: f.tui, chatContainer: f.chat,
+		isInitialized: true, ui: tui, renderer: tui, chatContainer: f.chat,
 		editorContainer, pendingMessagesContainer, builtInHeader: new Container(), loadedResourcesContainer: new Container(),
 		editor, defaultEditor: editor, keybindings, outputPad: 1, toolOutputExpanded: false, hideThinkingBlock: false,
 		pendingTools: new Map(), entriesRenderedByBoundaryCompaction: new Set(),
@@ -67,19 +103,26 @@ async function setup(t: TestContext) {
 		footer: { invalidate() {} },
 		extensionDialogs: [],
 		programStatus: { handleEvent() {}, setBlocked() {} },
-		getMarkdownTransformers: () => [], getRegisteredToolDefinition: () => undefined,
+		getMarkdownTransformers: () => [],
+		// Only the renderer comparisons exercise Pi's actual built-in resolution chain.
+		...(tools ? {} : { getRegisteredToolDefinition: () => undefined }),
 		maybeShowThinkingDropNotice() {}, maybeSuggestBugReport() {},
 		createExtensionUIContext: () => ({
 			getToolsExpanded: () => host.toolOutputExpanded,
 			theme: { ...theme, italic: (s: string) => s },
 		}),
 	});
+	if (tools) {
+		const { createInteractiveTuiReference } = await import(new URL("./modes/interactive/tui-renderer.js", agent).href);
+		host.ui = createInteractiveTuiReference(() => host.renderer);
+	}
 	host.setupKeyHandlers();
-	f.tui.setFocus(editor);
+	tui.setFocus(editor);
 	const input = (data: string) => Reflect.get(f.terminal, "input")(data);
 	function screen() {
-		f.tui.renderNow();
-		return f.screen().map(line => line.replace(/┃$/, "").trimEnd()).filter(Boolean).join("\n");
+		tui.renderNow();
+		const lines = main ? main.captureRenderState().previousLines.map(stripTerminalSequences) : f.screen();
+		return lines.map(line => line.replace(/┃$/, "").trimEnd()).filter(Boolean).join("\n");
 	}
 	function click(label: string, count = 1) {
 		f.tui.renderNow();
@@ -137,7 +180,110 @@ async function setup(t: TestContext) {
 		handlers.get("agent_settled")?.({});
 	}
 	persist({ role: "user", content: "first-question", timestamp: 1 });
-	return { ...f, host, assistant, entries, persist, replay, input, screen, click, toggle, send, start, run, settle };
+	return { ...f, tui, host, assistant, entries, persist, replay, input, screen, click, toggle, send, start, run, settle, copied };
+}
+
+for (const mode of ["native", "regular", "fullscreen"] as const) {
+	test(`built-in read: Ctrl+O and individual disclosure on ${mode}`, async t => {
+		const f = await setup(t, mode);
+		assert.equal(f.host.ui.mode, mode === "fullscreen" ? "fullscreen" : "regular");
+		f.persist(f.assistant(call("success.txt", "first"), { timestamp: 2, stopReason: "toolUse" }));
+		f.persist(result("READ_SUCCESS", "first"));
+		f.persist(f.assistant(call("failure.txt", "second"), { timestamp: 3, stopReason: "toolUse" }));
+		// Native read keeps a short error preview when collapsed. Test the actual detail beyond it.
+		f.persist({ ...result("error line\n".repeat(11) + "READ_FAILURE", "second"), isError: true });
+		f.persist(f.assistant("final-answer", { timestamp: 4 }));
+		f.replay();
+		const details = () => f.screen().match(/READ_SUCCESS|READ_FAILURE/g) ?? [];
+		const both = ["READ_SUCCESS", "READ_FAILURE"];
+		assert.deepEqual(details(), []);
+		f.host.editor.setText("draft-only");
+		f.input("\x01"); // Select the draft before using the host shortcuts.
+		f.input("\x0f");
+		assert.equal(f.host.toolOutputExpanded, true);
+		assert.match(f.screen(), /success\.txt[\s\S]+failure\.txt/);
+		assert.deepEqual(details(), mode === "fullscreen" ? [] : both);
+		f.input("\x14");
+		assert.equal(f.host.hideThinkingBlock, true);
+		assert.deepEqual(details(), mode === "fullscreen" ? [] : both);
+		f.input("\x03");
+		await Promise.resolve();
+		assert.deepEqual(f.copied, ["draft-only"]);
+		assert.equal(f.host.editor.getText(), "draft-only");
+		if (mode === "fullscreen") {
+			f.click("success.txt");
+			assert.deepEqual(details(), ["READ_SUCCESS"]);
+			f.click("failure.txt");
+			assert.deepEqual(details(), both);
+			f.click("success.txt");
+			assert.deepEqual(details(), ["READ_FAILURE"]);
+		}
+		f.input("\x0f");
+		assert.equal(f.host.toolOutputExpanded, false);
+		assert.deepEqual(details(), []);
+		f.input("\x0f");
+		assert.deepEqual(details(), mode === "fullscreen" ? [] : both);
+		f.replay();
+		assert.deepEqual(details(), mode === "fullscreen" ? [] : both);
+	});
+}
+
+test("built-in read: remounting the same expanded tree does not transfer global detail into fullscreen", async t => {
+	const f = await setup(t, "fullscreen");
+	const { TuiMainScreen, stripTerminalSequences } = await import("@earendil-works/pi-tui");
+	f.persist(f.assistant(call("shared.txt"), { timestamp: 2, stopReason: "toolUse" }));
+	f.persist(result("SHARED_DETAIL"));
+	f.replay();
+	f.input("\x0f");
+	assert.doesNotMatch(f.screen(), /SHARED_DETAIL/);
+
+	// Pi retains both the tool instances and their UI proxy across renderer changes.
+	const main = new TuiMainScreen(f.terminal, false);
+	f.tui.stop({ preserveScreen: true });
+	try {
+		f.host.renderer = main;
+		for (const child of f.tui.children) main.addChild(child);
+		main.invalidate();
+		main.start();
+		main.renderNow();
+		assert.match(main.captureRenderState().previousLines.map(stripTerminalSequences).join("\n"), /SHARED_DETAIL/);
+	} finally {
+		main.stop({ preserveScreen: true });
+		f.host.renderer = f.tui;
+		f.tui.invalidate();
+		f.tui.start();
+	}
+	assert.match(f.screen(), /shared\.txt/);
+	assert.doesNotMatch(f.screen(), /SHARED_DETAIL/);
+	f.click("shared.txt");
+	assert.match(f.screen(), /SHARED_DETAIL/);
+});
+
+for (const mode of ["regular", "fullscreen"] as const) {
+	test(`built-in read: later partial and final results respect an earlier Ctrl+O on ${mode}`, async t => {
+		const f = await setup(t, mode);
+		await f.run();
+		f.input("\x0f");
+		const tool = call("later.txt");
+		const event = { toolCallId: tool.id, toolName: tool.name, args: tool.arguments };
+		const message = f.assistant(tool, { timestamp: 3, stopReason: "toolUse" });
+		await f.start(message);
+		await f.send("message_end", { message });
+		await f.send("tool_execution_start", event);
+		await f.send("tool_execution_update", { ...event, partialResult: result("READ_PARTIAL") });
+		assert.match(f.screen(), /later\.txt/);
+		assert.equal(f.screen().includes("READ_PARTIAL"), mode === "regular");
+		const final = result("READ_FINAL");
+		await f.send("tool_execution_end", { ...event, result: final, isError: false });
+		await f.send("message_end", { message: final });
+		f.settle();
+		assert.doesNotMatch(f.screen(), /READ_PARTIAL/);
+		assert.equal(f.screen().includes("READ_FINAL"), mode === "regular");
+		if (mode === "fullscreen") f.click("later.txt");
+		assert.match(f.screen(), /READ_FINAL/);
+		f.input("\x0f");
+		assert.doesNotMatch(f.screen(), /READ_FINAL/);
+	});
 }
 
 test("Ctrl+O/T update the attached streaming component synchronously without replay", async t => {

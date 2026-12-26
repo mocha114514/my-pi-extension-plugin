@@ -1,9 +1,10 @@
-import type { ExtensionAPI, Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { type Component, Text } from "@earendil-works/pi-tui";
+import { type ExtensionAPI, type Theme, ToolExecutionComponent, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { type Component, isViewportTUI, Text, type TUI } from "@earendil-works/pi-tui";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 import { createToolMouseRegion } from "./view/mouse-interaction-handler.ts";
 import { sanitizeCommand, setLatestTheme, shortenPath } from "./view/summary-preview-renderer.ts";
 import { rendererKey } from "./state/tool-instances.ts";
-import { getTurnId, turnStates } from "./state/turn-manager.ts";
+import { getTurnId, liveState, turnStates } from "./state/turn-manager.ts";
 
 const builtInNames = new Set(["read", "bash", "powershell", "write", "edit", "find", "grep", "ls"]);
 
@@ -43,7 +44,43 @@ function compactCall(toolName: string, args: unknown, theme: Theme): Component {
 	return new Text(`${title} ${detail}`, 0, 0);
 }
 
+// Pi 1.11 does not include the TUI in the public render context. Inspect the
+// component's live UI reference on each render, not a setting or a cached mode:
+// Pi can remount the same tool on a different renderer without replaying it.
+const regularScreen = Symbol("turn-fold.regular-screen");
+
+function bindRendererMode(pi: ExtensionAPI): void {
+	const proto = ToolExecutionComponent.prototype;
+	if (typeof pi.on !== "function" || typeof Reflect.get(proto, "getRenderContext") !== "function") return;
+	const release = wrapMethod<{ ui?: TUI; toolName: string }, [Component | undefined], object>(
+		proto, "getRenderContext", function (next, last) {
+			const context = next(last);
+			if (builtInNames.has(this.toolName) && this.ui?.mode === "regular" && !isViewportTUI(this.ui)) {
+				// Tag only this invocation. Neither the native renderer's state nor
+				// the context spread passed downstream carries the private marker.
+				Object.defineProperty(context, regularScreen, { value: true });
+			}
+			return context;
+		},
+	);
+	pi.on("session_shutdown", release);
+}
+
+function disclosure(context: { state: object }) {
+	const key = rendererKey(context.state);
+	if (key === undefined) return;
+	const turnId = getTurnId(key);
+	if (turnId === undefined) return;
+	// Only the regular screen lacks the individual tool click path. Keep the
+	// existing per-tool choice independent of Ctrl+O on viewport renderers.
+	const expanded = regularScreen in context
+		? liveState.globalExpanded
+		: turnStates.get(turnId)?.tools.get(key)?.isExpanded;
+	return { key, turnId, expanded };
+}
+
 export function registerBuiltInToolRenderers(pi: ExtensionAPI): void {
+	bindRendererMode(pi);
 	pi.registerToolRenderer((toolName, next) => {
 		const downstream = next();
 		if (!builtInNames.has(toolName) || !downstream) return downstream;
@@ -58,33 +95,27 @@ export function registerBuiltInToolRenderers(pi: ExtensionAPI): void {
 			...downstream,
 			renderCall: renderCall && ((args, theme, context) => {
 				setLatestTheme(theme);
-				const key = rendererKey(context.state);
-				const turnId = key === undefined ? undefined : getTurnId(key);
-				const expanded = turnId === undefined || key === undefined
-					? context.expanded
-					: turnStates.get(turnId)?.tools.get(key)?.isExpanded ?? context.expanded;
+				const tool = disclosure(context);
+				const expanded = tool?.expanded ?? context.expanded;
 				const lastComponent = nativeCalls.get(context.state);
 				nativeCalls.delete(context.state);
 				const native = renderCall(args, theme, { ...context, expanded, lastComponent });
 				nativeCalls.set(context.state, native);
-				if (turnId === undefined || key === undefined) return native;
-				return createToolMouseRegion(expanded ? native : compactCall(toolName, args, theme), key, turnId);
+				if (!tool) return native;
+				return createToolMouseRegion(expanded ? native : compactCall(toolName, args, theme), tool.key, tool.turnId);
 			}),
 			renderResult: renderResult && ((result, options, theme, context) => {
 				setLatestTheme(theme);
-				const key = rendererKey(context.state);
-				const turnId = key === undefined ? undefined : getTurnId(key);
-				const expanded = turnId === undefined || key === undefined
-					? options.expanded
-					: turnStates.get(turnId)?.tools.get(key)?.isExpanded ?? options.expanded;
+				const tool = disclosure(context);
+				const expanded = tool?.expanded ?? options.expanded;
 				const lastComponent = nativeResults.get(context.state);
 				nativeResults.delete(context.state);
 				// Run native updates even when hidden: edit can update the call diff from
 				// result.details, and shell renderers must settle their progress timers.
 				const native = renderResult(result, { ...options, expanded }, theme, { ...context, expanded, lastComponent });
 				nativeResults.set(context.state, native);
-				if (turnId === undefined || key === undefined) return native;
-				return expanded ? createToolMouseRegion(native, key, turnId) : new Text("", 0, 0);
+				if (!tool) return native;
+				return expanded ? createToolMouseRegion(native, tool.key, tool.turnId) : new Text("", 0, 0);
 			}),
 		} satisfies ToolRenderers;
 	});
