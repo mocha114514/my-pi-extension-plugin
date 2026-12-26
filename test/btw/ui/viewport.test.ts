@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getCapabilities, setCapabilities } from "@earendil-works/pi-tui";
+import { BtwViewport } from "../../../mpep/btw/ui/viewport.ts";
 import { fixture } from "./fixture.ts";
 
 const document = Array.from({ length: 70 }, (_, i) => `row-${String(i).padStart(2, "0")}`).join("  \n");
@@ -72,6 +74,54 @@ test("BTW3: a local copy sink receives the drag once, errors never leak, and lin
 	assert.deepEqual(h.notices, ["copyFailed"]);
 	assert.equal(h.calls.length, 1);
 	assert.equal(h.tui.getFocusedComponent(), h.panel);
+});
+
+for (const copyOnSelect of [false, true]) {
+	test(`BTW3: closing a streamed Markdown link cancels a press on its vanished URL (auto-copy=${copyOnSelect})`, async t => {
+		const capabilities = getCapabilities();
+		setCapabilities({ ...capabilities, hyperlinks: true });
+		t.after(() => setCapabilities(capabilities));
+
+		const h = await fixture(t, { copyOnSelect });
+		h.input("q", "\r");
+		const { request } = h.calls[0];
+		request.onDelta("[label](https://example.invalid/" + "a".repeat(280) + "tail");
+		const press = h.point("tail");
+		assert.ok(press.y > h.point("label").y);
+		h.input(`\x1b[<0;${press.x + 1};${press.y + 1}M`);
+
+		// Let Pi reflow the URL into a single link label before the first drag.
+		request.onDelta(")");
+		const label = h.point("label");
+		assert.doesNotMatch(h.lines().join("\n"), /example\.invalid|tail/);
+		h.input(`\x1b[<32;${label.x + 1};${label.y + 1}M`);
+		h.lines();
+		h.input(`\x1b[<0;${label.x + 1};${label.y + 1}m`);
+		await h.settle();
+		assert.deepEqual(h.copies, []);
+
+		// A fresh gesture still selects the label, never the hidden destination.
+		h.terminal.drag(label.x, label.y, label.x + 4);
+		if (!copyOnSelect) h.input("\x03");
+		await h.settle();
+		assert.deepEqual(h.copies, ["label"]);
+	});
+}
+
+test("BTW3: a press survives a stable append but not replacement of either selected row", () => {
+	const view = new BtwViewport();
+	view.render(["first", "second"], 20, 4);
+	view.start(0, 0);
+	view.render(["first", "second", "third"], 20, 4);
+	view.drag(5, 1);
+	assert.equal(view.selection(), "first\nsecond");
+
+	view.render(["first", "replacement", "third"], 20, 4);
+	assert.equal(view.selection(), "");
+	view.start(0, 0);
+	view.render(["changed", "replacement", "third"], 20, 4);
+	view.drag(2, 1);
+	assert.equal(view.selection(), "");
 });
 
 test("BTW3: reset between press and release cannot activate a new panel's send button", async t => {

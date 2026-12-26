@@ -104,15 +104,25 @@ export class BtwViewport {
 		return lines.join("\n");
 	}
 
-	render(rows: readonly string[], width: number, height: number): string[] {
-		// Invalidate only a changed selection, not one above a streaming tail.
-		const range = this.range();
-		if (this.width !== width) this.clear();
-		else if (range && this.rows !== rows) {
-			for (let row = range[0].row; row <= range[1].row; row++) {
-				if (rows[row] !== this.rows[row]) { this.clear(); break; }
-			}
+	private selectionChanged(rows: readonly string[]): boolean {
+		if (!this.anchor) return false;
+		// A press already owns a row before the first drag creates a range.
+		// Check both directions, but never turn a lone press into a selection.
+		const anchor = this.anchor.row;
+		const end = this.end?.row ?? anchor;
+		if (anchor >= rows.length || end >= rows.length) return true;
+		if (rows === this.rows) return false;
+
+		// A streaming tail may change without disturbing the selected rows.
+		const last = Math.max(anchor, end);
+		for (let row = Math.min(anchor, end); row <= last; row++) {
+			if (rows[row] !== this.rows[row]) return true;
 		}
+		return false;
+	}
+
+	render(rows: readonly string[], width: number, height: number): string[] {
+		if (this.width !== width || this.selectionChanged(rows)) this.clear();
 		this.rows = rows;
 		this.width = width;
 		this.height = height;
