@@ -29,7 +29,7 @@ async function fixture(t: TestContext, language = "en") {
 	const { getKeybindings, stripTerminalSequences, TuiAltScreen, visibleWidth } = await import("@earendil-works/pi-tui");
 	const { MemoryTerminal } = await import("../path-links/terminal.ts");
 	const { openTipsPanel } = await import("../../mpep/tips/panel.ts");
-	const { addTip, applyTemplates, emptyState, removeTip, updateTip } = await import("../../mpep/tips/model.ts");
+	const { addTip, applyTemplates, emptyState, updateTip } = await import("../../mpep/tips/model.ts");
 	const terminal = new MemoryTerminal(84, 24);
 	const tui = new TuiAltScreen(terminal, false, undefined, { copyOnSelect: false });
 	tui.start();
@@ -44,7 +44,7 @@ async function fixture(t: TestContext, language = "en") {
 	};
 	const tool = {
 		update: (id: number, text: string) => publish(updateTip(state, id, text)),
-		remove: (id: number) => publish(removeTip(state, id)),
+		missing: (id: number) => publish({ ...state, tips: state.tips.filter(tip => tip.id !== id) }),
 		template: () => publish(applyTemplates(state, [{ kind: "default", filename: "tips.md", contents: ["locked"] }])),
 		reload() {
 			active = false;
@@ -79,8 +79,8 @@ async function fixture(t: TestContext, language = "en") {
 			publish(updateTip(state, id, text));
 		},
 		remove(id) {
+			// Record the request without changing even the synthetic snapshot.
 			writes.push(`remove:${id}`);
-			publish(removeTip(state, id));
 		},
 	});
 	await Promise.resolve();
@@ -220,7 +220,7 @@ for (const phase of ["draft", "confirmation", "reload"]) {
 			input(tab);
 		}
 		if (phase === "reload") tool.reload();
-		else tool.remove(1);
+		else tool.missing(1);
 		input(phase === "draft" ? save : enter);
 		assert.deepEqual(writes, []);
 		if (phase === "reload") {
@@ -237,6 +237,75 @@ for (const phase of ["draft", "confirmation", "reload"]) {
 		}
 	});
 }
+
+async function deletion(t: TestContext) {
+	const panel = await fixture(t);
+	panel.edit();
+	panel.input(tab, tab, tab, enter);
+	const screen = panel.draw();
+	assert.match(screen, /\[ Confirm delete \]/);
+	assert.match(screen, /original/);
+	return panel;
+}
+
+test("tips: delete rechecks the chosen version before repaint and allows a fresh confirmation", async t => {
+	const { tool, input, draw, writes } = await deletion(t);
+	input("\x1b[A");
+	tool.update(1, "new version");
+	input(enter);
+	assert.deepEqual(writes, []);
+	assert.match(draw(), /new version/);
+	input("\x1b[A", enter);
+	assert.deepEqual(writes, ["remove:1"]);
+});
+
+test("tips: delete redraw resets an armed key to cancel and preserves the draft", async t => {
+	const { tool, input, draw, writes } = await deletion(t);
+	input("\x1b[A");
+	tool.update(1, "new version");
+	assert.match(draw(), /new version/);
+	input(enter);
+	assert.deepEqual(writes, []);
+	assert.match(draw(), /mine/);
+});
+
+for (const repaint of [false, true]) {
+	test(`tips: delete rejects a mouse press on old content (repaint: ${repaint})`, async t => {
+		const { tool, button, draw, input, writes } = await deletion(t);
+		const confirm = button("Confirm delete");
+		confirm.press();
+		tool.update(1, "new version");
+		if (repaint) assert.match(draw(), /new version/);
+		confirm.release();
+		assert.deepEqual(writes, []);
+		assert.match(draw(), /new version/);
+		input(enter);
+		assert.deepEqual(writes, []);
+		assert.match(draw(), /mine/);
+	});
+}
+
+test("tips: delete cannot follow a missing target to the next row", async t => {
+	const { tool, input, draw, writes } = await deletion(t);
+	input("\x1b[A");
+	tool.missing(1);
+	input(enter);
+	assert.deepEqual(writes, []);
+	const screen = draw();
+	assert.match(screen, /no longer editable/);
+	assert.match(screen, /mine/);
+});
+
+test("tips: delete accepts the same content despite a new snapshot and unrelated changes", async t => {
+	const { tool, button, draw, writes } = await deletion(t);
+	const confirm = button("Confirm delete");
+	confirm.press();
+	tool.update(1, "original");
+	tool.update(2, "independent");
+	draw();
+	confirm.release();
+	assert.deepEqual(writes, ["remove:1"]);
+});
 
 test("tips: conflict keeps template rows read-only and still allows adding and deleting a session tip", async t => {
 	const { tool, input, draw, writes } = await fixture(t);

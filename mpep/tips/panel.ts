@@ -32,6 +32,7 @@ type PanelKey = "tui.select.cancel" | "tui.select.confirm" | "tui.select.up" |
 	"tui.input.submit";
 type Mode = "list" | "editor" | "delete" | "conflict";
 interface Comparison { latest: string; draft: string }
+interface Deletion { id: number; content: string }
 interface Row { text: string; action?: string }
 interface Button { action: string; label: string }
 interface Hit { x: number; y: number; width: number; action: string; label?: string }
@@ -86,7 +87,8 @@ class TipsPanel implements Component, Focusable {
 	private tipId: number | undefined;
 	private original: string | undefined;
 	private comparison: Comparison | undefined;
-	private overwritePress: Comparison | undefined;
+	private deletion: Deletion | undefined;
+	private confirmationPress: Comparison | Deletion | undefined;
 	private editor: BoundedEditor | undefined;
 	private editorFocus = 0;
 	private isFocused = false;
@@ -159,7 +161,8 @@ class TipsPanel implements Component, Focusable {
 		this.mode = "list";
 		this.original = undefined;
 		this.comparison = undefined;
-		this.overwritePress = undefined;
+		this.deletion = undefined;
+		this.confirmationPress = undefined;
 		this.editor = undefined;
 		this.error = "";
 		this.selected = this.tipId !== undefined && this.state.tips.some(tip => tip.id === this.tipId)
@@ -197,6 +200,7 @@ class TipsPanel implements Component, Focusable {
 	// registry and undo history. The original edit baseline stays unchanged.
 	private toEditor(): void {
 		this.comparison = undefined;
+		this.deletion = undefined;
 		this.hits = [];
 		this.mode = "editor";
 		this.editorFocus = 0;
@@ -250,6 +254,26 @@ class TipsPanel implements Component, Focusable {
 		this.change(() => this.options.update(id, draft));
 	}
 
+	private reviewDeletion(): void {
+		const tip = this.state.tips.find(item => item.id === this.tipId);
+		if (tip?.source !== "session") {
+			this.toEditor();
+			this.error = t("tips.unavailable", { id: this.tipId! });
+			return;
+		}
+		// Keep the same confirmation across unrelated redraws. A new object
+		// invalidates any press or confirmation made against the previous text.
+		if (this.deletion?.id === tip.id && this.deletion.content === tip.content) return;
+		this.deletion = { id: tip.id, content: tip.content };
+		this.mode = "delete";
+		this.selected = "cancel";
+		this.targets = [];
+		this.hits = [];
+		this.scroll = 0;
+		this.reveal = true;
+		this.error = "";
+	}
+
 	private activate(action: string): void {
 		if (!this.active()) return;
 		if (action === "close") this.close();
@@ -259,16 +283,14 @@ class TipsPanel implements Component, Focusable {
 			this.selected = action;
 			const tip = this.currentTip();
 			if (tip) this.edit(tip);
-		} else if (action === "delete") {
-			const tip = this.state.tips.find(item => item.id === this.tipId);
-			if (tip?.source !== "session") return;
-			this.mode = "delete";
-			this.selected = "cancel";
-			this.scroll = 0;
-			this.reveal = true;
-			this.error = "";
-		} else if (action === "confirmDelete" && this.tipId !== undefined) {
-			this.change(() => this.options.remove(this.tipId!));
+		} else if (action === "delete" && this.mode === "editor") {
+			this.state = this.options.getState();
+			this.reviewDeletion();
+		} else if (action === "confirmDelete" && this.deletion) {
+			const target = this.deletion;
+			this.state = this.options.getState();
+			this.reviewDeletion();
+			if (this.deletion === target) this.change(() => this.options.remove(target.id));
 		} else if ((action === "save" && this.mode === "editor") || (action === "overwrite" && this.mode === "conflict")) {
 			this.save();
 		}
@@ -328,10 +350,11 @@ class TipsPanel implements Component, Focusable {
 			} else this.scrollBy(delta);
 			return { handled: true, render: true };
 		}
-		if (event.type === "press") this.overwritePress = undefined;
-		if (event.type === "click" && this.overwritePress && this.overwritePress !== this.comparison) {
+		const confirmation = this.comparison ?? this.deletion;
+		if (event.type === "press") this.confirmationPress = undefined;
+		if (event.type === "click" && this.confirmationPress && this.confirmationPress !== confirmation) {
 			// The old button may now cover a different action or the editor.
-			this.overwritePress = undefined;
+			this.confirmationPress = undefined;
 			return { handled: true, render: false };
 		}
 		const area = this.editorArea;
@@ -346,13 +369,14 @@ class TipsPanel implements Component, Focusable {
 		if (event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
 		const hit = this.hits.find(item => event.y === item.y && event.x >= item.x && event.x < item.x + item.width);
 		if (!hit) return undefined;
+		const confirms = hit.action === "overwrite" || hit.action === "confirmDelete";
 		if (event.type === "press") {
-			if (hit.action === "overwrite") this.overwritePress = this.comparison;
+			if (confirms) this.confirmationPress = confirmation;
 			return { handled: true, focus: true, render: false };
 		}
 		if (event.type !== "click") return undefined;
-		if (hit.action === "overwrite" && !this.overwritePress) return { handled: true, render: false };
-		this.overwritePress = undefined;
+		if (confirms && !this.confirmationPress) return { handled: true, render: false };
+		this.confirmationPress = undefined;
 		// Suppress double-confirmation, but allow a different item scrolled under the pointer.
 		if ((event.clickCount ?? 1) > 1 && this.lastClick &&
 			(this.lastClick.mode !== this.mode || this.lastClick.action === hit.action)) {
@@ -410,9 +434,9 @@ class TipsPanel implements Component, Focusable {
 			rows.push({ text: "" });
 			append(t("tips.draft"), undefined, heading);
 			append(this.comparison.draft);
-		} else if (this.mode === "delete") {
-			append(t("tips.deletePrompt", { id: this.tipId! }));
-			append(this.state.tips.find(tip => tip.id === this.tipId)?.content ?? "");
+		} else if (this.deletion) {
+			append(t("tips.deletePrompt", { id: this.deletion.id }));
+			append(this.deletion.content);
 		} else {
 			for (const source of this.state.templates) {
 				const tips = this.state.tips.filter(tip => tip.source === "template" && tip.template === source.filename);
@@ -447,6 +471,7 @@ class TipsPanel implements Component, Focusable {
 		// AI tools may update the notebook while this panel is open. Refresh the list
 		// without replacing an editor's unconfirmed draft.
 		this.state = this.options.getState();
+		if (this.deletion) this.reviewDeletion();
 		if (this.comparison) {
 			const latest = this.state.tips.find(tip => tip.id === this.tipId);
 			if (latest?.source !== "session" || latest.content !== this.comparison.latest) {
