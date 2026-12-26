@@ -307,6 +307,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 		};
 		pi.on("turn_start", (event, ctx) => { bind(ctx)?.human?.begin(event.turnIndex, ctx.signal); });
 		pi.on("tool_execution_start", (event, ctx) => { current(ctx)?.start(event, ctx.signal); });
+		pi.on("tool_execution_end", (event, ctx) => { current(ctx)?.end(event); });
 		pi.on("tool_result", (event, ctx) => { current(ctx)?.finish(event, ctx.signal); });
 		pi.on("turn_end", (event, ctx) => { current(ctx)?.retire(ctx.signal, event.turnIndex); });
 		pi.on("agent_end", (_event, ctx) => { current(ctx)?.retire(ctx.signal); });

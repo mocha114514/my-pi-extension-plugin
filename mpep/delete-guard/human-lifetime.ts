@@ -4,6 +4,12 @@ interface CallIdentity {
 	parentToolCallId?: string;
 }
 
+interface NestedActivity {
+	identity: CallIdentity;
+	active: number;
+	unclaimed: number;
+}
+
 interface Start {
 	identity: CallIdentity;
 	/** Captured at start, never looked up again by the time the hook arrives. */
@@ -31,10 +37,9 @@ function matches(a: CallIdentity, b: CallIdentity): boolean {
 export class HumanApprovalLifetime {
 	private turn?: Turn;
 	private readonly seenInputs = new WeakSet<object>();
-	// An earlier extension may still be holding a nested tool_call when a new
-	// turn starts. Counts can disqualify a match, never establish one. Retain
-	// neither arguments nor old branches for these outstanding starts.
-	private readonly unclaimed = new Map<string, number>();
+	// Detached calls can span turns. Keep only identity fields and counts, never
+	// the event (which carries arguments), a previous turn or its branches.
+	private readonly nested = new Map<string, NestedActivity[]>();
 
 	begin(index: number, run: AbortSignal | undefined): void {
 		const previous = this.turn;
@@ -54,11 +59,25 @@ export class HumanApprovalLifetime {
 		turn.lifetime.abort();
 	}
 
+	private startNested(identity: CallIdentity): boolean {
+		const group = this.nested.get(identity.toolCallId) ?? [];
+		const outstanding = group.some(item => item.unclaimed > 0);
+		const item = group.find(item => matches(item.identity, identity));
+		if (item) {
+			item.active++;
+			item.unclaimed++;
+		} else {
+			group.push({ identity, active: 1, unclaimed: 1 });
+			this.nested.set(identity.toolCallId, group);
+		}
+		return outstanding;
+	}
+
 	start(event: CallIdentity, run: AbortSignal | undefined): void {
 		const { toolCallId, toolName, parentToolCallId } = event;
+		const identity = { toolCallId, toolName, parentToolCallId };
 		const nested = parentToolCallId !== undefined;
-		const outstanding = nested ? this.unclaimed.get(toolCallId) ?? 0 : 0;
-		if (nested) this.unclaimed.set(toolCallId, outstanding + 1);
+		const outstanding = nested && this.startNested(identity);
 
 		const turn = this.turn;
 		if (!turn || turn.run !== run) return;
@@ -68,16 +87,16 @@ export class HumanApprovalLifetime {
 			turn.starts.set(toolCallId, null);
 			return;
 		}
-		turn.starts.set(toolCallId, { identity: { toolCallId, toolName, parentToolCallId }, parent });
+		turn.starts.set(toolCallId, { identity, parent });
 	}
 
 	/** Observe ordinary ancestors too: their return may end a whole approval subtree. */
 	claim(event: CallIdentity & { input: object }, run: AbortSignal | undefined): AbortSignal | undefined {
 		const { toolCallId, input } = event;
 		if (event.parentToolCallId !== undefined) {
-			const count = this.unclaimed.get(toolCallId) ?? 0;
-			if (count > 1) this.unclaimed.set(toolCallId, count - 1);
-			else this.unclaimed.delete(toolCallId);
+			const item = this.nested.get(toolCallId)?.find(item => matches(item.identity, event));
+			if (!item?.active || !item.unclaimed) return;
+			item.unclaimed--;
 		}
 		const turn = this.turn;
 		if (!turn || turn.run !== run || !input || typeof input !== "object") return;
@@ -93,6 +112,24 @@ export class HumanApprovalLifetime {
 		// Composition propagates retirement through arbitrary depth, not sideways.
 		start.branch = AbortSignal.any([start.parent, end.signal]);
 		return start.branch;
+	}
+
+	/** Pi awaits tool_call before ending execution, but validation and earlier
+	 * hooks can skip our claim entirely. An end cannot identify which overlapping
+	 * start was skipped. Only the last end proves no more claims can arrive. */
+	end(event: CallIdentity): void {
+		if (event.parentToolCallId === undefined) return;
+		const group = this.nested.get(event.toolCallId);
+		const item = group?.find(item => matches(item.identity, event));
+		if (!group || !item?.active) return;
+		item.active--;
+		if (group.some(item => item.active > 0)) return;
+
+		this.nested.delete(event.toolCallId);
+		// Only discard an unused start. Never retire a branch or erase an
+		// ambiguity marker here; cancellation still requires the exact result.
+		const start = this.turn?.starts.get(event.toolCallId);
+		if (start && !start.branch && matches(start.identity, event)) this.turn?.starts.delete(event.toolCallId);
 	}
 
 	finish(event: CallIdentity & { input: object }, run: AbortSignal | undefined): void {

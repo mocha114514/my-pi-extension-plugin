@@ -76,7 +76,7 @@ async function host(t: TestContext, entry = extension()) {
 			result: (value = input) => runner.emitToolResult({
 				type: "tool_result", ...call, input: value, content: [], details: {}, isError: false,
 			}),
-			end: () => runner.emit({ type: "tool_execution_end", ...call, result: {}, isError: false }),
+			end: (isError = false) => runner.emit({ type: "tool_execution_end", ...call, result: {}, isError }),
 		};
 	}
 	async function parent(id: string, outer?: string) {
@@ -89,7 +89,7 @@ async function host(t: TestContext, entry = extension()) {
 		let settled = false;
 		const decision = call.dispatch().finally(() => { settled = true; });
 		await flush();
-		return { decision, settled: () => settled };
+		return { decision, end: call.end, settled: () => settled };
 	}
 	return { runner, run, dialogs, turn, shutdown, start, parent, review };
 }
@@ -183,6 +183,114 @@ test("local lifetime: overlapping unclaimed starts cannot assign either child to
 		h.dialogs[1].answer(false);
 		assert.ok((await second)?.block);
 	}
+});
+
+test("local lifetime: validation failures and earlier blocks do not poison reused nested IDs", async t => {
+	const entry = extension();
+	let block = false;
+	entry.handlers.get("tool_call")!.unshift(async () => block ? { block: true, reason: "earlier hook" } : undefined);
+	const h = await host(t, entry);
+	await h.parent("p");
+	const invalid = await h.start("p/1", "p", true);
+	await invalid.end(true); // Pi never dispatches tool_call on validation failure.
+	const rejected = await h.start("p/2", "p", true);
+	block = true;
+	assert.equal((await rejected.dispatch())?.reason, "earlier hook");
+	block = false;
+	await rejected.end(true);
+	assert.equal(h.dialogs.length, 0);
+
+	await h.turn(1);
+	const parent = await h.parent("p");
+	const visible = await h.review("p/1", "p");
+	const queued = await h.review("p/2", "p");
+	await parent.result();
+	await flush();
+	assert.ok(visible.settled() && queued.settled());
+	assert.ok((await visible.decision)?.block && (await queued.decision)?.block);
+	assert.equal(h.dialogs.length, 1);
+});
+
+for (const olderFirst of [true, false]) {
+	test(`local lifetime: only the final nested end releases ambiguity (older first: ${olderFirst})`, async t => {
+		const h = await host(t);
+		await h.parent("p");
+		const earlier = await h.start("p/1", "p", true);
+		await h.turn(1);
+		await h.parent("p");
+		const successful = await h.parent("p/1", "p");
+		await successful.result();
+		if (olderFirst) await earlier.end(true);
+		else await successful.end();
+
+		// An unrelated end must not stand in for the one outstanding execution.
+		for (const parentToolCallId of [undefined, "other"]) {
+			await h.runner.emit({
+				type: "tool_execution_end", toolName: olderFirst ? "fixture" : "delete_file",
+				toolCallId: "p/1", parentToolCallId, isError: true, result: {},
+			});
+		}
+		await h.turn(2);
+		const parent = await h.parent("p");
+		const ambiguous = await h.review("p/1", "p");
+		await parent.result();
+		await flush();
+		assert.ok(!ambiguous.settled() && !h.dialogs[0].signal.aborted);
+		h.dialogs[0].answer(false);
+		assert.ok((await ambiguous.decision)?.block);
+		await ambiguous.end(true);
+		if (olderFirst) await successful.end();
+		else await earlier.end(true);
+
+		await h.turn(3);
+		const fresh = await h.parent("p");
+		const linked = await h.review("p/1", "p");
+		await fresh.result();
+		await flush();
+		assert.ok(linked.settled() && (await linked.decision)?.block);
+	});
+}
+
+test("local lifetime: an old nested result and end cannot cancel the replacement's descendants", async t => {
+	const h = await host(t);
+	await h.parent("p");
+	const old = await h.parent("p/1", "p");
+	await h.turn(1);
+	await h.parent("p");
+	const current = await h.parent("p/1", "p");
+	const child = await h.review("p/1/1", "p/1");
+
+	await old.result();
+	await old.end();
+	await flush();
+	assert.ok(!child.settled() && !h.dialogs[0].signal.aborted);
+	await current.result();
+	await flush();
+	assert.ok(child.settled() && (await child.decision)?.block);
+	await child.end(true);
+	await current.end();
+});
+
+test("local lifetime: a late hook cannot claim a replacement after an overlapping rejection", async t => {
+	const h = await host(t);
+	await h.parent("p");
+	const delayed = await h.start("p/1", "p", true);
+	await h.turn(1);
+	await h.parent("p");
+	const rejected = await h.start("p/1", "p", true);
+	await rejected.end(true);
+	await h.turn(2);
+	const parent = await h.parent("p");
+	const replacement = await h.start("p/1", "p", true);
+	const late = delayed.dispatch();
+	await flush();
+	await parent.result();
+	await flush();
+	assert.equal(h.dialogs[0].signal.aborted, false);
+	h.dialogs[0].answer(false);
+	assert.ok((await late)?.block);
+	await delayed.end(true);
+	await replacement.end(true);
 });
 
 test("local lifetime: shared factory, repeated start, run abort and replacement stay isolated", async t => {
