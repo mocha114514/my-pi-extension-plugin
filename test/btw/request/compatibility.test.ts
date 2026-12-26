@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import type { FetchFunction, Model, StreamOptions } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import type { Snapshot, SnapshotResult, SnapshotScope } from "../../../mpep/btw/request/snapshot.ts" with { "resolution-mode": "import" };
+import { peers } from "../integration/manifest.ts";
 import { isolate, Socket, type Frame } from "./offline.ts";
 
 interface Attempt {
@@ -91,7 +91,7 @@ test("BTW: isolated Pi sessions, real extension dispatch and provider serializat
     const { installRequestOverlay } = await import("../../../mpep/shared/request-overlay.ts");
     const { loadExtensionFromFactory } = await import(pathToFileURL(join(root,
         "node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js")).href);
-    const files: string[] = JSON.parse(readFileSync(join(root, "mpep/package.json"), "utf8")).pi.extensions;
+    const files: string[] = peers(root);
     const factories = await Promise.all(files.map(async file => {
         const path = join(root, "mpep", file);
         const mod = await import(pathToFileURL(path).href);

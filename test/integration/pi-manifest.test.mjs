@@ -26,7 +26,15 @@ async function checkFactories() {
 	const bundle = join(repo, "mpep");
 	assert.deepEqual(paths, [bundle]);
 	const expected = manifest(bundle).pi.extensions.map(entry => realpathSync(resolve(bundle, entry)));
-	assert.equal(expected.length, 27);
+	assert.equal(expected.length, 28);
+	const btw = realpathSync(join(bundle, "btw/index.ts"));
+	assert.equal(expected.filter(path => path !== btw).length, 27, "Keep every original extension");
+	const registry = JSON.parse(readFileSync(join(bundle, "manager/registry.json"), "utf8"));
+	assert.equal(registry.length, 25);
+	assert.equal(new Set(registry.map(item => item.id)).size, 25);
+	const item = registry.find(item => item.id === "btw");
+	assert.equal(item?.enabled, true);
+	assert.equal(realpathSync(resolve(bundle, item.path)), btw);
 	assert.equal(new Set(expected).size, expected.length, "Duplicate manifest entry");
 
 	const { extensions, errors } = await pi.discoverAndLoadExtensions(paths, cwd, agentDir);

@@ -135,6 +135,8 @@ export const en = {
   "plugin.list.desc": "Session checklist with a confirmed overall goal, descriptions, enforced dependencies, an editor-border popup, and full-text restoration after compaction",
   "plugin.ask.name": "Async Q&A (Ask)",
   "plugin.ask.desc": "Choose or type each answer. All answers are sent together once confirmed",
+  "plugin.btw.name": "Side chat (BTW)",
+  "plugin.btw.desc": "Ask about the main conversation as it was when you opened or refreshed the panel. Side chats stay out of the main conversation",
   "ask.panel.empty": "No pending questions",
   "ask.panel.custom": "Type your answer",
   "ask.panel.confirm": "Confirm",

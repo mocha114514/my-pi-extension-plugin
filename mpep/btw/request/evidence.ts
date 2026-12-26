@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { normalizeContext, type Api, type Model } from "@earendil-works/pi-ai";
-import { prepareResponsesPrompt } from "@earendil-works/pi-ai/api/openai-responses-shared";
+import { prepareResponsesPrompt } from "../responses-sdk.ts";
 import { injectHostedTools } from "../../responses-openai-hosted-tools/payload.ts";
 import { copyData, fingerprint, requireEvidence, requirePublicString, type Projection } from "./transcript.ts";
 

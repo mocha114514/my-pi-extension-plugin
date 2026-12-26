@@ -13,6 +13,7 @@ const builtinIds = [
 	"cooking-timer",
 	"list",
 	"ask",
+	"btw",
 	"delete-guard",
 	"statusline",
 	"tps",

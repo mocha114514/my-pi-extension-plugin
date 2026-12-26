@@ -56,6 +56,13 @@
     "enabled": true
   },
   {
+    "id": "btw",
+    "name": "独立旁聊 (BTW)",
+    "path": "./btw/index.ts",
+    "desc": "用打开或刷新时的主对话上下文提问，旁聊内容不会写入主对话",
+    "enabled": true
+  },
+  {
     "id": "delete-guard",
     "name": "删除操作审批",
     "path": "./delete-guard/index.ts",

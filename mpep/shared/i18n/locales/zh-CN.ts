@@ -136,6 +136,8 @@ export const zhCN = {
   "plugin.list.desc": "带已确认总体目标、说明与依赖校验的会话清单、输入框边框悬浮窗，以及压缩后的全文恢复",
   "plugin.ask.name": "异步问答 (Ask)",
   "plugin.ask.desc": "逐题选择或自填答案，全部确认后统一回传",
+  "plugin.btw.name": "独立旁聊 (BTW)",
+  "plugin.btw.desc": "用打开或刷新时的主对话上下文提问，旁聊内容不会写入主对话",
   "ask.panel.empty": "暂无待答问题",
   "ask.panel.custom": "自填答案",
   "ask.panel.confirm": "确认",

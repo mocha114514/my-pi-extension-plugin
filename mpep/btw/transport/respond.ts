@@ -1,5 +1,5 @@
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-responses";
+import { streamSimple } from "../responses-sdk.ts";
 import type { BtwRequest, BtwResult } from "../core/contracts.ts";
 import { cacheDisabled, type Snapshot } from "../request/snapshot.ts";
 import { requireEvidence } from "../request/transcript.ts";

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -7,6 +6,7 @@ import type {
     AgentSession, CreateAgentSessionRuntimeFactory, ExtensionAPI,
 } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import type { BtwCapture } from "../../../mpep/btw/core/contracts.ts" with { "resolution-mode": "import" };
+import { peers } from "../integration/manifest.ts";
 import { isolate, Socket, type Frame } from "../request/offline.ts";
 
 const endpoint = "https://fixture.invalid/v1";
@@ -56,7 +56,7 @@ export async function fixture(t: TestContext, websocket = false, full = true) {
     const { bindBtwCapture } = await import("../../../mpep/btw/binding/main.ts");
     const { loadExtensionFromFactory } = await import(pathToFileURL(join(root,
         "node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js")).href);
-    const files: string[] = full ? JSON.parse(readFileSync(join(root, "mpep/package.json"), "utf8")).pi.extensions : [];
+    const files: string[] = full ? peers(root) : [];
     const factories = await Promise.all(files.map(async file => {
         const path = join(root, "mpep", file);
         const mod = await import(pathToFileURL(path).href);

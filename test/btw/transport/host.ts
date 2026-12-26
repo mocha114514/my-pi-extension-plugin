@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { FetchFunction, StreamOptions } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import type { SnapshotScope } from "../../../mpep/btw/request/snapshot.ts" with { "resolution-mode": "import" };
+import { peers } from "../integration/manifest.ts";
 import { isolate, type Socket } from "../request/offline.ts";
 
 export const endpoint = "https://fixture.invalid/v1";
@@ -48,7 +48,7 @@ export async function host(t: TestContext, http: FetchFunction, ws?: WebSocketFi
     const { createResponsesCapture } = await import("../../../mpep/btw/transport/capture.ts");
     const { loadExtensionFromFactory } = await import(pathToFileURL(join(root,
         "node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js")).href);
-    const files: string[] = JSON.parse(readFileSync(join(root, "mpep/package.json"), "utf8")).pi.extensions;
+    const files: string[] = peers(root);
     const settings = sdk.SettingsManager.inMemory({
         compaction: { enabled: false }, cacheWarming: "off", retry: { enabled: false, provider: { maxRetries: 0 } },
     });

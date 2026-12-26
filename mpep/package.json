@@ -51,6 +51,7 @@
       "./ffmpeg-notice/index.ts",
       "./tips/index.ts",
       "./christina-mode/index.ts",
+      "./btw/index.ts",
       "./delete-guard/index.ts"
     ],
     "themes": [
