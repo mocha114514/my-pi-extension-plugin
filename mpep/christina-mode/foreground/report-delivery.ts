@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import type { CustomMessageEntry, ExtensionContext, SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createRequire } from "node:module";
+import {
+	AgentSession, type CustomMessageEntry, type ExtensionContext, type SessionEntry, type SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { wrapMethod } from "../../shared/method-wrappers.ts";
 import { formatWakeupBatchJson, type ChristinaNoticeEvent } from "../protocol.ts";
 import type { DeliveryProof } from "../storage/report-handoff.ts";
@@ -16,6 +19,27 @@ type Batch = {
 	message?: { content: unknown };
 };
 
+// Pi 1.11's text counters omit custom steers and settled actions. Resolve
+// only the session behind this context, as in the runner lifecycle probe.
+// Forward the original getter unchanged and restore it before any yield.
+function sessionFor(ctx: ExtensionContext, proto: object): AgentSession | undefined {
+	const descriptor = Object.getOwnPropertyDescriptor(proto, "isIdle");
+	const read = descriptor?.get;
+	if (!descriptor?.configurable || !read) return;
+	const manager = ctx.sessionManager;
+	let session: AgentSession | undefined;
+	Object.defineProperty(proto, "isIdle", {
+		...descriptor,
+		get(this: AgentSession) {
+			if (this.sessionManager === manager) session = this;
+			return read.call(this);
+		},
+	});
+	try { ctx.isIdle(); }
+	finally { Object.defineProperty(proto, "isIdle", descriptor); }
+	return session;
+}
+
 function digest(id: string, entry: CustomMessageEntry): string {
 	return createHash("sha256").update(JSON.stringify([
 		id, entry.id, entry.parentId, entry.timestamp, entry.customType, entry.display, entry.content,
@@ -28,6 +52,9 @@ function digest(id: string, entry: CustomMessageEntry): string {
 export class ReportDelivery {
 	private readonly batches = new WeakMap<object, Batch>();
 	private readonly queued = new Map<string, object>();
+	private session?: AgentSession;
+	private passive?: Set<string>;
+	private failed?: Map<string, DeliveryProof>;
 	readonly dispose: () => void;
 
 	constructor(private readonly manager: Manager, private readonly scope: ReportScope) {
@@ -46,6 +73,39 @@ export class ReportDelivery {
 		return typeof Reflect.get(manager, "_appendEntry") === "function" && typeof manager.getEntry === "function" &&
 			typeof Reflect.get(manager, "isPersisted") === "function" && typeof Reflect.get(manager, "flushed") === "boolean" &&
 			(manager as SessionManager).isPersisted() === !!manager.getSessionFile();
+	}
+
+	/** Hot reload retains the manager wrapper, tickets and original inbox. */
+	static bindSession(delivery: ReportDelivery, ctx: ExtensionContext, cli: string): void {
+		if (delivery.manager !== ctx.sessionManager) throw new Error("Wrong report manager.");
+		if (Object.getPrototypeOf(delivery) !== ReportDelivery.prototype) {
+			Object.setPrototypeOf(delivery, ReportDelivery.prototype);
+		}
+		// A bundled CLI can own a different SDK class from the extension.
+		delivery.session = sessionFor(ctx, AgentSession.prototype);
+		if (!delivery.session) {
+			try { delivery.session = sessionFor(ctx, createRequire(cli)("./index.js").AgentSession.prototype); }
+			catch { /* An unavailable witness is not evidence of a cleared ticket. */ }
+		}
+	}
+
+	/** Only protected notices pass this gate. Omitted receipts remain with
+	 * the existing recovery loop; neither a failed check nor a queue is an ACK. */
+	admit(workerId: string, id: string, passive: boolean): "active" | "passive" | undefined {
+		if (passive) (this.passive ??= new Set()).add(id);
+		if (this.passive?.has(id)) return "passive";
+		// Do not enter the hidden settled-action list. Pi splices it out
+		// before awaiting earlier actions, so even inspecting its length at
+		// the next idle poll could not prove that our action was discarded.
+		if (this.session?.["_isEmittingAgentSettled"]) return;
+		try {
+			if (!this.scope.current() || !this.scope.attached()) return;
+			// If only the final pointer write failed, retry that exact plan
+			// off-run. Its digest cannot match the reduced entry. Only the
+			// real append below can supply a matching ID and content.
+			this.scope.inbox.prepareDelivery(workerId, id, this.failed?.get(id));
+			return "active";
+		} catch { return; }
 	}
 
 	track(
@@ -77,14 +137,27 @@ export class ReportDelivery {
 		return batch.notices;
 	}
 
-	forget(id: string) { this.queued.delete(id); }
+	forget(id: string) {
+		this.queued.delete(id);
+		this.passive?.delete(id);
+		this.failed?.delete(id);
+	}
 
-	/** An absent entry can be retried only outside a live run/queue. Idle
-	 * is never a delivery receipt. Retire the old ticket before rebatching. */
+	/** A custom steer can survive an abort without appearing in the user
+	 * queue counters. Inspect only our ticket, including hidden FIFO tails. */
 	waiting(id: string, idle: () => boolean): boolean {
-		if (!this.queued.has(id)) return false;
+		const ticket = this.queued.get(id);
+		if (!ticket) return false;
 		if (!idle()) return true;
-		this.forget(id);
+		const session = this.session;
+		// On an unrecognized binding only our own append hook can prove
+		// that Pi has finished with this ticket. A reload probes again.
+		if (!session && this.batches.has(ticket)) return true;
+		const retained = (messages: unknown[]) => messages.some(message =>
+			!!message && typeof message === "object" && "details" in message && message.details === ticket);
+		if (session && (session["_isEmittingAgentSettled"] || retained(session.agent["steeringQueue"].messages) ||
+			retained(session["_pendingCustomMessages"]))) return true;
+		this.queued.delete(id);
 		return false;
 	}
 
@@ -104,27 +177,37 @@ export class ReportDelivery {
 	}
 
 	private append(next: (entry: SessionEntry) => void, entry: CustomMessageEntry, ticket: object, batch: Batch) {
-		const receipts = batch.notices.flatMap(notice => batch.receipts.get(notice) ?? []);
-		if (!receipts.length) return next(entry);
-		const plans = receipts.map(receipt => ({
-			receipt, proof: { entryId: entry.id, digest: digest(receipt.id, entry) },
-		}));
-		try {
-			for (const { receipt: { workerId, id }, proof } of plans) {
-				if (this.queued.get(id) !== ticket || !this.scope.current()) throw new Error("Stale report delivery.");
-				this.scope.inbox.prepareDelivery(workerId, id, proof);
-			}
-		} catch {
-			// Never append an untraceable report. As at message_end, withhold
-			// just the protected subset; preserve unrelated notices and Pi's
-			// normal append. Partial pointers cannot match the reduced batch.
-			const rest = batch.notices.filter(notice => !batch.receipts.has(notice));
-			const content = formatWakeupBatchJson(rest, batch.issuedAt);
+		let notices = batch.notices;
+		const plans = new Map<Receipt, DeliveryProof>();
+		// A late failure changes the entire envelope digest. Remove only
+		// failed notices and re-journal survivors against the reduced entry.
+		// Each additional pass strictly shrinks the batch.
+		for (;;) {
+			plans.clear();
+			const ready = notices.filter(notice => {
+				const receipt = batch.receipts.get(notice);
+				if (!receipt) return true;
+				const { workerId, id } = receipt;
+				if (this.queued.get(id) !== ticket) return false;
+				const proof = { entryId: entry.id, digest: digest(id, entry) };
+				try {
+					if (!this.scope.current()) return false;
+					this.scope.inbox.prepareDelivery(workerId, id, proof);
+					plans.set(receipt, proof);
+					return true;
+				} catch {
+					(this.failed ??= new Map()).set(id, proof);
+					return false;
+				}
+			});
+			if (ready.length === notices.length) break;
+			const content = formatWakeupBatchJson(ready, batch.issuedAt);
 			if (batch.message?.content === entry.content) batch.message.content = content;
-			return next({ ...entry, content });
+			entry = { ...entry, content };
+			notices = ready;
 		}
 		next(entry);
-		for (const { receipt, proof } of plans) {
+		for (const [receipt, proof] of plans) {
 			try { this.confirm(receipt, proof); }
 			catch { /* Retry the exact lookup or cleanup, not the append. */ }
 		}

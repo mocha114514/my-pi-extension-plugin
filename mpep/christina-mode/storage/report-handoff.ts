@@ -245,14 +245,17 @@ export class ReportInbox {
 		return this.receipts.get(id)?.workerId === workerId;
 	}
 
-	prepareDelivery(workerId: string, id: string, delivery: DeliveryProof): void {
+	/** Before starting a run, exercise the same verified atomic replacement
+	 * without inventing an entry ID or clearing a previous write-ahead plan.
+	 * A successful replacement is never an acknowledgment. */
+	prepareDelivery(workerId: string, id: string, delivery?: DeliveryProof): void {
 		const identity = this.receipts.get(id);
 		const saved = identity && this.load(identity.reportId, identity);
 		if (!identity || identity.workerId !== workerId || saved?.record.state !== "received" ||
 			!this.unread.readHandoff(workerId, id)) {
 			throw new Error("Unverified report receipt.");
 		}
-		this.save({ ...saved.record, delivery }, saved);
+		this.save(delivery ? { ...saved.record, delivery } : saved.record, saved);
 	}
 
 	private removeMailbox(grant: Ticket, delivered: boolean): void {

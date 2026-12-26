@@ -407,6 +407,29 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	const isNormalNotice = (notice: ChristinaNoticeEvent) => notice.eventType === "worker_finished" ||
 		(notice.eventType === "worker_late_navigation_receipt" && (notice.outcome === "navigated" || notice.outcome === "noop")) ||
 		notice.eventType === "worker_transcript_recovery";
+	const dispatchWakeup = (
+		current: FleetSession | undefined, ctx: ExtensionContext, live: ChristinaNoticeEvent[], passive: boolean,
+	) => {
+		const issuedAt = new Date().toISOString();
+		const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(live, issuedAt) };
+		// Passive appends bypass message_end but still pass through the
+		// original manager. Only durable notices need a ticket there.
+		const needsTicket = passive
+			? live.some(notice => current?.reportEventId(notice))
+			: live.some(isChristinaWorkerNoticeEvent);
+		const ticket = current && needsTicket ? wakeupTicket(current, { issuedAt, notices: live }, passive) : undefined;
+		const notices = !passive && ticket && current && !ctx.isIdle() ? correlated(current, live) : [];
+		pi.sendMessage(
+			ticket ? { ...message, details: ticket } : message,
+			passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
+		);
+		if (ticket && current && notices.length) {
+			const steers = fleetSteers.get(current) ?? new SteerReceipts<WakeupSteer>();
+			steers.track(ticket, { issuedAt, notices });
+			fleetSteers.set(current, steers);
+		}
+	};
+
 	const scheduleFlushHeldNotices = (retryDelay?: number) => {
 		if (!heldNotices.length || compactionInFlight || treeNavInFlight) return;
 		const now = Date.now();
@@ -429,6 +452,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			});
 			if (!batch.length) { scheduleFlushHeldNotices(); return; }
 			if (includeNormal) normalNoticeDeadline = undefined;
+			let unsent = batch;
 			try {
 				const current = fleet;
 				const review = current && wakeupReview(current);
@@ -440,26 +464,25 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				}
 				if (!live.length) { scheduleFlushHeldNotices(); return; }
 				const passive = hasPendingCompaction(currentCtx);
-				const issuedAt = new Date().toISOString();
-				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(live, issuedAt) };
-				// Passive appends bypass message_end but still pass through the
-				// original manager. Only durable notices need a ticket there.
-				const needsTicket = passive
-					? live.some(notice => current?.reportEventId(notice))
-					: live.some(isChristinaWorkerNoticeEvent);
-				const ticket = current && needsTicket ? wakeupTicket(current, { issuedAt, notices: live }, passive) : undefined;
-				const notices = !passive && ticket && current && !currentCtx.isIdle() ? correlated(current, live) : [];
-				pi.sendMessage(
-					ticket ? { ...message, details: ticket } : message,
-					passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
-				);
-				if (ticket && current && notices.length) {
-					const steers = fleetSteers.get(current) ?? new SteerReceipts<WakeupSteer>();
-					steers.track(ticket, { issuedAt, notices });
-					fleetSteers.set(current, steers);
+				const activeNotices: ChristinaNoticeEvent[] = [];
+				const passiveNotices: ChristinaNoticeEvent[] = [];
+				for (const notice of live) {
+					const id = current?.reportEventId(notice);
+					const mode = id && notice.eventType !== "roster_ready"
+						? current?.reportDelivery?.admit(notice.workerId, id, passive)
+						: passive ? "passive" : "active";
+					if (mode === "active") activeNotices.push(notice);
+					if (mode === "passive") passiveNotices.push(notice);
 				}
+				// A previously passive receipt may retry beside fresh active
+				// notices. Never promote it or suppress its unrelated peers.
+				if (passiveNotices.length) {
+					dispatchWakeup(current, currentCtx, passiveNotices, true);
+					unsent = activeNotices;
+				}
+				if (activeNotices.length) dispatchWakeup(current, currentCtx, activeNotices, false);
 			} catch {
-				heldNotices.unshift(...batch);
+				heldNotices.unshift(...unsent);
 				scheduleFlushHeldNotices(1_000);
 				return;
 			}
@@ -832,12 +855,14 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			activeInSession = true;
 			claimed.activation = undefined;
 			current.commitBinding();
-			if (VERSION === "1.11.0" && inspectPiRuntime().kind === "node-dist" && ReportDelivery.supported(claimed.sessionManager)) {
+			const cli = VERSION === "1.11.0" && inspectPiRuntime().activeCli;
+			if (cli && cli.kind === "node-dist" && ReportDelivery.supported(claimed.sessionManager)) {
 				prepareFleetReports();
 				current.startReportRecovery(claimed.sessionManager, () => {
 					const live = claimed.context;
 					return !!live && live.isIdle() && !live.hasPendingMessages();
 				});
+				ReportDelivery.bindSession(current.reportDelivery!, ctx, cli.file);
 			}
 			for (const { parked, notices } of replay) {
 				if (parked.key !== current.key && parked.notices.length > 0) {
