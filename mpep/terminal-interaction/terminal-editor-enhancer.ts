@@ -103,8 +103,8 @@ interface EditorRange {
 	expandedMarker?: boolean;
 }
 
-// null means no draft range. An unverified marker expansion must instead
-// suppress cursor edits: treating it as empty could backspace a neighbor.
+// null means no draft range. An obscured editor drag or unverified marker
+// expansion must suppress cursor edits: falling back could delete a neighbor.
 type DraftSelection = EditorRange | null | undefined;
 
 /**
@@ -388,11 +388,18 @@ export class StylizedDesignEditor extends CustomEditor {
 		const from = this.markerBoundary(start.line, start.col, false);
 		const to = this.markerBoundary(end.line, end.col, true);
 		const expandedMarker = from !== start.col || to !== end.col;
-		if (expandedMarker && !painted && !this.drag?.ownsMarker(
+		// With a floating panel Pi also stores transcript drags in screen cells.
+		// A growing dock can put those cells over unrelated text. Only the
+		// original editor gesture may turn the painted interval into an edit.
+		if (!painted && !this.drag?.ownsRange(
 			layout,
 			from !== start.col ? { line: start.line, col: from } : undefined,
 			to !== end.col ? { line: end.line, col: to } : undefined,
-		)) return undefined;
+		)) {
+			// A foreign selection leaves normal cursor editing intact. An obscured
+			// drag or unverified paste expansion must not fall back to cursor deletion.
+			return this.drag || expandedMarker ? undefined : null;
+		}
 		start.col = from;
 		end.col = to;
 		// A border drag must not expand a clipped fragment into an unseen

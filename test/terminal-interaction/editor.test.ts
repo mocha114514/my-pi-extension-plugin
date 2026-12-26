@@ -651,8 +651,9 @@ function listKillFixture(t: TestContext, open: boolean) {
 	const dock = new Container();
 	dock.addChild(editor);
 	tui.addChild(dock);
+	const transcript = new Text("answer", 0, 0);
 	tui.setLayoutRoot(new VStack([
-		{ component: new ScrollView(new Text("answer", 0, 0), { primary: true }), basis: 0, grow: 1 },
+		{ component: new ScrollView(transcript, { primary: true }), basis: 0, grow: 1 },
 		above,
 		dock,
 	]));
@@ -679,7 +680,76 @@ function listKillFixture(t: TestContext, open: boolean) {
 	assert.equal(tui.hasOverlay(), open);
 	assert.equal(painted.slice(0, border).some(line => line.includes("╭")), open);
 	assert.equal(painted[border + 2]!.trim(), "a b cd");
-	return { ...f, row: border + 2 };
+	return { ...f, transcript, row: border + 2 };
+}
+
+const nineLines = Array.from({ length: 9 }, (_, i) => `abcdefg0${i}`).join("\n");
+
+for (const [action, key, expected] of [
+	["typing", "!", nineLines + "!"],
+	["Backspace", "\x7f", nineLines.slice(0, -1)],
+	["Delete", "\x1b[3~", nineLines],
+	["Ctrl+X", ctrlX, nineLines],
+	["terminal paste", bracketed("next"), nineLines + "next"],
+	["clipboard paste", ctrlV, nineLines + "next"],
+] as const) {
+	test(`terminal-interaction: with List open, a transcript drag cannot edit a growing draft on ${action}`, async t => {
+		const { terminal, transcript, editor, tui, draw, copied } = listKillFixture(t, true);
+		terminal.columns = 80;
+		terminal.rows = 26;
+		editor.setText("");
+		transcript.setText("previous\n".repeat(19) + " target\n\nend");
+		tui.setCopyOnSelect(true);
+		let nativeCopies = 0;
+		editor.onAction("app.message.copy", () => { nativeCopies++; });
+		editor.onPasteImage = () => { setImmediate(() => editor.insertTextAtCursor("next")); };
+		draw();
+		await tick(); // Let the real List widget re-anchor above the resized editor.
+		const row = draw().findIndex(line => stripTerminalSequences(line).includes("target"));
+		assert.ok(row >= 0 && tui.hasOverlay());
+		terminal.drag(1, row, 6);
+		await tick();
+		assert.deepEqual(copied, ["target"]);
+		assert.ok(tui.hasActiveSelection());
+		assert.equal(Reflect.get(tui, "selectionAnchor")?.scrollView, undefined);
+
+		// Pi retains screen coordinates while the dock grows under the old selection.
+		terminal.input!(bracketed(nineLines));
+		draw();
+		await tick();
+		assert.match(stripTerminalSequences(draw()[row]!), /abcdefg03/);
+		assert.equal(tui.getFocusedComponent(), editor);
+		assert.equal(editor.getText(), nineLines);
+		terminal.input!(key);
+		await tick();
+		assert.equal(editor.getText(), expected);
+		assert.deepEqual(copied, ["target"]);
+		assert.equal(nativeCopies, action === "Ctrl+X" ? 1 : 0);
+		if (expected !== nineLines) {
+			terminal.input!("\x1a");
+			assert.equal(editor.getText(), nineLines);
+		}
+	});
+}
+
+for (const marker of [false, true]) {
+	test(`terminal-interaction: List leaves automatic draft copy intact for ${marker ? "a full paste marker" : "soft wraps"}`, async t => {
+		const { terminal, editor, tui, draw, copied, row } = listKillFixture(t, true);
+		const text = "a".repeat(marker ? 1001 : 48);
+		editor.setText("");
+		terminal.input!(bracketed(text));
+		tui.setCopyOnSelect(true);
+		draw();
+		await tick();
+		const last = stripTerminalSequences(draw()[row]!).trim();
+		assert.equal(last, marker ? "[paste #1 1001 chars]" : "aa");
+		assert.ok(tui.hasOverlay());
+		terminal.drag(1, marker ? row : row - 1, last.length, row);
+		await tick();
+		terminal.input!(ctrlC);
+		await tick();
+		assert.deepEqual(copied, [text, text]);
+	});
 }
 
 for (const open of [false, true]) {

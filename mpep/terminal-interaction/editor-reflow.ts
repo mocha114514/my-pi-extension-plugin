@@ -334,7 +334,7 @@ export function watchEditorDrag(
 ): {
 	stop(): void;
 	ownsSelection(action: "kill" | "toggle"): boolean;
-	ownsMarker(layout: VisualLayout, start?: BufferPoint, end?: BufferPoint): boolean;
+	ownsRange(layout: VisualLayout, start?: BufferPoint, end?: BufferPoint): boolean;
 } | undefined {
 	const host = reference.valueOf() as SelectionHost;
 	const required = [
@@ -345,6 +345,15 @@ export function watchEditorDrag(
 
 	let layout = readEditorLayout(editor);
 	let painted = frame(editor, layout, box);
+	// Pi creates the anchor after the editor receives the press. Character drags
+	// keep that object through reflow; word/line drags can reverse their anchor
+	// but keep the same initial range. A later gesture must not inherit either.
+	let origin: SelectionPoint | NativeSelection | undefined;
+	function currentSelection(): NativeSelection | undefined {
+		if (!origin || origin !== (host.selectionInitialRange ?? host.selectionAnchor)) return;
+		return bodySelection(host, painted);
+	}
+
 	let pointer: Mouse | undefined;
 	let moved = false;
 	let onBorder = false;
@@ -382,11 +391,11 @@ export function watchEditorDrag(
 	if (typeof Reflect.get(host, "copySelectionToClipboard") === "function" &&
 		typeof Reflect.get(host, "getActiveSelectionText") === "function") {
 		releases.push(wrapMethod<SelectionHost, [], Promise<boolean>>(host, "copySelectionToClipboard", next => {
-			const selection = bodySelection(host, painted);
-			if (!selection) return next();
-			// Leave ordinary word clicks and overlay selections to Pi. A paste
-			// word can substitute its payload only after validating both edges.
-			const text = copyText(selection, !host.selectionDragged || !ownedBox());
+			const selection = currentSelection();
+			// A panel beside the draft is not part of the drag. Keep Pi's screen
+			// copy if the panel actually covers it, including selected padding.
+			if (!selection || !ownedBox(selection)) return next();
+			const text = copyText(selection, !host.selectionDragged);
 			if (text === undefined) return next();
 			const restore = wrapMethod(host, "getActiveSelectionText", () => {
 				restore(); // Never expose this drag's text to reentrant or later reads.
@@ -426,7 +435,8 @@ export function watchEditorDrag(
 	}));
 	releases.push(wrapMethod<SelectionHost, [Mouse], void>(host, "handleSelectionMouseEvent", (next, event) => {
 		if ((event.button & 3) !== 0 && !event.release) return next(event);
-		if (pointer && !event.release && !(event.button & 32)) {
+		const press = !event.release && !(event.button & 32);
+		if (pointer && press) {
 			stop(); // A new press outside this editor, possibly in the transcript.
 			return next(event);
 		}
@@ -449,6 +459,7 @@ export function watchEditorDrag(
 		moved = false;
 		next(event);
 		if (!host.selectionAnchor || host.selectionAnchor.scrollView) stop();
+		else if (press) origin = host.selectionInitialRange ?? host.selectionAnchor;
 	}));
 	releases.push(wrapMethod<SelectionHost, [string[], { root: unknown }], string[]>(host, "applySelection", (next, screen, scene) => {
 		const { selectionAnchor: anchor, selectionFocus: focus } = host;
@@ -480,9 +491,9 @@ export function watchEditorDrag(
 	}));
 	return {
 		stop,
-		ownsMarker: (current, from, to) => {
+		ownsRange: (current, from, to) => {
 			if (current !== painted.layout) return false;
-			const selection = bodySelection(host, painted);
+			const selection = currentSelection();
 			if (!selection) return false;
 			const start = from ? markerEdge(painted, from, false) : selection.start;
 			const end = to ? markerEdge(painted, to, true) : selection.end;
@@ -490,7 +501,7 @@ export function watchEditorDrag(
 			return !!ownedBox({ start, end });
 		},
 		ownsSelection: action => {
-			const selection = bodySelection(host, painted);
+			const selection = currentSelection();
 			return !!selection && !!ownedBox(action === "kill" ? selection : undefined);
 		},
 	};
