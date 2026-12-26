@@ -235,7 +235,9 @@ function mountEditor(editor: CustomEditor): BorderMount {
 			// Claim the press before fullscreen word selection sees it. Otherwise a
 			// quick second click inside the label may copy text instead of toggling.
 			if (event.type === "press") return { handled: true, capture: true, focus: false };
-			if (event.type === "release" || event.type === "drag") return { handled: true, focus: false };
+			// Pi already keeps a captured button press until release. Leave these
+			// events unhandled so a selection started elsewhere can finish here.
+			if (event.type === "release" || event.type === "drag") return undefined;
 			if (event.type === "click") {
 				target.contribution.onClick(event);
 				return { handled: true, focus: false };

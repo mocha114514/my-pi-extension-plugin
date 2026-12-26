@@ -34,6 +34,77 @@ async function setup(t: TestContext) {
 	return { viewport, NavigationPanel, nav };
 }
 
+for (const rail of [false, true]) {
+	for (const scrolling of [false, true]) {
+		const target = rail ? "marker" : "adjacent cell";
+		test(`transcript drag ends on the ${target} (auto-scroll=${scrolling})`, async t => {
+			const { viewport } = await setup(t);
+			const { Text } = await import("@earendil-works/pi-tui");
+			const { UserMessageComponent } = await import("@earendil-works/pi-coding-agent");
+			t.mock.timers.enable({ apis: ["setInterval"] });
+			const f = viewport();
+			const copies: string[] = [];
+			// Keep Pi's release and copy-on-select path intact; replace only its output sink.
+			assert.ok(Reflect.set(f.tui, "copySelection", async (text: string) => {
+				copies.push(text);
+				return true;
+			}));
+			f.tui.setCopyOnSelect(true);
+			f.chat.clear();
+			f.chat.addChild(new UserMessageComponent("first"));
+			f.chat.addChild(new Text(Array<string>(40).fill("0123456789").join("\n"), 0, 0));
+			f.chat.addChild(new UserMessageComponent("last"));
+			f.paint();
+			f.transcript.scrollTo(8);
+			const y = f.row("─"); // An accidental click would jump to the last turn.
+			const x = f.terminal.columns - (rail ? 1 : 2);
+			const mouse = f.terminal.mouse.bind(f.terminal);
+			assert.ok(y > 1 && y < f.transcript.viewportHeight - 1);
+			mouse(0, 1, y - 1);
+			mouse(32, 4, scrolling ? f.transcript.viewportHeight - 1 : y - 1);
+			if (scrolling) {
+				// A release can arrive on the rail without a preceding motion there.
+				assert.ok(Reflect.get(f.tui, "selectionAutoScrollTimer"));
+				t.mock.timers.tick(50);
+				assert.equal(f.transcript.scrollTop, 9);
+				f.paint();
+			} else {
+				mouse(32, x, y);
+			}
+			const focusBeforeRelease = Reflect.get(f.tui, "selectionFocus").col;
+			assert.deepEqual(copies, []);
+			mouse(0, x, y, true);
+			t.mock.timers.tick(100);
+			f.paint();
+			const selected = scrolling ? "123456789\n0123456789\n0123456789" : "123456789\n0123456789";
+			assert.deepEqual({
+				pressed: Reflect.get(f.tui, "selectionPressActive"),
+				scrolling: !!Reflect.get(f.tui, "selectionAutoScrollTimer"),
+				top: f.transcript.scrollTop,
+				text: Reflect.get(f.tui, "getActiveSelectionText").call(f.tui),
+				copies,
+			}, { pressed: false, scrolling: false, top: scrolling ? 9 : 8, text: selected, copies: [selected] });
+			if (!scrolling) assert.equal(focusBeforeRelease, f.terminal.columns - 2, "drag reaches the last transcript cell");
+		});
+	}
+}
+
+test("a marker press dragged into the transcript and back neither selects nor jumps", async t => {
+	const { viewport } = await setup(t);
+	const f = viewport();
+	const y = f.row("─");
+	const x = f.terminal.columns - 1;
+	const before = f.transcript.scrollTop;
+	f.terminal.mouse(0, x, y);
+	f.terminal.mouse(32, 3, y);
+	f.terminal.mouse(32, x, y);
+	f.terminal.mouse(0, x, y, true);
+	assert.equal(f.tui.hasActiveSelection(), false);
+	assert.equal(f.transcript.scrollTop, before);
+	f.click(y);
+	assert.ok(f.transcript.scrollTop < before);
+});
+
 test("Pi delivers Ctrl-left to the rail on markers and outside the marker band", async t => {
 	const { viewport, NavigationPanel } = await setup(t);
 	const f = viewport();

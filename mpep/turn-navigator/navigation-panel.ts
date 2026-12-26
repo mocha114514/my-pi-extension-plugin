@@ -124,6 +124,9 @@ export class NavigationPanel implements Component {
 			this.leave();
 			return undefined;
 		}
+		// Pi routes a claimed press back to this panel until release, even if
+		// we return nothing. A drag that merely crosses the rail belongs to Pi.
+		if (event.type === "drag" || event.type === "release") return undefined;
 		const marker = this.markers.get(row);
 		const turnIndex = typeof marker === "number" ? marker : undefined;
 		if (event.type === "move") {
