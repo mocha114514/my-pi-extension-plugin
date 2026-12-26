@@ -10,6 +10,7 @@ import { getCacheDir } from "../shared/paths.ts";
 import { onResponsesSession } from "../shared/responses-owner.ts";
 import { CitationCollector } from "./citations.ts";
 import {
+    bindVideoRules,
     emptyHostedToolsRules,
     loadHostedToolsRules,
     type HostedToolsModel,
@@ -31,6 +32,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
 
     const inactiveRules = emptyHostedToolsRules();
     let rules: HostedToolsRules = inactiveRules;
+    let unbindVideoRules: (() => void) | undefined;
     let video: HostedVideoBridge | undefined;
     let videoWarningShown = false;
     let sessionId: string | undefined;
@@ -56,6 +58,8 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     };
 
     const reset = () => {
+        unbindVideoRules?.();
+        unbindVideoRules = undefined;
         videoTools.resetSession();
         generation++;
         sameSession = undefined;
@@ -92,10 +96,13 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
             next.sessionManager === manager && manager.getHeader() === header &&
             manager.getSessionId() === id && manager.getSessionFile() === file;
         try {
-            const loaded = await loadHostedToolsRules(join(getAgentDir(), "models.json"));
+            const path = join(getAgentDir(), "models.json");
+            const loaded = await loadHostedToolsRules(path);
             // A newer startup or shutdown can supersede the asynchronous read.
             if (startupGeneration !== generation || !matches(ctx)) return;
-            rules = loaded;
+            const binding = bindVideoRules(ctx, path, loaded);
+            rules = binding.rules;
+            unbindVideoRules = binding.dispose;
             sessionId = id;
         } catch (error) {
             if (startupGeneration !== generation) return;
