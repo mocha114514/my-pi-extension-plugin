@@ -19,7 +19,9 @@
 
 import { randomUUID } from "node:crypto";
 import type { TUI } from "@earendil-works/pi-tui";
-import { SettingsManager, VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	SettingsManager, VERSION, type ExtensionAPI, type ExtensionContext, type SessionCompactEvent,
+} from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
 import { hasPendingCompaction } from "../shared/compaction-request.ts";
@@ -27,6 +29,7 @@ import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
 import { FleetSession, refreshFleetWorker } from "./foreground/fleet-session.ts";
+import { ApprovalProjection } from "./foreground/approval-projection.ts";
 import { wakeupReview } from "./foreground/wakeup-validity.ts";
 import { NOTICE_TYPE, ReportDelivery } from "./foreground/report-delivery.ts";
 import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
@@ -139,22 +142,15 @@ function finalizeWakeup(fleet: FleetSession, ticket: object, message: { content:
 	if (live.length !== notices.length) return formatWakeupBatchJson(live, issuedAt);
 }
 
-function projectMissingWakeups(fleet: FleetSession): string[] {
+function projectMissingWakeups(
+	fleet: FleetSession, manager: ExtensionContext["sessionManager"], approvals: ApprovalProjection,
+): string[] {
 	const steers = fleetSteers.get(fleet);
 	const delivery = deliveries.get(fleet);
 	const missing = steers?.projectMissing() ?? [];
-	if (delivery) {
-		delivery.projected = 0;
-		missing.push(...delivery.unverified);
-	}
-	if (!missing.length) return [];
-
-	const review = wakeupReview(fleet);
-	const projected = missing.flatMap(({ issuedAt, notices }) => {
-		const live = notices.filter(notice => fleet.noticeEventId(notice) && review.live(notice));
-		return live.length ? [formatWakeupBatchJson(live, issuedAt)] : [];
-	});
-	if (review.unavailable) {
+	if (delivery) delivery.projected = 0;
+	const projected = approvals.project(fleet, manager, missing, delivery?.unverified ?? []);
+	if (!projected) {
 		steers?.deferProjection();
 		return [];
 	}
@@ -395,6 +391,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	let compactionInFlight = false;
 	let treeNavInFlight = false;
 	const heldNotices: ChristinaNoticeEvent[] = [];
+	const approvalProjection = new ApprovalProjection();
 	let normalNoticeDeadline: number | undefined;
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
 	let scheduledFlushAt = 0;
@@ -427,6 +424,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			const steers = fleetSteers.get(current) ?? new SteerReceipts<WakeupSteer>();
 			steers.track(ticket, { issuedAt, notices });
 			fleetSteers.set(current, steers);
+			approvalProjection.track(current, ctx.sessionManager, notices);
 		}
 	};
 
@@ -556,6 +554,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			clearTimeout(treeNavSafetyTimer);
 			treeNavSafetyTimer = undefined;
 		}
+		approvalProjection.clear(true);
 		heldNotices.length = 0;
 		normalNoticeDeadline = undefined;
 	};
@@ -1207,6 +1206,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	pi.on("turn_start", (event, ctx) => {
 		if (!ownsContext(ctx)) return;
 		approvalDeliveries.start(event.turnIndex);
+		approvalProjection.startTurn(event.turnIndex);
 		if (fleet) fleetSteers.get(fleet)?.startTurn();
 	});
 
@@ -1224,10 +1224,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			const content = finalizeWakeup(fleet, message.details, message);
 			if (content !== undefined) return { message: { ...message, content } };
 		}
-		if (message.role !== "assistant") return;
+		if (message.role !== "assistant" || !ownsContext(ctx)) return;
+		approvalProjection.messageEnd(message);
 		const steers = fleetSteers.get(fleet);
 		const delivery = deliveries.get(fleet);
-		if ((!steers?.size && !delivery?.projected) || !ownsContext(ctx)) return;
+		if (!steers?.size && !delivery?.projected) return;
 		steers?.finishProjection(message.stopReason);
 		if (delivery?.projected) {
 			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
@@ -1264,8 +1265,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			return { ...msg, content: rec.content.replace(LEGACY_WAKE_POLICY_RE, "") } as typeof msg;
 		});
 		// Request-only projection: no new wakeup, transcript entry or unread record.
-		if (fleet && (fleetSteers.get(fleet)?.size || deliveries.get(fleet)?.unverified.length)) {
-			for (const content of projectMissingWakeups(fleet)) {
+		if (fleet && (approvalProjection.ready || fleetSteers.get(fleet)?.size || deliveries.get(fleet)?.unverified.length)) {
+			for (const content of projectMissingWakeups(fleet, ctx.sessionManager, approvalProjection)) {
 				cleaned.push({ role: "custom", customType: NOTICE_TYPE, content, display: false, timestamp: Date.now() });
 				changed = true;
 			}
@@ -1332,6 +1333,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	// on inner `agent_end`, because retries and continuations reuse the run
 	// prompt sections without re-running `before_agent_start`.
 	pi.on("agent_settled", () => {
+		approvalProjection.clear();
 		approvalDeliveries.discard();
 		promptHookActiveForRun = false;
 	});
@@ -1378,6 +1380,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	pi.on("turn_end", (event, ctx) => {
 		if (!ownsContext(ctx)) return;
 		approvalDeliveries.finish(event);
+		approvalProjection.turnEnd(event, ctx.sessionManager);
 		if (fleet) fleetSteers.get(fleet)?.observeQueue(event.context.pendingMessages);
 		checkReminderMilestones(ctx);
 	});
@@ -1395,18 +1398,21 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	const finishCompaction = (ctx: ExtensionContext, succeeded: boolean) => {
+	const finishCompaction = (ctx: ExtensionContext, event?: SessionCompactEvent) => {
 		if (!ownsContext(ctx)) return;
 		compactionInFlight = false;
-		if (succeeded) {
+		if (event) {
+			approvalProjection.compacted(event, ctx.sessionManager);
 			firedMilestones.clear();
 			sendPassiveReminder("Foreground context compaction just completed");
+		} else {
+			approvalProjection.clear();
 		}
 		scheduleFlushHeldNotices();
 	};
 
-	pi.on("session_compact", (_event, ctx) => finishCompaction(ctx, true));
-	pi.on("session_compact_failed", (_event, ctx) => finishCompaction(ctx, false));
+	pi.on("session_compact", (event, ctx) => finishCompaction(ctx, event));
+	pi.on("session_compact_failed", (_event, ctx) => finishCompaction(ctx));
 
 	pi.on("session_before_tree", (event, ctx) => {
 		if (!ownsContext(ctx)) return;
@@ -1451,6 +1457,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	pi.on("session_tree", (_event, ctx) => {
 		if (!ownsContext(ctx)) return;
 		approvalDeliveries.discard();
+		approvalProjection.clear(true);
 		treeNavInFlight = false;
 		if (treeNavSafetyTimer) {
 			clearTimeout(treeNavSafetyTimer);
