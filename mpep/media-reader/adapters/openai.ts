@@ -128,9 +128,11 @@ function isSlotFreeOutput(item: Item): boolean {
 // Pi emits a single unannotated output_text per text block. Only a validated
 // replay can supply the provider's original parts instead of that projection.
 function assistantText(item: Item, replay: boolean): string | undefined {
+	// Pi omits a null phase from the text signature, but verified replay preserves the raw message.
+	const phase = replay ? item.phase ?? undefined : item.phase;
 	if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed"
 		|| typeof item.id !== "string" || !item.id || (!replay && item.id.length > 64)
-		|| (item.phase !== undefined && item.phase !== "commentary" && item.phase !== "final_answer")
+		|| (phase !== undefined && phase !== "commentary" && phase !== "final_answer")
 		|| !isItemList(item.content) || !item.content.length) return;
 	if (Object.keys(item).some(key => !["type", "role", "status", "id", "phase", "content"].includes(key))) return;
 	if (!replay) {

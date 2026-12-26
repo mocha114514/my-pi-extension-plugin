@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join, normalize } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -200,7 +200,10 @@ async function exercise(t: TestContext, scenario: Scenario) {
 		}
 		terminate() { this.close(1006); }
 	}
-	const sockets = t.mock.method(ResponsesWS.prototype as unknown as { _createSocket(): Socket }, "_createSocket", () => {
+	// Pi's separate plugin loaders can resolve the CommonJS SDK instead of the test's ESM export.
+	const clients = new Set([ResponsesWS]);
+	if (manifest) clients.add(createRequire(import.meta.url)("openai/resources/responses/ws").ResponsesWS);
+	const sockets = t.mock.fn(() => {
 		const socket = new Socket();
 		queueMicrotask(() => {
 			socket.readyState = 1;
@@ -208,6 +211,9 @@ async function exercise(t: TestContext, scenario: Scenario) {
 		});
 		return socket;
 	});
+	for (const Client of clients) {
+		t.mock.method(Client.prototype as unknown as { _createSocket(): Socket }, "_createSocket", sockets);
+	}
 	const fetches = t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
 		assert.ok(http, "unexpected HTTP fallback");
 		const request = await new Request(...args).json() as Item;
@@ -303,7 +309,18 @@ async function exercise(t: TestContext, scenario: Scenario) {
 for (const host of ["bundle", "dist"] as const) {
 	test("mixed audio HTTP: Pi manifest / " + host + " / V → text → A", t =>
 		exercise(t, { host, order: "VA", gap: gaps.plain, http: true }));
+
+	// The first request after the mixed batch must carry the WAV, without another user turn.
+	for (const http of [false, true]) {
+		const transport = http ? "HTTP" : "WS";
+		test(`mixed audio ${transport}: Pi manifest / ${host} / V → phase:null → A`, t => exercise(t, {
+			host, http, order: "VA", metadata: !http, gap: [{ ...first, phase: null }],
+		}));
+	}
 }
+test("mixed audio: an unknown replay phase still blocks the ordinary WAV", t => exercise(t, {
+	host: "bundle", order: "VA", metadata: true, gap: [{ ...first, phase: "unknown" }], deny: true,
+}));
 for (const order of ["VA", "AV", "LA", "AL"] as const) {
 	for (const [name, gap] of Object.entries(gaps)) {
 		test("mixed audio WS: " + order + " / " + name, t => exercise(t, { order, gap }));
