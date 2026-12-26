@@ -106,18 +106,40 @@ function markdownDestination(href: string): string {
 	return href.includes("://") || /[\s()]/.test(href) ? `<${href}>` : href;
 }
 
+// Pi runs its source transformers synchronously inside Markdown.render. Only
+// that call can register generated labels; an unmounted renderer gets ordinary
+// Markdown, with no private title, control characters or other metadata.
+type LabelWriter = (link: string, literal: string) => string;
+let writeLabel: LabelWriter | undefined;
+
+export function withLabelWriter<T>(writer: LabelWriter, render: () => T): T {
+	const previous = writeLabel;
+	writeLabel = writer;
+	try {
+		return render();
+	} finally {
+		writeLabel = previous;
+	}
+}
+
+function automaticLink(name: string, destination: string, original: string): string {
+	// Preserve the old Markdown fallback. Nested brackets can become reference
+	// links, and Pi reads a backslash-bracket as math in user messages.
+	const fallback = name.replace(/[\[\]]/g, "");
+	if (!fallback) return `[${original}](${destination})`;
+	const link = `[${fallback}](${destination})`;
+	return writeLabel && /[\[\]_*~`$]/.test(name) ? writeLabel(link, name) : link;
+}
+
 export function toMarkdownLink(path: string, mode: PathMarkdownMode = "fullscreen"): string {
 	const href = encodePathHref(path, mode);
-	if (!href) return path;
-	const name = displayName(path).replace(/[\[\]]/g, "");
-	return `[${name || path}](${markdownDestination(href)})`;
+	return href ? automaticLink(displayName(path), markdownDestination(href), path) : path;
 }
 
 export function toWebMarkdownLink(url: string): string {
 	const href = normalizeWebUrl(url);
 	if (href.length > MAX_HREF_LENGTH || /[<>\x00-\x1f\x7f]/.test(href)) return url;
-	const name = displayNameForUrl(href).replace(/[\[\]]/g, "");
-	return `[${name || href}](<${href}>)`;
+	return automaticLink(displayNameForUrl(href), `<${href}>`, href);
 }
 
 type Range = { start: number; end: number };
@@ -230,7 +252,9 @@ function existingLinkRanges(line: string, mode: CollapseMode, inline: Range[]): 
 
 function displayForToken(token: CollapsibleToken): string {
 	const name = token.kind === "url" ? displayNameForUrl(token.text) : displayName(token.text);
-	return name.replace(/[\[\]]/g, "") || token.text;
+	// A bracket-only basename never had a usable Markdown label. Leave the
+	// whole token alone rather than creating an empty link or an editor chip.
+	return /[^\[\]]/.test(name) ? name : token.text;
 }
 
 /** Walk each inline span once. Editor coordinates always address the original

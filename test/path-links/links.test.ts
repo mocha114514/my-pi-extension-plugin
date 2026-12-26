@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { pathToFileURL } from "node:url";
-import { initTheme, InteractiveMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import {
+	AssistantMessageComponent,
+	initTheme,
+	InteractiveMode,
+	UserMessageComponent,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import {
 	Editor,
 	getOsc8LinkAtColumn,
@@ -53,6 +60,175 @@ beforeEach(() => {
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 });
 afterEach(() => resetCapabilitiesCache());
+
+// Exercise both Pi escape policies with the real message components. These
+// synthetic targets never use the coding agent's filesystem resolver.
+function syntheticTheme(show = false): MarkdownTheme {
+	const style = theme(show);
+	delete style.resolveLink;
+	return style;
+}
+
+function syntheticMarkdown(text: string) {
+	return new Markdown(text, 0, 0, syntheticTheme(), undefined, {
+		transform: source => transformPathMarkdown(source),
+	});
+}
+
+function message(role: "user" | "assistant", text: string, style: MarkdownTheme) {
+	const transforms = [(source: string) => transformPathMarkdown(source)];
+	return role === "user"
+		? new UserMessageComponent(text, style, 0, transforms)
+		: new AssistantMessageComponent(fauxAssistantMessage(text), false, style, undefined, 0, transforms);
+}
+
+for (const role of ["user", "assistant"] as const) {
+	for (const [raw, label] of [
+		["pkg/__init__.py", "__init__.py"],
+		["pkg/_name_.py", "_name_.py"],
+		["pkg/[id].tsx", "[id].tsx"],
+		["https://example.invalid/docs/__init__.py?q=1", "__init__.py"],
+		["https://example.invalid/docs/[id].tsx", "[id].tsx"],
+		["https://example.invalid/_x_%0A%5Btag%5D", "_x_%0A%5Btag%5D"],
+	] as const) {
+		test(`path-links: literal ${role} label, click and copy for ${raw}`, async t => {
+			const terminal = new MemoryTerminal(100, 8);
+			const opened: string[] = [];
+			const copied: string[] = [];
+			const tui = new TuiAltScreen(terminal, false, undefined, {
+				openUrl: url => opened.push(url),
+				copyOnSelect: false,
+				copySelection: async text => {
+					copied.push(text);
+					return true;
+				},
+			});
+			// Keep the previous copy's transient toast off the next measured frame.
+			t.mock.method(tui, "flash", () => {});
+			const base = process.platform === "win32" ? "D:/synthetic" : "/synthetic";
+			const interaction = installPathLinkInteraction({
+				theme: pathTheme,
+				cwd: () => base,
+				openPath: async path => { opened.push(path); },
+			});
+			t.after(() => {
+				interaction.dispose();
+				tui.stop({ preserveScreen: true });
+			});
+			t.after(patchSelectionCopy());
+			t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+			assert.ok(interaction.attach(tui));
+			tui.start();
+			const web = raw.startsWith("https:");
+			for (const show of [false, true]) {
+				tui.setLayoutRoot(message(role, raw, syntheticTheme(show)));
+				tui.renderNow();
+				const screen = tui.getScreenLines();
+				const y = screen.findIndex(line => stripTerminalSequences(line).trim());
+				assert.ok(y >= 0);
+				const line = screen[y]!;
+				const visible = show ? `${label} (${raw})` : label;
+				assert.equal(stripTerminalSequences(line).trim(), visible);
+				const href = web ? raw : `mpep-path:${encodeURIComponent(raw)}`;
+				assert.equal(getOsc8LinkAtColumn(line, 0), href);
+				assert.equal(getOsc8LinkAtColumn(line, label.length - 1), href);
+				assert.equal(getOsc8LinkAtColumn(line, label.length), undefined);
+				tui.resetTextSelection();
+				terminal.click(0, y);
+				tui.resetTextSelection();
+				terminal.drag(0, y, label.length - 1);
+				await tui.copyActiveSelectionToClipboard();
+				if (show) {
+					tui.resetTextSelection();
+					terminal.drag(0, y, visible.length - 1);
+					await tui.copyActiveSelectionToClipboard();
+				}
+				tui.resetTextSelection();
+			}
+			const target = web ? raw : resolve(base, raw);
+			assert.deepEqual(opened, [target, target]);
+			assert.deepEqual(copied, [raw, raw, `${label} (${raw})`]);
+		});
+	}
+
+	test(`path-links: ${role} authored links keep emphasis beside identical automatic links`, t => {
+		t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+		const url = "https://example.invalid/__init__.py";
+		const manual = `[__init__.py](<${url}>)`;
+		const other = "[_name_.py](mpep-path:pkg%2F_name_.py)";
+		const style = syntheticTheme();
+		style.bold = text => `{bold:${text}}`;
+		style.italic = text => `{italic:${text}}`;
+		style.code = text => `{code:${text}}`;
+		const md = message(role, `${manual} ${url} pkg/_name_.py ${other}`, style);
+		const visible = md.render(160).map(stripTerminalSequences).join("").trim();
+		assert.equal(visible, "{bold:init}.py __init__.py _name_.py {italic:name}.py");
+		assert.equal(transformPathMarkdown(`${manual} ${other}`), `${manual} ${other}`);
+	});
+}
+
+test("path-links: a reused Pi block cannot transfer literal rendering to a handwritten link", t => {
+	t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+	const url = "https://example.invalid/_name_.py";
+	const manual = `[_name_.py](<${url}>)`;
+	const md = syntheticMarkdown(url);
+	const label = () => stripTerminalSequences(md.render(100)[0]!).trim();
+	assert.equal(label(), "_name_.py");
+	for (const authored of [manual, `[_name_.py]( <${url}>)`]) {
+		md.setText(authored);
+		assert.equal(label(), "name.py");
+		md.setText(url);
+		assert.equal(label(), "_name_.py");
+	}
+	md.setText(`[_name_.py]( <${url}>) [_name_.py](  <${url}>) [_name_.py](\t<${url}>) ${url}`);
+	assert.equal(label(), "name.py name.py name.py _name_.py");
+	assert.equal(transformPathMarkdown(transformPathMarkdown(url)), manual);
+});
+
+test("path-links: removing the renderer leaves plain Markdown and no literal-label metadata", t => {
+	const url = "https://example.invalid/docs/[id].tsx?q=1";
+	const md = syntheticMarkdown(url);
+	const dispose = installMarkdownLinkColor({ fullscreen: () => true });
+	t.after(dispose);
+	assert.equal(stripTerminalSequences(md.render(100)[0]!).trim(), "[id].tsx");
+	dispose();
+	md.invalidate();
+
+	// Without a label hook, Pi gets the original safe fallback, not a new
+	// escape sequence, a private title, or an unparsed link destination.
+	assert.equal(transformPathMarkdown(url, "regular"), `[id.tsx](<${url}>)`);
+	const line = md.render(100)[0]!;
+	assert.equal(stripTerminalSequences(line).trim(), "id.tsx");
+	assert.equal(getOsc8LinkAtColumn(line, 0), url);
+	assert.equal(transformPathMarkdown("pkg/[id].tsx", "regular"), "pkg/[id].tsx");
+});
+
+test("path-links: automatic labels leave code, math, blocked targets and Windows directories intact", t => {
+	t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+	const path = "pkg/__init__.py";
+	for (const raw of [
+		"`cat " + path + "`",
+		"```\n" + path + "\n```",
+		`$x + ${path}$`,
+		`\\(${path}\\)`,
+		`\\[${path}\\]`,
+		`math \\(x + ${path}`,
+		"[__init__.py](unknown:pkg/__init__.py)",
+		"./[]",
+	]) {
+		assert.equal(transformPathMarkdown(raw), raw);
+	}
+	assert.equal(transformPathMarkdown(path, "regular"), path);
+	const blocked = syntheticMarkdown("[__init__.py](unknown:pkg/__init__.py)").render(100)[0]!;
+	assert.equal(getOsc8LinkAtColumn(blocked, 0), undefined);
+	for (const directory of ["[id]", "(group)"]) {
+		const raw = process.platform === "win32" ? `C:\\app\\${directory}\\__init__.py` : `/app/${directory}/__init__.py`;
+		const line = syntheticMarkdown(raw + " then src/after.ts").render(100)[0]!;
+		assert.equal(stripTerminalSequences(line).trim(), "__init__.py then after.ts");
+		assert.equal(decodePathHref(getOsc8LinkAtColumn(line, 0)), raw);
+		assert.equal(decodePathHref(getOsc8LinkAtColumn(line, 17)), "src/after.ts");
+	}
+});
 
 test("path-links: explicit files keep the native resolver, original spelling and fallback foreground", (t) => {
 	t.after(installMarkdownLinkColor({ fullscreen: () => true }));
