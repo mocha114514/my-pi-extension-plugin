@@ -139,10 +139,11 @@ for (const bundle of [true, false]) {
 			const proceed = Promise.withResolvers<void>();
 			const { up, down } = h.controls;
 			h.replies.push({ text: "draft", before: () => { ready.resolve(); return proceed.promise; } }, { text: "integrated" });
-			h.children.get("one")!.finish();
-			h.children.get("two")!.finish();
+			finishTogether(["one", "two"]);
 			try {
 				await ready.promise;
+				assert.equal(deliveries(h.calls[calls], "one"), 1);
+				assert.equal(deliveries(h.calls[calls], "two"), 1);
 				assert.equal(h.registered(), at + 2);
 				h.children.get("three")!.finish();
 				await until(() => h.peer.agent.hasQueuedMessages(), "active R2 steer");
@@ -361,6 +362,15 @@ for (const bundle of [true, false]) {
 			assert.deepEqual(h.errors, []);
 		});
 
+		function replaceLease(name: string) {
+			const suffix = join("memory-" + name, ".rolling", "0", "owner.json");
+			const owners = [...h.files].filter(([name]) => name.endsWith(suffix));
+			assert.equal(owners.length, 1);
+			const owner = owners[0][1];
+			const next = { ...JSON.parse(owner.bytes.toString()), token: crypto.randomUUID() };
+			owner.bytes = Buffer.from(JSON.stringify(next));
+		}
+
 		await t.test("a new lease owner invalidates a passive request before reattachment", async () => {
 			const at = await first("lease");
 			const { up, down } = h.controls;
@@ -370,12 +380,7 @@ for (const bundle of [true, false]) {
 			try {
 				h.children.get("lease")!.finish();
 				await until(() => h.controls.up === up + 1, "owner away");
-				const suffix = join("memory-lease", ".rolling", "0", "owner.json");
-				const owners = [...h.files].filter(([name]) => name.endsWith(suffix));
-				assert.equal(owners.length, 1);
-				const owner = owners[0][1];
-				const next = { ...JSON.parse(owner.bytes.toString()), token: crypto.randomUUID() };
-				owner.bytes = Buffer.from(JSON.stringify(next));
+				replaceLease("lease");
 			} finally { await h.attach(); }
 			await until(() => h.controls.down === down + 1, "fresh challenge");
 			await tick();
@@ -407,5 +412,131 @@ for (const bundle of [true, false]) {
 			assert.equal(h.reports().length, at + 1);
 			assert.deepEqual(h.errors, []);
 		});
+
+		// Synchronize the fake children's idle replies, not the production queue.
+		// Both terminal writes then finish before the same setImmediate flush.
+		function finishTogether(names: string[]) {
+			const idle = Promise.withResolvers<void>();
+			let ready = 0;
+			for (const name of names) {
+				const client = h.children.get(name)!;
+				const getState = client.getState.bind(client);
+				let samples = 0;
+				t.mock.method(client, "getState", async () => {
+					if (++samples === 2) {
+						if (++ready === names.length) idle.resolve();
+						await idle.promise;
+					}
+					return getState();
+				});
+				client.finish();
+			}
+		}
+
+		// The grant is live, but Pi has not taken the custom message. Keep
+		// preparation suspended through the mailbox change's scheduled flush.
+		async function prepare(initial: string[], change: () => Promise<void>) {
+			const previous = new Set(h.registeredIds());
+			const { up, down } = h.controls;
+			const starts = h.starts.length;
+			const calls = h.calls.length;
+			const release = Promise.withResolvers<void>();
+			let preparing: string | undefined;
+			h.state.beforeCustom = content => {
+				preparing = JSON.stringify(content);
+				return release.promise;
+			};
+			let old: string;
+			try {
+				if (initial.length > 1) {
+					await h.detach();
+					try {
+						finishTogether(initial);
+						await until(() => h.controls.up === up + 1, "original batch request");
+						assert.ok(initial.every(name => mailbox(name)?.unread));
+					} finally { await h.attach(); }
+				} else h.children.get(initial[0])!.finish();
+				await until(() => !!preparing, "custom preparation");
+				for (const name of initial) assert.equal(deliveries(preparing!, name), 1);
+				const issued = h.registeredIds().filter(id => !previous.has(id));
+				assert.equal(issued.length, 1);
+				old = issued[0];
+				await change();
+				// markRead emits synchronously, ahead of this immediate. No sleep
+				// or later completion is needed to advance the notice queue.
+				await tick();
+				assert.deepEqual([h.controls.up - up, h.controls.down - down], [2, 2]);
+				assert.deepEqual([h.calls.length, h.starts.length], [calls, starts]);
+			} finally {
+				h.state.beforeCustom = undefined;
+				release.resolve();
+			}
+			await h.peer.waitForIdle();
+			await until(() => !h.registeredIds().includes(old), "unused grant retired");
+			return old;
+		}
+
+		async function readResult(name: string) {
+			const instance = "memory-" + name;
+			const items = h.results as { instanceId?: string; runRef?: string }[];
+			const runRef = items.find(item => item?.instanceId === instance)?.runRef;
+			assert.ok(runRef);
+			await h.tool(h.peer, "subagent_check", { instance, runRef });
+			assert.equal(mailbox(name)?.unread, false);
+		}
+
+		for (const { label, stale, live, arriving } of [
+			{ label: "reading one member preserves its unread sibling", stale: "jade", live: "slate", arriving: false },
+			{ label: "losing the whole batch preserves a new arrival", stale: "opal", live: "onyx", arriving: true },
+		]) {
+			await t.test("custom preparation: " + label, async () => {
+				const at = await first(stale, live);
+				const [calls, reg, unread] = counts();
+				const starts = h.starts.length;
+				const { up, down } = h.controls;
+				let front = h.frontCalls.length;
+				const old = await prepare(arriving ? [stale] : [stale, live], async () => {
+					if (arriving) {
+						h.children.get(live)!.finish();
+						await until(() => !!mailbox(live)?.unread, "new arrival during preparation");
+						replaceLease(stale);
+					} else await readResult(stale);
+					assert.ok(mailbox(live)?.unread);
+					front = h.frontCalls.length;
+					h.replies.push({ text: live + " integrated" });
+				});
+				await received(at + 2);
+				assert.deepEqual(counts(), [calls + 1, reg + 2, unread + 1, at + 2, front + 1]);
+				assert.deepEqual(h.outputs().slice(at), [stale + " first", live + " integrated"]);
+				assert.ok(!h.reports().at(-1)?.outputId?.endsWith(old));
+				assert.equal(h.starts.length, starts + 1);
+				assert.equal(deliveries(h.calls.at(-1)!, stale), 0);
+				assert.equal(deliveries(h.calls.at(-1)!, live), 1);
+				assert.deepEqual([h.controls.up - up, h.controls.down - down], [6, 5]);
+			});
+		}
+
+		for (const name of ["empty", "unchanged"]) {
+			await t.test("custom preparation: no automatic retry for " + name + " membership", async () => {
+				const at = await first(name);
+				const [calls, reg, unread, , front] = counts();
+				const starts = h.starts.length;
+				const { up, down } = h.controls;
+				let abort: Promise<void> | undefined;
+				await prepare([name], async () => {
+					if (name === "empty") await readResult(name);
+					else abort = h.peer.abort(); // Resolves after the hook is released.
+				});
+				await abort;
+				await tick();
+				await tick();
+				assert.equal(mailbox(name)?.unread, name === "unchanged");
+				assert.ok(h.peer.isIdle);
+				assert.deepEqual(counts(), [calls, reg + 1, unread, at + 1, front]);
+				assert.equal(h.starts.length, starts);
+				assert.deepEqual([h.controls.up - up, h.controls.down - down], [3, 2]);
+				assert.deepEqual(h.errors, []);
+			});
+		}
 	});
 }

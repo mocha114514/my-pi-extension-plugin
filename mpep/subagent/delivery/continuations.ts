@@ -61,6 +61,7 @@ export function completionQueue(
 		const controller = current.start = new AbortController();
 		const ticket = {};
 		const { rows } = current;
+		let lostMember = false;
 		queued.track(ticket, tracked(owner, rows));
 		try {
 			const result = await owner.run(rows.map(row => row.guard), {
@@ -69,16 +70,22 @@ export function completionQueue(
 			}, controller.signal);
 			if (batch !== current) return;
 			if (result === "unavailable" || result === "withdrawn") {
-				// B may have reserved the session without taking it. Only a
-				// subsequent boundary may reopen A, never retry on a timer.
-				for (const row of rows) if (classify(owner, row) !== "stale") pending.add(row);
+				for (const row of rows) {
+					if (classify(owner, row) === "stale") lostMember = true;
+					else pending.add(row);
+				}
 				return;
 			}
 			// A claim is a take, not a seal. Unknown is not a refusal. Neither
 			// case permits re-enqueuing any of the submitted rows.
 			if (result === "claimed" && pending.size) changed();
 		} catch { /* Do not guess whether a private write reached the peer. */ }
-		finally { release(current); }
+		finally {
+			release(current);
+			// The mailbox change may already have flushed during preparation.
+			// Recheck survivors and new arrivals once, never retry an unchanged batch.
+			if (lostMember && pending.size) changed();
+		}
 	}
 
 	function flush() {

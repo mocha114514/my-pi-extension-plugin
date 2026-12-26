@@ -298,6 +298,7 @@ export async function integration(t: TestContext, bundle: boolean) {
 		settlement: undefined as ReturnType<typeof Promise.withResolvers<void>> | undefined,
 		probe: undefined as (() => void) | undefined,
 		onSettling: undefined as (() => Promise<void>) | undefined,
+		beforeCustom: undefined as ((content: string) => Promise<void>) | undefined,
 		holdAbort: false,
 	};
 	const replies: Reply[] = [];
@@ -357,6 +358,9 @@ export async function integration(t: TestContext, bundle: boolean) {
 					const { loadExtensionFromFactory } = await load("core/extensions/loader.js");
 					extensions.extensions.push(await loadExtensionFromFactory((pi: ExtensionAPI) => {
 						pi.on("agent_settled", async () => state.onSettling?.());
+						pi.on("before_agent_start", async event => {
+							if (event.messageType === "custom") await state.beforeCustom?.(String(event.message.content));
+						});
 					}, root, events, extensions.runtime));
 				}
 				Object.assign(this.getExtensions(), extensions);
@@ -583,5 +587,6 @@ export async function integration(t: TestContext, bundle: boolean) {
 		},
 		shared, fleet, notices, reports, unread, send, files, input,
 		registered: () => registrations.mock.callCount(),
+		registeredIds: () => inbox.registeredIds(),
 	};
 }
