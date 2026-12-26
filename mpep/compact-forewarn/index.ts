@@ -388,6 +388,18 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (checkFinalText) checkForewarning(ctx, false);
 		checkFinalText = false;
 	});
+	pi.on("session_before_compact", ({ preparation, branchEntries }, ctx) => {
+		// Pi prepares summaries without running context. A committed boundary may
+		// still be unobserved, so use the prepared branch without advancing live state.
+		const cycles = new WarningCycles();
+		cycles.bind(ctx, branchEntries);
+		for (const field of ["messagesToSummarize", "turnPrefixMessages"] as const) {
+			const messages = preparation[field];
+			if (messages.some(message => cycles.obsolete(message))) {
+				preparation[field] = messages.filter(message => !cycles.obsolete(message));
+			}
+		}
+	});
 	pi.on("context", ({ messages }, ctx) => {
 		observeCompaction(ctx, "boundary", false);
 		const missing = !pending && steers.size ? steers.projectMissing()[0] : undefined;

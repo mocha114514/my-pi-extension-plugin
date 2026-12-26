@@ -72,6 +72,50 @@ for (const reason of ["manual", "threshold", "overflow", "boundary"] as const) {
 	});
 }
 
+test("forewarn: a later summary excludes expired warnings from history and a split turn only", t => {
+	const h = harness(t, forewarn);
+	h.emit("session_start");
+	const { manager } = h;
+	const content = `<system-reminder>\n${WARNING_HEADER}\nfixture\n</system-reminder>`;
+	const previous = { forewarnVersion: 1, compactionId: null };
+	const first = manager.appendCustomMessageEntry(WARNING_TYPE, content, false);
+	manager.appendCustomMessageEntry(WARNING_TYPE, content, false, previous);
+	manager.appendMessage({ role: "user", content, timestamp: 1 });
+	manager.appendCustomMessageEntry("other", content, false, previous);
+
+	// A boundary cut can already exist before the next context hook observes it.
+	const cut = manager.appendCompaction("prior summary", first, 80_000);
+	manager.appendCustomMessageEntry(WARNING_TYPE, content, false, { ...previous, compactionId: cut });
+	manager.appendCustomMessageEntry(WARNING_TYPE, content, false, { ...previous, compactionId: "unknown" });
+	// A delayed steer retains the cycle in which it was issued.
+	manager.appendCustomMessageEntry(WARNING_TYPE, content, false, previous);
+	const kept = manager.appendMessage(assistant());
+	const archive = structuredClone(manager.getEntries());
+	const messages = manager.buildSessionProjection().messages;
+	const [summary, legacy, tagged, user, other, current, unknown, delayed, tail] = messages;
+	const priorEdit = { ...assistant(), content: [{ type: "text" as const, text: "Earlier handler's edit" }] };
+	const history = [legacy, tagged, user, other, current, unknown];
+	const prefix = [delayed, priorEdit];
+	const preparation = {
+		messagesToSummarize: history,
+		turnPrefixMessages: prefix,
+		firstKeptEntryId: kept,
+		previousSummary: "prior summary",
+		isSplitTurn: true,
+	};
+	h.emit("session_before_compact", { preparation, branchEntries: manager.getBranch(), reason: "manual" });
+
+	assert.deepEqual(preparation.messagesToSummarize, [user, other, current, unknown]);
+	assert.deepEqual(preparation.turnPrefixMessages, [priorEdit]);
+	assert.equal(preparation.firstKeptEntryId, kept);
+	assert.equal(preparation.previousSummary, "prior summary");
+	assert.equal(preparation.isSplitTurn, true);
+	assert.deepEqual(h.project(), [summary, user, other, current, unknown, tail]);
+	assert.deepEqual(manager.getEntries(), archive);
+	assert.deepEqual(h.queue, []);
+	assert.deepEqual(h.prompts, []);
+});
+
 // Keep the window constant across model switches. Only Pi's real resolution
 // of the synthetic per-model reserve changes the available token budget.
 function thresholds(t: TestContext) {

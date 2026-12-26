@@ -14,11 +14,10 @@ export class WarningCycles {
 	private readonly previous = new Set<string | null>();
 	private readonly legacy = new Map<number, Set<string>>();
 
-	bind(ctx: ExtensionContext): void {
+	bind(ctx: ExtensionContext, branch = ctx.sessionManager.getBranch()): void {
 		this.current = null;
 		this.previous.clear();
 		this.legacy.clear();
-		const branch = ctx.sessionManager.getBranch();
 		const last = branch.findLastIndex(entry => entry.type === "compaction");
 		if (last < 0) return;
 
