@@ -3,13 +3,13 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ProjectedSessionEntry, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { MediaReader } from "../../shared/media/types.ts";
+import type { MediaFileVersion, MediaReader, TrackReader } from "../../shared/media/types.ts";
 import type { HostedToolsModel } from "../config.ts";
 import type { VideoTools } from "../video-tools.ts";
 import { videoMetadata } from "./executor.ts";
 
 export interface VideoDependencies {
-    media: MediaReader;
+    media: MediaReader & Partial<TrackReader>;
     enabled: (model: HostedToolsModel | undefined) => boolean;
     videoTools: Pick<VideoTools, "canAttach" | "modelForCall">;
 }
@@ -20,7 +20,8 @@ export function sameModel(a: HostedToolsModel, b: HostedToolsModel): boolean {
 
 interface Attachment {
     id: string;
-    path: string;
+    // A bound attachment has no second, unverified path to fall back to.
+    path: string | MediaFileVersion;
     callId: string;
 }
 
@@ -39,6 +40,27 @@ function localFile(path: string, cwd: string): string {
         throw new Error("Expected one local video file.");
     }
     return resolve(cwd, path);
+}
+
+async function probeAttachment(
+    media: VideoDependencies["media"], path: string, signal: AbortSignal,
+): Promise<Attachment["path"]> {
+    // Only the old injected-reader contract lacks this capability. The default
+    // factory always declares it; a broken implementation must fail closed.
+    if (!("fileVersions" in media)) {
+        videoMetadata(await media.probe(path, signal));
+        return path;
+    }
+    if (media.fileVersions !== true || typeof media.readTracks !== "function") {
+        throw new Error("Versioned reads unavailable.");
+    }
+    // Capture the identity from this exact probe, not a second resolution.
+    let version: MediaFileVersion | undefined;
+    videoMetadata(await media.probe(path, signal, verified => { version = verified; }));
+    if (!version?.file || !version.revision || version.path !== path || version.expired) {
+        throw new Error("Missing video file identity.");
+    }
+    return version;
 }
 
 export function registerAttachment(
@@ -61,9 +83,10 @@ export function registerAttachment(
 
             const stop = signal ? AbortSignal.any([batch.signal, signal]) : batch.signal;
             stop.throwIfAborted();
-            const path = localFile(input.path, ctx.cwd);
+            const requested = localFile(input.path, ctx.cwd);
+            let path: Attachment["path"];
             try {
-                videoMetadata(await media.probe(path, stop));
+                path = await probeAttachment(media, requested, stop);
             } catch {
                 stop.throwIfAborted();
                 throw new Error("Cannot open this local video.");
@@ -83,7 +106,7 @@ type Manager = ExtensionContext["sessionManager"];
 type Result = TurnEndEvent["toolResults"][number];
 
 interface Source {
-    path: string;
+    path: Attachment["path"];
     issuer: string;
     anchor: string;
     callId: string;
@@ -173,7 +196,8 @@ export class VideoRegistry {
     active(manager: Manager, model: HostedToolsModel): ReadonlyMap<string, Source> {
         // Virtual selections can change physical routes without a model_select event.
         for (const [id, source] of this.files) {
-            if (!sameModel(source.model, model)) this.files.delete(id);
+            const expired = typeof source.path !== "string" && source.path.expired;
+            if (expired || !sameModel(source.model, model)) this.files.delete(id);
         }
         this.prune(manager);
         return this.files;

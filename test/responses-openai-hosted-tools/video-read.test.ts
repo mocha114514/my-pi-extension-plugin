@@ -214,7 +214,9 @@ async function trackFixture(t: TestContext) {
     let revision = 1;
     const controls = { after: (_step: string) => {}, replace: () => { revision++; } };
     t.mock.method(fs, "realpath", async () => resolve(path));
-    t.mock.method(fs, "lstat", async () => ({ isFile: () => true, ino: revision }));
+    t.mock.method(fs, "lstat", async () => ({
+        isFile: () => true, dev: 1, ino: revision, size: 24, mtimeNs: 2, ctimeNs: 3,
+    }));
     t.mock.method(childProcess, "spawn", (binary: string, args: string[]) => {
         const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
         const step = binary === binaries.ffprobe ? "probe" : args.includes("-vf") ? "frames" : "audio";

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { resolve } from "node:path";
-import type { MediaInterval } from "../types.ts";
+import type { MediaFileVersion, MediaInterval } from "../types.ts";
 
 export const MAX_PIXELS = 4096 * 4096;
 export const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
@@ -24,29 +24,43 @@ function isLocal(path: string): boolean {
 async function fileRevision(file: string): Promise<string | undefined> {
 	try {
 		const info = await fs.lstat(file, { bigint: true });
-		if (info.isFile()) return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+		if (!info.isFile()) return;
+		const fields = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs];
+		if (fields.every(value => value != null)) return fields.join(":");
 	} catch {
 		// Do not include the canonical path in errors sent to the model.
 	}
 }
 
-export async function localMediaFile(path: string) {
+export async function localMediaFile(input: string | MediaFileVersion) {
+	const path = typeof input === "string" ? input : input.path;
+	const expected = typeof input === "string" ? undefined : input;
 	if (!isLocal(path)) throw new TypeError("Expected a local media file");
+
+	// Once a difference has been observed, even restoring a link must not
+	// revive the old grant. Decoder failures and cancellation do not expire it.
+	function unavailable(): never {
+		if (expected) expected.expired = true;
+		throw new Error("Local media file unavailable");
+	}
+	if (expected?.expired) return unavailable();
+	let file: string;
 	try {
-		const file = await fs.realpath(resolve(path));
-		const revision = isLocal(file) && await fileRevision(file);
-		if (revision) {
-			return {
-				file,
-				async checkRevision() {
-					if (await fileRevision(file) !== revision) throw new Error("Local media file unavailable");
-				},
-			};
-		}
+		file = await fs.realpath(resolve(path));
 	} catch {
 		// Filesystem errors include the original path.
+		return unavailable();
 	}
-	throw new Error("Local media file unavailable");
+	if (!isLocal(file) || (expected && expected.file !== file)) return unavailable();
+	const revision = await fileRevision(file);
+	if (!revision || (expected && expected.revision !== revision)) return unavailable();
+	return {
+		file,
+		version: expected ?? { path, file, revision },
+		async checkRevision() {
+			if (expected?.expired || await fileRevision(file) !== revision) unavailable();
+		},
+	};
 }
 
 export function inputArgs(file: string): string[] {

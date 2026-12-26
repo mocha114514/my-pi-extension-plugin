@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { AssistantMessage, Message, Model, StreamOptions } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import type { MediaReader, TrackReader } from "../../mpep/shared/media/types.ts" with { "resolution-mode": "import" };
@@ -36,7 +37,7 @@ const answer = {
 };
 
 /** Real Pi Responses parser and serializer; no provider, SDK client, media I/O or UI. */
-async function fixture() {
+async function fixture(injected?: MediaReader & Partial<TrackReader>) {
     const { normalizeContext } = await import("@earendil-works/pi-ai");
     const { AssistantMessageEventStream } = await import("@earendil-works/pi-ai/utils/event-stream");
     const { convertResponsesMessages, processResponsesStream } = await import("@earendil-works/pi-ai/api/openai-responses-shared");
@@ -62,7 +63,7 @@ async function fixture() {
     const enabled = (item?: { api: string; id: string }) => item?.api === model.api && flags.video_read;
     const videoTools = installVideoTools(pi, () => ({ forModel: m => ({ ...flags, video_read: enabled(m) }) }));
     const reads: string[] = [];
-    const media: MediaReader & Partial<TrackReader> = {
+    const media: MediaReader & Partial<TrackReader> = injected ?? {
         async probe(file) {
             reads.push(`probe:${file}`);
             return { durationSeconds: 4, width: 640, height: 360, sourceFps: 30, hasAudio: false };
@@ -204,6 +205,140 @@ async function fixture() {
         images, request, reply, finish, fail, register, invoke, emit, start, bridge, original,
         flags, ctx, reads, events, history, manager, refreshHistory, selection, media,
     };
+}
+
+// Use the production reader, tool registration, session projection and guarded
+// continuation. Only the binary lookup, filesystem and process outputs are synthetic.
+async function versionedFixture(t: TestContext) {
+    const { createReader } = await import("../../mpep/shared/media/reader.ts");
+    const processes = await import("../../mpep/shared/media/ffmpeg/process.ts");
+    const steps: string[] = [];
+    const target = resolve(cwd, "original.mp4");
+    const file = { target, dev: 1n, ino: 2n, size: 300n, mtimeNs: 4n, ctimeNs: 5n };
+    const reader = createReader(async () => ({ ffprobe: "mock-probe", ffmpeg: "mock-decoder" }));
+    const f = await fixture(reader);
+    t.mock.method(fs, "realpath", async (input: string) => {
+        assert.equal(input, path);
+        steps.push("resolve");
+        return file.target;
+    });
+    t.mock.method(fs, "lstat", async (input: string) => {
+        assert.equal(input, file.target);
+        return { ...file, isFile: () => true };
+    });
+    const probe = Buffer.from(JSON.stringify({
+        format: { duration: "4" },
+        streams: [
+            { index: 0, codec_type: "video", width: 640, height: 360, avg_frame_rate: "30/1" },
+            { index: 1, codec_type: "audio", sample_rate: "8000", channels: 1 },
+        ],
+    }));
+    const controls = { changeAfter: "" };
+    t.mock.method(processes, "runMediaProcess", async (binary: string, args: string[]) => {
+        const stage = binary === "mock-probe" ? "probe" : args.includes("-vf") ? "frames" : "audio";
+        steps.push(stage);
+        assert.equal(args[args.indexOf("-i") + 1], target);
+        if (stage === controls.changeAfter) file.ctimeNs++;
+        if (stage === "frames") return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), stats: Buffer.from("1 1/1 4\n") };
+        return { data: stage === "probe" ? probe : Buffer.alloc(200), stats: Buffer.alloc(0) };
+    });
+    const mixed = (id: string) => ({ ...read(id), modalities: ["frames", "audio"] });
+    return { f, file, controls, steps, mixed };
+}
+
+test("video grants: the registered revision survives metadata, a mixed read and retry without duplicate probes", async t => {
+    const { f, steps, mixed } = await versionedFixture(t);
+    const id = await f.register();
+    await f.request();
+    await f.finish(await f.reply([metadata(id)]));
+    const info = await f.request();
+    assert.equal(info.input.at(-1).output.width, 640);
+    assert.deepEqual(steps.splice(0), ["resolve", "probe", "resolve", "probe"]);
+    await f.finish(await f.reply([mixed(id)]));
+    const payload = await f.request();
+    const { frames, audio } = payload.input.at(-1).output;
+    assert.equal(frames[0].timestamp_seconds, 1);
+    assert.match(audio.audio_url, /^data:audio\/wav/);
+    assert.deepEqual(steps.splice(0), ["resolve", "probe", "frames", "audio"]);
+    assert.doesNotMatch(JSON.stringify([f.history, payload]), /original\.mp4|mtimeNs|ctimeNs/);
+    await f.fail();
+    await f.start();
+    assert.deepEqual(await f.request(), payload);
+    assert.deepEqual(steps, []);
+});
+
+for (const change of ["overwrite", "retarget", "metadata", "revoked"]) {
+    test(`video grants: reject ${change} before probing the new target`, async t => {
+        const { f, file, steps, mixed } = await versionedFixture(t);
+        const id = await f.register();
+        await f.request();
+        // Both calls are already on the wire. Once rejected, the second one
+        // must not even resolve the path again in this same continuation.
+        const calls = change === "metadata" ? [metadata(id)] : [
+            mixed(id), { ...read(id), id: "vr_2", call_id: "second" },
+        ];
+        await f.finish(await f.reply(calls));
+        if (change === "retarget") file.target = resolve(cwd, "elsewhere.mp4");
+        else if (change === "revoked") f.manager.appendContextEdit(receipts(f)[0].id, null);
+        else file.mtimeNs++; // Same name, inode, size and media metadata.
+        if (change === "metadata") await assert.rejects(f.request(), /Video unavailable/);
+        else if (change === "revoked") await assert.rejects(f.request(), /history/);
+        else {
+            const results = (await f.request()).input.slice(-2);
+            assert.deepEqual(results.map((item: Wire) => item.call_id), ["read", "second"]);
+            for (const item of results) assert.match(item.output, /Video unavailable/);
+            file.target = resolve(cwd, "original.mp4");
+            file.mtimeNs = 4n;
+            await f.finish(await f.reply([answer]));
+            assert.deepEqual(references(await nextTurn(f)), []);
+        }
+        assert.deepEqual(steps, change === "revoked" ? ["resolve", "probe"] : ["resolve", "probe", "resolve"]);
+    });
+}
+
+test("video grants: a wrapper losing the registration proof cannot issue an unversioned ID", async t => {
+    const { f, steps } = await versionedFixture(t);
+    const probe = f.media.probe;
+    f.media.probe = (file, signal) => probe(file, signal);
+    await assert.rejects(f.register(), /Cannot open this local video/);
+    assert.deepEqual(steps, ["resolve", "probe"]);
+});
+
+for (const loss of ["reader", "proof"]) {
+    test(`video grants: missing track ${loss} cannot downgrade a bound ID to path access`, async t => {
+        const { f, steps } = await versionedFixture(t);
+        const id = await f.register();
+        await f.request();
+        await f.finish(await f.reply([metadata(id)]));
+        const tracks = f.media.readTracks!;
+        f.media.readTracks = loss === "reader" ? undefined : async (...args) => {
+            const { source, frames } = await tracks(...args);
+            return { source, frames };
+        };
+        await assert.rejects(f.request(), /Video unavailable/);
+        assert.deepEqual(steps, loss === "reader" ? ["resolve", "probe"] : ["resolve", "probe", "resolve", "probe"]);
+    });
+}
+
+for (const phase of ["attach", "metadata", "probe", "frames", "audio"]) {
+    test(`video grants: a revision change during ${phase} cannot publish a receipt or partial result`, async t => {
+        const { f, controls, steps, mixed } = await versionedFixture(t);
+        if (phase === "attach") {
+            controls.changeAfter = "probe";
+            await assert.rejects(f.register(), /Cannot open this local video/);
+            assert.deepEqual(steps, ["resolve", "probe"]);
+            return;
+        }
+        const id = await f.register();
+        steps.length = 0;
+        await f.request();
+        await f.finish(await f.reply([phase === "metadata" ? metadata(id) : mixed(id)]));
+        controls.changeAfter = phase === "metadata" ? "probe" : phase;
+        if (phase === "metadata") await assert.rejects(f.request(), /Video unavailable/);
+        else assert.equal(typeof (await f.request()).input.at(-1).output, "string");
+        const stages = ["resolve", "probe", "frames", "audio"];
+        assert.deepEqual(steps, stages.slice(0, stages.indexOf(controls.changeAfter) + 1));
+    });
 }
 
 test("video: real Pi serialization from attachment through metadata, frames and final answer", async () => {
@@ -907,6 +1042,7 @@ for (const change of ["none", "omit after probe", "omit after frames", "block af
         const stages: string[] = [];
         const omit = () => f.manager.appendContextEdit(receipt.id, null);
         f.media.readTracks = async (file, select, signal) => {
+            assert.ok(typeof file === "string", "the legacy registration keeps its path interface");
             stages.push("probe");
             const source = { ...await f.media.probe(file, signal), hasAudio: true };
             if (change === "omit after probe") omit();

@@ -69,17 +69,38 @@ export interface TrackSelection {
 	validateFrames?(frames: readonly MediaFrame[]): void;
 }
 
+/** Private to one in-memory attachment. Keep the requested path to detect a
+ * retargeted link as well as a modification of the original canonical file. */
+export interface MediaFileVersion {
+	readonly path: string;
+	readonly file: string;
+	readonly revision: string;
+	expired?: boolean;
+}
+
 /** Authorize and select both tracks from one probe, within one read slot. */
 export interface TrackReader {
 	readTracks(
-		path: string,
+		path: string | MediaFileVersion,
 		select: (source: MediaProbe) => TrackSelection,
 		signal?: AbortSignal,
-	): Promise<{ source: MediaProbe; frames: MediaFrame[]; audio?: MediaAudio }>;
+	): Promise<{
+		source: MediaProbe;
+		frames: MediaFrame[];
+		audio?: MediaAudio;
+		/** Only a bound read returns its input version, after the last check. */
+		verified?: MediaFileVersion;
+	}>;
 }
 
 export interface MediaReader {
-	probe(path: string, signal?: AbortSignal): Promise<MediaProbe>;
+	/** Older injected readers have no file identity contract. */
+	readonly fileVersions?: true;
+	probe(
+		path: string,
+		signal?: AbortSignal,
+		onVerified?: (version: MediaFileVersion) => void,
+	): Promise<MediaProbe>;
 	/** Returns display-oriented frames in time order. Sample slots sharing a frame return it once. */
 	readFrames(path: string, options: ReadFramesOptions, signal?: AbortSignal): Promise<MediaFrame[]>;
 	readAudio(path: string, options: ReadAudioOptions, signal?: AbortSignal): Promise<MediaAudio>;

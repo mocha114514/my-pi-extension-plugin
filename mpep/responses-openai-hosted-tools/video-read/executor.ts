@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import {
     frameSlotCount,
     type MediaAudio,
+    type MediaFileVersion,
     type MediaFrame,
     type MediaProbe,
     type MediaReader,
@@ -18,7 +19,7 @@ import {
 } from "./protocol.ts";
 
 /** A request-scoped allowlist supplied by the owner of the local file grants. */
-export type AuthorizedVideos = ReadonlyMap<string, { readonly path: string }>;
+export type AuthorizedVideos = ReadonlyMap<string, { readonly path: string | MediaFileVersion }>;
 
 // These are per-call safeguards, not the API's cumulative request/replay limits.
 // Bound work before decoding and count the encoded URLs before allocating base64.
@@ -154,10 +155,18 @@ function planInterval(call: VideoReadCall, info: VideoMetadataOutput["output"]):
 
 async function readSelected(
     reader: VideoCallReader,
-    path: string,
+    path: string | MediaFileVersion,
     select: (source: MediaProbe) => TrackSelection,
     signal?: AbortSignal,
 ) {
+    if (typeof path !== "string") {
+        // The session guard forwards this exact object and the reader's receipt.
+        // A stripped argument or a legacy reader cannot satisfy a bound grant.
+        if (path.expired || !reader.readTracks) throw new ReadDiagnostic(unavailable);
+        const result = await reader.readTracks(path, select, signal);
+        if (path.expired || result.verified !== path) throw new ReadDiagnostic(unavailable);
+        return result;
+    }
     // Never fall back after a readTracks failure: it may be a revision mismatch.
     if (reader.readTracks) return reader.readTracks(path, select, signal);
 
@@ -172,7 +181,7 @@ async function readSelected(
 
 async function readInterval(
     call: VideoReadCall,
-    path: string,
+    path: string | MediaFileVersion,
     reader: VideoCallReader,
     signal?: AbortSignal,
     imagesBlocked?: () => boolean,
@@ -242,16 +251,21 @@ export async function executeVideoCall(
         output,
     });
 
+    // This lookup is the only resolution step. No path fallback, even for
+    // IDs resembling filenames, absolute paths, URLs or object properties.
+    const path = sources.get(call.video_id)?.path;
     try {
-        // This lookup is the only resolution step. No path fallback, even for
-        // IDs resembling filenames, absolute paths, URLs or object properties.
-        const path = sources.get(call.video_id)?.path;
         if (!path) {
             if (call.type === "video_read_call") return readResult(unavailable);
             throw new Error(unavailable);
         }
         if (call.type === "video_metadata_call") {
-            const info = videoMetadata(await reader.probe(path, signal));
+            // An empty track selection still runs the guarded probe and its
+            // final revision check, without starting either decoder.
+            const source = typeof path === "string"
+                ? await reader.probe(path, signal)
+                : (await readSelected(reader, path, () => ({}), signal)).source;
+            const info = videoMetadata(source);
             signal?.throwIfAborted();
             return { type: "video_metadata_call_output", execution: "client", call_id: call.call_id, output: info };
         }
@@ -266,6 +280,7 @@ export async function executeVideoCall(
         signal?.throwIfAborted();
         if (call.type === "video_metadata_call") throw new Error(unavailable);
         if (error instanceof FrameAccessRevoked) throw error;
+        if (path && typeof path !== "string" && path.expired) return readResult("Video unavailable. Attach the video again.");
         return readResult(error instanceof ReadDiagnostic ? error.message : cannotRead);
     }
 }
