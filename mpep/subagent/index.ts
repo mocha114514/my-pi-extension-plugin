@@ -198,10 +198,10 @@ export default function (pi: ExtensionAPI): void {
 		return { instance, verifyRun: requireRun(current, instance, runRef) };
 	}
 
-	const decisionInstruction = (id: string) =>
+	const decisionInstruction = (id: string, omitDropWarning = false) =>
 		"\n\n---\nREQUIRED: before finishing your current run, call subagent_decide with " +
-		`instance "${id}", its current runRef and decision "keep" (retain it for follow-up exchanges) or "drop" (delete it). ` +
-		"If you have not decided by the time your run ends, it is dropped automatically.";
+		`instance "${id}", its current runRef and decision "keep" (retain it for follow-up exchanges) or "drop" (delete it).` +
+		(omitDropWarning ? "" : " If you have not decided by the time your run ends, it is dropped automatically.");
 
 	// Embed the agent list so the model sees its options without a discovery
 	// round-trip. Dispatch validates definitions live; the tool description is a
@@ -801,7 +801,7 @@ export default function (pi: ExtensionAPI): void {
 			const guidance = preview
 				? "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged. " +
 					(runRef ? "To mark read, call subagent_check directly with this runRef." : "No confirmed runRef. Query subagent_list again.")
-				: decisionInstruction(instance.meta.id);
+				: decisionInstruction(instance.meta.id, instance.meta.status === "kept" && !isError);
 			return {
 				isError,
 				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}${guidance}` }],
