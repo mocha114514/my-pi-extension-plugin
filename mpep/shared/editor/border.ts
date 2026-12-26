@@ -33,7 +33,7 @@ interface LayoutBox {
 	component: Component;
 	rect: { x: number; y: number; width: number; height: number };
 	children: readonly LayoutBox[];
-	clip?: { y: number; width: number; height: number };
+	clip?: { x: number; y: number; width: number; height: number };
 	lines?: readonly string[];
 	lineOffset?: number;
 }
@@ -99,7 +99,40 @@ function restoreMethod(
 	return true;
 }
 
-function mountEditor(editor: CustomEditor): BorderMount {
+function layoutRoot(tui: TUI): LayoutBox | undefined {
+	const host = tui.valueOf() as TUI & { currentLayout?: { root: LayoutBox } };
+	return host.currentLayout?.root;
+}
+
+// Widget anchors and button hits must agree on the same painted top row.
+function findTopBorder(box: LayoutBox, editor: CustomEditor, hit?: TuiMouseEvent): EditorAnchor | undefined {
+	if (box.component instanceof ScrollView) return undefined;
+	for (let i = box.children.length - 1; i >= 0; i--) {
+		const found = findTopBorder(box.children[i]!, editor, hit);
+		if (found) return found;
+	}
+	const { x, y, width } = box.rect;
+	let row = y - (box.lineOffset ?? 0);
+	if (box.component !== editor) {
+		// InteractiveMode puts the editor inside a plain Container. Pi lays
+		// out that entire container as a leaf, so the editor itself may have
+		// no box. Read the painted rows, never re-render during hit testing.
+		if (box.children.length || !box.lines || !(box.component instanceof Container)) return undefined;
+		const leaves = readRenderedChildLayout(box.component, width, box.lines.length);
+		const leaf = leaves?.find(entry => entry.component === editor);
+		if (!leaf) return undefined;
+		row += leaf.row;
+	}
+	const clip = box.clip;
+	if (clip && (clip.width <= 0 || row < clip.y || row >= clip.y + clip.height)) return undefined;
+	if (hit) {
+		if (hit.screenY !== row || hit.screenX !== x + hit.x || hit.x < 0 || hit.x >= width) return undefined;
+		if (clip && (hit.screenX < clip.x || hit.screenX >= clip.x + clip.width)) return undefined;
+	}
+	return { row, col: x, width };
+}
+
+function mountEditor(editor: CustomEditor, tui: TUI): BorderMount {
 	const existing = mounts.get(editor);
 	if (existing) return existing;
 	const internals = editor as unknown as EditorInternals;
@@ -232,6 +265,12 @@ function mountEditor(editor: CustomEditor): BorderMount {
 				? bottomHit
 				: undefined;
 		if (target && event.button === "left" && target.contribution.onClick) {
+			if (event.y === 0) {
+				// Pi can paint body text at local row zero. Only gate the button:
+				// the editor already translates lineOffset for its own mouse input.
+				const root = layoutRoot(tui);
+				if (root && !findTopBorder(root, editor, event)) return originalMouse.call(this, event);
+			}
 			// Claim the press before fullscreen word selection sees it. Otherwise a
 			// quick second click inside the label may copy text instead of toggling.
 			if (event.type === "press") return { handled: true, capture: true, focus: false };
@@ -295,38 +334,15 @@ export function createEditorBorder(
 			if (next === current) return current !== undefined;
 			mount?.remove(token);
 			current = next;
-			mount = next ? mountEditor(next) : undefined;
+			mount = next ? mountEditor(next, tui) : undefined;
 			mount?.contributions.set(token, contribution);
 			return next !== undefined;
 		},
 		getEditor: () => current,
 		getAnchor() {
 			if (!current || disposed) return undefined;
-			const host = tui.valueOf() as TUI & { currentLayout?: { root: LayoutBox } };
-			const visit = (box: LayoutBox): EditorAnchor | undefined => {
-				if (box.component instanceof ScrollView) return undefined;
-				for (let i = box.children.length - 1; i >= 0; i--) {
-					const found = visit(box.children[i]);
-					if (found) return found;
-				}
-				const { x, y, width } = box.rect;
-				let row = y - (box.lineOffset ?? 0);
-				if (box.component !== current) {
-					// InteractiveMode puts the editor inside a plain Container. Pi lays
-					// out that entire container as a leaf, so the editor itself may have
-					// no box. Read the painted rows, never re-render during hit testing.
-					if (box.children.length || !box.lines || !(box.component instanceof Container)) return undefined;
-					const leaves = readRenderedChildLayout(box.component, width, box.lines.length);
-					const editor = leaves?.find(leaf => leaf.component === current);
-					if (!editor) return undefined;
-					row += editor.row;
-				}
-				const clip = box.clip;
-				if (clip && (clip.width <= 0 || row < clip.y || row >= clip.y + clip.height)) return undefined;
-				return { row, col: x, width };
-			};
-			const root = host.currentLayout?.root;
-			return root ? visit(root) : undefined;
+			const root = layoutRoot(tui);
+			return root ? findTopBorder(root, current) : undefined;
 		},
 		dispose() {
 			if (disposed) return;

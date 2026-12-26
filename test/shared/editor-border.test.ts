@@ -17,7 +17,7 @@ import { transcriptFixture } from "./transcript-fixture.ts";
 const { createEditorBorder } = await import("../../mpep/shared/editor/border.ts");
 const { StylizedDesignEditor } = await import("../../mpep/terminal-interaction/terminal-editor-enhancer.ts");
 
-function gestureFixture(t: TestContext) {
+function gestureFixture(t: TestContext, direct = false) {
 	const terminal = new MemoryTerminal(48, 14);
 	const copies: string[] = [];
 	const clicks: string[] = [];
@@ -32,7 +32,7 @@ function gestureFixture(t: TestContext) {
 	dock.addChild(editor);
 	tui.addChild(dock);
 	const chat = new ScrollView(new Text(Array<string>(24).fill("answer").join("\n"), 0, 0), { primary: true });
-	tui.setLayoutRoot(new VStack([{ component: chat, basis: 0, grow: 1 }, dock]));
+	tui.setLayoutRoot(new VStack([{ component: chat, basis: 0, grow: 1 }, direct ? editor : dock]));
 	tui.setFocus(editor);
 	const borders = (["right", "bottom-right"] as const).map(position => createEditorBorder(tui, {
 		position,
@@ -60,7 +60,52 @@ function gestureFixture(t: TestContext) {
 	const mouse = (code: number, x: number, y: number, release = false) => {
 		terminal.input!(`\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`);
 	};
-	return { tui, terminal, body, button, mouse, copies, clicks };
+	return { tui, terminal, editor, top: borders[0]!, body, button, mouse, copies, clicks };
+}
+
+for (const direct of [false, true]) {
+	test(`a clipped top button cannot intercept editor text (${direct ? "editor leaf" : "container leaf"})`, t => {
+		const { tui, terminal, editor, top, mouse, clicks, copies } = gestureFixture(t, direct);
+		const draft = ["first", "A".repeat(terminal.columns - 2), "third", "last"].join("\n");
+		editor.setText(draft);
+		const draw = (height: number, offset: number) => {
+			terminal.rows = height;
+			tui.renderNow();
+			const box = Reflect.get(tui, "currentLayout").root.children.at(-1);
+			assert.equal(box.lineOffset, offset);
+			return tui.getScreenLines().map(stripTerminalSequences);
+		};
+		const full = draw(14, 0);
+		const y = full.findIndex(line => line.includes("list"));
+		assert.ok(y > 0);
+		const x = full[y]!.indexOf("list");
+		assert.equal(top.getAnchor()?.row, y);
+		terminal.click(x, y);
+		assert.deepEqual(clicks, ["right"]);
+
+		// The cursor on the last line forces Pi to paint source row 2 at
+		// local y=0. Both cells must reach the editor with exactly one offset.
+		const clipped = draw(3, 2);
+		assert.equal(top.getAnchor(), undefined);
+		assert.equal(clipped[0]!.slice(x - 1, x + 1), "AA");
+		terminal.click(x - 1, 0);
+		assert.deepEqual(editor.getCursor(), { line: 1, col: x - 2 });
+		tui.resetTextSelection();
+		mouse(0, x, 0);
+		const captured = !!Reflect.get(tui, "mouseCapture");
+		mouse(0, x, 0, true);
+		assert.deepEqual({ captured, clicks, cursor: editor.getCursor() }, {
+			captured: false, clicks: ["right"], cursor: { line: 1, col: x - 1 },
+		});
+
+		const restored = draw(14, 0);
+		assert.equal(top.getAnchor()?.row, y);
+		assert.equal(restored[y]!.slice(x, x + 4), "list");
+		terminal.click(x, y);
+		assert.deepEqual(clicks, ["right", "right"]);
+		assert.equal(editor.getText(), draft);
+		assert.deepEqual(copies, []);
+	});
 }
 
 for (const bottom of [false, true]) {
