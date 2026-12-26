@@ -5,6 +5,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { prepareResponsesPrompt } from "../responses-sdk.ts";
 import { injectHostedTools } from "../../responses-openai-hosted-tools/payload.ts";
+import { codemodeGrammar, grammarDeclaration } from "./origin.ts";
 import { copyData, fingerprint, requireEvidence, requirePublicString, type Projection } from "./transcript.ts";
 
 /** No credentials, endpoint, cache key, session identifiers or provider callbacks
@@ -143,8 +144,13 @@ const fields = new Set([
     "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "reasoning", "include", "service_tier",
 ]);
 
+// Only the exact declaration from the checked physical projection survives
+// into a snapshot. A copied schema or a matching name cannot mint this proof.
+const confirmedGrammars = new WeakMap<Tool, ReturnType<typeof codemodeGrammar>>();
+
 interface ToolEvidence {
     readonly beforeTools?: string;
+    readonly background?: Readonly<Projection["messages"]>;
     readonly decorated: boolean;
     readonly hosted: boolean;
     readonly native: boolean;
@@ -182,6 +188,28 @@ function publicInput(input: unknown, reasoning: Projection["reasoning"]) {
     });
     requireEvidence(!waiting && index === reasoning.length);
     return visible;
+}
+
+// Check Pi's projection before allowing the separate, main-only hosted suffix.
+// Neither a tool search result nor a function with the same name is a custom
+// Codemode declaration. The full ordered arrays are compared to the POST below.
+function verifyDeclarations(
+    wire: { tools: unknown[]; input: { type?: string; tools?: unknown[] }[] },
+    grammar: ReturnType<typeof codemodeGrammar> | undefined, additional: boolean,
+): void {
+    let found = false;
+    function check(tools: unknown[], allowed: boolean) {
+        for (const tool of tools) {
+            if ((tool as { type: string }).type === "function") continue;
+            requireEvidence(allowed && grammar && isDeepStrictEqual(tool, grammar));
+            found = true;
+        }
+    }
+    check(wire.tools, !additional);
+    for (const item of wire.input) {
+        if (item.tools) check(item.tools, additional && item.type === "additional_tools");
+    }
+    requireEvidence(found === !!grammar);
 }
 
 function verifyTools(ordinary: unknown[], actual: unknown, proof: ToolEvidence): void {
@@ -225,18 +253,42 @@ export function verifyCreate(
     let configurationUpdateEffort: string | undefined;
     if (main && compat?.supportsMidConvoEffort) {
         configurationUpdateEffort = verifyMainEffort(model, messages, body, main.effort);
-        verifyFunctionHistory(messages, compat.supportsOpenAIGrammarTools ?? false);
+    }
+    // Enable declaration encoding only. No grammarToolInputProperties: a
+    // custom call/result must never be replayed as a trusted function pair.
+    const declaration = compat?.supportsOpenAIGrammarTools ? grammarDeclaration(messages) : undefined;
+    let grammar: ReturnType<typeof codemodeGrammar> | undefined;
+    if (declaration && main) {
+        grammar = codemodeGrammar(declaration);
+    } else if (!main && compat?.supportsOpenAIGrammarTools) {
+        const { background } = proof;
+        const pinned = background && grammarDeclaration(background);
+        if (pinned || declaration) {
+            requireEvidence(background && pinned && declaration);
+            requireEvidence(isDeepStrictEqual(messages.slice(0, background.length), background));
+            requireEvidence(!messages.slice(background.length).some(message => message.role === "system"));
+            grammar = confirmedGrammars.get(pinned);
+            requireEvidence(grammar);
+        }
+    }
+    if (grammar || (main && compat?.supportsMidConvoEffort)) {
+        verifyFunctionHistory(messages, compat?.supportsOpenAIGrammarTools ?? false);
     }
     const expected = prepareResponsesPrompt(model, normalizeContext({ messages }), nativeIds, {
         configurationUpdateEffort,
         supportsMidConvoSystemMessages: midSystem,
         supportsAdditionalTools: compat?.supportsAdditionalTools ?? false,
         supportsToolSearch: compat?.supportsToolSearch ?? false,
-        toolOptions: { supportsStrictMode: compat?.supportsStrictMode ?? false },
+        toolOptions: {
+            supportsStrictMode: compat?.supportsStrictMode ?? false,
+            supportsOpenAIGrammarTools: !!grammar,
+        },
     });
     // Only the public projection reaches Pi's encoder. Compare the wire
     // separately rather than asking Pi to recreate any private items.
     const wire = JSON.parse(JSON.stringify({ input: expected.input, tools: expected.requestTools }));
+    verifyDeclarations(wire, grammar, midSystem && !!compat?.supportsAdditionalTools);
     requireEvidence(isDeepStrictEqual(wire.input, publicInput(body.input, reasoning)));
     verifyTools(wire.tools, body.tools === undefined ? [] : body.tools, proof);
+    if (main && declaration && grammar) confirmedGrammars.set(declaration, grammar);
 }

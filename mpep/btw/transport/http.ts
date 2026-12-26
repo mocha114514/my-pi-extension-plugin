@@ -39,7 +39,6 @@ export function checkedFetch(
         requireEvidence(body.prompt_cache_retention === undefined);
         requireEvidence(body.prompt_cache_options === undefined ||
             (disabled && isDeepStrictEqual(body.prompt_cache_options, { mode: "explicit" })));
-        requireEvidence(body.tools === undefined || body.tools.every((tool: { type: string }) => tool.type === "function"));
 
         // Do not forward SDK ambient headers or an inherited session. Only
         // approved auth and this lease's own identifiers cross the wire.
@@ -64,8 +63,10 @@ export function checkedFetch(
                 serialized = JSON.stringify(body);
             }
         }
+        // Verify both declaration locations against the original background,
+        // not just the top-level tool types in the SDK's serialized request.
         verifyCreate(model, { messages: context.messages, reasoning: [] }, serialized, {
-            decorated: false, hosted: false, native: false,
+            decorated: false, hosted: false, native: false, background: snapshot.messages,
         });
         physical(access, snapshot.model);
         signal.throwIfAborted();

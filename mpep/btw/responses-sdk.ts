@@ -24,7 +24,10 @@ function comparator(encode: Prepare): Prepare {
 			supportsMidConvoSystemMessages: options?.supportsMidConvoSystemMessages,
 			supportsAdditionalTools: options?.supportsAdditionalTools,
 			supportsToolSearch: options?.supportsToolSearch,
-			toolOptions: { supportsStrictMode: options?.toolOptions?.supportsStrictMode },
+			toolOptions: {
+				supportsStrictMode: options?.toolOptions?.supportsStrictMode,
+				supportsOpenAIGrammarTools: options?.toolOptions?.supportsOpenAIGrammarTools,
+			},
 		});
 	};
 }

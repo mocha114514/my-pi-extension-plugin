@@ -98,14 +98,50 @@ function codemodeReference() {
         tool.name, copyData(tool.parameters), copyData(tool.outputSchema ?? null),
         copyData(tool.constrainedSampling), descriptions[tool.name] ?? null,
     ])) === "072914e8793aa87661951fbf100cb0f81d00e12663e3bc821f114cf18a661df8");
-    return { reference, descriptions };
+    return { reference, descriptions, code };
 }
 
-/** A fallback for the ordinary function protocol only, not a general
- * description override. getAllTools retains the original schema identities. */
+/** Pi can emit earlier declarations in additional_tools even after a removal.
+ * Check every occurrence, not just the last entry in getCurrentTools. Never
+ * enable the encoder's grammar switch for an arbitrary third-party tool. */
+export function grammarDeclaration(messages: Readonly<Projection["messages"]>) {
+    let declaration: Tool | undefined;
+    for (const message of messages) {
+        if (message.role !== "system") continue;
+        let seen = false;
+        for (const tool of message.toolsAdded ?? []) {
+            const sampling = tool.constrainedSampling;
+            if (tool.name !== "codemode" && (!sampling || sampling.type !== "grammar")) continue;
+            requireEvidence(!seen && tool.name === "codemode" && sampling && sampling.type === "grammar");
+            requireEvidence(!declaration || isDeepStrictEqual(tool, declaration));
+            declaration = tool;
+            seen = true;
+        }
+    }
+    if (!declaration) return;
+    requireEvidence(getCurrentTools(messages).includes(declaration));
+    return declaration;
+}
+
+/** Derive the only allowed custom wire shape independently of the POST. */
+export function codemodeGrammar(declaration: Tool) {
+    const { code } = codemodeReference();
+    requireEvidence(isDeepStrictEqual(declaration, copyData({
+        name: code.name, description: code.description, parameters: code.parameters,
+        constrainedSampling: code.constrainedSampling,
+    })));
+    const sampling = code.constrainedSampling;
+    requireEvidence(sampling && sampling.type === "grammar" && sampling.variants.openai_lark);
+    return {
+        type: "custom", name: code.name, description: code.description,
+        format: { type: "grammar", syntax: "lark", definition: sampling.variants.openai_lark },
+    };
+}
+
+/** getAllTools retains the original schema identities. A matching serialized
+ * declaration alone does not establish the origin or activation of a tool. */
 function checkCodemode(scope: SnapshotScope, active: Set<string>, catalog: ToolInfo[], declared: Tool[], view: Projection) {
-    const model = scope.model as Model<"openai-responses">;
-    requireEvidence(model.api === "openai-responses" && !model.compat?.supportsOpenAIGrammarTools);
+    requireEvidence(scope.model.api === "openai-responses");
     requireEvidence(active.has("codemode") && declared.some(tool => tool.name === "codemode") && scope.api.getSettings);
     const mode = scope.api.getSettings().codemode?.mode;
     requireEvidence(mode === undefined || mode === "on");
@@ -153,7 +189,18 @@ export function inspectBranch(scope: SnapshotScope, branch: Branch) {
         requireEvidence(sourceInfo.path);
         return [tool.name, sourceInfo.path];
     });
-    if (changed) checkCodemode(scope, active, catalog, declared, view);
+    // Codemode may be active without changing any other description, e.g.
+    // when the remaining tools resolve to plain text. Still attest its source.
+    const model = scope.model as Model<"openai-responses">;
+    const grammar = model.compat?.supportsOpenAIGrammarTools && grammarDeclaration(view.messages);
+    // Initial declarations follow the loadout order. Later Pi changes remove
+    // then append definitions; their order comes from the transcript itself.
+    if (grammar && view.messages.filter(message => message.role === "system").length === 1) {
+        requireEvidence(isDeepStrictEqual(declared.map(tool => tool.name), [...active]));
+    }
+    if (changed || grammar || declared.some(tool => tool.name === "codemode")) {
+        checkCodemode(scope, active, catalog, declared, view);
+    }
     const digest = fingerprint({ sources, origins, view });
     const attachment = declared.find(tool => tool.name === "attach_video");
     const reader = declared.find(tool => tool.name === "read_media");
