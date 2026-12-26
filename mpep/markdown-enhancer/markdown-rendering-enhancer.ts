@@ -607,11 +607,12 @@ function getProtectedSourceLines(source: string, tokens: Token[]): Set<number> {
 			let end = start + raw.length;
 			if (start < 0 || end > to) {
 				if (!raw.includes("\n")) continue;
-				// Container tokens can lose list indentation or quote markers
-				// in Marked's raw text. Allow them within the parent range.
-				const pattern = raw.split("\n")
-					.map((line) => line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-					.join("\n(?:[ \\t]*> ?)*[ \\t]*");
+				// Marked strips container prefixes. Match them only between lines of
+				// this token: after its final newline, even the indentation belongs
+				// to the next token (e.g. quoted code following a blank line).
+				const pattern = raw
+					.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+					.replace(/\n(?!$)/g, "\n(?:[ \\t]*>)*[ \\t]*");
 				const match = new RegExp(pattern).exec(source.slice(cursor, to));
 				if (!match) continue;
 				start = cursor + match.index;

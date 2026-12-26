@@ -58,6 +58,38 @@ test("each source enhancement still runs with a lone candidate anywhere in the d
 	}
 });
 
+test("a blank quote line does not consume the indentation of the following code", async t => {
+	const { apply, lex } = await fixture(t);
+	const source = [
+		"> example",
+		">",
+		">     const f = x => x != null;",
+		">     const ok = n => n >= 0;",
+	].join("\n");
+	assert.equal(apply(source), source);
+	assert.equal(lex.mock.callCount(), 1);
+
+	// Streaming can add a quoted paragraph after the code without changing its source.
+	const continued = `${source}\n>\n> x => y and \`x != y\``;
+	assert.equal(apply(continued), `${source}\n>\n> x ⇒ y and \`x != y\``);
+	assert.equal(lex.mock.callCount(), 2);
+});
+
+test("only Markdown code, not matching quoted prose, keeps its operators inside containers", async t => {
+	const { apply } = await fixture(t);
+	for (const prefix of ["> ", "> > ", "  > "]) {
+		const item = prefix.startsWith("  ") ? "- item\r\n\r\n" : "";
+		const block = (prose: string) => item + [
+			`${prefix}${prose}`,
+			prefix.trimEnd(),
+			`${prefix}    a -> b`,
+			prefix.trimEnd(),
+			`${prefix}   ${prose}`,
+		].join("\r\n");
+		assert.equal(apply(block("a -> b")), block("a → b"));
+	}
+});
+
 test("mixed streaming input retains full-document protection and revisits earlier text", async t => {
 	const { apply } = await fixture(t);
 	const prefix = "Plain opening.\r\n\r\n";
