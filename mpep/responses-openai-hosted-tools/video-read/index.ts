@@ -210,8 +210,17 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
         else endRun();
     });
 
-    pi.on("session_before_compact", event => {
-        if (event.reason !== "manual" && run?.pending?.hasVideoCalls) return { cancel: true };
+    pi.on("session_before_compact", (event, ctx) => {
+        const current = run;
+        if (event.reason !== "threshold" || event.willRetry || !current?.pending || !current.route ||
+            !current.owner || current.owner !== ctx.signal || !owns(current, ctx) || !enabled(current.route)) return;
+
+        // Every pending splice needs its original prefix, including a new attachment
+        // and ordinary tool results following a native round. An idle grant alone
+        // creates no plan. A revoked grant must not hold up compaction either.
+        const sources = registry.active(ctx.sessionManager, current.route);
+        const required = [...current.pending.ids, ...current.pending.added];
+        if (required.length && required.every(id => sources.has(id))) return { cancel: true };
     });
     pi.on("session_compact", (_event, ctx) => {
         // There is no safe splice across a rewritten prefix. Never send a
