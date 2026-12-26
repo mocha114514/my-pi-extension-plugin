@@ -91,7 +91,8 @@ export class WorkerQuestions {
 		};
 		const data = await client.prompt(
 			prompt.message, prompt.streamingBehavior, signal, PROMPT_ACK_TIMEOUT_MS,
-			undefined, data => accept(data, true), data => accept(data), this.reportTask ?? undefined,
+			undefined, data => accept(data, true), data => accept(data),
+			this.reportTask ? { reportId: this.reportTask, questionId: id } : undefined,
 		);
 		return accept(data);
 	}

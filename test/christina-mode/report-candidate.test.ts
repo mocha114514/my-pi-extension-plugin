@@ -93,6 +93,8 @@ test("a separate, replayable verdict reuses one inline body and the existing rec
 	assert.equal(handle.storage, "inline");
 	assert.throws(() => publishReport(f.slot, grant, id, { ...decision, kind: "finished", text }));
 	assert.throws(() => handle.confirm(id, { ...decision, kind: "length" }));
+	assert.throws(() => handle.confirm(id, { ...decision, kind: "failed" }));
+	assert.throws(() => handle.confirm(id, { ...decision, kind: "compaction_failed", boundary: "followUp" }));
 	assert.throws(() => handle.confirm(id, { ...decision, text: "wrong" } as ReportConfirmation));
 	assert.deepEqual(fs.readFileSync(file), before);
 	const verdict = { ...decision, boundary: "followUp" as const };
@@ -103,6 +105,7 @@ test("a separate, replayable verdict reuses one inline body and the existing rec
 	handle.confirm(id, verdict);
 	assert.throws(() => handle.confirm(id, decision));
 	assert.throws(() => handle.retire(id));
+	assert.throws(() => publishReport(f.slot, grant, id, { ...decision, kind: "aborted" }));
 	assert.throws(() => stageReportCandidate(f.slot, grant, id, answer));
 	assert.deepEqual(fs.readFileSync(file), after);
 	assert.equal(f.inbox.candidate(id), undefined);
@@ -158,6 +161,32 @@ test("retiring a long attempt removes its bytes, without growing a history of re
 	assert.equal(fs.statSync(file).size, size);
 	final.confirm(id, decision);
 	assert.deepEqual(collectReport(f.slot, grant)?.terminal, { ...decision, text: answer.text });
+});
+
+test("a tool-only stop reuses only an intact signed retirement, without replacing prior decisions", t => {
+	const f = fixture(t);
+	const { grant, id, file } = f.register();
+	const handle = stageReportCandidate(f.slot, grant, id, { ...answer, text: "earlier".repeat(1024) });
+	const stop = { ...decision, kind: "aborted" as const };
+	const publish = () => publishReport(f.slot, grant, id, stop);
+	assert.throws(publish);
+	handle.retire(id);
+	const retired = fs.readFileSync(file, "utf8");
+	assert.throws(() => publishReport(f.slot, grant, id, { ...decision, kind: "finished", text: "replacement" }));
+	for (const damaged of [retired.slice(0, -1), retired + "partial", retired.replace("null", "true")]) {
+		fs.writeFileSync(file, damaged);
+		assert.throws(publish);
+		assert.equal(fs.readFileSync(file, "utf8"), damaged);
+	}
+	fs.writeFileSync(file, retired);
+	assert.equal(publish(), "inline");
+	const sealed = fs.readFileSync(file);
+	assert.equal(sealed.length, Buffer.byteLength(retired));
+	assert.equal(publish(), "inline");
+	assert.throws(() => publishReport(f.slot, grant, id, { ...decision, kind: "failed", error: "conflict" }));
+	assert.deepEqual(fs.readFileSync(file), sealed);
+	assert.deepEqual(collectReport(f.slot, grant)?.terminal, stop);
+	assert.equal(JSON.parse(f.reopen().inbox.receive(id, format)!.message).eventType, "worker_aborted");
 });
 
 test("torn decision preserves the candidate; tampering, transplantation and partial evidence never settle", t => {

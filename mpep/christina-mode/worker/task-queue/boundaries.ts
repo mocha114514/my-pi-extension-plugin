@@ -13,7 +13,7 @@ export const TASK_BOUNDARY_PREFIX = "MPEP_CHRISTINA_TASK_BOUNDARY:";
 type Phase = "accepted" | "resume" | "continued" | "aborted" | "failed";
 export type WorkerTaskBoundary = { sessionId: string } & (
 	| { kind: "start" | "followUp"; report?: ReportSignal }
-	| { kind: "compaction"; requestId: number; phase: Phase }
+	| { kind: "compaction"; requestId: number; phase: Phase; report?: ReportSignal }
 );
 
 export function decodeWorkerTaskBoundary(message: string): WorkerTaskBoundary | undefined {
@@ -28,6 +28,10 @@ export function decodeWorkerTaskBoundary(message: string): WorkerTaskBoundary | 
 		if (kind === "start" || kind === "followUp") return { kind, sessionId };
 		if (kind === "compaction" && Number.isSafeInteger(requestId) && requestId > 0 &&
 			(phase === "accepted" || phase === "resume" || phase === "continued" || phase === "aborted" || phase === "failed")) {
+			if (report !== undefined && (phase === "aborted" || phase === "failed")) {
+				const signal = readReportSignal(report);
+				if (signal && signal.state !== "waiting") return { kind, sessionId, requestId, phase, report: signal };
+			}
 			return { kind, sessionId, requestId, phase };
 		}
 	} catch { /* Invalid internal notices are not worker logs. */ }
@@ -41,19 +45,30 @@ type Binding = NonNullable<ReturnType<ReturnType<typeof installWorkerTaskQueue>[
 
 /** Only the live worker may reserve the original notice. The other end of the
  * RPC pipe needs a serial and outcome, never the notice or a session object. */
-function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding) {
+interface ReservedReport {
+	attach?: (message: object) => void;
+	stop?: (phase: "aborted" | "failed") => ReportSignal | undefined;
+}
+
+function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding, reserve: () => ReservedReport) {
 	const owner = compactionIdentity(ctx);
 	let active: {
 		request: CompactionRequest;
 		claim: CompactionClaim;
 		hold: NonNullable<ReturnType<Binding["hold"]>>;
+		report: ReservedReport;
 	} | undefined;
 	const finish = (request: CompactionRequest, phase: Exclude<Phase, "accepted">) => {
 		if (active?.request !== request) return;
-		const { hold } = active;
+		const { hold, report } = active;
 		active = undefined;
 		hold.release();
-		notify(ctx, { kind: "compaction", sessionId: request.sessionId, requestId: hold.requestId, phase });
+		const signal = (phase === "aborted" || phase === "failed") && matchesCompaction(owner, ctx)
+			? report.stop?.(phase) : undefined;
+		notify(ctx, {
+			kind: "compaction", sessionId: request.sessionId, requestId: hold.requestId, phase,
+			...(signal ? { report: signal } : {}),
+		});
 	};
 	const detach = pi.events.on(COMPACTION_REQUEST, value => {
 		const signal = value as CompactionSignal;
@@ -69,12 +84,12 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
 			if (!hold) return;
 			const claim = signal.claim(hold.onlyDeferred);
 			if (!claim) return hold.release();
-			active = { request, hold, claim };
+			active = { request, hold, claim, report: reserve() };
 			notify(ctx, { kind: "compaction", sessionId: request.sessionId, requestId: hold.requestId, phase: "accepted" });
 		} else if (active?.request === request) {
 			if (signal.kind !== "resume") return;
 			const text = active.claim.take();
-			if (text !== undefined) active.hold.resume(text, result => finish(request, result));
+			if (text !== undefined) active.hold.resume(text, result => finish(request, result), active.report.attach);
 		}
 	});
 	const cancel = () => {
@@ -86,6 +101,7 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
 	};
 	return {
 		// After take(), only this exact hold owns the asynchronous preflight.
+		get pending() { return !!active; },
 		retains: (next: ExtensionContext) => !!active && matchesCompaction(owner, next),
 		cancel,
 		withdrawn(nonce: string) {
@@ -118,14 +134,17 @@ export function registerWorkerTaskBoundaries(
 		if (requests?.retains(ctx)) return;
 		requests?.dispose();
 		const binding = queue.configure(ctx) && pi.events && queue.bindCompactionQueue(ctx);
-		requests = binding ? bindRequests(pi, ctx, binding) : undefined;
+		requests = binding ? bindRequests(pi, ctx, binding, () => ({
+			attach: receiver?.reserve(), stop: reports?.reserveStop(),
+		})) : undefined;
 		// No negotiation means no interception. Never advertise on a partial
 		// queue binding or before the real RPC emitter is protected.
 		reports?.dispose();
 		reports = undefined;
 		if (!binding || !reportPort) return;
 		if (typeof reportPort !== "function") {
-			receiver = reportPort.bind(ctx, port => {
+			const holds = { answers: binding.answers, compaction: () => !!requests?.pending };
+			receiver = reportPort.bind(ctx, holds, port => {
 				const target = queue.reportSession(ctx);
 				if (!target || reports) return;
 				const admit = binding.reportAdmission();
@@ -167,6 +186,7 @@ export function registerWorkerTaskBoundaries(
 		}
 		const delivery = queue.delivery(event.message);
 		if (delivery === "steer") {
+			receiver?.steered(event.message);
 			reports?.continueTask();
 			return;
 		}

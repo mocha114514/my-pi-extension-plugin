@@ -85,7 +85,7 @@ async function memory(t: TestContext, install: (pi: ExtensionAPI) => void) {
 	});
 	modelRuntime.registerNativeProvider(faux.provider);
 	const settingsManager = sdk.SettingsManager.inMemory({
-		cacheWarming: "off", compaction: { enabled: false }, retry: { enabled: false },
+		cacheWarming: "off", compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false },
 	});
 	const resourceLoader = new sdk.DefaultResourceLoader({
 		cwd, agentDir: cwd, settingsManager, extensionFactories: [install],
@@ -162,6 +162,7 @@ const same = "同一份任务🧪";
 
 async function pair(t: TestContext, options: {
 	install?(pi: ExtensionAPI): void;
+	ask?: boolean;
 	legacy?: boolean;
 	wrongLaunch?: boolean;
 	duplicateEncoder?: boolean;
@@ -196,21 +197,26 @@ async function pair(t: TestContext, options: {
 		grants.push(grant);
 		return grant;
 	});
-	let held = false;
+	const { createAskChannel, askChildEnv } = await import("../../mpep/shared/ask.ts");
+	const { installAsk } = await import("../../mpep/ask/runtime.ts");
+	const env = askChildEnv(options.ask ? createAskChannel() : undefined);
+	Object.assign(process.env, env);
+	t.after(() => { delete process.env.MPEP_ASK_CHANNEL; });
 	const inputs: string[] = [];
 	const users: object[] = [];
 	const f = await memory(t, pi => {
 		const launch = reportLaunchKey(options.wrongLaunch ? crypto.randomUUID() : guard.token);
 		registerWorkerTaskBoundaries(pi, options.legacy ? undefined : workerReportReceiver(input, launch, {
-			slot, instanceId: () => instanceId, verdict: () => held ? "waiting" : "terminal",
+			slot, instanceId: () => instanceId,
 		}));
 		pi.on("input", event => { inputs.push(JSON.stringify(event)); });
 		pi.on("message_start", event => { if (event.message.role === "user") users.push(event.message); });
+		if (options.ask) installAsk(pi, () => assert.fail("Unexpected widget in RPC"), env);
 		options.install?.(pi);
 	});
 	const { session } = f;
 	const { sessionId } = session;
-	const client = new ChristinaRpcClient(f.cwd, []);
+	const client = new ChristinaRpcClient(f.cwd, [], env);
 	const sent: string[] = [];
 	const received: string[] = [];
 	const publicEvents: string[] = [];
@@ -277,7 +283,6 @@ async function pair(t: TestContext, options: {
 		settled, notify, guard, current: () => instanceId,
 		rotate() { instanceId = crypto.randomUUID(); },
 		loseLease() { live = false; },
-		wait(value: boolean) { held = value; },
 		down(sink: typeof send) { send = sink; },
 		terminal(index: number) { return collectReport(slot, grants[index])?.terminal; },
 	};
@@ -455,7 +460,17 @@ test("cancelling a written request never releases it; one late ACK and a replay 
 test("old reader ignores the probe and old foreground never arms a new worker", async t => {
 	for (const legacy of [true, false]) {
 		const f = await pair(t, { legacy });
-		if (legacy) assert.equal(await f.negotiate(), false);
+		if (legacy) {
+			assert.equal(await f.negotiate(), false);
+			const probe = JSON.parse(f.sent[0]);
+			assert.equal(typeof probe.mpepReportV2, "string");
+			assert.ok(!("mpepReportV1" in probe));
+		} else {
+			// A probe from the experimental, caller-adjudicated protocol must
+			// neither arm this worker nor produce a lifecycle-capable proof.
+			await f.client.send({ type: "get_state", mpepReportV1: "legacy-probe" });
+			assert.equal(f.client.reportTask, undefined);
+		}
 		const done = f.settled();
 		await f.issue();
 		await done;
@@ -477,18 +492,36 @@ for (const fault of ["wrongLaunch", "duplicateEncoder"] as const) {
 	});
 }
 
+/** Drive a real Pi tool turn, not a synthetic execution-end notification. */
+function toolTurn(f: Pair, name: string, args: Record<string, string> = {}) {
+	const answer = f.session.agent.streamFunction!;
+	let first = true;
+	f.session.agent.streamFunction = (model, context, options) => {
+		if (!first) return answer(model, context, options);
+		first = false;
+		const message = f.ai.fauxAssistantMessage("intermediate narration");
+		message.content.push(f.ai.fauxToolCall(name, args, { id: "offline-call" }));
+		Object.assign(message, { stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id });
+		const events = f.ai.createAssistantMessageEventStream();
+		events.push({ type: "done", reason: "toolUse", message });
+		events.end();
+		return events;
+	};
+}
+
 test("a parked direct-parent answer resumes its original grant; identical ordinary text does not", async t => {
 	const { WorkerQuestions } = await import("../../mpep/christina-mode/worker/control/ask.ts");
-	const { createAskCard, askReplyPrompt } = await import("../../mpep/shared/ask.ts");
-	const f = await pair(t);
+	const { createAskCard, askReplyPrompt, readChildAsk } = await import("../../mpep/shared/ask.ts");
+	const f = await pair(t, { ask: true });
 	assert.ok(await f.negotiate());
-	f.wait(true);
+	toolTurn(f, "ask", { question: "test question" });
 	const parked = f.settled();
 	await f.issue();
 	await parked;
 	assert.equal(f.inbox.candidate(f.grants[0].identity)?.text, "answer-1");
 	assert.equal(f.terminal(0), undefined);
-	const card = createAskCard("test question");
+	const card = f.publicEvents.map(line => readChildAsk(JSON.parse(line), f.client.askChannel)).find(Boolean);
+	assert.ok(card);
 	let reply!: import("../../mpep/shared/ask.ts").ChildAsk;
 	const bridge: import("../../mpep/shared/ask.ts").AskBridge = {
 		signal: new AbortController().signal,
@@ -501,7 +534,6 @@ test("a parked direct-parent answer resumes its original grant; identical ordina
 	t.after(() => questions.close());
 	assert.ok(questions.register(card));
 	const answer = "continue";
-	f.wait(false);
 	const done = f.settled();
 	assert.equal(await reply.deliver(answer), "started");
 	await done;
@@ -543,9 +575,7 @@ test("the actual settlement FIFO carries the original preflight, including a sla
 	finished(f, 2, 2);
 });
 
-test("automatic retry uses one dispatch, one mailbox and the final attempt", async t => {
-	const f = await pair(t);
-	assert.ok(await f.negotiate());
+function backoffOnce(t: TestContext, f: Pair) {
 	f.session.setAutoRetryEnabled(true);
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const stream = f.session.agent.streamFunction!;
@@ -562,17 +592,55 @@ test("automatic retry uses one dispatch, one mailbox and the final attempt", asy
 		events.end();
 		return events;
 	};
+	const backoff = Promise.withResolvers<number>();
 	f.client.onEvent(event => {
-		if (event.type === "auto_retry_start") queueMicrotask(() => t.mock.timers.tick(Number(event.delayMs)));
+		if (event.type === "auto_retry_start") backoff.resolve(Number(event.delayMs));
 	});
+	return {
+		attempts: () => attempts,
+		async pause() {
+			const delay = await backoff.promise;
+			assert.equal(f.inbox.candidate(f.grants[0].identity)?.stopReason, "error");
+			assert.equal(f.terminal(0), undefined);
+			return delay;
+		},
+	};
+}
+
+async function retry(t: TestContext, end: "automatic" | "abort" | "abort_retry" | "abort_retry_with_followUp") {
+	const f = await pair(t);
+	assert.ok(await f.negotiate());
+	const backoff = backoffOnce(t, f);
 	const done = f.settled();
 	await f.issue();
+	const delay = await backoff.pause();
+	const queued = end === "abort_retry_with_followUp";
+	if (queued) await f.issue("followUp");
+	if (end === "automatic") t.mock.timers.tick(delay);
+	else if (end === "abort") await f.client.abort();
+	else await f.client.abortRetry();
 	await done;
-	assert.equal(attempts, 2);
-	assert.equal(f.grants.length, 1);
-	assert.equal(f.inputs.length, 1);
-	finished(f, 0, 1);
-});
+	assert.equal(f.grants.length, queued ? 2 : 1);
+	assert.equal(f.inputs.length, f.grants.length);
+	const attempts = backoff.attempts();
+	// Native Pi continues A before B if B is queued; without B, cancelling
+	// the backoff alone leaves the original failure, not an aborted run.
+	if (queued) {
+		assert.equal(attempts, 3);
+		finished(f, 0, 1, "followUp");
+		finished(f, 1, 2);
+	} else if (end === "automatic") {
+		assert.equal(attempts, 2);
+		finished(f, 0, 1);
+	} else {
+		assert.equal(attempts, 1);
+		assert.equal(f.terminal(0)?.kind, end === "abort" ? "aborted" : "failed");
+	}
+}
+
+for (const end of ["automatic", "abort_retry", "abort_retry_with_followUp", "abort"] as const) {
+	test("preserve the task across actual retry backoff: " + end, t => retry(t, end));
+}
 
 test("a new instance during input cannot inherit a started or queued grant", async t => {
 	const entered = Promise.withResolvers<void>();
@@ -716,4 +784,234 @@ test("a synchronous queue_update observer inserting identical text cannot steal 
 	finished(f, 0, 1, "followUp");
 	finished(f, 1, 3);
 	assert.equal(f.grants.length, 2);
+});
+
+for (const scenario of ["resume", "failed", "aborted", "failed after steer"] as const) {
+	test("real compaction claim: " + scenario + " closes only the reserved run", { timeout: 8000 }, async t => {
+		const steer = scenario === "failed after steer";
+		const outcome = steer ? "failed" : scenario;
+		const { default: compactForewarn } = await import("../../mpep/compact-forewarn/index.ts");
+		const { decodeWorkerTaskBoundary } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const f = await pair(t, { install(pi) {
+			compactForewarn(pi);
+			if (steer) pi.on("tool_result", async () => { await f.issue("steer"); });
+			pi.on("session_before_compact", async ({ preparation }) => {
+				entered.resolve();
+				await release.promise;
+				if (outcome === "aborted") return { cancel: true };
+				const { firstKeptEntryId, tokensBefore } = preparation;
+				return { compaction: { firstKeptEntryId, tokensBefore, summary: "offline" } };
+			});
+			pi.on("input", event => {
+				if (event.source === "extension" && outcome === "failed") return { action: "handled" };
+			});
+		} });
+		f.session.sessionManager.appendMessage({ role: "user", content: "earlier", timestamp: 0 });
+		assert.ok(f.session.getActiveToolNames().includes("request_compaction"));
+		assert.ok(await f.negotiate());
+		toolTurn(f, "request_compaction");
+		// A retry leaves a signed retirement in the same mailbox. The next
+		// turn has only a tool call, not a replacement assistant final.
+		const backoff = scenario === "failed" ? backoffOnce(t, f) : undefined;
+		const first = f.settled();
+		const stopped = Promise.withResolvers<void>();
+		const phases: string[] = [];
+		const hints: unknown[] = [];
+		f.client.onUIRequest(message => {
+			const boundary = decodeWorkerTaskBoundary(String(message.message));
+			if (boundary?.kind === "compaction") {
+				phases.push(boundary.phase);
+				if (boundary.report) hints.push({ ...boundary.report, onDisk: f.terminal(0)?.kind });
+				if (boundary.phase === outcome) stopped.resolve();
+			}
+			return true;
+		});
+		await f.issue();
+		if (backoff) t.mock.timers.tick(await backoff.pause());
+		const done = outcome === "resume" ? first.then(() => f.settled()) : stopped.promise;
+		let candidate: Buffer | undefined;
+		const { mailboxFile } = await import("../../mpep/christina-mode/storage/report-mailbox.ts");
+		const file = mailboxFile(f.slot, f.grants[0].identity);
+		try {
+			await Promise.all([first, entered.promise]);
+			assert.deepEqual(phases, ["accepted"]);
+			if (backoff) {
+				assert.equal(backoff.attempts(), 2);
+				assert.equal(f.inbox.candidate(f.grants[0].identity), undefined);
+			}
+			assert.equal(f.terminal(0), undefined);
+			assert.equal(f.inbox.registeredIds().length, 1);
+			assert.equal(f.calls(), steer ? 1 : 0);
+			if (steer) {
+				assert.equal(f.inbox.candidate(f.grants[0].identity)?.text, "answer-1");
+				candidate = fs.readFileSync(file);
+			}
+		} finally { release.resolve(); }
+		await done;
+		if (candidate) assert.deepEqual(fs.readFileSync(file).subarray(0, candidate.length), candidate);
+		assert.deepEqual(phases, ["accepted", outcome]);
+		const { reportId } = f.grants[0].identity;
+		assert.deepEqual(hints, outcome === "resume" ? [] : [{ reportId, state: "published", onDisk: outcome }]);
+		assert.deepEqual(f.inbox.registeredIds(), [reportId]);
+		if (outcome === "resume") finished(f, 0, 1);
+		else {
+			const result = f.terminal(0);
+			assert.equal(result?.kind, outcome);
+			if (result?.kind === "failed") assert.equal(result.error, "Requested compaction did not resume the task.");
+		}
+	});
+}
+
+test("Pi's finally settlement after a failed post-run check cannot certify a complete candidate", async t => {
+	const f = await pair(t);
+	assert.ok(await f.negotiate());
+	const restore = wrapMethod<object, [], Promise<boolean>>(f.session, "_handlePostAgentRun", async () => {
+		throw new Error("synthetic post-run failure");
+	});
+	const done = f.settled();
+	try { await f.issue(); await done; } finally { restore(); }
+	assert.equal(f.inbox.candidate(f.grants[0].identity)?.text, "answer-1");
+	assert.equal(f.terminal(0), undefined);
+	assert.equal(f.calls(), 1);
+});
+
+for (const reason of ["length", "error", "aborted"] as const) {
+	test("real settlement retains " + reason + " separately from success", async t => {
+		const f = await pair(t);
+		assert.ok(await f.negotiate());
+		f.session.agent.streamFunction = model => {
+			const message = f.ai.fauxAssistantMessage("incomplete");
+			Object.assign(message, { api: model.api, provider: model.provider, model: model.id, stopReason: reason });
+			const events = f.ai.createAssistantMessageEventStream();
+			if (reason === "length") events.push({ type: "done", reason, message });
+			else {
+				message.errorMessage = "synthetic diagnostic";
+				events.push({ type: "error", reason, error: message });
+			}
+			events.end();
+			return events;
+		};
+		const done = f.settled();
+		await f.issue();
+		await done;
+		const result = f.terminal(0);
+		assert.equal(result?.kind, reason === "error" ? "failed" : reason);
+		if (result?.kind === "length") assert.equal(result.text, "incomplete");
+		if (result?.kind === "failed") assert.equal(result.error, "synthetic diagnostic");
+	});
+}
+
+test("the real direct approval suspends the tool; denial continues the task without publishing narration", async t => {
+	const { askSupervisor } = await import("../../mpep/delete-guard/approval.ts");
+	const { DirectApprovalLifetime } = await import("../../mpep/christina-mode/worker/approvals/lifetime.ts");
+	const { WorkerApprovalBroker } = await import("../../mpep/christina-mode/worker/approvals/broker.ts");
+	const broker = new WorkerApprovalBroker();
+	const calls = new DirectApprovalLifetime();
+	const requested = Promise.withResolvers<string>();
+	let decision: string | undefined;
+	const f = await pair(t, { ask: true, install(pi) {
+		pi.on("tool_call", async (event, ctx) => {
+			const result = await askSupervisor(ctx.ui, {
+				toolCallId: event.toolCallId, toolName: event.toolName, cwd: root,
+				command: "synthetic", reasons: ["offline"], arguments: {},
+			}, ctx.signal!);
+			decision = result.decision;
+			return { block: true, reason: "Synthetic denial" };
+		});
+	} });
+	f.client.onEvent(event => {
+		if (event.type === "turn_start") calls.beginTurn();
+		if (event.type === "tool_execution_start") calls.start(String(event.toolCallId), event.parentToolCallId);
+		if (event.type === "tool_execution_end") calls.end(String(event.toolCallId), event.parentToolCallId);
+	});
+	f.client.onUIRequest((message, respond) => {
+		const approval = broker.tryCaptureDeletePrompt(message, respond, calls);
+		if (approval) requested.resolve(approval.requestId);
+		return !!approval;
+	});
+	assert.ok(await f.negotiate());
+	toolTurn(f, "ask", { question: "blocked synthetic tool" });
+	const done = f.settled();
+	await f.issue();
+	const id = await requested.promise;
+	assert.equal(broker.size, 1);
+	assert.equal(f.terminal(0), undefined);
+	assert.equal(f.inbox.candidate(f.grants[0].identity), undefined);
+	assert.equal(f.calls(), 0);
+	assert.equal((await f.client.getState()).isStreaming, true);
+	await broker.decide(id, "deny", "synthetic denial", true);
+	await done;
+	assert.equal(broker.size, 0);
+	assert.equal(decision, "deny");
+	finished(f, 0, 1);
+});
+
+test("a real follow-up supersedes an unanswered Ask without confirming the waiting candidate", async t => {
+	const f = await pair(t, { ask: true });
+	assert.ok(await f.negotiate());
+	const gate = pauseModel(f);
+	toolTurn(f, "ask", { question: "still waiting" });
+	const done = f.settled();
+	try {
+		await f.issue();
+		await gate.entered;
+		await f.issue("followUp");
+		assert.equal(f.users.length, 1);
+		assert.equal(f.terminal(0), undefined);
+	} finally { gate.open(); }
+	await done;
+	assert.equal(f.inbox.candidate(f.grants[0].identity)?.text, "answer-1");
+	assert.equal(f.terminal(0), undefined);
+	finished(f, 1, 2);
+});
+
+test("loss of the foreground after admission cannot revoke the original task's ability to confirm", async t => {
+	const f = await pair(t);
+	assert.ok(await f.negotiate());
+	const gate = pauseModel(f);
+	const settled = Promise.withResolvers<void>();
+	const off = f.session.subscribe(event => { if (event.type === "agent_settled") settled.resolve(); });
+	t.after(off);
+	try {
+		await f.issue();
+		await gate.entered;
+		f.loseLease();
+		f.client["handleClose"](null);
+		assert.equal(f.terminal(0), undefined);
+	} finally { gate.open(); }
+	await settled.promise;
+	finished(f, 0, 1);
+	assert.equal(f.sent.length, 2);
+});
+
+test("only delivery of the private card reply resolves Ask; a matching ordinary steer does not", async t => {
+	const { askReplyPrompt, readChildAsk } = await import("../../mpep/shared/ask.ts");
+	for (const authenticated of [false, true]) {
+		const f = await pair(t, { ask: true });
+		assert.ok(await f.negotiate());
+		const gate = pauseModel(f);
+		toolTurn(f, "ask", { question: "which color?" });
+		const done = f.settled();
+		try {
+			await f.issue();
+			await gate.entered;
+			const card = f.publicEvents.map(line => readChildAsk(JSON.parse(line), f.client.askChannel)).find(Boolean);
+			assert.ok(card);
+			const { message } = askReplyPrompt("Christina", card, "blue");
+			const resume = { reportId: f.grants[0].identity.reportId, questionId: card.questionId };
+			const reply = await f.client.prompt(message, "steer", undefined, undefined, undefined, undefined, undefined,
+				authenticated ? resume : undefined);
+			assert.deepEqual(reply, { disposition: "queued" });
+			assert.equal(f.terminal(0), undefined);
+		} finally { gate.open(); }
+		await done;
+		assert.equal(f.users.length, 2);
+		if (authenticated) finished(f, 0, 2);
+		else {
+			assert.equal(f.inbox.candidate(f.grants[0].identity)?.text, "answer-2");
+			assert.equal(f.terminal(0), undefined);
+		}
+	}
 });

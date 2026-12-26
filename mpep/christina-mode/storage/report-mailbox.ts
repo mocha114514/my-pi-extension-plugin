@@ -140,9 +140,18 @@ export function publishReport(
 		body.reference = exactReference(slot, grant, entry, terminal.text, terminal.kind === "length");
 		if (body.reference) terminal.text = "";
 	}
-	const payload = JSON.stringify(body);
-	const bytes = Buffer.from(`${seal(grant, payload)}\n${payload}`);
+	const json = JSON.stringify(body);
+	const stop = terminal.boundary === "settled" && (terminal.kind === "failed" || terminal.kind === "aborted");
 	withReportFile(file, grant.filePin, true, (fd, size) => {
+		// A retry can end in a tool-only stop. Only a signed retirement is
+		// reusable; pad the sealed v1 payload so replay needs no truncation.
+		const padding = stop ? Math.max(0, size - 65 - Buffer.byteLength(json)) : 0;
+		const payload = json + " ".repeat(padding);
+		const bytes = Buffer.from(`${seal(grant, payload)}\n${payload}`);
+		if (stop && size && reportBytes(fd, 0, 1).toString() === "C") {
+			requireRetired(fd, size, grant);
+			return writeAndVerify(fd, 0, bytes);
+		}
 		if (!size) fs.writeFileSync(fd, bytes);
 		fs.fsyncSync(fd);
 		if (fs.fstatSync(fd).size !== bytes.length || !reportBytes(fd, 0, bytes.length).equals(bytes)) {
@@ -198,7 +207,13 @@ export interface ReportCandidate {
 	errorMessage?: string;
 }
 
-export type ReportConfirmation = Pick<TerminalReport, "kind" | "boundary" | "completedAt" | "elapsedSeconds">;
+// A steer during an accepted compaction can leave a complete response in
+// the slot. Its later, independent preflight failure is not a provider error.
+// Keep this discriminator in the signed decision, never in the public result.
+export const COMPACTION_STOP_ERROR = "Requested compaction did not resume the task.";
+export type ReportConfirmation = Pick<TerminalReport, "boundary" | "completedAt" | "elapsedSeconds"> & {
+	kind: TerminalReport["kind"] | "compaction_failed";
+};
 
 /** Only the live producer gets this attempt-specific handle. Reopening the
  * inbox returns evidence, never a way to certify it or resume execution. */
@@ -238,6 +253,11 @@ function candidateFrame(grant: ReportGrant, raw: string): CandidateFrame {
 	return { signature, body, confirmation: raw.slice(end + 1) };
 }
 
+function requireRetired(fd: number, size: number, grant: ReportGrant): void {
+	const prior = candidateFrame(grant, decodeReport(reportBytes(fd, 0, size)));
+	if (prior.body !== null || prior.confirmation) throw new Error("Report mailbox already occupied.");
+}
+
 function materialize(slot: string, grant: ReportGrant, body: CandidateBody): ReportCandidate {
 	const response = responseEvidence(body.response);
 	if (body.reference) {
@@ -251,12 +271,16 @@ function materialize(slot: string, grant: ReportGrant, body: CandidateBody): Rep
 
 function adjudicate(response: ReportCandidate, decision: ReportConfirmation): TerminalReport {
 	const { kind } = decision;
-	// A real abort may supersede any attempt, including a failure in backoff.
-	// No other decision may reinterpret the response or supply replacement text.
+	// An abort or a failed reservation has independent evidence. Neither
+	// may supply replacement text or pass off waiting text as a result.
 	if (Object.keys(decision).some(key => !["kind", "boundary", "completedAt", "elapsedSeconds"].includes(key))) {
 		throw new Error("Unexpected report confirmation fields.");
 	}
 	if (kind === "aborted") return canonicalTerminal({ ...decision, kind });
+	if (kind === "compaction_failed" && decision.boundary === "settled" &&
+		(response.stopReason === "stop" || response.stopReason === "length")) {
+		return canonicalTerminal({ ...decision, kind: "failed", error: COMPACTION_STOP_ERROR });
+	}
 	if (kind === "failed" && response.stopReason === "error") {
 		const error = response.errorMessage?.trim() || "provider error (no errorMessage reported)";
 		return canonicalTerminal({ ...decision, kind, error });
@@ -333,8 +357,8 @@ function candidateHandle(slot: string, grant: ReportGrant, signature: string, st
 			}
 			// Revalidate the source before publishing. Append only the small
 			// decision, never rewrite the evidence during this crash window.
-			const terminal = adjudicate(materialize(slot, grant, frame.body), action);
-			const { kind, boundary, completedAt, elapsedSeconds } = terminal;
+			adjudicate(materialize(slot, grant, frame.body), action);
+			const { kind, boundary, completedAt, elapsedSeconds } = action;
 			const payload = JSON.stringify({ kind, boundary, completedAt, elapsedSeconds });
 			const suffix = confirmationSeal(grant, signature, payload) + "\n" + payload;
 			if (frame.confirmation) {
@@ -368,10 +392,7 @@ export function stageReportCandidate(
 		? exactReference(slot, grant, entry, response.text, response.stopReason === "length") : undefined;
 	if (reference) response.text = "";
 	const signature = withReportFile(file, grant.filePin, true, (fd, size) => {
-		if (size) {
-			const prior = candidateFrame(grant, decodeReport(reportBytes(fd, 0, size)));
-			if (prior.body !== null || prior.confirmation) throw new Error("Report mailbox already occupied.");
-		}
+		if (size) requireRetired(fd, size, grant);
 		return writeCandidate(fd, size, grant, { attempt: randomUUID(), response, reference });
 	});
 	validateGrant(slot, grant, current);

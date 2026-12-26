@@ -19,7 +19,7 @@ import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
 import { ReportDispatch, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
-import { reportLaunchKey, REPORT_NOTICE, REPORT_PROMPT } from "./worker/reports/protocol.ts";
+import { reportLaunchKey, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
 import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
 import { waitWithSignal } from "./worker/control/queue.ts";
 import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
@@ -732,7 +732,7 @@ export class ChristinaRpcClient {
 		onLatePromptRejection?: LatePromptRejection,
 		onLatePromptSuccess?: LatePromptSuccess,
 		onPromptAcknowledged?: (data: unknown) => void,
-		resumeReport?: string,
+		resumeReport?: ReportAnswer,
 	): Promise<unknown> {
 		const stdin = this.proc?.stdin;
 		if (!stdin?.writable || !this.alive || this.hasExited()) return Promise.reject(new Error("Worker RPC process is not running"));
@@ -821,7 +821,7 @@ export class ChristinaRpcClient {
 		onLateRejection?: LatePromptRejection,
 		onLateSuccess?: LatePromptSuccess,
 		onAcknowledged?: (data: unknown) => void,
-		resumeReport?: string,
+		resumeReport?: ReportAnswer,
 	): Promise<unknown> {
 		const cmd: Record<string, unknown> = { type: "prompt", message };
 		if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;

@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { ReportInbox } from "../../storage/report-handoff.ts";
 import type { ReportIdentity } from "../../storage/report-mailbox.ts";
 import {
-	openFrame, protect, reportBindingKey, REPORT_PROMPT,
-	type ReportHello, type ReportOwner, type ReportReceipt,
+	openFrame, protect, reportBindingKey, REPORT_PROBE, REPORT_PROMPT,
+	type ReportAnswer, type ReportHello, type ReportOwner, type ReportReceipt,
 } from "./protocol.ts";
 
 export interface ReportDispatchOwner extends ReportOwner {
@@ -42,7 +42,7 @@ export class ReportDispatch {
 
 	async negotiate(launch: Buffer, send: (command: object) => Promise<unknown>): Promise<boolean> {
 		this.check();
-		const state = await send({ type: "get_state", mpepReportV1: protect(launch, "open", this.#hello) });
+		const state = await send({ type: "get_state", [REPORT_PROBE]: protect(launch, "open", this.#hello) });
 		this.check();
 		if ((state as { sessionId?: unknown })?.sessionId !== this.#hello.sessionId) throw new Error("Worker report session changed.");
 		// Pi replies after processing the complete get_state line. A legacy
@@ -85,12 +85,12 @@ export class ReportDispatch {
 	/** Called only after the ordinary RPC guards, with the real request ID.
 	 * A steer may start when it reaches Pi. Reserve provisionally and release
 	 * only on proof that it actually joined another run as a steering object. */
-	prepare(id: string, command: Record<string, unknown>, resume?: string) {
+	prepare(id: string, command: Record<string, unknown>, resume?: ReportAnswer) {
 		this.check();
 		const { message, streamingBehavior } = command;
 		if (this.#phase !== "active" || typeof message !== "string" ||
 			(streamingBehavior !== "steer" && streamingBehavior !== "followUp")) throw new Error("Report dispatch is not ready.");
-		if (resume !== undefined && (!resume || resume !== this.#task || streamingBehavior !== "steer")) {
+		if (resume !== undefined && (!resume?.questionId || resume.reportId !== this.#task || streamingBehavior !== "steer")) {
 			throw new Error("The original report task is not active.");
 		}
 		const { workerId, sessionId, instanceId, storageKey, mainSessionId } = this.#hello;

@@ -2,28 +2,38 @@ import type { Readable } from "node:stream";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { withReportFile } from "../../storage/report-files.ts";
 import { mailboxFile, reportIdentity, reportSlotPin, type ReportIdentity } from "../../storage/report-mailbox.ts";
+import type { bindAskHandoff } from "../task-queue/ask-handoff.ts";
 import type { Admit } from "./admission.ts";
 import type { ReportAssignment, ReportEmissionPort } from "./emission.ts";
 import {
-	openFrame, protect, reportBindingKey, REPORT_NOTICE, REPORT_PROMPT,
+	openFrame, protect, reportBindingKey, REPORT_NOTICE, REPORT_PROBE, REPORT_PROMPT,
 	type ReportHello, type ReportInstruction, type ReportReceipt,
 } from "./protocol.ts";
 import { observeRpcInput } from "./rpc-input.ts";
 
-interface WorkerOwner extends Pick<ReportEmissionPort, "slot" | "verdict" | "entry"> {
+interface WorkerOwner extends Pick<ReportEmissionPort, "slot" | "entry"> {
 	/** Independent local witness from the original managed launch and tree binding. */
 	instanceId(): string | undefined;
 }
 
 type Activation = { admit: Admit; current(): boolean };
-type Delivery = { id: string; assignment: ReportAssignment; resume: boolean };
+type Delivery = { assignment: ReportAssignment } & (
+	| { kind: "task"; id: string }
+	| { kind: "answer"; questionId: string }
+	| { kind: "compaction" }
+);
+
+type Holds = {
+	answers?: ReturnType<typeof bindAskHandoff>;
+	compaction(): boolean;
+};
 
 /** Created once by the managed bootstrap, not by a model-visible extension
  * command. No attachment to real stdio or production enablement by default. */
 export function workerReportReceiver(stream: Readable, launch: Buffer, owner: WorkerOwner) {
 	const input = observeRpcInput(stream);
 	let negotiated = false;
-	function bind(ctx: ExtensionContext, activate: (port: ReportEmissionPort) => Activation | undefined) {
+	function bind(ctx: ExtensionContext, holds: Holds, activate: (port: ReportEmissionPort) => Activation | undefined) {
 		const manager = ctx.sessionManager;
 		const sessionId = manager.getSessionId();
 		const instanceId = owner.instanceId();
@@ -50,14 +60,18 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		function take(message: object) {
 			const delivery = deliveries.get(message);
 			deliveries.delete(message);
-			if (!delivery || !valid() || (delivery.resume && delivery.assignment !== active)) {
+			if (!delivery || !valid() || (delivery.kind !== "task" && delivery.assignment !== active) ||
+				(delivery.kind === "answer" && !holds.answers?.answered(delivery.questionId))) {
 				active = currentId = undefined;
 				return;
 			}
 			active = delivery.assignment;
 			parked = false;
 			currentId = active.identity.reportId;
-			if (!delivery.resume) notify({ kind: "taken", id: delivery.id, reportId: active.identity.reportId });
+			if (delivery.kind === "task") {
+				holds.answers?.beginReport();
+				notify({ kind: "taken", id: delivery.id, reportId: active.identity.reportId });
+			}
 			return active;
 		}
 
@@ -75,17 +89,15 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				// A detached pipe must not prevent a previously admitted worker
 				// from making a durable result. Transport is required on admission.
 				current: id => valid() && matches(id) && id.reportId === currentId,
-				verdict(id, boundary) {
-					parked = false;
-					try {
-						const result = owner.verdict(id, boundary);
-						parked = result === "waiting" && boundary === "settled";
-						return result;
-					} finally {
-						// Keep the ID for the emitter's final ownership check, not
-						// the ability to resume a closed or unresolved attempt.
-						if (!parked) active = undefined;
-					}
+				verdict(_id, boundary, outcome) {
+					// Same precedence as WorkerActivity.recordSettlement and
+					// handleTaskBoundary: never turn unanswered text into output.
+					// A confirmed abort stops a reservation; an error also ends Ask.
+					const waiting = (holds.compaction() && outcome !== "aborted") ||
+						(outcome === "completed" && holds.answers?.unanswered);
+					parked = !!waiting && boundary === "settled";
+					if (!parked) active = undefined;
+					return waiting ? "waiting" : "terminal";
 				},
 				entry: owner.entry,
 				ready() { protectedOutput = true; },
@@ -111,7 +123,9 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				if (resume !== undefined || grant.version !== 1 || typeof grant.key !== "string" || !/^[a-f0-9]{64}$/.test(grant.key)) {
 					throw new Error();
 				}
-			} else if (resume !== reportId || streamingBehavior !== "steer") throw new Error();
+			} else if (resume?.reportId !== reportId || streamingBehavior !== "steer" || !holds.answers?.ownsQuestion(resume.questionId)) {
+				throw new Error();
+			}
 
 			// The sequence only rejects replay. Identity comes from the sealed
 			// request, its own callback and the exact object created by Pi.
@@ -121,7 +135,9 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				mode: streamingBehavior, unused,
 				check() {
 					try {
-						if (!current() || (!grant && assignment !== active)) throw new Error();
+						if (!current() || (resume && (assignment !== active || !holds.answers?.ownsQuestion(resume.questionId)))) {
+							throw new Error();
+						}
 						// The preflight can outlive a slot replacement. Validate the
 						// original descriptor again at the actual start/queue write.
 						const ticket = assignment.grant;
@@ -132,19 +148,21 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 					} catch { throw new Error("Worker report request expired."); }
 				},
 				attach(object, path) {
-					if (path === "steer") return unused();
-					if (!grant && (path !== "start" || !parked)) throw new Error("The original report is not parked.");
-					deliveries.set(object, { id, assignment, resume: !grant });
+					if (path === "steer" && grant) return unused();
+					if (resume && path === "start" && !parked) throw new Error("The original report is not parked.");
+					deliveries.set(object, resume
+						? { kind: "answer", assignment, questionId: resume.questionId }
+						: { kind: "task", assignment, id });
 				},
 			}, () => forward(JSON.stringify({ type: "prompt", id, message, streamingBehavior }) + "\n"));
 		}
 
 		const detach = input.bind((command, forward) => {
-			if (command.type === "get_state" && "mpepReportV1" in command && typeof command.id === "string") {
+			if (command.type === "get_state" && REPORT_PROBE in command && typeof command.id === "string") {
 				// Pi echoes its opaque correlation value unchanged. Return proof
 				// atomically with the native state, never as a separate readiness hint.
 				let proof = "refused";
-				try { proof = open(command.id, command.mpepReportV1); } catch { /* Incompatible or stale. */ }
+				try { proof = open(command.id, command[REPORT_PROBE]); } catch { /* Incompatible or stale. */ }
 				const id = REPORT_NOTICE + command.id + ":" + proof;
 				forward(JSON.stringify({ type: "get_state", id }) + "\n");
 				return true;
@@ -160,10 +178,27 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				(command.type === "prompt" && command.streamingBehavior !== undefined));
 		});
 		return {
+			steered(message: object) {
+				const delivery = deliveries.get(message);
+				deliveries.delete(message);
+				if (delivery?.kind !== "answer" || !valid() || delivery.assignment !== active) return;
+				holds.answers?.answered(delivery.questionId);
+			},
+			// Only the accepted claim captures this task. Its exact continuation
+			// object, not the system notice text, can resume the parked grant.
+			reserve() {
+				const assignment = active;
+				if (!assignment || !valid()) return;
+				return (message: object) => {
+					if (valid() && parked && assignment === active) {
+						deliveries.set(message, { kind: "compaction", assignment });
+					}
+				};
+			},
 			withdrawn(message: object) {
 				const delivery = deliveries.get(message);
 				deliveries.delete(message);
-				if (delivery && !delivery.resume && current()) {
+				if (delivery?.kind === "task" && current()) {
 					notify({ kind: "withdrawn", id: delivery.id, reportId: delivery.assignment.identity.reportId });
 				}
 			},

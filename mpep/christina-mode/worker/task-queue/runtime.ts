@@ -203,11 +203,14 @@ type QueueSession = LiveSession & Pick<AgentSession, "prompt" | "followUp" | "st
 	_queuePrompt(text: string, images: PromptOptions["images"], options: PromptOptions): Promise<void>;
 };
 
-/** Installed only for a withdrawal inside the reserved _startRun. Pi passes
+/** Installed only for the exact reserved _startRun. Pi passes
  * the prepared user object unchanged from agent.prompt to message_start, but
  * serializes a separate event envelope. Mark that envelope, not the message:
  * the nonce must never reach history, model input or a subsequent delivery. */
-function markAbortingResume(session: QueueSession, nonce: string, isContinuation: () => boolean) {
+function markResume(
+	session: QueueSession, nonce: string | undefined, isContinuation: () => boolean,
+	attach?: (message: object) => void,
+) {
 	const agent = session.agent;
 	if (!agent || typeof Reflect.get(agent, "prompt") !== "function" || typeof Reflect.get(session, "_emit") !== "function") return;
 	type Envelope = { type: string; message?: object };
@@ -218,6 +221,8 @@ function markAbortingResume(session: QueueSession, nonce: string, isContinuation
 		// Ambiguous batches get no exemption, even if their text is identical.
 		const users = args[0].filter(message => message?.role === "user");
 		if (users.length !== 1) return next(...args);
+		attach?.(users[0]);
+		if (!nonce) return next(...args);
 		const restoreEmit = wrapMethod<QueueSession, [Envelope], void>(session, "_emit", (emit, event) => {
 			if (event.type !== "message_start" || event.message !== users[0]) return emit(event);
 			restoreEmit();
@@ -359,7 +364,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 				// call fenced until the preflight unwinds, even across a rebind.
 				if (dispatch !== "preflight") restoreStart();
 			},
-			resume(text: string, done: (result: "resume" | "failed" | "aborted") => void) {
+			resume(text: string, done: (result: "resume" | "failed" | "aborted") => void, attach?: (message: object) => void) {
 				restoreAbort = wrapMethod(session, "abort", next => {
 					if (dispatch === "starting") abortDuringStart = true;
 					else if (!session.isStreaming) done("aborted");
@@ -377,8 +382,8 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 							if (result !== "started") return done("failed");
 							// Only a verified start can produce the prepared prompt. A
 							// failed/rebound preparation must not arm any future event.
-							if (!released && withdrawalNonce && dispatch === "starting") {
-								restorePrompt = markAbortingResume(session, withdrawalNonce, () => prompts.getStore() === continuation);
+							if (!released && (withdrawalNonce || attach) && dispatch === "starting") {
+								restorePrompt = markResume(session, withdrawalNonce, () => prompts.getStore() === continuation, attach);
 							}
 							done("resume");
 						},
@@ -400,8 +405,9 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		};
 	}
 	return {
-		hold, dispose,
+		hold, dispose, answers,
 		reportAdmission() {
+			if (channel && !answers) return;
 			admission ??= agent && reportAdmission(session, agent, () => prompts.getStore());
 			return admission?.admit;
 		},

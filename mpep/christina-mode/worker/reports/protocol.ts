@@ -1,15 +1,21 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import type { ReportGrant, ReportIdentity } from "../../storage/report-mailbox.ts";
 
-export const REPORT_NOTICE = "mpep:christina-report:v1:";
-export const REPORT_PROMPT = "mpep:christina-report:v1:prompt";
+// Only v2 proves worker-side adjudication and binds an answer to its card.
+// This is a transport version, independent of the on-disk grant and mailbox.
+export const REPORT_PROBE = "mpepReportV2";
+export const REPORT_NOTICE = "mpep:christina-report:v2:";
+export const REPORT_PROMPT = REPORT_NOTICE + "prompt";
 
 export type ReportOwner = Pick<ReportIdentity, "storageKey" | "mainSessionId" | "workerId" | "sessionId">;
 export type ReportHello = ReportOwner & { instanceId: string; challenge: string };
+/** The card comes from the parent's WorkerQuestions registration, never
+ * from parsing the instruction, an answer string or the last Ask result. */
+export type ReportAnswer = { reportId: string; questionId: string };
 export type ReportInstruction = {
 	message: string;
 	streamingBehavior: "steer" | "followUp";
-} & ({ grant: ReportGrant; resume?: never } | { resume: string; grant?: never });
+} & ({ grant: ReportGrant; resume?: never } | { resume: ReportAnswer; grant?: never });
 export type ReportReceipt = {
 	kind: "unused" | "withdrawn" | "taken";
 	id: string;
@@ -20,11 +26,11 @@ export type ReportReceipt = {
  * a task. Neither the approval token nor the tree read capability travels
  * with a dispatch. Only a separately issued ReportGrant can write a result. */
 export function reportLaunchKey(token: string): Buffer {
-	return createHmac("sha256", token).update("christina:report:launch:v1").digest();
+	return createHmac("sha256", token).update("christina:report:launch:v2").digest();
 }
 
 export function reportBindingKey(launch: Buffer, hello: ReportHello): Buffer {
-	return createHmac("sha256", launch).update("christina:report:binding:v1:").update(JSON.stringify(hello)).digest();
+	return createHmac("sha256", launch).update("christina:report:binding:v2:").update(JSON.stringify(hello)).digest();
 }
 
 /** Only the RPC reader may open a frame. Even a diagnostic copy of the raw

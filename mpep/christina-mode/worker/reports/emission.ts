@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { wrapMethod } from "../../../shared/method-wrappers.ts";
 import {
-	reportIdentity, stageReportCandidate,
+	COMPACTION_STOP_ERROR, publishReport, reportIdentity, stageReportCandidate,
 	type CandidateHandle, type ReportCandidate, type ReportGrant, type ReportIdentity, type TerminalReport,
 } from "../../storage/report-mailbox.ts";
 import type { ReportEntry } from "../../storage/report-source.ts";
@@ -23,7 +23,9 @@ export interface ReportEmissionPort {
 	current(identity: ReportIdentity): boolean;
 	/** Positive authorization is required even after Pi settles: Ask, approval
 	 * and reserved compaction continuations can still own the same task. */
-	verdict(identity: ReportIdentity, boundary: TerminalReport["boundary"]): "terminal" | "waiting";
+	verdict(
+		identity: ReportIdentity, boundary: TerminalReport["boundary"], outcome: "completed" | "failed" | "aborted",
+	): "terminal" | "waiting";
 	entry?(message: object, entryId: string): ReportEntry | undefined;
 	/** The adapter must not advertise the capability before this callback. */
 	ready(): void;
@@ -66,13 +68,15 @@ type Attempt = {
 	message: Assistant;
 	response: ReportCandidate;
 	ended: boolean;
+	retryScheduled?: boolean;
 };
 
 type Task = ReportAssignment & {
 	startedAt: number;
 	attempt?: Attempt;
 	failed?: boolean;
-	waiting?: { handle?: CandidateHandle };
+	waiting?: { handle?: CandidateHandle; providerFailure: boolean };
+	stop?: "aborted" | "failed";
 };
 
 /** Read only the final assistant text blocks, preserving the existing report
@@ -113,7 +117,12 @@ function reportKind(reason: ReportCandidate["stopReason"], aborted: boolean): Te
 export function bindReportEmission({ session, agent, transport }: Target, port: ReportEmissionPort) {
 	const manager = session.sessionManager;
 	if (typeof Reflect.get(session, "_emit") !== "function" || typeof Reflect.get(session, "_emitAgentSettled") !== "function" ||
-		typeof Reflect.get(agent, "prepareRequest") !== "function" || typeof Reflect.get(manager, "appendMessage") !== "function") {
+		typeof Reflect.get(session, "_handlePostAgentRun") !== "function" ||
+		typeof Reflect.get(session, "_runBeforeSettleBoundary") !== "function" ||
+		typeof Reflect.get(session, "_isEmittingAgentSettled") !== "boolean" ||
+		typeof Reflect.get(session, "_agentRunAbortRequested") !== "boolean" || typeof Reflect.get(session, "isRetrying") !== "boolean" ||
+		typeof Reflect.get(agent, "prompt") !== "function" || typeof Reflect.get(agent, "prepareRequest") !== "function" ||
+		typeof Reflect.get(manager, "appendMessage") !== "function") {
 		throw new Error("Unsupported worker report emitter.");
 	}
 	const sessionId = manager.getSessionId();
@@ -121,6 +130,19 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 	let closed = false;
 	let running = false;
 	let newTurn = false;
+	let completed: Task | undefined;
+
+	// Pi emits agent_settled from a finally block, including when post-run
+	// processing throws. Require its actual no-continuation decision for the
+	// same task. Direct approvals suspend the tool call; tools, retries and
+	// native continuation decisions all run before this point. A relayed
+	// approval belongs to its child, not this worker's settlement.
+	const restoreBoundary = wrapMethod<object, [], Promise<boolean>>(session, "_runBeforeSettleBoundary", async next => {
+		const task = active;
+		const again = await next();
+		if (again === false && task === active) completed = task;
+		return again;
+	});
 
 	function valid(task: Task): boolean {
 		return !closed && !task.failed && task === active && session.sessionManager === manager &&
@@ -167,6 +189,23 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 		}
 	}
 
+	// A tool-only stop needs no assistant final. If a steer produced a
+	// candidate while the reservation was live, append a decision to that
+	// exact attempt instead. Never overwrite it or reuse its waiting text.
+	function stopped(task: Task, kind: "failed" | "aborted") {
+		const completedAt = Date.now();
+		const elapsedSeconds = Math.max(1, Math.round((completedAt - task.startedAt) / 1000));
+		const timing = { boundary: "settled" as const, completedAt, elapsedSeconds };
+		if (task.waiting?.handle) {
+			const decision = task.waiting.providerFailure ? "failed" : kind === "failed" ? "compaction_failed" : kind;
+			task.waiting.handle.confirm(task.identity, { ...timing, kind: decision });
+			return;
+		}
+		publishReport(port.slot, task.grant, task.identity, kind === "aborted"
+			? { ...timing, kind }
+			: { ...timing, kind, error: COMPACTION_STOP_ERROR });
+	}
+
 	function finish(boundary: TerminalReport["boundary"], aborted: boolean): ReportSignal {
 		const task = active;
 		if (!task) return { state: "unconfirmed" };
@@ -175,20 +214,32 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 		const unresolved: ReportSignal = { reportId, state: "unconfirmed" };
 		try {
 			if (!valid(task) || task.waiting) return unresolved;
-			if (port.verdict(identity, boundary) !== "terminal") {
-				// Keep only the retirement authority while parked. Never reuse
-				// waiting text, even if a later attempt returns the same answer.
-				task.waiting = { handle: attempt?.handle };
+			if (attempt && (!attempt.ended || (boundary === "settled" && newTurn) || !matches(attempt, attempt.message))) {
+				return unresolved;
+			}
+			// Match WorkerActivity: an independent provider failure wins a
+			// concurrent stop, except when abort actually cancelled its retry.
+			if (attempt?.response.stopReason === "error" && !attempt.retryScheduled) aborted = false;
+			else aborted ||= task.stop === "aborted" || attempt?.response.stopReason === "aborted";
+			const failed = task.stop === "failed" || attempt?.response.stopReason === "error";
+			const outcome = aborted ? "aborted" : failed ? "failed" : "completed";
+			if (port.verdict(identity, boundary, outcome) !== "terminal") {
+				// Retain the handle and failure precedence, not the response.
+				task.waiting = { handle: attempt?.handle, providerFailure: attempt?.response.stopReason === "error" };
 				task.attempt = undefined;
 				return { reportId, state: "waiting" };
 			}
-			if (!attempt?.ended || (boundary === "settled" && newTurn) ||
-				!matches(attempt, attempt.message) || !valid(task)) return unresolved;
+			if (boundary === "settled" && !attempt && (aborted || task.stop === "failed") && valid(task)) {
+				stopped(task, aborted ? "aborted" : "failed");
+				return { reportId, state: "published" };
+			}
+			if (!attempt || !valid(task)) return unresolved;
+			const kind = reportKind(attempt.response.stopReason, aborted);
 			const completedAt = Date.now();
 			attempt.handle.confirm(identity, {
 				boundary, completedAt,
 				elapsedSeconds: Math.max(1, Math.round((completedAt - task.startedAt) / 1000)),
-				kind: reportKind(attempt.response.stopReason, aborted),
+				kind: task.stop === "failed" && (kind === "finished" || kind === "length") ? "compaction_failed" : kind,
 			});
 			return { reportId, state: "published" };
 		} catch { return unresolved; }
@@ -218,7 +269,11 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 		const { type } = event;
 		const message = event.message as Assistant | undefined;
 		if (type === "agent_start") running = true;
-		if (type === "agent_start" || type === "turn_start") newTurn = true;
+		if (type === "auto_retry_start" && active?.attempt) active.attempt.retryScheduled = true;
+		if (type === "agent_start" || type === "turn_start") {
+			newTurn = true;
+			completed = undefined;
+		}
 		if (message?.role === "assistant") {
 			if (type === "message_start") {
 				pending = undefined;
@@ -236,9 +291,13 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 			}
 		}
 		if (type !== "agent_settled") return;
+		if (Reflect.get(session, "_isEmittingAgentSettled") !== true) return { state: "unconfirmed" };
 		running = false;
 		pending = undefined;
-		const report = finish("settled", event.aborted === true);
+		const aborted = Reflect.get(session, "_agentRunAbortRequested");
+		const certain = event.aborted === aborted && (aborted === true || (completed === active && !Reflect.get(session, "isRetrying")));
+		completed = undefined;
+		const report: ReportSignal = certain ? finish("settled", aborted === true) : { state: "unconfirmed" };
 		if (report.state !== "waiting") active = undefined;
 		return report;
 	}
@@ -293,6 +352,28 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 
 	return {
 		continueTask,
+		// Keep the stop callback tied to the claim's original task. A stale
+		// cancellation must not settle another task or a new binding.
+		reserveStop() {
+			const task = active;
+			if (!task) return;
+			return (reason: "aborted" | "failed"): ReportSignal | undefined => {
+				const { reportId } = task.identity;
+				try {
+					if (!valid(task)) return;
+					task.stop = reason;
+					if (!task.waiting) return; // The real settlement is still due.
+					// A parked run has no second agent_settled. Return the hint
+					// on the exact reservation's stop, only after durable publication.
+					if (port.verdict(task.identity, "settled", reason) === "terminal" && valid(task)) {
+						stopped(task, reason);
+						return { reportId, state: "published" };
+					}
+				} catch { /* Inconclusive evidence remains recoverable, never a success. */ }
+				finally { if (task === active && task.waiting) active = undefined; }
+				return { reportId, state: "unconfirmed" };
+			};
+		},
 		unidentifiedDelivery() { active = undefined; },
 		/** Called before the existing delivery notification, never on queue ACK. */
 		deliver(message: object, kind: "start" | "followUp"): ReportSignal | undefined {
@@ -323,6 +404,8 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 			active = pending = undefined;
 			restoreAppend();
 			restoreRequest();
+			restoreBoundary();
+			completed = undefined;
 			// Do not expose a retired run's tail on a mid-run UI rebind.
 			if (!running && !session.isStreaming) restore();
 		},

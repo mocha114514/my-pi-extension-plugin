@@ -41,6 +41,9 @@ export function bindAskHandoff(
 	const manager = session.sessionManager;
 	const sessionId = manager.getSessionId();
 	const observed = new Map<string, number>();
+	// Only a negotiated, actually delivered report task needs affirmative
+	// answer evidence. The legacy envelope check below remains negative only.
+	let pending: Set<string> | undefined;
 	const queued = new WeakMap<object, number>();
 	let task = 0;
 	let closed = false;
@@ -49,6 +52,7 @@ export function bindAskHandoff(
 		if (event.type !== "tool_execution_end" || !current()) return;
 		const card = readChildAsk(event, channel);
 		if (!card) return;
+		pending?.add(card.questionId);
 		const key = witness(card.questionId, card.question);
 		if (!observed.has(key)) observed.set(key, task);
 	});
@@ -88,6 +92,10 @@ export function bindAskHandoff(
 	}
 
 	return {
+		beginReport() { pending = new Set(); },
+		get unanswered() { return !!pending?.size; },
+		ownsQuestion(id: string) { return current() && !!pending?.has(id); },
+		answered(id: string) { return current() && !!pending?.delete(id); },
 		guardFor(text: string, options: PromptOptions | undefined) {
 			const key = replyWitness(text, options);
 			if (!key || !current()) return;
@@ -103,6 +111,7 @@ export function bindAskHandoff(
 			unsubscribe();
 			restoreDrain();
 			observed.clear();
+			pending = undefined;
 		},
 	};
 }
