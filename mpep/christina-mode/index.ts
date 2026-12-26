@@ -601,6 +601,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	};
 	const christinaTools = registerChristinaTools(pi, christinaHost);
 	const { approvalDeliveries } = christinaTools;
+	// Resolve the live owner at each read, not the context that registered the tools.
+	approvalDeliveries.bindSession(() =>
+		activeInSession && currentCtx && ownsContext(currentCtx) ? currentCtx.sessionManager : undefined);
 
 	// Registering an exposure change refreshes the tool loadout. Pi can reactivate
 	// disabled tools from --tools during that refresh. Prune only unintended
@@ -1172,6 +1175,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const seq = duplicate ? sessionStartSeq : ++sessionStartSeq;
 		try {
 			if (duplicate) {
+				approvalDeliveries.discard();
 				// setUIContext replaces the facade even on a repeated SDK bind.
 				// Do not supersede an activation or touch the running RPC writers.
 				currentCtx = ctx;
@@ -1446,6 +1450,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", (_event, ctx) => {
 		if (!ownsContext(ctx)) return;
+		approvalDeliveries.discard();
 		treeNavInFlight = false;
 		if (treeNavSafetyTimer) {
 			clearTimeout(treeNavSafetyTimer);
