@@ -4,7 +4,8 @@ import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-	AgentSession, discoverAndLoadExtensions, getPackageDir, ModelRuntime, VERSION,
+	AgentSession, createBashTool, createCodemodeExtension, createPowerShellTool, createReadTool,
+	discoverAndLoadExtensions, getPackageDir, ModelRuntime, VERSION,
 } from "@earendil-works/pi-coding-agent";
 import { resolve } from "import-meta-resolve";
 
@@ -16,6 +17,9 @@ const release = "1.11.0";
 // points we use, not every transitive dependency or the running process.
 const rootDigest = "dae2e8973404eab96233f9c36a99f0981fbb14205f07fec1b0bcbc84f476fffe";
 const bundleDigest = "f197b614f0fee6e147901f315cc2c4c4af39d3ec757377a62a7b1446bf622681";
+const distDigest = "f3613e52d6c59b3dab0cce11218b30c2a798596bb118f223e50aa7525d857d32";
+const codemodeDigest = "9078e070a5e63443c4b49814bc9b829d82c17c030ef28ba96a6161e4ed49967a";
+const toolDigest = "ab11dd3c0ba56f554c91ecdb2774a9249e4acdfddac0cd603a8980d17c7525b6";
 const encoderDigest = "b3a84cba157b7284d56ecf1b32d5204076d93e41668a7f05a747d069bbff9e43";
 
 function digest(file: string): string {
@@ -62,17 +66,38 @@ export function responsesSource() {
 		return file;
 	}
 
-	function bundleEncoder() {
+	function installedHost(bundled: boolean) {
 		if (process.versions.bun || VERSION !== release || owner.bin?.pi !== "dist/bundle/cli.js") return;
 		const cli = join(host, owner.bin.pi);
-		if (realpathSync.native(cli) !== cli) return;
-		const index = join(host, dirname(owner.bin.pi), "index.js");
-		if (realpathSync.native(index) !== index || digest(index) !== bundleDigest) return;
+		if (bundled && realpathSync.native(cli) !== cli) return;
+		const index = join(host, bundled ? dirname(owner.bin.pi) : "dist", "index.js");
+		if (realpathSync.native(index) !== index || digest(index) !== (bundled ? bundleDigest : distDigest)) return;
 		// The CLI and this SDK entry share these public objects. Installed
 		// files or matching versions alone cannot authorize an embedded host.
 		const installed = requireHost(index);
 		if (installed.AgentSession !== AgentSession || installed.ModelRuntime !== ModelRuntime ||
 			installed.discoverAndLoadExtensions !== discoverAndLoadExtensions || installed.getPackageDir !== getPackageDir) return;
+		return installed;
+	}
+
+	// Only this release's own factories may produce the reference loadout.
+	// Never resolve an extension by name or take a hook from the live catalog.
+	function codemodeFactories(bundled: boolean) {
+		const installed = installedHost(bundled);
+		if (!installed || installed.createCodemodeExtension !== createCodemodeExtension ||
+			installed.createReadTool !== createReadTool || installed.createBashTool !== createBashTool ||
+			installed.createPowerShellTool !== createPowerShellTool) return;
+		if (!bundled) {
+			for (const [name, pin] of [["index", codemodeDigest], ["tool", toolDigest]]) {
+				const file = join(host, "dist/extensions/codemode", `${name}.js`);
+				if (realpathSync.native(file) !== file || digest(file) !== pin) return;
+			}
+		}
+		return { createCodemodeExtension, createReadTool, createBashTool, createPowerShellTool };
+	}
+
+	function bundleEncoder() {
+		if (!installedHost(true)) return;
 		const encoder = api("openai-responses-shared");
 		if (digest(encoder) !== encoderDigest) return;
 		return requireHost(encoder).prepareResponsesPrompt;
@@ -83,5 +108,6 @@ export function responsesSource() {
 		shared: () => requireHost(api("openai-responses-shared")),
 		responses: () => requireHost(api("openai-responses")),
 		bundleEncoder,
+		codemodeFactories,
 	};
 }

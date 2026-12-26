@@ -2,9 +2,10 @@ import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { getCurrentTools, type Api, type Model, type Tool } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { getMediaDeclaration } from "../../media-reader/tool/definition.ts";
 import { usesNativeVideo } from "../../shared/media/access.ts";
+import { responsesSource } from "../responses-source.ts";
 import { copyData, fingerprint, project, requireEvidence, type Projection } from "./transcript.ts";
 
 type Manager = Pick<ExtensionContext["sessionManager"],
@@ -14,7 +15,7 @@ export interface SnapshotScope {
     readonly manager: Manager;
     readonly model: Model<Api>;
     readonly signal: AbortSignal;
-    readonly api: Pick<ExtensionAPI, "getActiveTools" | "getAllTools">;
+    readonly api: Pick<ExtensionAPI, "getActiveTools" | "getAllTools"> & Partial<Pick<ExtensionAPI, "getSettings">>;
     readonly registry: ExtensionContext["modelRegistry"];
 }
 
@@ -54,6 +55,85 @@ function provenance(branch: Branch) {
     return sources;
 }
 
+/** Reproduce the locked host's description transform on its own built-ins.
+ * This isolated factory has no session, event bus, scripts or registered
+ * tools. Only its fresh, verified definition supplies a prepareLoadout hook. */
+function codemodeReference() {
+    const source = responsesSource();
+    const factories = source?.codemodeFactories(source.root.getCurrentTools !== getCurrentTools);
+    requireEvidence(factories);
+    let code: Pick<ToolDefinition, "name" | "description" | "parameters" | "outputSchema" |
+        "constrainedSampling" | "prepareLoadout"> | undefined;
+    const sink: Pick<ExtensionAPI, "registerTool" | "on"> = {
+        registerTool(definition) { code = definition; },
+        on: () => () => {},
+    };
+    factories.createCodemodeExtension({ mode: "on" })(sink as ExtensionAPI);
+    requireEvidence(code?.name === "codemode" && code.prepareLoadout);
+
+    const tools = [
+        factories.createReadTool("."),
+        factories.createBashTool("."),
+        factories.createPowerShellTool("."),
+    ];
+    // The renderer only needs inert declarations. Never give it a shell,
+    // reader or a schema object which another extension could have mutated.
+    const declarations = tools.map(tool => ({
+        name: tool.name, label: tool.label, description: tool.description,
+        parameters: copyData(tool.parameters) as object,
+        outputSchema: copyData(tool.outputSchema) as object,
+        async execute(): Promise<never> { throw new Error("Declaration only"); },
+    }));
+    const changes = code.prepareLoadout({
+        declared: declarations, registered: declarations, callable: declarations,
+        getExposure: () => "direct", getNamespace: () => undefined, getPromptGuidelines: () => [],
+    });
+    requireEvidence(changes?.descriptions && !changes.hiddenDeclarations);
+    const descriptions = changes.descriptions;
+    const reference = [...tools, code];
+    // Module-level schemas are shared objects. Identity rejects a copy; the
+    // 1.11.0 shape pin also rejects in-place drift. Codemode's own description
+    // includes the install path and is compared directly, not hashed here.
+    requireEvidence(fingerprint(reference.map(tool => [
+        tool.name, copyData(tool.parameters), copyData(tool.outputSchema ?? null),
+        copyData(tool.constrainedSampling), descriptions[tool.name] ?? null,
+    ])) === "072914e8793aa87661951fbf100cb0f81d00e12663e3bc821f114cf18a661df8");
+    return { reference, descriptions };
+}
+
+/** A fallback for the ordinary function protocol only, not a general
+ * description override. getAllTools retains the original schema identities. */
+function checkCodemode(scope: SnapshotScope, active: Set<string>, catalog: ToolInfo[], declared: Tool[], view: Projection) {
+    const model = scope.model as Model<"openai-responses">;
+    requireEvidence(model.api === "openai-responses" && !model.compat?.supportsOpenAIGrammarTools);
+    requireEvidence(active.has("codemode") && declared.some(tool => tool.name === "codemode") && scope.api.getSettings);
+    const mode = scope.api.getSettings().codemode?.mode;
+    requireEvidence(mode === undefined || mode === "on");
+    const { reference, descriptions } = codemodeReference();
+    for (const tool of declared) {
+        const registered = catalog.find(entry => entry.name === tool.name)!;
+        const original = reference.find(entry => entry.name === tool.name);
+        if (!original && tool.description === registered.description) continue;
+        const code = tool.name === "codemode";
+        const { sourceInfo } = registered;
+        requireEvidence(original && sourceInfo.source === "builtin" && sourceInfo.path === `builtin:${tool.name}` &&
+            sourceInfo.scope === "temporary" && sourceInfo.origin === "top-level");
+        requireEvidence(registered.exposure === (code ? "model-only" : "direct") && !registered.namespace);
+        requireEvidence(registered.parameters === original.parameters && registered.outputSchema === original.outputSchema);
+        requireEvidence(registered.description === original.description &&
+            tool.description === (code ? original.description : descriptions[tool.name]));
+        requireEvidence(isDeepStrictEqual(tool.constrainedSampling, copyData(original.constrainedSampling)));
+    }
+    // Both custom calls and functions become toolCall in Pi. Only an
+    // unambiguous Responses function item may cross this new path.
+    for (const message of view.messages) {
+        if (message.role !== "assistant") continue;
+        for (const block of message.content) {
+            if (block.type === "toolCall") requireEvidence(/^[^|]+\|fc_[^|]+$/.test(block.id));
+        }
+    }
+}
+
 /** Only the direct-declaration modes attested by the installed factories are
  * supported. Never strip arbitrary tools by name or relax a system section.
  * These are expected projections for comparison, not a fallback request. */
@@ -63,14 +143,17 @@ export function inspectBranch(scope: SnapshotScope, branch: Branch) {
     const active = new Set(scope.api.getActiveTools());
     const catalog = scope.api.getAllTools();
     const declared = getCurrentTools(view.messages);
+    let changed = false;
     const origins = declared.map(tool => {
         const matches = catalog.filter(item => item.name === tool.name);
         requireEvidence(active.has(tool.name) && matches.length === 1);
         const { description, parameters, sourceInfo } = matches[0];
-        requireEvidence(description === tool.description && isDeepStrictEqual(copyData(parameters), tool.parameters));
+        requireEvidence(isDeepStrictEqual(copyData(parameters), tool.parameters));
+        if (description !== tool.description) changed = true;
         requireEvidence(sourceInfo.path);
         return [tool.name, sourceInfo.path];
     });
+    if (changed) checkCodemode(scope, active, catalog, declared, view);
     const digest = fingerprint({ sources, origins, view });
     const attachment = declared.find(tool => tool.name === "attach_video");
     const reader = declared.find(tool => tool.name === "read_media");
