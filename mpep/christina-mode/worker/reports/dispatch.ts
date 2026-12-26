@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { ReportInbox } from "../../storage/report-handoff.ts";
 import type { ReportIdentity, TerminalReport } from "../../storage/report-mailbox.ts";
 import {
-	openFrame, protect, reportBindingKey, REPORT_PROBE, REPORT_PROMPT,
-	type ReportAnswer, type ReportHello, type ReportOwner, type ReportReceipt,
+	openFrame, protect, reportBindingKey, reportOrigin, REPORT_ORIGIN, REPORT_PROBE, REPORT_PROMPT,
+	type ReportAnswer, type ReportHello, type ReportOrigin, type ReportOwner, type ReportReady, type ReportReceipt,
 } from "./protocol.ts";
+
+const TASK_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 /** Only a fresh, committed claim may advance live activity. Notification
  * remains deferred until the existing task handoff or idle confirmation. */
@@ -20,6 +22,8 @@ export interface ReportDispatchOwner extends ReportOwner {
 	archive?: string;
 	sessionFile?: string;
 	attached?(): boolean;
+	/** Optional on a retained v2 owner. Capture at dispatch, not at the later ACK. */
+	captureOriginBranch?(): (() => boolean) | undefined;
 	/** Lease, manager generation, client and original worker session. */
 	current(): boolean;
 }
@@ -30,7 +34,9 @@ export interface ReportDispatchOwner extends ReportOwner {
 export class ReportDispatch {
 	readonly #hello: ReportHello;
 	#key: Buffer;
-	readonly #pending = new Map<string, ReportIdentity>();
+	readonly #pending = new Map<string, { identity: ReportIdentity; branch?: () => boolean }>();
+	#origins = false;
+	#origin?: { value: ReportOrigin; branch: () => boolean; settled: boolean };
 	#phase: "opening" | "proved" | "active" | "invalid" = "opening";
 	#task?: string;
 	#starting?: string;
@@ -45,6 +51,9 @@ export class ReportDispatch {
 	) {
 		const { workerId, mainSessionId, sessionId, storageKey } = owner;
 		this.#hello = { workerId, mainSessionId, sessionId, storageKey, instanceId, challenge: randomUUID(), archive: owner.archive };
+		if (owner.archive && owner.captureOriginBranch && owner.attached && owner.receiveReport) {
+			this.#hello.origin = REPORT_ORIGIN;
+		}
 		this.#key = reportBindingKey(launch, this.#hello);
 	}
 
@@ -75,7 +84,27 @@ export class ReportDispatch {
 
 	get task(): string | undefined { return this.#phase === "active" ? this.#task : undefined; }
 
-	invalidate() { this.#phase = "invalid"; }
+	get supportsOrigins(): boolean { return this.#phase === "active" && this.#origins; }
+
+	/** Match both independently held selectors. The ordinary task cursor can
+	 * disappear at started(B); only taken(B) displaces the logical origin.
+	 * A detached foreground retains its evidence but cannot use it. */
+	matchOrigin(value: ReportOrigin): "active" | "settled" | undefined {
+		const origin = this.#origin;
+		if (!this.supportsOrigins || !origin) return;
+		const expected = origin.value;
+		if (value.taskId !== expected.taskId || value.firstReportId !== expected.firstReportId ||
+			value.workerId !== expected.workerId || value.instanceId !== expected.instanceId ||
+			value.storageKey !== expected.storageKey || value.mainSessionId !== expected.mainSessionId ||
+			value.sessionId !== expected.sessionId) return;
+		try {
+			this.check();
+			if (!this.owner.attached?.() || !origin.branch()) return;
+			return origin.settled ? "settled" : "active";
+		} catch { return; }
+	}
+
+	invalidate() { this.#phase = "invalid"; this.#origin = undefined; }
 
 	/** A new ordinary preflight is negative evidence only: the old task
 	 * can no longer update the next run, even if that run's take is lost.
@@ -102,6 +131,14 @@ export class ReportDispatch {
 			this.check();
 			const report = this.owner.receiveReport(target.identity, target.boundary);
 			if (report) {
+				// Only the original inbox's successful claim proves settlement.
+				// A previous cursor can still refer to A after started(B).
+				if (this.#origins && target.boundary === "settled" && report.terminal.boundary === "settled") {
+					const { reportId } = target.identity;
+					// Closing R1 does not depend on retaining a usable branch proof.
+					if (this.#task === reportId) this.#task = undefined;
+					if (this.#origin?.value.firstReportId === reportId) this.#origin.settled = true;
+				}
 				this.#previous = undefined;
 				if (cursor === "settled") this.#active = undefined;
 			}
@@ -117,8 +154,10 @@ export class ReportDispatch {
 	 * Losing a preceding notice cannot turn a protected worker into a legacy one. */
 	prove(id: string, encoded: unknown) {
 		try {
-			const proof = openFrame(this.#key, "ready:" + id, encoded) as { ready: boolean; archive?: string };
+			const proof = openFrame(this.#key, "ready:" + id, encoded) as ReportReady;
 			if (this.#phase !== "opening" || proof.ready !== true || proof.archive !== this.#hello.archive) throw new Error();
+			if (proof.origin !== undefined && (proof.origin !== REPORT_ORIGIN || !this.#hello.origin)) throw new Error();
+			this.#origins = proof.origin === REPORT_ORIGIN;
 			this.#phase = "proved";
 		} catch { this.#phase = "invalid"; }
 	}
@@ -133,6 +172,7 @@ export class ReportDispatch {
 				// of a prompt sealed before navigation. Unknown tickets stay on disk.
 				if (!receipt.challenge) throw new Error();
 				this.#key = reportBindingKey(this.#key, { ...this.#hello, challenge: receipt.challenge });
+				this.#origin = undefined;
 				this.#task = undefined;
 				this.#starting = undefined;
 				this.#active = undefined;
@@ -140,10 +180,16 @@ export class ReportDispatch {
 				this.#pending.clear();
 				return;
 			}
-			const identity = this.#pending.get(receipt.id);
-			if (!identity) return; // Duplicate or already retired; never reopen a ticket.
+			const pending = this.#pending.get(receipt.id);
+			if (!pending) return; // Duplicate or already retired; never reopen a ticket.
+			const { identity, branch } = pending;
 			if (identity.reportId !== receipt.reportId) throw new Error();
 			if (receipt.kind === "taken") {
+				if (this.#origins) {
+					const { taskId } = receipt;
+					if (typeof taskId !== "string" || !TASK_ID.test(taskId) || taskId === identity.reportId) throw new Error();
+					this.#origin = branch ? { value: reportOrigin(identity, taskId), branch, settled: false } : undefined;
+				} else if (receipt.taskId !== undefined) throw new Error();
 				// A missing take for a previously started run must not move the
 				// cursor backwards if that old frame appears after this one.
 				if (this.#starting && this.#starting !== receipt.id) this.#pending.delete(this.#starting);
@@ -181,7 +227,14 @@ export class ReportDispatch {
 				throw new Error("Wrong foreground report owner.");
 			}
 			const frame = protect(this.#key, id, { message, streamingBehavior, grant, resume });
-			if (grant) this.#pending.set(id, grant.identity);
+			if (grant) {
+				let branch: (() => boolean) | undefined;
+				if (this.#origins) {
+					try { branch = this.owner.captureOriginBranch?.(); }
+					catch { /* Missing branch evidence cannot grant a continuation or break R1. */ }
+				}
+				this.#pending.set(id, { identity: grant.identity, branch });
+			}
 			return { line: JSON.stringify({ type: REPORT_PROMPT, id, frame }) + "\n", cancel };
 		} catch {
 			cancel();

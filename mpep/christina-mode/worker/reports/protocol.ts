@@ -8,9 +8,31 @@ export const REPORT_ENV = "MPEP_CHRISTINA_REPORT_V2";
 export const REPORT_PROBE = "mpepReportV2";
 export const REPORT_NOTICE = "mpep:christina-report:v2:";
 export const REPORT_PROMPT = REPORT_NOTICE + "prompt";
+// Advertise only inside the authenticated v2 hello and its ready proof.
+export const REPORT_ORIGIN = "subagent-origin-v1";
 
 export type ReportOwner = Pick<ReportIdentity, "storageKey" | "mainSessionId" | "workerId" | "sessionId">;
-export type ReportHello = ReportOwner & { instanceId: string; challenge: string; archive?: string };
+export type ReportHello = ReportOwner & {
+	instanceId: string;
+	challenge: string;
+	archive?: string;
+	origin?: typeof REPORT_ORIGIN;
+};
+export type ReportReady = { ready: true; archive?: string; origin?: typeof REPORT_ORIGIN };
+
+/** A task starts at a witnessed take, not when a report slot is allocated.
+ * Only selectors cross this boundary; never retain an assignment or grant. */
+export type ReportOrigin = Readonly<ReportOwner & {
+	instanceId: string;
+	taskId: string;
+	firstReportId: string;
+}>;
+
+export function reportOrigin(identity: ReportIdentity, taskId: string): ReportOrigin {
+	const { storageKey, mainSessionId, workerId, sessionId, instanceId, reportId } = identity;
+	return Object.freeze({ storageKey, mainSessionId, workerId, sessionId, instanceId, taskId, firstReportId: reportId });
+}
+
 /** The card comes from the parent's WorkerQuestions registration, never
  * from parsing the instruction, an answer string or the last Ask result. */
 export type ReportAnswer = { reportId: string; questionId: string };
@@ -20,6 +42,8 @@ export type ReportInstruction = {
 } & ({ grant: ReportGrant; resume?: never } | { resume: ReportAnswer; grant?: never });
 export type ReportReceipt = { kind: "branch"; challenge: string } | {
 	kind: "unused" | "withdrawn" | "taken";
+	/** Present only on a negotiated take of a new logical task. */
+	taskId?: string;
 	id: string;
 	reportId: string;
 };

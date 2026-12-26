@@ -1,10 +1,12 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { bindSubagentSources } from "../../../shared/subagent-continuation.ts";
 import {
 	COMPACTION_REQUEST, bindNativeSupplement, compactionIdentity, matchesCompaction,
 	type CompactionClaim, type CompactionRequest, type CompactionSignal,
 } from "../../../shared/compaction-request.ts";
 import { bindReportEmission, readReportSignal, type ReportEmissionPort, type ReportSignal } from "../reports/emission.ts";
 import { takeManagedReceiver } from "../reports/managed.ts";
+import { watchReportBranch } from "../reports/ownership.ts";
 import type { WorkerReportReceiver } from "../reports/receiver.ts";
 import { registerQueueWithdrawal } from "./withdrawal.ts";
 import { installWorkerTaskQueue } from "./runtime.ts";
@@ -164,6 +166,36 @@ function bindRequests(
 	};
 }
 
+type Queue = ReturnType<typeof installWorkerTaskQueue>;
+type ReportTarget = NonNullable<ReturnType<Queue["reportSession"]>>;
+
+/** The SDK can share a registry or manager across runners. Resolve every
+ * context through the same live RPC transport, not its idle boolean. */
+function observeOrigins(queue: Queue, target: ReportTarget, ctx: ExtensionContext, remember: (token: object) => boolean) {
+	const session = target.session as unknown as AgentSession;
+	const manager = ctx.sessionManager;
+	const runner = session.extensionRunner;
+	const current = (context: ExtensionContext) => {
+		const live = queue.reportSession(context);
+		return live?.session === target.session && live.agent === target.agent && live.transport === target.transport &&
+			session.extensionRunner === runner && context.sessionManager === manager && session.sessionManager === manager;
+	};
+	if (!runner || !current(ctx)) return;
+	const reader = bindSubagentSources(session, context => current(context) ? session : undefined, remember);
+	if (!reader) return;
+	const branch = watchReportBranch(manager);
+	if (!branch) {
+		reader.dispose();
+		return;
+	}
+	return {
+		read: reader.read,
+		current: (next: ExtensionContext) => current(next) && branch.current(),
+		pin: branch.pin,
+		dispose() { reader.dispose(); branch.dispose(); },
+	};
+}
+
 /** RPC message bodies do not identify the source queue. Tag the original objects
  * in the worker, before their identity disappears at the JSON transport. */
 export function registerWorkerTaskBoundaries(
@@ -178,6 +210,7 @@ export function registerWorkerTaskBoundaries(
 	pi.on("session_start", (_event, ctx) => {
 		// Rebinding the UI does not replace a live reservation. Pi resolves
 		// ctx.ui lazily; the separate withdrawal listener still renews its token.
+		if (receiver?.retains(ctx)) return;
 		receiver?.dispose();
 		receiver = undefined;
 		if (requests?.retains(ctx)) return;
@@ -210,7 +243,11 @@ export function registerWorkerTaskBoundaries(
 				if (!admit) return;
 				reports = bindReportEmission(target, port);
 				port.ready();
-				return { admit, current: () => queue.reportSession(ctx)?.transport === target.transport };
+				return {
+					admit,
+					current: () => queue.reportSession(ctx)?.transport === target.transport,
+					observeSources: remember => observeOrigins(queue, target, ctx, remember),
+				};
 			});
 		} else {
 			const target = ctx.isIdle() && queue.reportSession(ctx);
@@ -248,6 +285,7 @@ export function registerWorkerTaskBoundaries(
 	pi.on("message_start", (event, ctx) => {
 		if (event.message.role !== "user") return;
 		if (!queue.configure(ctx)) {
+			receiver?.unidentified();
 			reports?.unidentifiedDelivery();
 			return;
 		}

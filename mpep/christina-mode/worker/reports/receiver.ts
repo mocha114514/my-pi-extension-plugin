@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { bindSubagentSources } from "../../../shared/subagent-continuation.ts";
 import { withReportFile } from "../../storage/report-files.ts";
 import { mailboxFile, reportIdentity, reportSlotPin, type ReportIdentity } from "../../storage/report-mailbox.ts";
 import type { bindAskHandoff } from "../task-queue/ask-handoff.ts";
 import type { Admit } from "./admission.ts";
 import type { ReportAssignment, ReportEmissionPort } from "./emission.ts";
 import {
-	openFrame, protect, reportBindingKey, REPORT_NOTICE, REPORT_PROBE, REPORT_PROMPT,
-	type ReportHello, type ReportInstruction, type ReportReceipt,
+	openFrame, protect, reportBindingKey, reportOrigin, REPORT_NOTICE, REPORT_ORIGIN, REPORT_PROBE, REPORT_PROMPT,
+	type ReportHello, type ReportInstruction, type ReportOrigin, type ReportReady, type ReportReceipt,
 } from "./protocol.ts";
 import { observeRpcInput } from "./rpc-input.ts";
 
@@ -18,7 +19,16 @@ interface WorkerOwner extends Pick<ReportEmissionPort, "slot" | "entry"> {
 	archive?: string;
 }
 
-type Activation = { admit: Admit; current(): boolean };
+type SourceReader = NonNullable<ReturnType<typeof bindSubagentSources>> & {
+	current(ctx: ExtensionContext): boolean;
+	pin(): () => boolean;
+};
+
+type Activation = {
+	admit: Admit;
+	current(): boolean;
+	observeSources?(remember: (token: object) => boolean): SourceReader | undefined;
+};
 type Delivery = { assignment: ReportAssignment } & (
 	| { kind: "task"; id: string }
 	| { kind: "answer"; questionId: string }
@@ -47,6 +57,10 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		const expiredAskReports = new Set<string>();
 		let active: ReportAssignment | undefined;
 		let currentId: string | undefined;
+		let sealing: ReportIdentity | undefined;
+		let sources: SourceReader | undefined;
+		let origin: { value: ReportOrigin; branch: () => boolean } | undefined;
+		const children = new WeakMap<object, ReportOrigin>();
 		let parked = false;
 		let binding: { hello: ReportHello; key: Buffer; target: Activation } | undefined;
 		let deliveries = new WeakMap<object, Delivery>();
@@ -56,6 +70,15 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		const matches = (identity: ReportIdentity) => identity.sessionId === sessionId && identity.instanceId === instanceId &&
 			identity.workerId === binding?.hello.workerId && identity.storageKey === binding.hello.storageKey &&
 			identity.mainSessionId === binding.hello.mainSessionId;
+
+		// The empty token is minted by the actual subagent tool before its
+		// first await. Never infer its parent from the task at completion.
+		function remember(token: object) {
+			if (!origin || !active || parked || !current() || !origin.branch() ||
+				active.identity.reportId !== origin.value.firstReportId) return false;
+			children.set(token, origin.value);
+			return true;
+		}
 
 		function notify(receipt: ReportReceipt) {
 			if (!binding || closed) return;
@@ -73,7 +96,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			deliveries.delete(message);
 			if (!delivery || !valid() || (delivery.kind !== "task" && delivery.assignment !== active) ||
 				(delivery.kind === "answer" && !holds.answers?.answered(delivery.questionId))) {
-				active = currentId = undefined;
+				active = currentId = sealing = origin = undefined;
 				return;
 			}
 			// A parked Ask can be replaced without another settlement verdict.
@@ -83,7 +106,12 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			currentId = active.identity.reportId;
 			if (delivery.kind === "task") {
 				holds.answers?.beginReport();
-				notify({ kind: "taken", id: delivery.id, reportId: active.identity.reportId });
+				sealing = undefined;
+				const taskId = sources ? randomUUID() : undefined;
+				origin = sources && taskId ? {
+					value: reportOrigin(active.identity, taskId), branch: sources.pin(),
+				} : undefined;
+				notify({ kind: "taken", id: delivery.id, reportId: active.identity.reportId, taskId });
 			}
 			return active;
 		}
@@ -92,7 +120,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			if (negotiated || !input.current() || !valid() || !ctx.isIdle() || ctx.hasPendingMessages()) throw new Error();
 			const hello = openFrame(launch, "open", encoded) as ReportHello;
 			if (hello.sessionId !== sessionId || hello.instanceId !== instanceId || !hello.challenge ||
-				hello.archive !== owner.archive) throw new Error();
+				hello.archive !== owner.archive || (hello.origin !== undefined && hello.origin !== REPORT_ORIGIN)) throw new Error();
 			// Prove the intended slot against local physical storage before
 			// offering anything. The foreground never supplies a directory.
 			reportSlotPin(owner.slot, reportIdentity({ ...hello, reportId: hello.challenge }));
@@ -102,15 +130,35 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				slot: owner.slot, take,
 				// A detached pipe must not prevent a previously admitted worker
 				// from making a durable result. Transport is required on admission.
-				current: id => valid() && matches(id) && id.reportId === currentId,
-				verdict(_id, boundary, outcome) {
+				current(id) {
+					if (!valid() || !matches(id)) return false;
+					// finish() checks this same object once more immediately before
+					// sealing. The retired report ID is not a reusable write cursor.
+					if (sealing === id) {
+						sealing = undefined;
+						return true;
+					}
+					return id.reportId === currentId;
+				},
+				verdict(id, boundary, outcome) {
 					// Same precedence as WorkerActivity.recordSettlement and
 					// handleTaskBoundary: never turn unanswered text into output.
 					// A confirmed abort stops a reservation; an error also ends Ask.
 					const waiting = (holds.compaction() && outcome !== "aborted") ||
 						(outcome === "completed" && holds.answers?.unanswered);
 					parked = !!waiting && boundary === "settled";
-					if (!parked) retireAssignment();
+					if (!parked) {
+						if (sources && id.reportId === currentId) {
+							currentId = undefined;
+							sealing = waiting ? undefined : id;
+							// No candidate may mean no final current() call. Never
+							// carry that exception beyond synchronous publication.
+							if (sealing) queueMicrotask(() => {
+								if (sealing === id) sealing = undefined;
+							});
+						}
+						retireAssignment();
+					}
 					return waiting ? "waiting" : "terminal";
 				},
 				entry: owner.entry,
@@ -119,7 +167,12 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			if (!protectedOutput || !target || !target.current()) throw new Error();
 			binding = { hello, key, target };
 			negotiated = true;
-			return protect(key, "ready:" + id, { ready: true, archive: owner.archive });
+			const proof: ReportReady = { ready: true, archive: owner.archive };
+			if (hello.origin === REPORT_ORIGIN && owner.archive) {
+				sources = target.observeSources?.(remember);
+				if (sources) proof.origin = REPORT_ORIGIN;
+			}
+			return protect(key, "ready:" + id, proof);
 		}
 
 		function dispatch(id: string, frame: unknown, forward: (line: string) => void) {
@@ -212,9 +265,24 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				(command.type === "prompt" && command.streamingBehavior !== undefined));
 		});
 		return {
+			/** Retired means no live assignment here. Only a successful claim
+			 * at the original foreground can independently prove settlement. */
+			readOrigin(guard: object) {
+				try {
+					if (!sources || !origin || !current() || !origin.branch()) return;
+					const child = sources.read(guard);
+					if (!child || children.get(child.token) !== origin.value) return;
+					return Object.freeze({ origin: origin.value, child, active: !!active });
+				} catch { return; }
+			},
+			retains(next: ExtensionContext) {
+				try { return !!sources && current() && sources.current(next); }
+				catch { return false; }
+			},
+			unidentified() { origin = undefined; },
 			branch() {
 				if (!binding || closed) return;
-				active = currentId = undefined;
+				active = currentId = sealing = origin = undefined;
 				expiredAskReports.clear();
 				parked = false;
 				deliveries = new WeakMap();
@@ -250,8 +318,10 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			},
 			dispose() {
 				closed = true;
-				active = binding = currentId = undefined;
+				active = binding = currentId = sealing = origin = undefined;
 				detach();
+				sources?.dispose();
+				sources = undefined;
 			},
 		};
 	}

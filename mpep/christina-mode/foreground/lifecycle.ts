@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createRequire } from "node:module";
+import { AgentSession, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerSigintCleanup } from "../../shared/sigint.ts";
 import { ReportInbox } from "../storage/report-handoff.ts";
 import { FleetSession } from "./fleet-session.ts";
@@ -8,6 +9,8 @@ import type { ChristinaNoticeEvent } from "../protocol.ts";
 import { ReloadWatch } from "./reload-watch.ts";
 import { cleanupPreservedEphemeralWorkerDir, recordEphemeralRosterCleanupOnExit } from "../worker/session/ephemeral-cleanup.ts";
 import type { ChristinaWorkerManager } from "../worker/manager.ts";
+import { inspectPiRuntime } from "../worker/launch/pi-runtime.ts";
+import { watchReportBranch } from "../worker/reports/ownership.ts";
 
 export const LAUNCH_CWD = process.cwd();
 const RETIRING_SLOT = Symbol.for("mpep.christina-mode.retiring.v1");
@@ -27,6 +30,11 @@ export interface ForegroundOwner {
 	validityTimer?: ReturnType<typeof setInterval>;
 	onInvalidated?: (reason: "pause" | "exit") => void;
 	reloadWatch?: ReloadWatch;
+	originWatch?: {
+		session: WeakRef<AgentSession>;
+		runner: WeakRef<AgentSession["extensionRunner"]>;
+		branch: NonNullable<ReturnType<typeof watchReportBranch>>;
+	};
 	activation?: { persistEntry: boolean; key?: string };
 }
 
@@ -93,6 +101,53 @@ export function matchesForeground(owner: ForegroundOwner, manager: ForegroundOwn
 		(!owner.storageKey || owner.storageKey === foregroundStorageKey(manager));
 }
 
+/** Resolve the exact SDK session as in ReportDelivery. The value of isIdle
+ * is irrelevant. The synchronous getter is restored before any callback. */
+function originSession(ctx: ExtensionContext): AgentSession | undefined {
+	function probe(proto: object) {
+		const descriptor = Object.getOwnPropertyDescriptor(proto, "isIdle");
+		const read = descriptor?.get;
+		if (!descriptor?.configurable || !read) return;
+		let found: AgentSession | undefined;
+		Object.defineProperty(proto, "isIdle", {
+			...descriptor,
+			get(this: AgentSession) {
+				if (this.sessionManager === ctx.sessionManager) found = this;
+				return read.call(this);
+			},
+		});
+		try { ctx.isIdle(); }
+		finally { Object.defineProperty(proto, "isIdle", descriptor); }
+		return found;
+	}
+	try {
+		const session = probe(AgentSession.prototype);
+		if (session) return session;
+		const cli = inspectPiRuntime().activeCli;
+		if (cli?.bundle) return probe(createRequire(cli.file)("./index.js").AgentSession.prototype);
+	} catch { /* No origin without an exact runner witness. */ }
+}
+
+function captureOriginBranch(owner: ForegroundOwner) {
+	if (!owner.context || !owner.runtime) return;
+	if (!owner.originWatch) {
+		const session = originSession(owner.context);
+		if (!session?.extensionRunner || session.sessionManager !== owner.sessionManager) return;
+		const branch = watchReportBranch(owner.sessionManager);
+		if (!branch) return;
+		owner.originWatch = {
+			session: new WeakRef(session), runner: new WeakRef(session.extensionRunner), branch,
+		};
+	}
+	const watch = owner.originWatch;
+	const sameBranch = watch.branch.pin();
+	return () => {
+		const session = watch.session.deref();
+		return owner.originWatch === watch && !!session && session.sessionManager === owner.sessionManager &&
+			!!session.extensionRunner && session.extensionRunner === watch.runner.deref() && sameBranch();
+	};
+}
+
 /** Bind future launches to the original foreground, not its current UI. */
 export function prepareFleetReports(): ReportInbox {
 	const state = getSharedLifecycle();
@@ -112,7 +167,10 @@ export function prepareFleetReports(): ReportInbox {
 		owner.context.sessionManager === sessionManager;
 	if (!current() || !attached()) throw new Error("Inactive report owner.");
 	const inbox = new ReportInbox(store, { mainSessionId, storageKey });
-	return fleet.prepareReports({ store, inbox, mainSessionId, mainSessionFile, storageKey, current, attached });
+	return fleet.prepareReports({
+		store, inbox, mainSessionId, mainSessionFile, storageKey, current, attached,
+		captureOriginBranch: () => captureOriginBranch(owner),
+	});
 }
 
 function ephemeralToken(manager: ForegroundOwner["sessionManager"], sessionId: string): string | undefined {
@@ -196,6 +254,17 @@ export function claimForeground(ctx: ExtensionContext, runtime: symbol, reload: 
 	}
 	if (owner) {
 		if (owner.runtime !== runtime && (!reload || owner.runtime !== undefined)) return undefined;
+		// Only the original session's explicit hot handoff can renew a runner.
+		// Merely sharing its manager, header or path is not a handoff.
+		const watch = owner.originWatch;
+		if (watch) {
+			const session = originSession(ctx);
+			if (!session?.extensionRunner || session !== watch.session.deref() ||
+				(session.extensionRunner !== watch.runner.deref() && (owner.runtime || !reload))) {
+				watch.branch.dispose();
+				owner.originWatch = undefined;
+			} else watch.runner = new WeakRef(session.extensionRunner);
+		}
 		owner.runtime = runtime;
 		observeForeground(owner, ctx);
 		return owner;
@@ -221,6 +290,8 @@ export function releaseForeground(owner: ForegroundOwner): void {
 	const state = getSharedLifecycle();
 	if (state.owner !== owner) return;
 	owner.runtime = undefined;
+	owner.originWatch?.branch.dispose();
+	owner.originWatch = undefined;
 	clearForegroundObservation(owner);
 	owner.reloadWatch?.finish();
 	owner.reloadWatch = undefined;
