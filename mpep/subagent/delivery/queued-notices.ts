@@ -6,6 +6,8 @@ const DISCARDED = "mpep-subagent-discarded";
 
 export interface SubagentNoticeGuard {
 	key: string;
+	/** Keep checking this guard after enqueue until the first accepted model request. */
+	recheckOnDelivery?: boolean;
 	isLive(): boolean;
 }
 
@@ -13,11 +15,12 @@ export type Notice = { content: string; guard?: SubagentNoticeGuard };
 type Message = ContextEvent["messages"][number];
 type Custom = Extract<Message, { role: "custom" }>;
 
-// Only the dispatcher's delivery keys opt in. Other wakes can share the same
-// FIFO item, but their own protocols still decide when they are delivered.
-function dispatchRows(notices: Notice[]): Notice[] | undefined {
-	if (!notices.some(row => row.guard?.key.startsWith("delivery:"))) return;
-	return notices.map(row => row.guard?.key.startsWith("delivery:") ? row : { content: row.content });
+// Dispatcher rows and explicitly opted-in wakes share delivery checks. Other
+// guards only govern batching and recovery, even in the same FIFO item.
+function deliveryRows(notices: Notice[]): Notice[] | undefined {
+	const tracked = ({ guard }: Notice) => guard && (guard.recheckOnDelivery || guard.key.startsWith("delivery:"));
+	if (!notices.some(tracked)) return;
+	return notices.map(row => tracked(row) ? row : { content: row.content });
 }
 
 function text(rows: Notice[]): string {
@@ -39,7 +42,7 @@ export class QueuedNotices {
 	private recovery?: { id: string; rows: Notice[] };
 
 	track(ticket: object, notices: Notice[]): void {
-		const rows = dispatchRows(notices);
+		const rows = deliveryRows(notices);
 		if (rows) this.queued.set(ticket, { lifetime: this.lifetime, rows });
 	}
 
@@ -75,7 +78,7 @@ export class QueuedNotices {
 			if (visible) result?.push(visible);
 		}
 		if (missing?.length) {
-			const rows = dispatchRows(missing);
+			const rows = deliveryRows(missing);
 			if (rows) this.recovery = { id: randomUUID(), rows };
 			result ??= messages.slice();
 			result.push({

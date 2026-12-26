@@ -379,6 +379,7 @@ export class DeleteApprovalBroker {
 
 	private wakeSupervisor(entry: PendingEntry, recovered = false): void {
 		const { requestId, instanceId } = entry.data;
+		// A temporary ownership retry keeps the same pending entry and its wake live.
 		const isLive = () => this.pending.get(requestId) === entry;
 		if (!isLive()) return;
 		try {
@@ -387,7 +388,7 @@ export class DeleteApprovalBroker {
 				(recovered ? "Ownership could be verified again. " : "") +
 				`Inspect the full request with subagent_delete_approval({ action: "list", requestId: "${requestId}" }). ` +
 				"Decide only after ownership is verified. The child waits without an approval timeout.",
-				{ key: requestId, isLive },
+				{ key: requestId, isLive, recheckOnDelivery: true },
 			);
 		} catch {
 			// A wake-up failure must not grant or expire the pending request.

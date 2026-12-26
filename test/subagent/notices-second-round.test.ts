@@ -78,12 +78,27 @@ function noticeRunner(events = noticeBus(), owner?: ExtensionContext) {
 		},
 	};
 	const emit = (type: string, fields = {}) => listeners.get(type)?.({ type, ...fields });
+	const deliver = (index: number) => {
+		const message = { role: "custom", ...messages[index] };
+		emit("message_start", { message });
+		return message;
+	};
 	return {
 		...installSubagentNotices(pi as unknown as ExtensionAPI, () => ({ isIdle: () => idle, sessionManager, modelRegistry: owner?.modelRegistry })),
 		request: () => ({ sessionManager, sessionId: sessionManager.getSessionId() }),
 		sent,
 		emit,
-		deliver(index: number) { emit("message_start", { message: { role: "custom", ...messages[index] } }); },
+		deliver,
+		consume(index: number) {
+			const message = deliver(index);
+			const result = emit("message_end", { message }) as { message: object } | undefined;
+			return result?.message ?? message;
+		},
+		project(phase: "context" | "context_with_system", history: object[]) {
+			const messages = structuredClone(history);
+			const result = emit(phase, { messages }) as { messages: object[] } | undefined;
+			return result?.messages ?? messages;
+		},
 		assistantEnd(stopReason = "stop") { emit("message_end", { message: { role: "assistant", stopReason } }); },
 		context() {
 			const result = emit("context", { messages: [] }) as { messages: Array<{ content: string }> } | undefined;
@@ -323,6 +338,65 @@ test("compaction batches one live approval wake and drops notices answered or ca
 	assert.match(batch.content, /Ownership could be verified again/);
 	assert.ok(batch.content.includes("regular completion"));
 	assert.ok(!batch.content.includes(decided) && !batch.content.includes(cancelled));
+});
+
+test("a revoked approval leaves no model reminder when its FIFO ticket is consumed", () => {
+	const runner = noticeRunner();
+	const approvals = pendingApprovals(runner.queue);
+	runner.setIdle(false);
+	approvals.request("withdrawn");
+	assert.equal(runner.sent.length, 1);
+	approvals.cancel("withdrawn");
+	assert.deepEqual(runner.project("context", [runner.consume(0)]), []);
+});
+
+test("a mixed FIFO batch keeps unverified approvals and unrelated rows in order through first delivery", () => {
+	const runner = noticeRunner();
+	const approvals = pendingApprovals(runner.queue);
+	runner.setIdle(false);
+	runner.startRequest();
+	approvals.request("withdrawn");
+	runner.queue("completion", { key: "delivery:fixture", isLive: () => true });
+	const replies = approvals.request("pending");
+	let batching = true;
+	runner.queue("unrelated", { key: "other-route", isLive: () => batching });
+	runner.queue("plain");
+	runner.endRequest("request", false);
+	assert.equal(runner.sent.length, 1);
+	const [withdrawn, retained] = approvals.broker.list();
+	const lines = runner.sent[0].content.split("\n");
+	assert.ok(lines[0].includes(withdrawn.requestId));
+	assert.ok(lines[2].includes(retained.requestId));
+
+	batching = false;
+	approvals.setOwnership("retry");
+	approvals.cancel("withdrawn");
+	assert.equal(approvals.broker.list(retained.requestId)[0].ownership, "retry");
+	const history = [runner.consume(0)];
+	const first = runner.project("context", history);
+	const final = runner.project("context_with_system", first);
+	const content = ["completion", lines[2], "unrelated", "plain"].join("\n");
+	assert.deepEqual(final, [{ ...history[0], content }]);
+	assert.deepEqual(replies, []);
+	runner.assistantEnd();
+
+	approvals.cancel("pending");
+	assert.deepEqual(runner.project("context", history), final, "do not retract delivered history");
+	assert.equal(runner.sent.length, 1);
+});
+
+test("an approval revoked between context hooks stays out of this and later requests", () => {
+	const runner = noticeRunner();
+	const approvals = pendingApprovals(runner.queue);
+	runner.setIdle(false);
+	approvals.request("late");
+	const history = [runner.consume(0)];
+	const first = runner.project("context", history);
+	assert.deepEqual(first, history);
+	approvals.cancel("late");
+	assert.deepEqual(runner.project("context_with_system", first), []);
+	runner.assistantEnd();
+	assert.deepEqual(runner.project("context", history), []);
 });
 
 test("Esc and plain dequeue recover a missing steer once, without ringing the doorbell again", () => {
