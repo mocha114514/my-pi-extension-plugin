@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { createFauxCore, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import {
+	createFauxCore, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore, InMemoryModelsStore,
+} from "@earendil-works/pi-ai";
 import {
 	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
 	type ExtensionUIContext, type SessionBoundaryDraft,
@@ -21,11 +23,13 @@ type Edit = "queued" | "delivered" | "closing source" | "ordinary cut";
 
 /** Use Pi's own tool execution, boundary drafts, tree and FIFO. The only
  * synthetic inputs are local confirmations and the in-memory model replies. */
-async function exercise(t: TestContext, edit: Edit) {
+async function collect(t: TestContext, edit: Edit | "none" | "formal", keepRecentTokens?: number) {
 	const cwd = tmpdir();
 	const agentDir = join(cwd, `ask-provenance-${randomUUID()}`);
 	const manager = SessionManager.inMemory(cwd);
-	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+	const settingsManager = SettingsManager.inMemory({
+		compaction: { enabled: false, keepRecentTokens }, retry: { enabled: false },
+	});
 	const errors: string[] = [];
 	const requests: string[] = [];
 	let view!: { read(): readonly AskCard[]; confirm(id: string, answer: string): void };
@@ -51,11 +55,12 @@ async function exercise(t: TestContext, edit: Edit) {
 					source = event.toolResultEntryIds[edit === "closing source" ? 0 : 1];
 					if (edit !== "queued") return;
 				}
-				assert.ok(source);
+				if (!source) return; // The optional turn preceding a split compaction.
+				edited = true;
+				if (edit === "none") return;
 				const draft: SessionBoundaryDraft = edit === "ordinary cut"
 					? { type: "compaction", summary: "ordinary context cut", firstKeptEntryId: formal()!.id }
-					: { type: "context_edit", targetId: source, replacement: null };
-				edited = true;
+					: { type: "context_edit", targetId: edit === "formal" ? formal()!.id : source, replacement: null };
 				return { entries: [...event.entries, draft] };
 			});
 		}],
@@ -65,7 +70,8 @@ async function exercise(t: TestContext, edit: Edit) {
 	assert.deepEqual(inline.errors, []);
 	extensions.extensions.push(...inline.extensions);
 	const modelRuntime = await ModelRuntime.create({
-		credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
+		credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null,
+		refreshOnCreate: false, allowModelNetwork: false,
 	});
 	const faux = createFauxCore({});
 	t.mock.method(modelRuntime, "hasConfiguredAuth", (provider: string) => provider === faux.provider);
@@ -80,6 +86,12 @@ async function exercise(t: TestContext, edit: Edit) {
 		await modelRuntime.dispose();
 	});
 	await session.bindExtensions({ mode: "tui", uiContext: {} as ExtensionUIContext, onError: e => errors.push(e.error) });
+	let starts = 0;
+	session.subscribe(event => { if (event.type === "agent_start") starts++; });
+	if (keepRecentTokens !== undefined) {
+		faux.setResponses([fauxAssistantMessage("prior answer")]);
+		await session.prompt("prior user text");
+	}
 	faux.setResponses([fauxAssistantMessage(questions.map(question => fauxToolCall("ask", { question })), { stopReason: "toolUse" })]);
 	for (let i = 0; i < 6; i++) {
 		faux.appendResponses([ctx => {
@@ -91,6 +103,11 @@ async function exercise(t: TestContext, edit: Edit) {
 	assert.deepEqual(errors, []);
 	assert.ok(edited && source);
 	assert.equal(requests.length, 1);
+	return { session, manager, requests, errors, source, formal, starts: () => starts };
+}
+
+async function exercise(t: TestContext, edit: Edit) {
+	const { session, manager, requests, errors, source, formal } = await collect(t, edit);
 	const path = manager.getBranch();
 	const receipt = manager.getEntry(source);
 	assert.ok(receipt?.type === "message" && receipt.message.role === "toolResult" && receipt.message.toolName === "ask");
@@ -144,6 +161,61 @@ async function localBatch(t: TestContext, stage: "formal" | "held" | "queued") {
 }
 
 const survivors = [answers[0], answers[2]];
+
+for (const side of ["history", "prefix", "tail"] as const) {
+	const edits = ["none", "delivered", "formal"] as const;
+	for (const edit of side === "history" ? [...edits, "ordinary cut"] as const : edits) {
+		test(`Ask provenance: compact ${side}, ${edit}`, async t => {
+			const keepRecentTokens = side === "prefix" ? 1 : 10;
+			const { session, manager, requests, errors, source, formal, starts } = await collect(t, edit, keepRecentTokens);
+			const saved = structuredClone(formal());
+			assert.ok(saved?.type === "custom_message");
+			assert.deepEqual(selected(requests[0]), answers);
+			assert.deepEqual(selected(String(saved.content)), answers);
+			const expected = edit === "formal" ? [] : edit === "delivered" ? survivors : answers;
+			if (edit === "delivered" || edit === "formal") {
+				const target = edit === "formal" ? saved.id : source;
+				assert.ok(manager.getBranch().some(e => e.type === "context_edit" && e.targetId === target && e.replacement === null));
+			}
+			if (edit === "ordinary cut") {
+				// The prior cut kept the answer but excluded all its tool results.
+				const { messages } = manager.buildSessionProjection();
+				assert.ok(!messages.some(m => m.role === "toolResult" && m.toolName === "ask"));
+			}
+			if (side === "history") {
+				// Keep the final task, not the answer turn.
+				await session.prompt("neutral separator");
+				await session.prompt("retained new task. ".repeat(6));
+				assert.deepEqual(selected(requests.at(-1)!), expected);
+			}
+
+			const branch = structuredClone(manager.getBranch());
+			const offset = requests.length;
+			const before = starts();
+			await session.compact();
+			assert.equal(starts(), before);
+			assert.deepEqual(manager.getBranch().slice(0, branch.length), branch);
+			// Inspect the actual serialized model inputs, not the preparation arrays.
+			const summaries = requests.slice(offset);
+			assert.ok(summaries.length);
+			for (const input of summaries) {
+				const kind = input.includes("# Conversation") ? "prefix" : "history";
+				if (kind === "history") assert.match(input, /<conversation>/);
+				const rows = side === kind ? expected : [];
+				assert.deepEqual(selected(input), rows, kind);
+				assert.equal(input.includes("[User]: Answers from the local user"), rows.length > 0);
+			}
+			if (side !== "tail" && expected.length) assert.deepEqual(summaries.flatMap(selected), expected);
+			await session.prompt("continue");
+			assert.deepEqual(selected(requests.at(-1)!), side === "tail" ? expected : []);
+			assert.equal(starts(), before + 1);
+			assert.deepEqual(formal(), saved);
+			const extra = manager.getBranch().slice(branch.length);
+			assert.ok(!extra.some(e => e.type === "custom" || e.type === "custom_message"));
+			assert.deepEqual(errors, []);
+		});
+	}
+}
 
 test("Ask provenance: a held batch is checked before release, not merely on replay", async t => {
 	const { h, sources } = await localBatch(t, "held");

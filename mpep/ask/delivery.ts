@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ContextEvent, ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import type { ChildAsk } from "../shared/ask.ts";
 import type { CompactionHandoff, CompactionRequest } from "../shared/compaction-request.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
@@ -23,6 +23,58 @@ function answerNotice({ confirmationId, answers }: AnswerBatch): Notice {
 		// Pi shares these mutable details with the FIFO. Keep the evidence private.
 		details: { source: "user", answers: answers.map(row => ({ ...row })), confirmationId },
 	};
+}
+
+type AnswerEvidence = Pick<AskHistory, "match">;
+
+function isLocalAnswer(message: Message): message is Extract<Message, { role: "custom" }> & { customType: typeof ANSWERS } {
+	return message.role === "custom" && message.customType === ANSWERS;
+}
+
+/** Only prune our own rendered payload. A content edit must never be
+ * undone by regenerating the saved answers from private metadata. */
+function checkedAnswer<T extends { content: unknown; details?: unknown }>(history: AnswerEvidence, message: T) {
+	const match = history.match(message.details);
+	if (!match || message.content !== answerContent(match.original)) return;
+	const pruned = match.original.length !== match.batch.answers.length;
+	return {
+		message: pruned ? { ...message, ...answerNotice(match.batch) } : message,
+		complete: match.complete,
+	};
+}
+
+/** Only validate messages already present. A summary must never recover mail,
+ * acknowledge a projection or advance the delivery state of a normal turn. */
+function filterAnswers(
+	messages: Message[],
+	history: AnswerEvidence | undefined,
+	omit?: (message: Message) => boolean,
+) {
+	const present = new Map<string, { index: number; complete: boolean }>();
+	const visible: (Message | undefined)[] = [];
+	let pruned = false;
+	for (const message of messages) {
+		if (omit?.(message)) continue;
+		// Legacy formal messages have no private routing metadata.
+		const id = history && isLocalAnswer(message) && confirmationId(message.details);
+		if (!id) {
+			visible.push(message);
+			continue;
+		}
+		const prior = present.get(id);
+		if (prior?.complete) continue;
+		const checked = checkedAnswer(history, message);
+		if (!checked || (prior && !checked.complete)) continue;
+		// Keep the complete record at its own position, not the position of
+		// an earlier partial copy with the same closing ID.
+		if (prior) visible[prior.index] = undefined;
+		present.set(id, { index: visible.length, complete: checked.complete });
+		pruned ||= !!prior || checked.message !== message;
+		visible.push(checked.message);
+	}
+	const filtered = pruned || visible.length !== messages.length
+		? visible.filter(message => message !== undefined) : messages;
+	return { messages: filtered, present };
 }
 
 function childId(message: Message): string | undefined {
@@ -85,18 +137,6 @@ export class AskDelivery {
 		if (!this.held.size) this.stopProbe();
 	}
 
-	/** Only prune our own rendered payload. A content edit must never be
-	 * undone by regenerating the saved answers from private metadata. */
-	private checkedAnswer<T extends { content: unknown; details?: unknown }>(message: T) {
-		const match = this.history.match(message.details);
-		if (!match || message.content !== answerContent(match.original)) return;
-		const pruned = match.original.length !== match.batch.answers.length;
-		return {
-			message: pruned ? { ...message, ...answerNotice(match.batch) } : message,
-			complete: match.complete,
-		};
-	}
-
 	/** A stale steer cannot be removed individually from Pi's FIFO. Redact
 	 * before Pi persists it on the wrong branch, and omit the empty marker. */
 	guardAnswer(message: Message) {
@@ -117,7 +157,7 @@ export class AskDelivery {
 			// Until message_end the FIFO still owns this delivery. The next
 			// context will see the formal record or recover a failed append.
 			this.live.delete(id);
-			const checked = this.checkedAnswer(message)?.message;
+			const checked = checkedAnswer(this.history, message)?.message;
 			if (checked === message) return;
 			if (checked) return { message: checked };
 		}
@@ -133,7 +173,7 @@ export class AskDelivery {
 			}
 			const held = this.held.get(key);
 			if (!held) continue;
-			const checked = this.checkedAnswer(held);
+			const checked = checkedAnswer(this.history, held);
 			if (checked) this.held.set(key, checked.message);
 			else this.forget(id);
 		}
@@ -165,7 +205,16 @@ export class AskDelivery {
 	}
 
 	beforeTree(): void { this.navigating = true; }
-	beforeCompact(): void { this.compacting = true; }
+
+	beforeCompact({ preparation, branchEntries }: SessionBeforeCompactEvent): void {
+		this.compacting = true;
+		if (!preparation || !this.history.active) return;
+		const { messagesToSummarize, turnPrefixMessages } = preparation;
+		if (!messagesToSummarize.some(isLocalAnswer) && !turnPrefixMessages.some(isLocalAnswer)) return;
+		const evidence = this.history.answerEvidence(branchEntries);
+		preparation.messagesToSummarize = filterAnswers(messagesToSummarize, evidence).messages;
+		preparation.turnPrefixMessages = filterAnswers(turnPrefixMessages, evidence).messages;
+	}
 
 	treeReady(): void {
 		this.navigating = false;
@@ -398,29 +447,11 @@ export class AskDelivery {
 		this.projectedRun = undefined;
 		this.syncLocal();
 		this.settleProjection();
-		const present = new Map<string, { index: number; complete: boolean }>();
-		const visible: (Message | undefined)[] = [];
-		let pruned = false;
-		for (const message of messages) {
-			if (message.role === "custom" && (message.customType === DISCARDED || this.isWithdrawn(message))) continue;
-			// Legacy formal messages have no private routing metadata.
-			const id = message.role === "custom" && message.customType === ANSWERS &&
-				this.history.active && confirmationId(message.details);
-			if (!id) {
-				visible.push(message);
-				continue;
-			}
-			const prior = present.get(id);
-			if (prior?.complete) continue;
-			const checked = this.checkedAnswer(message);
-			if (!checked || (prior && !checked.complete)) continue;
-			// Keep the complete record at its own position, not the position of
-			// an earlier partial copy with the same closing ID.
-			if (prior) visible[prior.index] = undefined;
-			present.set(id, { index: visible.length, complete: checked.complete });
-			pruned ||= !!prior || checked.message !== message;
-			visible.push(checked.message);
-		}
+		const { messages: visible, present } = filterAnswers(
+			messages,
+			this.history.active ? this.history : undefined,
+			message => message.role === "custom" && (message.customType === DISCARDED || this.isWithdrawn(message)),
+		);
 		const missing = this.steers.projectMissing();
 		const bridged = this.bridgeCompaction();
 		// Recovered batches bypass sendMessage entirely. Live batches still
@@ -433,7 +464,7 @@ export class AskDelivery {
 		for (const notice of [...missing, ...bridged]) {
 			const id = confirmationId(notice.details);
 			if (id && (!this.history.undelivered.has(id) || present.has(id) || this.projected.has(id))) continue;
-			const checked = id ? this.checkedAnswer(notice)?.message : notice;
+			const checked = id ? checkedAnswer(this.history, notice)?.message : notice;
 			if (!checked) {
 				if (id) this.forget(id);
 				continue;
@@ -444,8 +475,8 @@ export class AskDelivery {
 			if (child) this.awaitingStart.delete(child);
 			recovered.push(message);
 		}
-		if (!pruned && !recovered.length && visible.length === messages.length) return;
-		return { messages: visible.filter(message => message !== undefined).concat(recovered) };
+		if (visible === messages && !recovered.length) return;
+		return { messages: visible.concat(recovered) };
 	}
 
 	clear(): void {

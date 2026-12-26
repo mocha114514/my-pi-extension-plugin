@@ -204,7 +204,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 			}
 			current.widget?.changed();
 		}),
-		pi.on("session_before_compact", (_event, ctx) => delivery(ctx)?.beforeCompact()),
+		pi.on("session_before_compact", (event, ctx) => delivery(ctx)?.beforeCompact(event)),
 		pi.on("session_compact", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, event.willRetry)),
 		pi.on("session_compact_failed", (event, ctx) => delivery(ctx)?.compactEnded(event.reason, false)),
 		pi.on("before_agent_start", (event, ctx) => {

@@ -308,6 +308,16 @@ export class AskHistory {
 		}
 	}
 
+	/** Compaction can follow an edit before the next ordinary context sync.
+	 * Replay the full path Pi used for the cut, not either summary slice.
+	 * Keep pending questions, delivery receipts and the live cursor untouched. */
+	answerEvidence(path: SessionEntry[]): Pick<AskHistory, "match"> {
+		if (this.leaf === path.at(-1)?.id) return this;
+		const snapshot = new AskHistory(this.pi, this.manager);
+		snapshot.applyPath(path);
+		return snapshot;
+	}
+
 	/** The closing ID locates the confirmations; it never authenticates a row.
 	 * Only filter the supplied rows. Do not fill gaps or substitute another
 	 * answer for the same question. A partial match is not a batch receipt. */
