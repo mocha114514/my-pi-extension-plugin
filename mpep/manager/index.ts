@@ -37,12 +37,31 @@ function display(item: RegistryItem): { name: string; desc: string } {
 	return id ? { name: t(`plugin.${id}.name`), desc: t(`plugin.${id}.desc`) } : item;
 }
 
+// Only failures at the preferences boundary should become Pi command errors.
+// Do not forward filesystem paths or fragments from a JSON parser to RPC clients.
+class ManagerConfigError extends Error {}
+
+function accessConfig<Args extends unknown[], Result>(
+	ctx: ExtensionCommandContext,
+	operation: (...args: Args) => Result,
+	...args: Args
+): Result {
+	try {
+		return operation(...args);
+	} catch (error) {
+		if (ctx.mode === "rpc" || !ctx.hasUI) {
+			throw new ManagerConfigError(`${t("manager.title")}: ${operation.name}`);
+		}
+		throw error;
+	}
+}
+
 async function handleManagerCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
 	const trimmedArgs = (args || "").trim();
 	const subArgs = trimmedArgs ? trimmedArgs.split(/\s+/) : [];
 	const subCommand = subArgs[0]?.toLowerCase();
 
-	const items = loadRegistry();
+	const items = accessConfig(ctx, loadRegistry);
 	if (items.length === 0) {
 		ctx.ui.notify(t("manager.missingRegistry"), "error");
 		return;
@@ -68,8 +87,11 @@ async function handleManagerCommand(args: string, ctx: ExtensionCommandContext):
 			return;
 		}
 		target.enabled = subCommand === "enable";
-		writePluginStates({ [target.id]: target.enabled });
-		ctx.ui.notify(t("manager.toggled", { state: t(target.enabled ? "manager.enabled" : "manager.disabled"), name: display(target).name }), "info");
+		accessConfig(ctx, writePluginStates, { [target.id]: target.enabled });
+		const state = t(target.enabled ? "manager.enabled" : "manager.disabled");
+		const { name } = display(target);
+		// Only the interactive editor handles /reload; RPC would submit it as a prompt.
+		ctx.ui.notify(ctx.mode === "rpc" ? `[${name}] ${state}` : t("manager.toggled", { state, name }), "info");
 		return;
 	}
 
@@ -125,6 +147,7 @@ export default function managerExtension(pi: ExtensionAPI) {
 			try {
 				await handleManagerCommand(args, ctx);
 			} catch (error) {
+				if (error instanceof ManagerConfigError) throw error;
 				ctx.ui.notify(t("manager.saveFailed", { error: error instanceof Error ? error.message : String(error) }), "error");
 			}
 		},
