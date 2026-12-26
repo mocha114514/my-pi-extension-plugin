@@ -84,7 +84,7 @@ for (const response of [
 	});
 }
 
-test("a foreground reading the complete suffix during producer sync cannot unlink the file out from under it", t => {
+for (const fastAck of [false, true]) test(`foreground collection during producer sync (immediate ACK: ${fastAck})`, t => {
 	const f = fixture(t);
 	const { id, grant, file } = f.register();
 	const text = "concurrent 🧪".repeat(20_000);
@@ -97,6 +97,7 @@ test("a foreground reading the complete suffix during producer sync cannot unlin
 		if (armed) {
 			armed = false;
 			event = cold.inbox.receive(id, format);
+			if (fastAck && event) cold.inbox.acknowledgeEvent("w1", event.id);
 		}
 		sync(fd);
 	});
@@ -104,12 +105,28 @@ test("a foreground reading the complete suffix during producer sync cannot unlin
 	try { handle.confirm(id, decision); }
 	finally { cut.mock.restore(); syncBuiltinESMExports(); }
 	assert.ok(event);
-	assert.deepEqual(cold.inbox.receive(id, unexpected), event);
-	assert.ok(fs.existsSync(file));
+	assert.deepEqual(cold.inbox.receive(id, unexpected), fastAck ? undefined : event);
+	assert.equal(fs.existsSync(file), !fastAck);
 	cold.inbox.acknowledge(id);
 	assert.equal(fs.existsSync(file), false);
 	assert.equal(cold.outputs.getOutput("w1", JSON.parse(event.message).outputId)?.text, text);
 	assert.deepEqual(cold.unread.list("w1"), [event]);
+});
+
+test("ordinary unlink during terminal sync is not an acknowledgment", t => {
+	const f = fixture(t);
+	const { id, grant, file } = f.register();
+	const handle = stageReportCandidate(f.slot, grant, id, answer);
+	const sync = fs.fsyncSync;
+	const cut = t.mock.method(fs, "fsyncSync", (fd: number) => {
+		fs.unlinkSync(file);
+		sync(fd);
+	});
+	syncBuiltinESMExports();
+	try { assert.throws(() => handle.confirm(id, decision), /unsafe report storage|identity changed/); }
+	finally { cut.mock.restore(); syncBuiltinESMExports(); }
+	assert.deepEqual(f.inbox.identity(id.reportId), id);
+	assert.deepEqual(f.unread.list("w1"), []);
 });
 
 test("a separate, replayable verdict reuses one inline body and the existing receipt/cleanup path", t => {

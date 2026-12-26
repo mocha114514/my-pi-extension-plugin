@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { workerOrdinal } from "../paths.ts";
 import { sanitizeControlText } from "../worker/types.ts";
-import { decodeReport, reportBytes, reportPin, statReportPath, withReportFile } from "./report-files.ts";
+import { decodeReport, publishedSize, reportBytes, reportPin, statReportPath, withReportFile } from "./report-files.ts";
 import { readReportEntry, type ReportEntry, type ReportReference, type ReportTranscript } from "./report-source.ts";
 
 /** One foreground-issued reportId per logical task, not per provider attempt.
@@ -150,14 +150,14 @@ export function publishReport(
 		const bytes = Buffer.from(`${seal(grant, payload)}\n${payload}`);
 		if (stop && size && reportBytes(fd, 0, 1).toString() === "C") {
 			requireRetired(fd, size, grant);
-			return writeAndVerify(fd, 0, bytes);
+			return writeAndVerify(fd, 0, bytes, grant.filePin);
 		}
 		if (!size) fs.writeFileSync(fd, bytes);
 		fs.fsyncSync(fd);
-		if (fs.fstatSync(fd).size !== bytes.length || !reportBytes(fd, 0, bytes.length).equals(bytes)) {
+		if (!publishedSize(fd, bytes.length, grant.filePin) || !reportBytes(fd, 0, bytes.length).equals(bytes)) {
 			throw new Error("Conflicting or incomplete report publication.");
 		}
-	});
+	}, true);
 	validateGrant(slot, grant, current);
 	return body.reference ? "reference" : "inline";
 }
@@ -321,14 +321,14 @@ export function inspectReportCandidate(slot: string, grant: ReportGrant): Report
 	return response;
 }
 
-function writeAndVerify(fd: number, offset: number, bytes: Buffer): void {
+function writeAndVerify(fd: number, offset: number, bytes: Buffer, terminalPin?: string): void {
 	for (let written = 0; written < bytes.length;) {
 		const n = fs.writeSync(fd, bytes, written, bytes.length - written, offset + written);
 		if (!n) throw new Error("Incomplete candidate write.");
 		written += n;
 	}
 	fs.fsyncSync(fd);
-	if (fs.fstatSync(fd).size !== offset + bytes.length || !reportBytes(fd, offset, bytes.length).equals(bytes)) {
+	if (!publishedSize(fd, offset + bytes.length, terminalPin) || !reportBytes(fd, offset, bytes.length).equals(bytes)) {
 		throw new Error("Conflicting or incomplete candidate write.");
 	}
 }
@@ -366,8 +366,8 @@ function candidateHandle(slot: string, grant: ReportGrant, signature: string, st
 				fs.fsyncSync(fd);
 				return;
 			}
-			writeAndVerify(fd, size, Buffer.from(suffix));
-		});
+			writeAndVerify(fd, size, Buffer.from(suffix), grant.filePin);
+		}, action !== "retire");
 		validateGrant(slot, grant, current);
 	}
 	return {

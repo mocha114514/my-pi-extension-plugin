@@ -616,6 +616,16 @@ export class ChristinaWorkerManager {
 		this.activity.handleRpcEvent(client, event);
 	}
 
+	recoverReport(reportId: string): boolean {
+		const client = this.client;
+		return !this.disposed && !!client?.alive && !client.hasExited() && client.reportTask === reportId &&
+			this.activity.recoverReport(client);
+	}
+
+	holdsReportWake(reportId: string, wake: () => void): boolean {
+		return !!this.client?.alive && this.client.reportTask === reportId && this.activity.holdsCompletion(wake);
+	}
+
 	private confirmSettled(client: ChristinaRpcClient, attempt: number): Promise<void> {
 		return this.activity.confirmSettled(client, attempt);
 	}

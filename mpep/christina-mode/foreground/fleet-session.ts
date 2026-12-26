@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ReportRecovery } from "./report-recovery.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import type { ReportIdentity, TerminalReport } from "../storage/report-mailbox.ts";
 import { linkOutput, reportNotice } from "../worker/control/completion.ts";
@@ -52,6 +54,7 @@ interface FleetBinding {
 	make(id: string, hooks: ChristinaWorkerHooks, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager;
 	refresh?(manager: ChristinaWorkerManager): void;
 	wake(notice: ChristinaNoticeEvent): void;
+	holdsWake?(eventId: string): boolean;
 	reportUnreadError?(message: string): void;
 	changed(): void;
 }
@@ -63,6 +66,7 @@ export class FleetSession {
 	private binding?: FleetBinding;
 	private bindingCommitted = false;
 	private reportScope?: ReportScope;
+	private recovery?: ReportRecovery;
 	private readonly notices: ChristinaNoticeEvent[] = [];
 	private unreadEvents?: ChristinaUnreadEvents;
 	private pendingUnread?: Map<string, ChristinaUnreadEvent>;
@@ -135,6 +139,32 @@ export class FleetSession {
 		return this.reportScope.inbox;
 	}
 
+	startReportRecovery(manager: ExtensionContext["sessionManager"], idle: () => boolean): void {
+		const scope = this.reportScope;
+		if (!scope?.current() || !scope.attached()) throw new Error(RELOADING);
+		this.recovery ??= new ReportRecovery(manager, scope, {
+			idle,
+			held: id => !this.bindingCommitted || !!this.binding?.holdsWake?.(id),
+			receive: (identity, received) => {
+				if (!received) {
+					const active = this.roster.managers().find(worker => this.roster.owns(identity.workerId, worker));
+					if (active?.recoverReport?.(identity.reportId)) return;
+				}
+				// No live cursor: restore this receipt without attributing it
+				// to a replacement manager, a newer run or the current branch.
+				this.receiveReport(undefined, identity);
+			},
+		});
+	}
+
+	get reportDelivery() { return this.recovery?.delivery; }
+
+	reportEventId(notice: ChristinaNoticeEvent): string | undefined {
+		if (!this.recovery || notice.eventType === "roster_ready") return;
+		const id = this.noticeEventId(notice);
+		return id && this.reportScope?.inbox.isReceipt(notice.workerId, id) ? id : undefined;
+	}
+
 	private createManager(id: string, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager {
 		if (!this.binding) throw new Error(RELOADING);
 		const wake = (payload: ChristinaWorkerEventPayload) => {
@@ -185,13 +215,13 @@ export class FleetSession {
 	}
 
 	private receiveReport(
-		manager: ChristinaWorkerManager,
+		manager: ChristinaWorkerManager | undefined,
 		identity: ReportIdentity,
-		boundary: TerminalReport["boundary"],
+		boundary?: TerminalReport["boundary"],
 	): LiveReport | undefined {
 		const { workerId } = identity;
 		const scope = this.reportScope;
-		if (!scope || this.retired || !this.roster.owns(workerId, manager) || !scope.current()) return;
+		if (!scope || this.retired || (manager && !this.roster.owns(workerId, manager)) || !scope.current()) return;
 
 		// The formatter runs only for a fresh seal. A received ticket can
 		// replay its notice during recovery but cannot finish another run.
@@ -200,11 +230,19 @@ export class FleetSession {
 			terminal = result;
 			return reportNotice(workerId, result, output);
 		}, boundary);
-		if (!terminal || !event) return;
+		if (!event || (manager && !terminal)) return;
 		const notice: unknown = JSON.parse(event.message);
 		if (!isChristinaWorkerNoticeEvent(notice) || notice.workerId !== workerId) return;
 		(this.noticeIds ??= new WeakMap()).set(notice, event.id);
-		return { terminal, wake: this.deferWorkerWake(workerId, manager, notice) };
+		if (!manager) {
+			if (scope.current() && scope.attached() && this.bindingCommitted) this.binding?.wake(notice);
+			return;
+		}
+		if (!terminal) return;
+		const wake = this.deferWorkerWake(workerId, manager, notice);
+		const deferred = this.recovery?.defer(event.id, wake, callback =>
+			manager.holdsReportWake?.(identity.reportId, callback) === true);
+		return { terminal, wake: deferred ?? wake };
 	}
 
 	private runCompletionHook(id: string, getManager: () => ChristinaWorkerManager): NonNullable<ChristinaWorkerHooks["onRunCompletion"]> {
@@ -556,6 +594,8 @@ export class FleetSession {
 	retire(normalExit = false): ChristinaWorkerManager[] {
 		if (this.retired) return this.roster.managers();
 		this.retired = true;
+		this.recovery?.dispose();
+		this.recovery = undefined;
 		if (normalExit && this.bindingCommitted) {
 			// One synchronous cut before detaching. Stage directly in the original
 			// unread journal: no wake, replay or second ID on publication retry.

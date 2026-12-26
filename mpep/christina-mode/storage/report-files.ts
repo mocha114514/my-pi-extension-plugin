@@ -16,9 +16,36 @@ export function syncReportDirectory(dir: string): void {
 	if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync report directory.");
 }
 
+/** A consumer may acknowledge while the publisher still has an open
+ * descriptor. Mark just this pinned inode after the durable ACK and before
+ * unlink. A missing path, short write or foreign trailer is never a receipt. */
+function releaseMarker(pin: string): Buffer {
+	return Buffer.from("\0released:" + pin);
+}
+
+export function markReportReleased(fd: number, size: number, pin: string): void {
+	const marker = releaseMarker(pin);
+	if (size >= marker.length && reportBytes(fd, size - marker.length, marker.length).equals(marker)) return;
+	if (fs.writeSync(fd, marker, 0, marker.length, size) !== marker.length) throw new Error("Incomplete report release.");
+}
+
+export function publishedSize(fd: number, length: number, pin?: string): boolean {
+	const size = fs.fstatSync(fd).size;
+	if (size === length) return true;
+	if (!pin) return false;
+	const marker = releaseMarker(pin);
+	return size === length + marker.length && reportBytes(fd, length, marker.length).equals(marker);
+}
+
 /** The child can open an existing mailbox, never create, truncate or redirect one.
  * Check the descriptor before doing I/O, and both names and handles afterwards. */
-export function withReportFile<T>(file: string, pin: string, writable: boolean, use: (fd: number, size: number) => T): T {
+export function withReportFile<T>(
+	file: string,
+	pin: string,
+	writable: boolean,
+	use: (fd: number, size: number) => T,
+	terminalPublication = false,
+): T {
 	const check = (info: fs.BigIntStats | undefined) => {
 		if (reportPin(info) !== pin) throw new Error("Report file identity changed.");
 	};
@@ -29,8 +56,19 @@ export function withReportFile<T>(file: string, pin: string, writable: boolean, 
 		const info = fs.fstatSync(fd, { bigint: true });
 		check(info);
 		const result = use(fd, Number(info.size));
-		check(fs.fstatSync(fd, { bigint: true }));
-		check(statReportPath(file));
+		try {
+			check(fs.fstatSync(fd, { bigint: true }));
+			check(statReportPath(file));
+		} catch (error) {
+			// Only after sync and exact read-back of a terminal publication.
+			// A rename, replacement or ordinary unlink still fails closed.
+			if (!terminalPublication || statReportPath(file)) throw error;
+			const marker = releaseMarker(pin);
+			const final = fs.fstatSync(fd, { bigint: true });
+			const offset = Number(final.size) - marker.length;
+			if (final.nlink > 1n || final.dev !== info.dev || final.ino !== info.ino || offset < 0 ||
+				!reportBytes(fd, offset, marker.length).equals(marker)) throw error;
+		}
 		return result;
 	} finally {
 		fs.closeSync(fd);

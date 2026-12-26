@@ -93,8 +93,7 @@ export function matchesForeground(owner: ForegroundOwner, manager: ForegroundOwn
 		(!owner.storageKey || owner.storageKey === foregroundStorageKey(manager));
 }
 
-/** Explicit readiness seam for future launches only. Do not call from the
- * normal activation path until live collection and cold receipt are wired. */
+/** Bind future launches to the original foreground, not its current UI. */
 export function prepareFleetReports(): ReportInbox {
 	const state = getSharedLifecycle();
 	const { owner, fleet } = state;
@@ -428,7 +427,9 @@ export function parkFleet(fleet: FleetSession, owner: ForegroundOwner): Promise<
 	const previous = pendingFleetHandoff(fleet.key, owner);
 	// An attempt that never committed does not replace the original intent.
 	// Preserve its notices as well as any newly buffered by this binding.
-	const notices = [...(previous?.notices ?? []), ...fleet.takeNotices()];
+	// A parked fleet loses its in-memory event map. Restore protected
+	// notices from the original tickets instead of replaying anonymous copies.
+	const notices = [...(previous?.notices ?? []), ...fleet.takeNotices().filter(notice => !fleet.reportEventId(notice))];
 	const activation = owner.activation;
 	const { disposal, stopped } = retireFleet(fleet, false, true, owner);
 	const state = getSharedLifecycle();

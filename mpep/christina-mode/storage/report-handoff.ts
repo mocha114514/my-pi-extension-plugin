@@ -5,7 +5,7 @@ import { attachWorkerId, serializeChristinaJson, type ChristinaWorkerEventPayloa
 import type { ChristinaRosterStore } from "../roster/store.ts";
 import { ChristinaOutputStore, type WorkerOutputSummary } from "./output-store.ts";
 import {
-	commitReportFile, decodeReport, reportBytes, reportPin, statReportPath, syncReportDirectory, withReportFile,
+	commitReportFile, decodeReport, markReportReleased, reportBytes, reportPin, statReportPath, syncReportDirectory, withReportFile,
 } from "./report-files.ts";
 import {
 	collectReport, inspectReportCandidate, mailboxFile, reportIdentity, reportSlotPin,
@@ -24,11 +24,19 @@ type Notice = Extract<ChristinaWorkerEventPayload, {
  * cannot provide event names, actions, worker names or output identifiers. */
 export type FormatReport = (terminal: TerminalReport, output?: WorkerOutputSummary) => Notice;
 
+/** A write-ahead pointer to one Pi-generated entry. Never store the
+ * wakeup body, a model response or a private capability here. */
+export interface DeliveryProof {
+	entryId: string;
+	digest: string;
+}
+
 type Ticket = Omit<ReportGrant, "key" | "transcript">;
 type Registration =
 	| { state: "waiting"; grant: ReportGrant; outputId?: string }
 	| { state: "receiving"; grant: ReportGrant; seal: string; outputId?: string }
-	| { state: "received" | "acknowledged" | "cancelled"; grant: Ticket };
+	| { state: "received"; grant: Ticket; delivery?: DeliveryProof }
+	| { state: "acknowledged" | "cancelled"; grant: Ticket };
 
 type RecordFile = { file: string; pin: string; record: Registration };
 
@@ -57,6 +65,7 @@ export class ReportInbox {
 	private readonly reservations = new Map<string, bigint>();
 	private readonly receipts = new Map<string, ReportIdentity>();
 	private indexed = false;
+	private changed?: (reportId: string, removedEventId?: string) => void;
 
 	constructor(private readonly roster: ChristinaRosterStore, private readonly owner: Owner) {
 		this.root = roster.archiveDirectory;
@@ -184,6 +193,7 @@ export class ReportInbox {
 		};
 		this.save({ state: "waiting", grant, outputId });
 		this.reserve(identity, outputId);
+		this.changed?.(identity.reportId);
 		return grant;
 	}
 
@@ -201,12 +211,61 @@ export class ReportInbox {
 		return this.load(reportId)?.record.grant.identity;
 	}
 
-	private removeMailbox(grant: Ticket): void {
+	/** Only the roster owner can add or retire registrations. A single
+	 * discovery pass plus exact IDs suffices even after the worker dies. */
+	observe(changed: (reportId: string, removedEventId?: string) => void): () => void {
+		this.changed = changed;
+		return () => { if (this.changed === changed) this.changed = undefined; };
+	}
+
+	/** Cheap negative filter only. Never replay a large parked response on
+	 * every poll. A positive probe still requires the full receive checks. */
+	recoveryTarget(reportId: string) {
+		const record = this.load(reportId)?.record;
+		if (!record) return;
+		const { identity } = record.grant;
+		if (record.state === "waiting") {
+			const file = mailboxFile(this.verify(record.grant), identity);
+			const info = statReportPath(file);
+			if (reportPin(info) !== record.grant.filePin) throw new Error("Replaced report mailbox.");
+			if (!info?.size) return null;
+			const pending = withReportFile(file, record.grant.filePin, false, (fd, size) =>
+				!size || reportBytes(fd, size - 1, 1)[0] === 10);
+			if (pending) return null;
+		}
+		return {
+			identity, id: eventId(identity), state: record.state,
+			delivery: record.state === "received" ? record.delivery : undefined,
+		};
+	}
+
+	/** Imported legacy notices also use the handoff prefix. Only an actual
+	 * receipt in this inbox belongs to the managed delivery path. */
+	isReceipt(workerId: string, id: string): boolean {
+		return this.receipts.get(id)?.workerId === workerId;
+	}
+
+	prepareDelivery(workerId: string, id: string, delivery: DeliveryProof): void {
+		const identity = this.receipts.get(id);
+		const saved = identity && this.load(identity.reportId, identity);
+		if (!identity || identity.workerId !== workerId || saved?.record.state !== "received" ||
+			!this.unread.readHandoff(workerId, id)) {
+			throw new Error("Unverified report receipt.");
+		}
+		this.save({ ...saved.record, delivery }, saved);
+	}
+
+	private removeMailbox(grant: Ticket, delivered: boolean): void {
 		const slot = this.verify(grant);
 		const file = mailboxFile(slot, grant.identity);
 		const info = statReportPath(file);
 		if (info) {
 			if (reportPin(info) !== grant.filePin) throw new Error("Cannot remove a replaced report mailbox.");
+			if (delivered) {
+				withReportFile(file, grant.filePin, true, (fd, size) => markReportReleased(fd, size, grant.filePin));
+			}
+			this.verify(grant);
+			if (reportPin(statReportPath(file)) !== grant.filePin) throw new Error("Report mailbox changed during cleanup.");
 			fs.unlinkSync(file);
 		}
 		syncReportDirectory(slot);
@@ -322,11 +381,13 @@ export class ReportInbox {
 		} else if (saved.record.state !== "acknowledged" && saved.record.state !== "cancelled") {
 			throw new Error("Unreceived report.");
 		}
-		this.removeMailbox(saved.record.grant);
+		this.removeMailbox(saved.record.grant, saved.record.state === "acknowledged");
 		this.verify(saved.record.grant);
 		if (reportPin(statReportPath(saved.file)) !== saved.pin) throw new Error("Report receipt replaced.");
 		fs.unlinkSync(saved.file);
-		this.receipts.delete(eventId(identity));
+		const id = eventId(identity);
+		this.receipts.delete(id);
+		this.changed?.(identity.reportId, id);
 		syncReportDirectory(this.root);
 	}
 }

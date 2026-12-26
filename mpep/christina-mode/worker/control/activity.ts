@@ -7,6 +7,7 @@ import {
 import type { WorkerCompletionOutput } from "../../storage/output-store.ts";
 import { readChildAsk, type AskBridge } from "../../../shared/ask.ts";
 import { WorkerQuestions, type DispatchAnswer } from "./ask.ts";
+import type { LiveReport } from "../reports/dispatch.ts";
 import { completionNotice, reportedTask } from "./completion.ts";
 import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./tasks.ts";
 import { DirectApprovalLifetime, type DirectRetirement } from "../approvals/lifetime.ts";
@@ -908,16 +909,30 @@ export class WorkerActivity {
 		return task;
 	}
 
+	holdsCompletion(wake: () => void): boolean {
+		return this.completionWakeups.includes(wake);
+	}
+
+	/** A missing RPC frame may leave this run active. Only the original
+	 * authenticated cursor can turn its seal into a live settlement. */
+	recoverReport(client: ChristinaRpcClient): boolean {
+		const report = client.collectReport("settled");
+		if (!report) return false;
+		this.recordSettlement(client, undefined, undefined, report);
+		return true;
+	}
+
 	private recordSettlement(
 		client: ChristinaRpcClient,
 		reportedAborted: boolean | undefined,
 		stop?: "aborted" | "failed",
+		recovered?: LiveReport,
 	): void {
 		const protectedRun = client.reportTask !== undefined;
 		// A whole follow-up notification can be lost. Check the displaced
 		// ticket first so a later claim cannot replace the newer output.
 		if (protectedRun) this.collectPrevious(client);
-		const report = protectedRun ? client.collectReport("settled") : undefined;
+		const report = recovered ?? (protectedRun ? client.collectReport("settled") : undefined);
 		if (this.receivedSettlement && !report) return;
 
 		const request = this.requested;
@@ -1049,6 +1064,10 @@ export class WorkerActivity {
 
 			this.finishSettlement(settlement, Number(state.pendingMessageCount ?? 0));
 		} catch {
+			// A failed probe cannot establish idleness, but neither can it
+			// indefinitely suppress an independently sealed completion. Keep
+			// probing normally; this neither changes status nor confirms delivery.
+			if (isCurrent() && client.reportTask !== undefined) this.flushCompletions();
 			this.retrySettlement(sample, attempt);
 		}
 	}
@@ -1079,10 +1098,12 @@ export class WorkerActivity {
 		}
 		const wakeups = this.completionWakeups.splice(0);
 		try { this.setStatus(this.retainedQueue ? "stalled" : settlement.error ? "error" : "idle"); }
-		finally {
-			for (const wake of wakeups) {
-				try { wake(); } catch { /* A notification cannot undo the record or block the others. */ }
-			}
+		finally { this.flushCompletions(wakeups); }
+	}
+
+	private flushCompletions(wakeups = this.completionWakeups.splice(0)): void {
+		for (const wake of wakeups) {
+			try { wake(); } catch { /* A notification cannot undo the record or block the others. */ }
 		}
 	}
 

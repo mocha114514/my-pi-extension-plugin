@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { TUI } from "@earendil-works/pi-tui";
-import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
 import { hasPendingCompaction } from "../shared/compaction-request.ts";
@@ -28,11 +28,13 @@ import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
 import { FleetSession, refreshFleetWorker } from "./foreground/fleet-session.ts";
 import { wakeupReview } from "./foreground/wakeup-validity.ts";
+import { NOTICE_TYPE, ReportDelivery } from "./foreground/report-delivery.ts";
+import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
 import {
 	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, clearParkedFleets, departingHandoffs,
 	forgetForegroundArchive, forgetHandoff, foregroundStorageKey, getSharedLifecycle, matchesForeground,
 	maybeDetachGlobalSignalHandlers, parkedForeground, parkFleet, pendingFleetHandoff, pendingForegroundStop,
-	purgePreservedEphemeralKeys, releaseForeground, retireFleet, suspendForeground, waitForForegroundStop,
+	prepareFleetReports, purgePreservedEphemeralKeys, releaseForeground, retireFleet, suspendForeground, waitForForegroundStop,
 	watchPausedForeground, type ForegroundOwner, type ParkedFleet,
 } from "./foreground/lifecycle.ts";
 import {
@@ -81,7 +83,6 @@ const globals = globalThis as unknown as Record<symbol, unknown>;
 const registeredWorkerApis = (globals[WORKER_APIS_SLOT] ??= new WeakSet<object>()) as WeakSet<object>;
 
 const REMIND_TYPE = "mpep-christina-remind";
-const NOTICE_TYPE = "mpep-christina-notice";
 const CHRISTINA_TOOL_NAMES = CHRISTINA_TOOL_NAME_SET;
 
 // Hot adoption keeps the same live fleet; a new session (even with the same
@@ -102,33 +103,37 @@ type Delivery = {
 const DELIVERY_SLOT = Symbol.for("mpep.christina-mode.pending-wakeups.v1");
 const deliveries = (globals[DELIVERY_SLOT] ??= new WeakMap()) as WeakMap<FleetSession, Delivery>;
 
-function wakeupTicket(fleet: FleetSession, batch: PendingWakeup): object {
-	let delivery = deliveries.get(fleet);
-	if (!delivery) {
-		delivery = { tickets: new WeakMap(), unverified: [], projected: 0 };
-		deliveries.set(fleet, delivery);
-	}
+function wakeupTicket(fleet: FleetSession, batch: PendingWakeup, passive: boolean): object {
 	const ticket = {};
-	delivery.tickets.set(ticket, batch);
+	if (!passive) {
+		let delivery = deliveries.get(fleet);
+		if (!delivery) {
+			delivery = { tickets: new WeakMap(), unverified: [], projected: 0 };
+			deliveries.set(fleet, delivery);
+		}
+		delivery.tickets.set(ticket, batch);
+	}
+	fleet.reportDelivery?.track(ticket, batch.issuedAt, batch.notices, notice => fleet.reportEventId(notice));
 	return ticket;
 }
 
 function correlated(fleet: FleetSession, notices: ChristinaNoticeEvent[]) {
 	return notices.filter((notice): notice is ChristinaWorkerNoticeEvent =>
-		isChristinaWorkerNoticeEvent(notice) && !!fleet.noticeEventId(notice));
+		isChristinaWorkerNoticeEvent(notice) && !!fleet.noticeEventId(notice) && !fleet.reportEventId(notice));
 }
 
-function finalizeWakeup(fleet: FleetSession, ticket: object): string | undefined {
+function finalizeWakeup(fleet: FleetSession, ticket: object, message: { content: unknown }): string | undefined {
 	const delivery = deliveries.get(fleet);
 	const batch = delivery?.tickets.get(ticket);
 	if (!delivery || !batch) return;
 	delivery.tickets.delete(ticket);
 	const { notices, issuedAt } = batch;
 	const review = wakeupReview(fleet);
-	const live = notices.filter(review.live);
+	const reviewed = notices.filter(review.live);
+	const live = fleet.reportDelivery?.finalize(ticket, reviewed, message) ?? reviewed;
 	if (review.unavailable) {
-		// The turn has already started. Retry only the withheld worker events
-		// in request context, never send a second wakeup or edit history.
+		// Only legacy events use context projection. Durable receipts have
+		// their own exact retry path and must not enter the model twice.
 		delivery.unverified.push({ issuedAt, notices: correlated(fleet, notices) });
 	}
 	if (live.length !== notices.length) return formatWakeupBatchJson(live, issuedAt);
@@ -437,11 +442,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				const passive = hasPendingCompaction(currentCtx);
 				const issuedAt = new Date().toISOString();
 				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(live, issuedAt) };
-				// Passive appends bypass extension hooks. Both idle triggers and
-				// steers, however, can wait in Pi before message_end.
-				const ticket = !passive && current && live.some(isChristinaWorkerNoticeEvent)
-					? wakeupTicket(current, { issuedAt, notices: live }) : undefined;
-				const notices = ticket && current && !currentCtx.isIdle() ? correlated(current, live) : [];
+				// Passive appends bypass message_end but still pass through the
+				// original manager. Only durable notices need a ticket there.
+				const needsTicket = passive
+					? live.some(notice => current?.reportEventId(notice))
+					: live.some(isChristinaWorkerNoticeEvent);
+				const ticket = current && needsTicket ? wakeupTicket(current, { issuedAt, notices: live }, passive) : undefined;
+				const notices = !passive && ticket && current && !currentCtx.isIdle() ? correlated(current, live) : [];
 				pi.sendMessage(
 					ticket ? { ...message, details: ticket } : message,
 					passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
@@ -764,6 +771,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				askBridge: () => activeInSession && ownsContext(liveContext()) && pi.events ? getAskBridge(pi) : undefined,
 				radiusPayg: () => notifyRadiusPayg(liveContext()),
 				wake: sendWakeup,
+				holdsWake: (id: string) => heldNotices.some(notice => current?.reportEventId(notice) === id),
 				reportUnreadError: (message: string) => liveContext().ui.notify(message, "error"),
 				changed: () => borderBadge?.sync(),
 			};
@@ -824,6 +832,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			activeInSession = true;
 			claimed.activation = undefined;
 			current.commitBinding();
+			if (VERSION === "1.11.0" && inspectPiRuntime().kind === "node-dist" && ReportDelivery.supported(claimed.sessionManager)) {
+				prepareFleetReports();
+				current.startReportRecovery(claimed.sessionManager, () => {
+					const live = claimed.context;
+					return !!live && live.isIdle() && !live.hasPendingMessages();
+				});
+			}
 			for (const { parked, notices } of replay) {
 				if (parked.key !== current.key && parked.notices.length > 0) {
 					// A cross-key buffer was not durable in this destination store.
@@ -1174,7 +1189,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		if (!fleet) return;
 		if (message.role === "custom" && message.customType === NOTICE_TYPE &&
 			message.details && typeof message.details === "object" && ownsContext(ctx)) {
-			const content = finalizeWakeup(fleet, message.details);
+			const content = finalizeWakeup(fleet, message.details, message);
 			if (content !== undefined) return { message: { ...message, content } };
 		}
 		if (message.role !== "assistant") return;
