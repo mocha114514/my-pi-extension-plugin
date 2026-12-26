@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import childProcess, { type ExecFileOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { stripTerminalSequences, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
-import { readGitChanges } from "../../../mpep/shared/git/changes.ts";
+import { type GitChangeFile, readGitChanges } from "../../../mpep/shared/git/changes.ts";
 import type { GitFileDiff } from "../../../mpep/shared/git/file-diff.ts";
 import { MemoryTerminal } from "../../path-links/terminal.ts";
 
@@ -41,8 +42,7 @@ function fixture(t: TestContext, unborn = false) {
 	write("new.txt", "new\n");
 	write("image.bin", "\0");
 
-	const calls: { args: string[]; input: string }[] = [];
-	const git = { root, write, calls, head: (unborn ? null : initial) as string | null | Error };
+	const git = { root, write, calls: mockGit(t, root, reply), head: (unborn ? null : initial) as string | null | Error };
 	function reply(args: string[], input: string): string | Error {
 		if (args.includes("rev-parse")) return git.head ?? Object.assign(new Error("unborn"), { code: 1 });
 		if (args.includes("status")) return unborn ? "? new.txt\0" : status;
@@ -59,6 +59,11 @@ function fixture(t: TestContext, unborn = false) {
 		}
 		return new Error(`Unexpected Git command: ${args.join(" ")}`);
 	}
+	return git;
+}
+
+function mockGit(t: TestContext, root: string, reply: (args: string[], input: string) => string | Error) {
+	const calls: { args: string[]; input: string }[] = [];
 	t.mock.method(childProcess, "execFile", (
 		command: string,
 		args: string[],
@@ -81,7 +86,7 @@ function fixture(t: TestContext, unborn = false) {
 			},
 		};
 	});
-	return git;
+	return calls;
 }
 
 test("workspace counts and previews share a commit, not the index or recorded rename blob", async t => {
@@ -174,7 +179,10 @@ async function preview(t: TestContext, locale: string, changeBeforeOpen = false)
 	const group = files.filter(file => file.categories.includes("modified") && file.kind === "text");
 	assert.deepEqual(group.map(file => file.path), ["demo.txt", "renamed.txt"]);
 	if (changeBeforeOpen) git.head = next;
+	return { git, ...openPreview(t, git.root, group) };
+}
 
+function openPreview(t: TestContext, root: string, group: GitChangeFile[]) {
 	const terminal = new MemoryTerminal(104, 18);
 	const tui = new TuiAltScreen(terminal, false, undefined, { mouse: true, copyOnSelect: false });
 	const paint = (_color: string, text: string) => text;
@@ -182,7 +190,7 @@ async function preview(t: TestContext, locale: string, changeBeforeOpen = false)
 	const reads: Promise<GitFileDiff>[] = [];
 	tui.start();
 	const close = showGitCodePreview({
-		tui, root: git.root, source: workspace, group, file: group[0],
+		tui, root, source: workspace, group, file: group[0],
 		theme: () => ({ fg: paint, bg: paint, getBgAnsi: () => "" }),
 		onClose() {},
 		onReference: reference => references.push(reference),
@@ -216,7 +224,124 @@ async function preview(t: TestContext, locale: string, changeBeforeOpen = false)
 		terminal.input!(event + "M");
 		terminal.input!(event + "m");
 	}
-	return { git, references, render, ctrlClick };
+	return { reads, references, render, ctrlClick };
+}
+
+/** Only regular worktree files are needed here. No paths or Git objects are created on disk. */
+function memoryWorktree(t: TestContext, contents: Record<string, string>) {
+	const root = join(tmpdir(), `mpep-virtual-${randomUUID()}`);
+	const files = new Map(Object.entries(contents).map(([name, text]) => [join(root, name), Buffer.from(text)]));
+	function read(path: string) {
+		const data = files.get(path);
+		assert.ok(data, path);
+		return data;
+	}
+	const stat = (data: Buffer) => ({
+		size: data.length,
+		isFile: () => true,
+		isDirectory: () => false,
+		isSymbolicLink: () => false,
+	});
+	t.mock.method(fs, "createReadStream", async function* (path: string) { yield read(path); });
+	t.mock.method(fs.promises, "realpath", async (path: string) => {
+		assert.equal(path, root);
+		return root;
+	});
+	t.mock.method(fs.promises, "lstat", async (path: string) => stat(read(path)));
+	t.mock.method(fs.promises, "open", async (path: string) => {
+		const data = read(path);
+		return {
+			async stat() { return stat(data); },
+			async read(target: Buffer, offset: number, length: number, position: number) {
+				return { bytesRead: data.copy(target, offset, position, position + length) };
+			},
+			async close() {},
+		};
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	return root;
+}
+
+for (const changed of [false, true]) {
+	test(`recreated paths with ${changed ? "edited" : "identical"} bytes keep counts, preview and Ctrl-click aligned`, async t => {
+		const original = "first\nmiddle\nlast\n";
+		const middle = changed ? "edited" : "middle";
+		const current = `first\n${middle}\nlast\n`;
+		const root = memoryWorktree(t, {
+			"old.txt": current,
+			"renamed.txt": original,
+			"restored.txt": current,
+			"fresh.txt": current,
+		});
+		const zero = "0".repeat(40);
+		// Only the destination owns the rename's hH. A staged deletion, in contrast,
+		// contributes a tracked record at the same path as the untracked file.
+		const records = [
+			`2 R. N... 100644 100644 100644 ${blob} ${blob} R100 renamed.txt\0old.txt`,
+			`1 D. N... 100644 000000 000000 ${blob} ${zero} restored.txt`,
+			"? old.txt", "? restored.txt", "? fresh.txt", "",
+		];
+		mockGit(t, root, (args, input) => {
+			if (args.includes("rev-parse")) return initial;
+			if (args.includes("status")) return records.join("\0");
+			if (args.includes("check-attr")) return input.replaceAll("\0", "\0diff\0unspecified\0");
+			if (args.includes("--no-index")) {
+				assert.equal(input, original);
+				assert.equal(args.at(-1), join(root, "restored.txt"));
+				return changed ? "1\t1\trestored.txt\0" : "";
+			}
+			if (args.includes("--numstat")) {
+				return ["0\t0\t", "old.txt", "renamed.txt", "0\t3\trestored.txt", ""].join("\0");
+			}
+			if (args.includes("cat-file")) {
+				if (args.includes("blob") && args.at(-1) === blob) return original;
+				const object = input.slice(0, -1);
+				if (![blob, initial + ":old.txt", initial + ":restored.txt"].includes(object)) return object + " missing\0";
+				const header = `${blob} blob ${Buffer.byteLength(original)}\0`;
+				return args.includes("--batch-check") ? header : header + original + "\0";
+			}
+			return new Error(`Unexpected Git command: ${args.join(" ")}`);
+		});
+
+		const files = await readGitChanges(root);
+		const moved = files.find(file => file.path === "renamed.txt")!;
+		assert.deepEqual([moved.originalPath, moved.additions, moved.deletions], ["old.txt", 0, 0]);
+		const destination = await readGitFileDiff(root, workspace, moved);
+		assert.ok(destination.kind === "text" && destination.rows.every(row => row.kind === "context"));
+
+		const group = files.filter(file => file.categories.includes("untracked"));
+		assert.deepEqual(group.map(file => file.path), ["fresh.txt", "old.txt", "restored.txt"]);
+		const ui = openPreview(t, root, group);
+		const added = {
+			counts: [3, 0],
+			click: "+ first",
+			block: `@@ -0,0 +1,3 @@\n+1 | first\n+2 | ${middle}\n+3 | last`,
+		};
+		const restored = changed
+			? { counts: [1, 1], click: "+ edited", block: "@@ -2,1 +2,1 @@\n-2 | middle\n+2 | edited" }
+			: { counts: [0, 0], click: "middle", block: undefined };
+
+		// Click different rows across files: Pi coalesces rapid clicks on the same cell.
+		const expected = [{ ...added, click: "+ last" }, added, restored];
+		for (const [index, file] of group.entries()) {
+			await ui.render(index ? "]" : undefined);
+			const diff = await ui.reads.at(-1);
+			assert.ok(diff?.kind === "text");
+			const { counts, click, block } = expected[index];
+			assert.deepEqual([file.additions, file.deletions], counts, file.path);
+			assert.deepEqual([
+				diff.rows.filter(row => row.kind === "added").length,
+				diff.rows.filter(row => row.kind === "removed").length,
+			], counts, file.path);
+			const before = ui.references.length;
+			ui.ctrlClick(click);
+			assert.deepEqual(ui.references.slice(before), block ? [`diff "${file.path}"\n${block}`] : []);
+		}
+	});
 }
 
 test("a stale first open shows refresh instructions instead of an empty or failed file", async t => {

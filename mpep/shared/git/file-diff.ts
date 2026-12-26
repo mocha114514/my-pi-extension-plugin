@@ -551,12 +551,16 @@ async function applyBinaryAttribute(request: DiffRequest, path: string, loaded: 
 
 async function readWorkspaceSide(request: DiffRequest, file: GitChangeFile, head: string | null): Promise<{ before: LoadState; after: LoadState }> {
 	const headBlob = recordedHeadBlob(file);
+	// A lone '?' is counted as a new file even when HEAD has that path: its
+	// old blob can belong to a staged rename destination. A staged deletion
+	// merged with '?' still has a tracked baseline at the recreated path.
+	const untrackedOnly = file.categories.length === 1 && file.categories[0] === "untracked";
 	let before: LoadState;
 	if (headBlob) {
 		// readBlob already checks the recorded object type and size. Unlike a new
 		// path, a missing recorded blob cannot be treated as an empty file.
 		before = await readBlob(request, headBlob);
-	} else if (head) {
+	} else if (head && !untrackedOnly) {
 		const beforePath = file.originalPath ?? file.path;
 		if (!resolveGitPath(request.root, beforePath)) before = { state: "unavailable" };
 		else before = await readBlob(request, `${head}:${beforePath}`, true);
