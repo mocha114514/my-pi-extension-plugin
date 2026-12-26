@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { convertMessages } from "@earendil-works/pi-ai/api/google-shared";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import { captureGenerateContentAudio } from "../../mpep/media-reader/adapters/google.ts";
 import { applyResponsesAudio } from "../../mpep/media-reader/adapters/openai.ts";
 import { getMediaDeclaration } from "../../mpep/media-reader/tool/definition.ts";
@@ -25,7 +25,7 @@ const full: MediaAccess = { model, mode: "full" };
 const audio: MediaAudio = { mimeType: "audio/wav", startSeconds: 0, data: Buffer.from([1, 2]) };
 const soundtrack: MediaAudio = { ...audio, startSeconds: 3, data: Buffer.from([3, 4]) };
 
-function fixture(maxBytes?: number) {
+function fixture(maxBytes?: number, session?: SessionManager) {
 	const handlers = new Map<string, (event: object, ctx: object) => unknown>();
 	const pi = {
 		on: (name: string, handler: (event: object, ctx: object) => unknown) => handlers.set(name, handler),
@@ -42,7 +42,7 @@ function fixture(maxBytes?: number) {
 		getBranch: () => assert.fail("Raw history is not the effective context"),
 	};
 	const run = new AbortController().signal;
-	function emit(type: string, event: object = {}, signal = run, sessionManager = manager) {
+	function emit(type: string, event: object = {}, signal = run, sessionManager = session ?? manager) {
 		return handlers.get(type)?.({ type, ...event }, { signal, sessionManager });
 	}
 
@@ -534,6 +534,62 @@ test("tool audio: prune only committed projected receipts after compaction, tree
 		assert.deepEqual(store.plan(context, full)[0][1].clips, []);
 	}
 });
+
+// Use Pi's append-only records, not hand-built replacements: a non-null edit
+// changes content while preserving the timestamp, details and nested calls.
+for (const nested of [false, true]) {
+	test(`tool audio: Pi context edits cannot redirect a ${nested ? "Codemode" : "direct"} WAV`, async () => {
+		const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+		const manager = SessionManager.inMemory(process.cwd());
+		const { store, emit, observe, finish } = fixture(undefined, manager);
+		emit("session_start", {});
+		const owner = "reader";
+		const source = nested ? "reader/1" : owner;
+		const read = (path: string) => ({ ...call(source), arguments: { path, audio: true, startSeconds: 1 } });
+		const request = (path: string) => nested
+			? { ...script(owner), arguments: { code: `return tools.read_media({path: "${path}", audio: true, startSeconds: 1})` } }
+			: read(path);
+		const original = assistant(request("A.wav"), call("sibling"));
+		emit("message_end", { message: original });
+		const messageEntryId = manager.appendMessage(original);
+		const raw = result(source, store.register(source, audio, "audio"));
+		observe(raw, nested ? owner : undefined, read("A.wav").arguments);
+		const parent = scriptResult(owner, source);
+		parent.nestedCalls!.calls[0].arguments = read("A.wav").arguments;
+		const receipt = finish(nested ? parent : raw);
+		const sibling = result("sibling", store.register("sibling", soundtrack, "video"));
+		observe(sibling);
+		const toolResults = [receipt, finish(sibling)];
+		const toolResultEntryIds = toolResults.map(message => manager.appendMessage(message));
+		emit("turn_end", { message: original, messageEntryId, toolResults, toolResultEntryIds });
+
+		const project = () => structuredClone(manager.buildSessionProjection().messages) as Message[];
+		const replay = (messages = project()) => store.plan(normalizeContext({ messages }), full)[0].map(slot => slot.clips);
+		const both = [[audio], [soundtrack]];
+		const siblingOnly = [[], [soundtrack]];
+		assert.deepEqual(replay(), both);
+		manager.appendContextEdit(messageEntryId, { content: [request("B.wav"), call("sibling")] });
+		assert.deepEqual(replay(), siblingOnly, "same ID, different file or parent script");
+		manager.appendContextEdit(messageEntryId, { content: [{ type: "text", text: "note" }, ...original.content] });
+		assert.deepEqual(replay(), both, "an unrelated assistant edit does not change either call");
+		if (nested) {
+			const copy = project();
+			const edited = copy[1] as ToolResultMessage;
+			edited.nestedCalls!.calls[0].arguments = read("B.wav").arguments;
+			assert.deepEqual(replay(copy), siblingOnly, "the child still opted in, but its path changed");
+		}
+		const [id] = toolResultEntryIds;
+		manager.appendContextEdit(id, { content: "replacement" });
+		assert.deepEqual(replay(), siblingOnly, "Pi preserved the receipt, not the original content");
+		manager.appendContextEdit(id, { content: structuredClone(receipt.content) });
+		assert.deepEqual(replay(), both, "equal projected content and the original call are still valid");
+		manager.appendContextEdit(id, { content: "replacement" });
+		emit("context_with_system", { messages: project() });
+		assert.deepEqual(replay([original, ...toolResults]), siblingOnly, "prune only the committed mismatch");
+		manager.appendContextEdit(id, null);
+		assert.deepEqual(replay(), siblingOnly);
+	});
+}
 
 test("tool audio: a continuation sees only committed boundary edits, never a preview or request projection", () => {
 	const { bind, replay, profile, entries, emit } = fixture();

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
-	validateToolArguments, type AssistantMessage, type ToolCall, type ToolResultMessage, type TranscriptContext,
+	validateToolArguments, type AssistantMessage, type NestedToolCallRecord, type ToolCall, type ToolResultMessage,
+	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionProjection } from "@earendil-works/pi-coding-agent";
 import type { MediaAccess } from "./media/access.ts";
@@ -76,6 +78,8 @@ interface PendingCall {
 }
 
 interface AudioTurn {
+	// The assistant records raw arguments, not the validated copy seen by tool_call.
+	issued?: Map<string, ToolCall>;
 	inputs: WeakMap<object, PendingCall>;
 	// Never retain text/images just to recognize a receipt stripped by a later hook.
 	outputs: WeakMap<object, string | null>;
@@ -89,7 +93,17 @@ interface StagedClip extends StoredClip {
 	run?: { parent?: string; finished: boolean };
 }
 
+// Pi retains the originals in its session entries. A context edit replaces the
+// projected content, but preserves the receipt and even the nested metadata.
+// Borrow just the values that gave this receipt its meaning, never the history.
+interface ReceiptEvidence {
+	issued?: WeakRef<ToolCall>;
+	content: WeakRef<ToolResultMessage["content"]>;
+}
+
 interface BoundClip extends StoredClip {
+	evidence: ReceiptEvidence;
+	child?: WeakRef<NestedToolCallRecord>;
 	owner: string;
 	tool: string;
 	timestamp: number;
@@ -131,24 +145,24 @@ function requestedAudio(value: unknown): boolean {
 
 /** Pi records children in invocation order, not completion order. Its bounded record
  * may omit arguments; in that case the live child hook still has to prove audio:true. */
-function successfulChildren(result: ToolResultMessage): Set<string> {
-	const ids = new Set<string>();
+function successfulChildren(result: ToolResultMessage): Map<string, NestedToolCallRecord> {
+	const children = new Map<string, NestedToolCallRecord>();
 	const seen = new Set<string>();
 	const calls = result.nestedCalls?.calls;
-	if (!Array.isArray(calls)) return ids;
+	if (!Array.isArray(calls)) return children;
 	for (const call of calls) {
 		if (!call?.id) continue;
 		if (seen.has(call.id)) {
-			ids.delete(call.id);
+			children.delete(call.id);
 			continue;
 		}
 		seen.add(call.id);
 		if (call.name === "read_media" && call.status === "ok" &&
 			(call.arguments === undefined || requestedAudio(call.arguments?.audio))) {
-			ids.add(call.id);
+			children.set(call.id, call);
 		}
 	}
-	return ids;
+	return children;
 }
 
 /**
@@ -272,7 +286,20 @@ export function createToolAudioStore(
 		clips.delete(key);
 	}
 
-	function bind(key: string, clip: StoredClip, result: ToolResultMessage): ToolAudioRef | undefined {
+	function evidenceFor(signal: AbortSignal | undefined, result: ToolResultMessage): ReceiptEvidence {
+		// Standalone tool executions may have no issuing assistant event. A live
+		// Pi turn always supplies it, including the parent script for nested reads.
+		const issued = turns.get(signal)?.issued?.get(result.toolCallId);
+		return {
+			issued: issued && new WeakRef(issued),
+			content: new WeakRef(result.content ?? []),
+		};
+	}
+
+	function bind(
+		key: string, clip: StoredClip, result: ToolResultMessage,
+		evidence: ReceiptEvidence, child?: NestedToolCallRecord,
+	): ToolAudioRef | undefined {
 		const { toolCallId, audio, source } = clip;
 		const size = audio.data.byteLength;
 		if (size > maxBytes) return;
@@ -284,9 +311,31 @@ export function createToolAudioStore(
 		clips.set(key, {
 			toolCallId, audio, source, paused: clip.paused,
 			owner: result.toolCallId, tool: result.toolName, timestamp: result.timestamp,
+			evidence, child: child && new WeakRef(child),
 		});
 		bytes += size;
 		return { version: 1, key, sourceToolCallId: toolCallId };
+	}
+
+	function matchesReceipt(
+		evidence: ReceiptEvidence, call: ToolCall, result: ToolResultMessage, request: boolean,
+	): boolean {
+		const issued = evidence.issued?.deref();
+		if (evidence.issued && (!issued || issued.name !== call.name ||
+			!isDeepStrictEqual(issued.arguments, call.arguments))) return false;
+		const content = evidence.content.deref();
+		if (!content) return false;
+		if (isDeepStrictEqual(content, result.content)) return true;
+
+		// Pi 1.11 masks images *after* the context hooks. Accept that exact
+		// request-only projection, never a replacement in the committed branch.
+		if (!request || !content.some(block => block.type === "image") ||
+			!pi.getSettings().images?.blockImages) return false;
+		const disabled = "Image reading is disabled.";
+		const masked = content
+			.map(block => block.type === "image" ? { type: "text", text: disabled } : block)
+			.filter((block, i, blocks) => block.text !== disabled || blocks[i - 1]?.text !== disabled);
+		return isDeepStrictEqual(masked, result.content);
 	}
 
 	// Both replay and reachability require a genuine call/result pair. Only
@@ -295,17 +344,31 @@ export function createToolAudioStore(
 		call: ToolCall,
 		result: ToolResultMessage | undefined,
 		visit: (key: string, clip: BoundClip) => void,
+		request = false,
 	): void {
 		if (!call.id || result?.toolName !== call.name || result.isError !== false) return;
 		const refs = references(result.details);
 		if (!refs.length) return;
 		if (call.name !== "codemode" && (call.name !== "read_media" || !requestedAudio(call.arguments?.audio))) return;
 		const children = call.name === "codemode" ? successfulChildren(result) : undefined;
+		let checked: ReceiptEvidence | undefined;
+		let valid = false;
 		for (const ref of refs) {
 			const clip = clips.get(ref.key);
 			if (!clip || clip.owner !== call.id || clip.tool !== call.name || clip.timestamp !== result.timestamp ||
 				clip.toolCallId !== ref.sourceToolCallId || (children && !children.has(clip.toolCallId))) continue;
-			visit(ref.key, clip);
+			if (children) {
+				const original = clip.child?.deref();
+				const current = children.get(clip.toolCallId);
+				if (!original || !current || original.argumentsBytes !== current.argumentsBytes ||
+					!isDeepStrictEqual(original.arguments, current.arguments)) continue;
+			}
+			// Siblings share a potentially large parent result. Check it once.
+			if (checked !== clip.evidence) {
+				checked = clip.evidence;
+				valid = matchesReceipt(checked, call, result, request);
+			}
+			if (valid) visit(ref.key, clip);
 		}
 	}
 
@@ -474,6 +537,16 @@ export function createToolAudioStore(
 	});
 
 	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role === "assistant" && owns(ctx)) {
+			const issued = new Map<string, ToolCall>();
+			for (const block of message.content) {
+				if (block.type === "toolCall" && (block.name === "read_media" || block.name === "codemode")) {
+					issued.set(block.id, block);
+				}
+			}
+			if (issued.size) audioTurn(ctx.signal).issued = issued;
+			return;
+		}
 		if (message.role !== "toolResult" || !pending.size || !owns(ctx)) return;
 		const signal = ctx.signal;
 		if (message.toolName === "read_media") {
@@ -485,7 +558,9 @@ export function createToolAudioStore(
 				// A real execution also needs a verified final outcome, even if a
 				// message hook restores the original details after a tool failure.
 				if (clip.call && !clip.run.finished) continue;
-				if (message.isError === false && ref.sourceToolCallId === message.toolCallId) bind(ref.key, clip, message);
+				if (message.isError === false && ref.sourceToolCallId === message.toolCallId) {
+					bind(ref.key, clip, message, evidenceFor(signal, message));
+				}
 			}
 			return;
 		}
@@ -505,10 +580,11 @@ export function createToolAudioStore(
 		const details = message.details;
 		if (details != null && (typeof details !== "object" || Array.isArray(details))) return;
 		const refs: ToolAudioRef[] = [];
-		for (const id of successfulChildren(message)) {
+		const evidence = evidenceFor(signal, message);
+		for (const [id, record] of successfulChildren(message)) {
 			const child = children.get(id);
 			if (!child) continue;
-			const ref = bind(child[0], child[1], message);
+			const ref = bind(child[0], child[1], message, evidence, record);
 			if (ref) refs.push(ref);
 		}
 		if (refs.length) return { message: { ...message, details: { ...details, mpepAudio: refs } } };
@@ -569,7 +645,7 @@ export function createToolAudioStore(
 						clips.delete(key);
 						clips.set(key, clip);
 						allowed.push(clip);
-					});
+					}, true);
 					if (allowed.length) {
 						slot.clips = allowed.map(clip => clip.audio);
 						slot.sourceToolCallIds = allowed.map(clip => clip.toolCallId);
