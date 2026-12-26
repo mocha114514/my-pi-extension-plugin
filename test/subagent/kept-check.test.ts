@@ -20,7 +20,7 @@ const preview = "\n\n---\nPreview only: read status and automatic cleanup eligib
 
 // Capture only the check tool. The pool keeps its real runRef, read and sweep
 // eligibility logic; all storage, initialization and process hooks are inert.
-async function recorder(t: TestContext, status: "kept" | "awaiting_decision") {
+async function recorder(t: TestContext, status: "kept" | "awaiting_decision" | "recovered", legacy = false) {
 	async function stub(path: string, name: string, fn: () => unknown) {
 		const module = await jiti.import<Record<string, () => unknown>>("../../mpep/" + path + ".ts");
 		t.mock.method(module, name, fn);
@@ -43,7 +43,12 @@ async function recorder(t: TestContext, status: "kept" | "awaiting_decision") {
 		sessionManager: { getSessionFile: () => undefined, getSessionId: () => sessionId },
 	};
 	type Hook = (event: object, context: typeof ctx) => void | Promise<void>;
-	type Tool = { name: string; execute(...args: unknown[]): Promise<{ content: { text: string }[]; isError: boolean }> };
+	type CheckResult = {
+		content: { text: string }[];
+		isError: boolean;
+		details: { runRef?: string; status?: string; isError: boolean; errorMessage?: string };
+	};
+	type Tool = { name: string; execute(...args: unknown[]): Promise<CheckResult> };
 	const hooks = new Map<string, Hook>();
 	let check!: Tool;
 	extension({
@@ -56,29 +61,41 @@ async function recorder(t: TestContext, status: "kept" | "awaiting_decision") {
 	const item: Instance = {
 		dir: "memory", displayItems: [], usage: emptyUsage(), finalOutput: "fixture result",
 		meta: {
-			id, agent: "worker", task: "fixture", sessionId: randomUUID(), dispatchId: randomUUID(),
-			status, unread: status === "awaiting_decision", createdAt: 1, updatedAt: 2,
+			id, agent: "worker", task: "fixture", sessionId: randomUUID(),
+			status, createdAt: 1, updatedAt: 2,
+			...(legacy ? {} : { dispatchId: randomUUID(), unread: status !== "kept" }),
 		},
 	};
-	const lease = {} as InstanceLease;
+	// Keep the pool's ownership and runRef gates; replace only their storage inputs.
+	await stub("subagent/mailbox/pool-io", "statEntry", () => ({ isDirectory: () => true }));
+	await stub("subagent/mailbox/meta", "readStoredMeta", () => ({ meta: item.meta }));
+	const lease = { assertDirectory(dir: string) { assert.equal(dir, item.dir); } } as InstanceLease;
 	pool["instances"].set(id, item);
 	pool["leases"].set(item, lease);
-	pool["requireLease"] = () => lease;
-	pool["assertLiveMailbox"] = () => item.meta;
 	pool["persistMeta"] = (_item, _lease, meta = item.meta) => meta;
-	const runRef = pool.runs.query(item)!;
+	const runRef = pool.runs.query(item);
+	assert.ok(runRef);
 	return {
-		item, pool,
+		item, pool, runRef, lease,
 		async read(mode: "direct" | "preview" | "script") {
 			const input = { instance: id, runRef: mode === "preview" ? undefined : runRef };
 			await hooks.get("tool_call")!({
 				toolName: check.name, input, parentToolCallId: mode === "script" ? "outer" : undefined,
 			}, ctx);
 			const result = await check.execute("check", input, undefined, undefined, ctx);
-			assert.equal(result.isError, Boolean(item.meta.lastError));
+			const { lastError, status } = item.meta;
+			assert.equal(result.isError, status === "recovered" || Boolean(lastError));
+			assert.equal(result.details.isError, result.isError);
+			assert.equal(result.details.runRef, runRef);
+			if (status === "recovered") assert.equal(result.details.status, status);
 			const text = result.content[0].text;
-			assert.ok(text.includes(item.finalOutput));
-			return text.slice(text.indexOf(item.finalOutput) + item.finalOutput.length);
+			if (lastError) {
+				assert.equal(result.details.errorMessage, lastError);
+				assert.ok(text.includes(`Last error: ${lastError}`));
+			}
+			const body = item.finalOutput || `Subagent "${id}" was interrupted and has no result.`;
+			assert.ok(text.includes(body));
+			return text.slice(text.indexOf(body) + body.length);
 		},
 	};
 }
@@ -104,10 +121,88 @@ test("awaiting decision retains the automatic drop warning after a direct read",
 	assert.equal(pool["canSweep"](item), true);
 });
 
-test("kept previews, nested scripts and error results keep their previous guidance", async t => {
-	const { item, read } = await recorder(t, "kept");
+test("a kept error still requires a decision but never advertises automatic removal", async t => {
+	const { item, pool, read } = await recorder(t, "kept");
 	assert.equal(await read("preview"), preview);
 	assert.equal(await read("script"), preview);
 	item.meta.lastError = "fixture error";
+	const original = { ...item.meta };
+	assert.equal(await read("preview"), preview);
+	assert.equal(await read("script"), preview);
+	assert.equal(await read("direct"), required);
+	assert.deepEqual(item.meta, original);
+	assert.equal(pool["canSweep"](item), false);
+});
+
+test("an awaiting error becomes sweepable on direct read and retains the exact warning", async t => {
+	const { item, pool, read } = await recorder(t, "awaiting_decision");
+	item.meta.lastError = "fixture error";
+	assert.equal(await read("script"), preview);
+	assert.equal(pool["canSweep"](item), false);
 	assert.equal(await read("direct"), required + warning);
+	assert.equal(item.meta.readMailbox, item.meta.dispatchId);
+	assert.equal(pool["canSweep"](item), true);
+});
+
+function assertResume(guidance: string): void {
+	assert.match(guidance, /resume it first/);
+	assert.ok(guidance.includes(`subagent({ instance: "${id}", runRef, task:`));
+	assert.doesNotMatch(guidance, /Preview only|REQUIRED:|dropped automatically|"keep"/);
+}
+
+test("unread recovery requires a direct check, not a keep, before suggesting continuation", async t => {
+	const { item, pool, read } = await recorder(t, "recovered");
+	item.meta.lastError = "Interrupted.\nFull diagnostic.";
+	item.finalOutput = "";
+	const original = { ...item.meta };
+	assert.equal(await read("preview"), preview);
+	assert.equal(await read("script"), preview);
+	assert.deepEqual(item.meta, original);
+	assert.equal(pool["canSweep"](item), false);
+
+	assertResume(await read("direct"));
+	assert.equal(item.meta.status, "recovered");
+	assert.equal(item.meta.unread, false);
+	assert.equal(item.meta.readMailbox, original.dispatchId);
+	assert.equal(pool["canSweep"](item), false);
+	assertResume(await read("preview"));
+	assertResume(await read("script"));
+});
+
+test("a legacy recovery without an unread flag still permits the original resume advice", async t => {
+	const { item, pool, read, runRef } = await recorder(t, "recovered", true);
+	assert.match(runRef, /^local_/);
+	assertResume(await read("preview"));
+	assert.equal(item.meta.readMailbox, undefined);
+	assert.equal(item.meta.unread, undefined);
+	assertResume(await read("direct"));
+	assert.equal(item.meta.readMailbox, `legacy:${item.meta.createdAt}`);
+	assert.equal(pool["canSweep"](item), false);
+});
+
+test("an unpublished abort still blocks continuation even after the unread flag clears", async t => {
+	const { item, pool, read } = await recorder(t, "recovered");
+	item.finalOutput = "";
+	item.meta = {
+		...item.meta, unread: false, lastError: "Process stopped.", resultSuppressed: true, abortConfirmed: true,
+	};
+	pool["pendingAborts"].set(item, { phase: "final", meta: item.meta });
+	assert.throws(() => pool.assertAbortSettled(item), /unresolved/);
+	for (const mode of ["preview", "direct"] as const) {
+		const guidance = await read(mode);
+		assert.match(guidance, /unresolved.*subagent_abort/);
+		assert.doesNotMatch(guidance, /resume it first|REQUIRED:/);
+	}
+	assert.equal(item.meta.readMailbox, undefined);
+	assert.equal(pool["canSweep"](item), false);
+});
+
+test("a changed dispatch or a lost lease cannot consume the recovery", async t => {
+	const { item, read, lease } = await recorder(t, "recovered");
+	item.meta.dispatchId = randomUUID();
+	await assert.rejects(read("direct"), /stale or unverifiable/);
+	t.mock.method(lease, "assertDirectory", () => { throw new Error("lease lost"); });
+	await assert.rejects(read("preview"), /lease lost/);
+	assert.equal(item.meta.unread, true);
+	assert.equal(item.meta.readMailbox, undefined);
 });

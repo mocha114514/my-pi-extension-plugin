@@ -791,15 +791,31 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
+			const previewGuidance = "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged. " +
+				(runRef ? "To mark read, call subagent_check directly with this runRef." : "No confirmed runRef. Query subagent_list again.");
+
 			if (instance.meta.status === "recovered") {
+				// Continuation checks the current unread flag, not how this call was made.
+				// A legacy or already-read recovery needs no keep decision.
+				const recoveryGuidance = () => {
+					if (!runRef || instance.meta.unread) return previewGuidance;
+					try {
+						currentPool.assertAbortSettled(instance);
+					} catch (error) {
+						// A pending abort can already look recovered. Keep the result readable.
+						if (!(error instanceof Error)) throw error;
+						return `\n${error.message}`;
+					}
+					return `\nIts context is preserved. Do NOT drop it right away: resume it first with a short wrap-up inquiry, e.g. ` +
+						`subagent({ instance: "${instance.meta.id}", runRef, task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
+						`— interrupted work is usually still in context and harvestable. Only drop it (subagent_decide) if the resume also fails.`;
+				};
+				const body = renderBody(`Subagent "${instance.meta.id}" was interrupted and has no result.`);
 				return {
 					isError: true,
 					content: [{
 						type: "text" as const,
-						text: `${timing}\n${renderBody(`Subagent "${instance.meta.id}" was interrupted and has no result.`)}\n` +
-							`Its context is preserved. Do NOT drop it right away: resume it first with a short wrap-up inquiry, e.g. ` +
-							`subagent({ instance: "${instance.meta.id}", runRef, task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
-							`— interrupted work is usually still in context and harvestable. Only drop it (subagent_decide) if the resume also fails.`,
+						text: `${timing}\n${body}${recoveryGuidance()}`,
 					}],
 					details: {
 						instanceId: instance.meta.id,
@@ -816,10 +832,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			const isError = Boolean(lastError);
-			const guidance = preview
-				? "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged. " +
-					(runRef ? "To mark read, call subagent_check directly with this runRef." : "No confirmed runRef. Query subagent_list again.")
-				: decisionInstruction(instance.meta.id, instance.meta.status === "kept" && !isError);
+			const guidance = preview ? previewGuidance : decisionInstruction(instance.meta.id, instance.meta.status === "kept");
 			return {
 				isError,
 				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}${guidance}` }],
