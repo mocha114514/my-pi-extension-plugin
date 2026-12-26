@@ -19,7 +19,8 @@ function replyOutcome(message: AssistantMessage): ReplyOutcome | undefined {
 		case "aborted": return "aborted";
 		case "stop":
 		case "length":
-			return message.content.some((block) => block.type === "toolCall") ? undefined : "completed";
+			// Unlike Pi's context projection, getBranch() can retain null or missing content.
+			return (message.content ?? []).some((block) => block.type === "toolCall") ? undefined : "completed";
 		default: return undefined;
 	}
 }
@@ -80,9 +81,10 @@ export function timingForTurn(turn: CookedTurn | undefined): { outcome: ReplyOut
 
 /** Match the text Pi passes to UserMessageComponent, including expanded skill prompts. */
 export function userText(message: UserMessage): string {
-	const text = typeof message.content === "string"
-		? message.content
-		: message.content.filter((block) => block.type === "text").map((block) => block.text).join("");
+	const content = message.content ?? [];
+	const text = typeof content === "string"
+		? content
+		: content.filter((block) => block.type === "text").map((block) => block.text).join("");
 	const skill = parseSkillBlock(text);
 	return skill ? skill.userMessage ?? "" : text;
 }
