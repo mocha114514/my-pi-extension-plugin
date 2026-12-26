@@ -2,6 +2,7 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { markdownSpans } from "./markdown-spans.ts";
 import {
 	classifyToken,
 	GIT_BASH_DRIVE,
@@ -586,14 +587,19 @@ function blockPrefix(line: string, listIndent: number, fence?: CodeFence): { quo
 /** Rewrite path and URL tokens. The live transformer always supplies its renderer mode. */
 export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode = "fullscreen"): string {
 	if (!/[\\/]|(?:https?:|mailto:|file:|www\.)/i.test(markdown)) return markdown;
+	// Keep the exact line endings. Fences and display math are opaque to both
+	// passes, but indentation can also be part of a continued link destination.
+	const parts = markdown.split(/(\r\n?|\n)/);
+	const lines = parts.filter((_, index) => index % 2 === 0);
+	const indented = new Set<number>();
 	let fence: CodeFence | undefined;
 	let listIndent = 0;
 	let mathDelimiter = "";
-	return markdown.split("\n").map((line) => {
+	const prose = lines.map((line, row) => {
 		if (mathDelimiter) {
 			const closing = line.trimEnd().length - mathDelimiter.length;
 			if (closing >= 0 && line.startsWith(mathDelimiter, closing) && !isEscaped(line, closing)) mathDelimiter = "";
-			return line;
+			return "";
 		}
 		// A quote or list can end an unclosed fence implicitly. Check the
 		// container boundary before considering a closing fence on this line.
@@ -603,18 +609,21 @@ export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode =
 				const closing = /^(`{3,}|~{3,})[ \t\r]*$/.exec(prefix.body)?.[1];
 				if (prefix.quotes === fence.quotes && !prefix.list && prefix.indent <= fence.indent + 3 &&
 					closing?.[0] === fence.marker[0] && closing.length >= fence.marker.length) fence = undefined;
-				return line;
+				return "";
 			}
 			fence = undefined;
 			prefix = blockPrefix(line, listIndent);
 		}
 		if (prefix.list) listIndent = prefix.indent;
 		else if (line.trim() && prefix.indent < listIndent) listIndent = 0;
-		if (prefix.indent >= listIndent + 4) return line;
+		if (prefix.indent >= listIndent + 4) {
+			indented.add(row);
+			return line;
+		}
 		const opening = /^(`{3,}(?!`)(?=[^`]*$)|~{3,})/.exec(prefix.body)?.[1];
 		if (opening) {
 			fence = { marker: opening, quotes: prefix.quotes, indent: listIndent };
-			return line;
+			return "";
 		}
 		// On the same line, display delimiters can instead enclose inline math.
 		const display = /^( {0,3})(\$\$|\\\[)/.exec(line);
@@ -622,11 +631,25 @@ export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode =
 			const delimiter = display[2] === "$$" ? "$$" : "\\]";
 			if (findMathClose(line, delimiter, display[0].length) < 0) {
 				mathDelimiter = delimiter;
-				return line;
+				return "";
 			}
 		}
-		return transformLine(line, mode);
-	}).join("\n");
+		return line;
+	});
+
+	const protectedRows = markdownSpans(prose);
+	for (const [row, line] of prose.entries()) {
+		if (!line || indented.has(row)) continue;
+		// Preserve only the confirmed interval, not the entire first/last line.
+		let result = "";
+		let cursor = 0;
+		for (const { start, end } of protectedRows.get(row) ?? []) {
+			result += transformLine(line.slice(cursor, start), mode) + line.slice(start, end);
+			cursor = end;
+		}
+		parts[row * 2] = result + transformLine(line.slice(cursor), mode);
+	}
+	return parts.join("");
 }
 
 export interface LinkRun {

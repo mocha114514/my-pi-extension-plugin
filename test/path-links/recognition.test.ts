@@ -290,6 +290,79 @@ for (const [name, raw] of [
 	});
 }
 
+for (const [name, raw, type] of [
+	["destination", "[manual](\n  https://example.org/docs/file.md\n)", "link"],
+	["label and title", '[see src/first.ts\nthen src/second.ts](docs/a(b).md\n  "see src/title.ts")', "link"],
+	["image", "![preview](\n  assets/pic.png\n)", "image"],
+	["code", "`read\nsrc/example.ts\nnow`", "codespan"],
+	["longer code delimiter", "``show `src/sample.ts`\nhttps://example.org/raw.txt``", "codespan"],
+] as const) {
+	test(`recognition: preserve Pi's multiline ${name} but rewrite adjacent prose`, () => {
+		const before = "src/before.ts ";
+		const after = " src/after.ts https://example.org/after";
+		const original = firstInline(raw + after);
+		assert.equal(original.type, type);
+		assert.equal(original.raw, raw);
+		for (const mode of ["fullscreen", "regular"] as const) {
+			const transform = (text: string) => transformPathMarkdown(text, mode);
+			assert.equal(transform(before + raw + after), transform(before) + raw + transform(after));
+			assert.deepEqual(firstInline(raw + after, transform), original);
+		}
+	});
+}
+
+test("recognition: reference uses and definitions share Pi's document scope", () => {
+	const href = "https://example.org/docs/guide.md";
+	const definition = `[guide]:\n  ${href}\n  "see src/title.ts"`;
+	for (const use of ["[manual][guide]", "[see\nsrc/label.ts][guide]", "[guide]"]) {
+		const input = `${use} src/out.ts\n\n${definition}\n\nsrc/end.ts`;
+		const original = firstInline(input);
+		assert.equal(original.href, href);
+		assert.equal(original.title, "see src/title.ts");
+		assert.equal(transformPathMarkdown(input),
+			`${use} ${transformPathMarkdown("src/out.ts")}\n\n${definition}\n\n${transformPathMarkdown("src/end.ts")}`);
+		assert.deepEqual(firstInline(input, text => transformPathMarkdown(text)), original);
+	}
+});
+
+test("recognition: later reference definitions keep their source but not precedence", () => {
+	const first = "[manual]:\n  https://example.org/one";
+	const second = "[MANUAL]:\n  https://example.org/two";
+	const text = `[manual]\n\n${first}\n\n${second}\n\nsrc/out.ts`;
+	assert.equal(firstInline(text).href, "https://example.org/one");
+	assert.equal(transformPathMarkdown(text), text.replace("src/out.ts", transformPathMarkdown("src/out.ts")));
+});
+
+test("recognition: a multiline link does not join through display math or fences", () => {
+	const path = "src/out.ts";
+	const prose = `outside ${path}`;
+	const linked = transformPathMarkdown(prose);
+	const manual = "[manual](\n  docs/guide.md\n)";
+	for (const fence of ["$$", "```", "~~~"]) {
+		const block = `${fence}\n[unfinished](\n${path}\n${fence}`;
+		assert.equal(transformPathMarkdown(`${manual}\n\n${block}\n${prose}\n)`), `${manual}\n\n${block}\n${linked}\n)`);
+	}
+});
+
+test("recognition: container prefixes, tabs and CRLF survive a multiline span", () => {
+	const raw = "> before\t[guide](\r\n>   docs/guide.md\r\n> )";
+	const code = "- sample `literal\n  src/example.ts`";
+	for (const block of [raw, code]) {
+		assert.equal(transformPathMarkdown(`${block} src/out.ts`), `${block} ${transformPathMarkdown("src/out.ts")}`);
+	}
+});
+
+test("recognition: pending delimiters and separate blocks leave ordinary paths available", () => {
+	const tail = "src/out.ts";
+	const linked = transformPathMarkdown(tail);
+	assert.match(linked, /mpep-path:/);
+	for (const prefix of ["[pending](\n", "[pending\n", "`unfinished\n", "[ref]:\n\n", "[x](\n".repeat(2000)]) {
+		assert.equal(transformPathMarkdown(prefix + tail), prefix + linked);
+	}
+	assert.equal(transformPathMarkdown("`open\nsrc/out.ts\n\nclose`"), "`open\n" + linked + "\n\nclose`");
+	assert.equal(transformPathMarkdown("`src/out.ts`"), linked);
+});
+
 test("recognition: a broken outer link cannot consume valid inner links or following prose", t => {
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 	t.after(resetCapabilitiesCache);
