@@ -221,6 +221,43 @@ interface SpawnObserver {
 	spawnFailed(): void;
 }
 
+/** Only decoded text already scanned without finding LF belongs here. */
+class RpcLineBuffer {
+	private readonly blocks: string[] = [];
+	private readonly fragments: string[] = [];
+	private fragmentChars = 0;
+	length = 0;
+
+	append(text: string): void {
+		this.length += text.length;
+		this.fragments.push(text);
+		this.fragmentChars += text.length;
+
+		// Nonempty reads, even one character at a time, retain at most 8192
+		// blocks and fewer than 8192 loose fragments at the incomplete-line limit.
+		if (this.fragmentChars >= 8192) {
+			this.blocks.push(this.fragments.join(""));
+			this.fragments.length = 0;
+			this.fragmentChars = 0;
+		}
+	}
+
+	finish(last: string): string {
+		if (!this.length) return last;
+		this.fragments.push(last);
+		const line = this.blocks.concat(this.fragments).join("");
+		this.clear();
+		return line;
+	}
+
+	clear(): void {
+		this.blocks.length = 0;
+		this.fragments.length = 0;
+		this.fragmentChars = 0;
+		this.length = 0;
+	}
+}
+
 export class RpcSubprocess {
 	private proc: ChildProcess | null = null;
 	private spawnObserver: SpawnObserver | undefined;
@@ -230,8 +267,9 @@ export class RpcSubprocess {
 	private assertInitialPrompt?: () => void;
 	private posixSupervisor: PosixProcessSupervisor | undefined;
 	private windowsJob: WindowsProcessJob | undefined;
-	private buffer = "";
-	private bufferScanOffset = 0;
+	private readonly stdoutLine = new RpcLineBuffer();
+	private readonly stdoutReads: string[] = [];
+	private stdoutOffset = 0;
 	private stdoutDecoder = new StringDecoder("utf-8");
 	private stderrDecoder = new StringDecoder("utf-8");
 	private nextId = 0;
@@ -495,6 +533,11 @@ export class RpcSubprocess {
 	private handleClose(code: number | null, customError?: Error): void {
 		if (!this.alive) return;
 		this.alive = false;
+		// EOF never completes a JSONL record. Release the tail before notifying listeners.
+		this.stdoutDecoder.end();
+		this.stdoutLine.clear();
+		this.stdoutReads.length = 0;
+		this.stdoutOffset = 0;
 		this.childCapabilities = undefined;
 		if (!this.stopping) this.reaper?.capture();
 		this.uiRequestHandler = undefined;
@@ -517,23 +560,34 @@ export class RpcSubprocess {
 
 	private handleData(data: string): void {
 		if (!this.alive) return;
-		this.buffer += data;
-		while (this.alive) {
-			const newline = this.buffer.indexOf("\n", this.bufferScanOffset);
+		// A handler can synchronously feed more data. Advance the shared cursor
+		// before dispatch so nested reads drain the original suffix first.
+		if (data) this.stdoutReads.push(data);
+		while (this.alive && this.stdoutReads.length) {
+			const chunk = this.stdoutReads[0];
+			const start = this.stdoutOffset;
+			const newline = chunk.indexOf("\n", start);
+			if (newline < 0 || newline + 1 === chunk.length) {
+				this.stdoutReads.shift();
+				this.stdoutOffset = 0;
+			} else {
+				this.stdoutOffset = newline + 1;
+			}
+
 			if (newline < 0) {
-				if (this.buffer.length > MAX_RPC_LINE_CHARS) {
-					this.buffer = "";
-					this.bufferScanOffset = 0;
+				// Limit only the unterminated tail, in UTF-16 code units. An already
+				// queued read may still terminate this line past the limit.
+				const length = this.stdoutLine.length + (chunk.length - start);
+				if (!this.stdoutReads.length && length > MAX_RPC_LINE_CHARS) {
 					this.handleClose(null, new RpcFrameTooLargeError());
 					this.kill();
 					return;
 				}
-				this.bufferScanOffset = this.buffer.length;
-				return;
+				this.stdoutLine.append(chunk.slice(start));
+				continue;
 			}
-			const line = this.buffer.slice(0, newline).trim();
-			this.buffer = this.buffer.slice(newline + 1);
-			this.bufferScanOffset = 0;
+
+			const line = this.stdoutLine.finish(chunk.slice(start, newline)).trim();
 			if (line) this.handleLine(line);
 		}
 	}
