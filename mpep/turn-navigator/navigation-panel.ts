@@ -138,7 +138,8 @@ export class NavigationPanel implements Component {
 		} else if (event.type === "wheel") {
 			const capacity = this.band.height - 2;
 			if (this.entries.length <= capacity) return undefined;
-			const delta = Math.sign(event.wheelDelta ?? 0) * 3;
+			// Never skip a row between windows, even when a separator fills the only slot.
+			const delta = Math.sign(event.wheelDelta ?? 0) * Math.min(3, capacity);
 			const start = Math.max(0, Math.min(this.start + delta, this.entries.length - capacity));
 			if (start !== this.start) {
 				this.start = start;

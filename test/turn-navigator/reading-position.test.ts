@@ -270,6 +270,81 @@ test("new output while away does not move the saved place to the new end", async
 	assert.equal(f.paint()[0], before);
 });
 
+// Keep Pi's real wheel and click dispatch, but record destinations without
+// jumping: moving the transcript would re-center the marker window.
+async function railFixture(t: TestContext, count: number) {
+	const { theme, transcriptFixture } = await import("../shared/transcript-fixture.ts");
+	const { NavigationPanel } = await import("../../mpep/turn-navigator/navigation-panel.ts");
+	const { Text } = await import("@earendil-works/pi-tui");
+	const f = transcriptFixture();
+	t.after(() => f.tui.stop({ preserveScreen: true }));
+	const jumps: number[] = [];
+	const redraw = t.mock.fn(() => f.tui.requestRender());
+	const panel = new NavigationPanel({
+		theme: () => theme,
+		jump: index => jumps.push(index + 1),
+		swapPosition: assert.fail,
+		preview: () => {},
+		redraw,
+	});
+	const anchors = Array.from({ length: count }, (_, key) => ({
+		key, row: key, height: 1, component: new Text(`turn ${key + 1}`, 0, 0),
+	}));
+	f.terminal.columns = 1;
+	f.tui.setLayoutRoot(panel);
+	function show(height: number, active: number) {
+		f.terminal.rows = height;
+		panel.update(anchors, active, height);
+		f.tui.renderNow();
+	}
+	function click(y: number) {
+		f.terminal.mouse(0, 0, y);
+		f.terminal.mouse(0, 0, y, true);
+	}
+	return { ...f, show, click, jumps, redraw };
+}
+
+// Expected offsets include the non-clickable digit after turn five. The last
+// page may overlap its neighbor when the entries do not fill a whole page.
+for (const [height, count, offsets] of [
+	[3, 7, [0, 1, 2, 3, 4, 5, 6, 7]],
+	[4, 8, [0, 2, 4, 6, 7]],
+	[5, 8, [0, 3, 6]],
+	[6, 8, [0, 3, 5]],
+] as const) {
+	test(`rail wheel covers ${count} turns both ways in ${height} rows`, async t => {
+		const f = await railFixture(t, count);
+		f.show(height, 0);
+		const entries = [1, 2, 3, 4, 5, "5", 6, 7, 8].slice(0, count + 1);
+		for (const wheel of [65, 64]) {
+			for (const offset of offsets) {
+				if (offset) f.terminal.mouse(wheel, 0, 1);
+				f.tui.renderNow();
+				const start = wheel === 65 ? offset : offsets.at(-1)! - offset;
+				const page = entries.slice(start, start + height - 2);
+				const glyphs = page.map(entry => typeof entry === "string" ? entry : entry === 1 ? "═" : "─");
+				assert.deepEqual(f.screen(), ["▲", ...glyphs, "▼"]);
+				for (let y = 1; y < height - 1; y++) f.click(y);
+				assert.deepEqual(f.jumps.splice(0), page.filter(entry => typeof entry === "number"));
+			}
+		}
+	});
+}
+
+test("no marker slots ignore the wheel; restored arrows step by turn across a separator", async t => {
+	const f = await railFixture(t, 7);
+	f.show(2, 4);
+	f.terminal.mouse(65, 0, 1);
+	f.terminal.mouse(64, 0, 0);
+	assert.equal(f.redraw.mock.callCount(), 0);
+	assert.deepEqual(f.jumps, []);
+	f.show(3, 4);
+	assert.deepEqual(f.screen(), ["▲", "═", "▼"]);
+	f.click(0);
+	f.click(2);
+	assert.deepEqual(f.jumps, [4, 6]);
+});
+
 test("rail wheel and Ctrl-drag do not spend the return; Ctrl-click on a separator does", async t => {
 	const { viewport } = await setup(t);
 	const { UserMessageComponent } = await import("@earendil-works/pi-coding-agent");
