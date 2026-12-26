@@ -1,9 +1,9 @@
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { getCurrentTools, type Api, type Model, type Tool } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolInfo } from "@earendil-works/pi-coding-agent";
-import { getMediaDeclaration } from "../../media-reader/tool/definition.ts";
+import { createMediaTool, getMediaDeclaration } from "../../media-reader/tool/definition.ts";
 import { usesNativeVideo } from "../../shared/media/access.ts";
 import { responsesSource } from "../responses-source.ts";
 import { copyData, fingerprint, project, requireEvidence, type Projection } from "./transcript.ts";
@@ -55,10 +55,44 @@ function provenance(branch: Branch) {
     return sources;
 }
 
-/** Reproduce the locked host's description transform on its own built-ins.
+/** Pi loads the reader and BTW in separate Jiti graphs. Verify the physical
+ * entry and compare inert data, not the identities of the two schema objects.
+ * Package installs report the package source instead of a top-level label. */
+function readerReference(reader: Tool, registered: ToolInfo) {
+    const { path, origin, source, scope, baseDir } = registered.sourceInfo;
+    requireEvidence(isAbsolute(path) && resolve(path) === readerPath);
+    const readerDir = dirname(readerPath);
+    if (origin === "package") {
+        // Pi can load the single entry, the mpep workspace or the root manifest.
+        const workspace = dirname(readerDir);
+        requireEvidence(source && baseDir && isAbsolute(baseDir) &&
+            [readerDir, workspace, dirname(workspace)].includes(resolve(baseDir)));
+    } else {
+        requireEvidence(origin === "top-level" && (source === "local" ||
+            (source === "cli" && scope === "temporary") || (source === "auto" && scope !== "temporary")));
+        if (source === "local" && scope === "temporary") requireEvidence(baseDir === readerDir);
+    }
+    requireEvidence(registered.exposure === "direct" && !registered.namespace && !registered.reachesTools);
+
+    const unavailable = (): never => { throw new Error("Declaration only"); };
+    const { name, label, description, parameters, outputSchema } = createMediaTool({
+        getReader: unavailable, requireAccess: unavailable, stageAudio: unavailable,
+    });
+    // Pin the reader schemas separately: even in a shared graph, mutating a
+    // module-level schema must not change both the evidence and its oracle.
+    const input = copyData(parameters) as object;
+    const output = copyData(outputSchema) as object;
+    requireEvidence(fingerprint([input, output]) === "bea61469b3885ba2213b25e13a090bd80908ec45385a7812fb19eb8c053ce90f");
+    // inspectBranch already matched the registered input to this projection.
+    requireEvidence(reader.name === name && registered.description === description);
+    requireEvidence(isDeepStrictEqual(reader.parameters, input) && isDeepStrictEqual(copyData(registered.outputSchema), output));
+    return { name, label, description, parameters: input, outputSchema: output, execute: unavailable };
+}
+
+/** Reproduce the locked host's description transform on verified declarations.
  * This isolated factory has no session, event bus, scripts or registered
  * tools. Only its fresh, verified definition supplies a prepareLoadout hook. */
-function codemodeReference() {
+function codemodeReference(reader?: ReturnType<typeof readerReference>) {
     const source = responsesSource();
     const factories = source?.codemodeFactories(source.root.getCurrentTools !== getCurrentTools);
     requireEvidence(factories);
@@ -84,6 +118,7 @@ function codemodeReference() {
         outputSchema: copyData(tool.outputSchema) as object,
         async execute(): Promise<never> { throw new Error("Declaration only"); },
     }));
+    if (reader) declarations.push(reader);
     const changes = code.prepareLoadout({
         declared: declarations, registered: declarations, callable: declarations,
         getExposure: () => "direct", getNamespace: () => undefined, getPromptGuidelines: () => [],
@@ -138,15 +173,23 @@ export function codemodeGrammar(declaration: Tool) {
     };
 }
 
-/** getAllTools retains the original schema identities. A matching serialized
+/** getAllTools retains the built-in schema identities. A matching serialized
  * declaration alone does not establish the origin or activation of a tool. */
 function checkCodemode(scope: SnapshotScope, active: Set<string>, catalog: ToolInfo[], declared: Tool[], view: Projection) {
     requireEvidence(scope.model.api === "openai-responses");
     requireEvidence(active.has("codemode") && declared.some(tool => tool.name === "codemode") && scope.api.getSettings);
     const mode = scope.api.getSettings().codemode?.mode;
     requireEvidence(mode === undefined || mode === "on");
-    const { reference, descriptions } = codemodeReference();
+    const reader = declared.find(tool => tool.name === "read_media");
+    const media = reader && readerReference(reader, catalog.find(entry => entry.name === reader.name)!);
+    const { reference, descriptions } = codemodeReference(media);
     for (const tool of declared) {
+        if (tool === reader) {
+            // Require the complete native transform even if the original text
+            // would otherwise pass the unchanged third-party declaration case.
+            requireEvidence(tool.constrainedSampling === undefined && tool.description === descriptions[tool.name]);
+            continue;
+        }
         const registered = catalog.find(entry => entry.name === tool.name)!;
         const original = reference.find(entry => entry.name === tool.name);
         if (!original && tool.description === registered.description) continue;
