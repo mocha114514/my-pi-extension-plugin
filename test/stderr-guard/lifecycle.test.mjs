@@ -177,6 +177,44 @@ function renderer(fullscreen) {
 
 for (const fullscreen of [false, true]) {
 	const mode = fullscreen ? "fullscreen" : "regular";
+	for (const via of ["command", "click"]) {
+		test(`${mode}: opening logs by ${via} retires the badge and starts a fresh count after clear`, async t => {
+			const { factory, stderr, timers } = fixture();
+			const { tui, editor, paint } = renderer(fullscreen);
+			tui.ownsTerminal = true;
+			const active = await start(t, factory(), screen(tui));
+			stderr.write("first\nsecond\n");
+			assert.deepEqual(paint(), [1]);
+			const [{ entry, col, row }] = tui.renderedOverlayLayouts;
+			assert.match(entry.component.render(80)[0], /2 logs/);
+			assert.equal(tui.getFocusedComponent(), editor);
+
+			if (via === "command") await active.open();
+			else {
+				const hit = tui.dispatchMouseToOverlay({ type: "click", button: "left", screenX: col, screenY: row });
+				assert.ok(hit.result?.handled);
+			}
+			assert.deepEqual(paint(), [14]);
+			assert.equal(timers.size, 0);
+			const modal = tui.getFocusedComponent();
+			stderr.write("while-reading\n");
+			const rows = modal.render(80).join("\n");
+			assert.deepEqual(rows.match(/first|second|while-reading/g), ["first", "second", "while-reading"]);
+			tui.handleTerminalInput("x");
+			assert.doesNotMatch(modal.render(80).join("\n"), /first|second|while-reading/);
+			tui.handleTerminalInput("q");
+			assert.equal(tui.hasOverlayEntries, false);
+			assert.equal(tui.getFocusedComponent(), editor);
+
+			stderr.write("fresh\n");
+			assert.deepEqual(paint(), [1]);
+			const fresh = tui.renderedOverlayLayouts[0].entry.component;
+			assert.doesNotMatch(fresh.render(80)[0], /logs/);
+			stderr.write("another\n");
+			assert.match(fresh.render(80)[0], /2 logs/);
+		});
+	}
+
 	for (const path of ["new", "direct"]) {
 		test(`${mode}: ${path} replacement restores input and leaves no zero-height log overlay`, async t => {
 			const { factory, stderr, original } = fixture();
@@ -299,10 +337,15 @@ test("shared entry keeps each runner's history and never resumes the older patch
 	const a = await start(t, extension);
 	stderr.write("only-a\n");
 	const b = await start(t, extension);
-	await a.open();
 	stderr.write("only-b\n");
-	assert.ok(b.view.toast());
+	const unread = b.view.toast();
+	assert.ok(unread);
+	await a.open();
+	stderr.write("second-b\n");
+	assert.equal(b.view.toast(), unread);
+	assert.match(unread.render(80)[0], /2 logs/);
 	await b.open();
+	assert.equal(b.view.toast(), undefined);
 	assert.match(content(a.view), /only-a/);
 	assert.doesNotMatch(content(a.view), /only-b/);
 	assert.match(content(b.view), /only-b/);
@@ -377,7 +420,9 @@ for (const trigger of ["timer", "click", "render"]) {
 		const toast = a.view.toast();
 		toast.render(80);
 		const [timer] = timers;
-		await a.open();
+		// Only the render case needs a modal. Opening it would retire the live
+		// toast needed to detect disposal from a timer or mouse event.
+		if (trigger === "render") await a.open();
 		const modal = a.view.modal();
 		a.direct();
 		a.view.calls.length = 0;
@@ -387,7 +432,7 @@ for (const trigger of ["timer", "click", "render"]) {
 		assert.equal(stderr.write, original);
 		assert.equal(timers.size, 0);
 		timer.callback();
-		assert.equal(modal.handleInput("x"), false);
+		if (trigger === "render") assert.equal(modal.handleInput("x"), false);
 		assert.equal(toast.render(80).length, 0);
 		assert.deepEqual(a.view.calls, []);
 	});
@@ -448,6 +493,30 @@ test("overlay creation and render failures cannot replay captured writes or lose
 	assert.deepEqual(callbacks, [null, null]);
 	assert.equal(forwarded.length, 0);
 	assert.deepEqual(content(a.view).match(/first-row|next-row/g), ["first-row", "next-row"]);
+});
+
+test("a failed command mount keeps the unread badge and its countdown until retry", async t => {
+	const { factory, stderr, timers } = fixture();
+	const a = await start(t, factory());
+	const { tui } = a.view;
+	const show = tui.showOverlay;
+	stderr.write("pending\n");
+	const toast = a.view.toast();
+	const [timer] = timers;
+	timer.callback();
+
+	tui.showOverlay = () => { throw new Error("opening"); };
+	await a.open();
+	assert.equal(a.view.modal(), undefined);
+	assert.equal(a.view.toast(), toast);
+	assert.ok(timers.has(timer));
+	assert.match(toast.render(80)[0], /\[9s\]/);
+
+	tui.showOverlay = show;
+	await a.open();
+	assert.match(content(a.view), /pending/);
+	assert.equal(a.view.toast(), undefined);
+	assert.equal(timers.size, 0);
 });
 
 test("failed click and hide callbacks release overlay ownership for the next modal", async t => {

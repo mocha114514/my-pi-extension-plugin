@@ -274,6 +274,10 @@ export function showStderrModal(
 		minWidth: 40,
 		maxHeight: "100%",
 	});
+
+	// A failed or synchronously closed mount clears owner.modal. Only retire
+	// this owner's unread toast once the panel has actually opened.
+	if (owner.modal === modal) owner.toast?.dispose();
 }
 
 export function dismissStderrModal(): void {
