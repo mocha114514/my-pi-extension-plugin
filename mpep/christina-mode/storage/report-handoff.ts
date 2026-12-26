@@ -180,7 +180,11 @@ export class ReportInbox {
 
 	/** All crash cuts replay the same destination and unread ID. A lost pipe
 	 * and a live notification therefore take exactly the same receive path. */
-	receive(identity: ReportIdentity, format: FormatReport): ChristinaUnreadEvent | undefined {
+	receive(
+		identity: ReportIdentity,
+		format: FormatReport,
+		expectedBoundary?: TerminalReport["boundary"],
+	): ChristinaUnreadEvent | undefined {
 		let saved = this.load(identity.reportId, identity);
 		if (!saved) return;
 		const { record } = saved;
@@ -198,6 +202,9 @@ export class ReportInbox {
 				return;
 			}
 			const { terminal, seal } = result;
+			// A delayed settlement cannot claim an in-segment handoff as the
+			// current run. Recovery has no live cursor and accepts either seal.
+			if (expectedBoundary && terminal.boundary !== expectedBoundary) return;
 			const text = "text" in terminal && terminal.text.trim() ? terminal.text : undefined;
 			const outputId = record.state === "receiving" ? record.outputId
 				: text ? this.outputs.planReport(workerId, identity.reportId) : undefined;

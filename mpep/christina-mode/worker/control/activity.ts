@@ -7,6 +7,7 @@ import {
 import type { WorkerCompletionOutput } from "../../storage/output-store.ts";
 import { readChildAsk, type AskBridge } from "../../../shared/ask.ts";
 import { WorkerQuestions, type DispatchAnswer } from "./ask.ts";
+import { completionNotice, reportedTask } from "./completion.ts";
 import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./tasks.ts";
 import { DirectApprovalLifetime, type DirectRetirement } from "../approvals/lifetime.ts";
 import type { WorkerTaskBoundary } from "../task-queue/boundaries.ts";
@@ -520,6 +521,9 @@ export class WorkerActivity {
 		}
 		switch (event.type) {
 			case "agent_start": {
+				if (client.reportTask !== undefined && this.collectPrevious(client) === "settled") {
+					this.receivedSettlement = true;
+				}
 				this.runGeneration += 1;
 				this.invalidateSettlement();
 				this.notifiedExtensionErrors.clear();
@@ -572,7 +576,7 @@ export class WorkerActivity {
 				this.touchHeartbeat();
 				const msg = event.message as Record<string, unknown> | undefined;
 				if (msg && msg.role === "assistant") {
-					this.tasks.assistant(msg);
+					if (client.reportTask === undefined) this.tasks.assistant(msg);
 					this.turns += 1;
 					const usage = msg.usage as Record<string, unknown> | undefined;
 					if (usage) {
@@ -685,11 +689,10 @@ export class WorkerActivity {
 			case "agent_end": {
 				this.touchHeartbeat();
 				this.activeTools.clear();
-				const error = terminalStopError(event.messages);
-				this.lastMessages = error === undefined ? undefined : [
-					{ role: "assistant", stopReason: "error", errorMessage: error, content: [] },
-				];
-				this.tasks.agentEnded(event.messages);
+				if (client.reportTask === undefined) {
+					this.rememberError(terminalStopError(event.messages));
+					this.tasks.agentEnded(event.messages);
+				}
 				this.sawAgentEnd = true;
 				this.updateUsageFromMessages(event.messages);
 				this.closeDirectTurn();
@@ -728,18 +731,16 @@ export class WorkerActivity {
 				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				const request = this.requested;
-				if (request && !request.stop && event.aborted !== true) {
-					// Do not even journal an intermediate result. No idle probe can
-					// establish whether the reserved continuation actually started.
-					request.settled = true;
-					break;
-				}
-				this.requested = undefined;
-				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined, request?.stop);
+				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined);
 				break;
 			}
 		}
+	}
+
+	private rememberError(error: string | undefined): void {
+		this.lastMessages = error === undefined ? undefined : [
+			{ role: "assistant", stopReason: "error", errorMessage: error, content: [] },
+		];
 	}
 
 	async reconcileAfterCompaction(client: ChristinaRpcClient, retry = 0): Promise<void> {
@@ -869,22 +870,29 @@ export class WorkerActivity {
 		// into it or publish the previous task's waiting text as a report.
 		const unanswered = this.hasPendingAnswers || this.questionLoss;
 		this.revokeQuestions();
+		const client = this.port.currentClient();
+		if (client && client.reportTask !== undefined) {
+			this.collectPrevious(client);
+			return;
+		}
 		if (unanswered && !previous.error && !previous.aborted) return;
 		// The next user task already started. Its eventual quiescence must not
 		// gate visibility of the preceding task's conclusive result.
-		try { this.recordTask(previous, completedAt, previous.aborted)?.(); }
+		try { this.recordTask(previous, completedAt)?.(); }
 		catch { /* A notification cannot affect the new task. */ }
 	}
 
-	private recordSettlement(
-		client: ChristinaRpcClient,
-		reportedAborted: boolean | undefined,
-		stop?: "aborted" | "failed",
-	): void {
-		if (this.receivedSettlement) return;
-		this.receivedSettlement = true;
-		this.closeDirectTurn();
-		// Keep the task start visible until idle is confirmed or a new task starts.
+	private collectPrevious(client: ChristinaRpcClient) {
+		// Another task has started. A may wake immediately, but may never
+		// supply B's status, error or final text.
+		const report = client.collectReport("previous");
+		if (!report) return;
+		try { report.wake(); }
+		catch { /* A notification cannot affect the new task. */ }
+		return report.terminal.boundary;
+	}
+
+	private legacyResult(reportedAborted?: boolean, stop?: "aborted" | "failed"): CompletedWorkerTask {
 		const task = this.tasks.settledResult();
 		// An abort request can race a natural finish or be rejected. Prefer Pi's
 		// explicit verdict and use local intent only on older event shapes.
@@ -896,8 +904,42 @@ export class WorkerActivity {
 		if (this.abortRequested && reportedAborted === true && this.retryAttempt !== undefined) {
 			task.error = undefined;
 		}
+		task.aborted = aborted;
+		return task;
+	}
+
+	private recordSettlement(
+		client: ChristinaRpcClient,
+		reportedAborted: boolean | undefined,
+		stop?: "aborted" | "failed",
+	): void {
+		const protectedRun = client.reportTask !== undefined;
+		// A whole follow-up notification can be lost. Check the displaced
+		// ticket first so a later claim cannot replace the newer output.
+		if (protectedRun) this.collectPrevious(client);
+		const report = protectedRun ? client.collectReport("settled") : undefined;
+		if (this.receivedSettlement && !report) return;
+
+		const request = this.requested;
+		if (request && !request.stop && (protectedRun ? !report : reportedAborted !== true)) {
+			// An idle probe cannot decide whether a reserved continuation ran.
+			request.settled = true;
+			return;
+		}
+		stop ??= request?.stop;
+		if (protectedRun && !report && !this.sawAgentEnd && !stop) return;
+		this.requested = undefined;
+		this.receivedSettlement = true;
+		this.closeDirectTurn();
+
+		// Transport quiescence and task completion are distinct. A parked
+		// Ask or an unconfirmed candidate can become idle without a result.
+		const task = report ? reportedTask(report.terminal)
+			: protectedRun ? undefined : this.legacyResult(reportedAborted, stop);
+		if (protectedRun) this.rememberError(task?.error);
+		const aborted = task?.aborted ?? false;
 		this.runSettlement = {
-			aborted, error: task.error,
+			aborted, error: task?.error,
 			checkCompactionQueue: !!stop && !this.abortRequested && !this.port.abortBlocked?.(),
 		};
 		// Record now; a stalled probe or the next run can defer quiescence indefinitely.
@@ -905,75 +947,31 @@ export class WorkerActivity {
 			// Settlement can beat a reply that starts the next run. Never journal
 			// waiting text as a final report; keep the normal probe so prior tasks'
 			// real completion wakes still drain.
-			if ((this.hasPendingAnswers || this.questions?.resuming) && !task.error && !aborted) {
+			if (!report && (this.hasPendingAnswers || this.questions?.resuming) && !task?.error && !aborted) {
 				this.finalOutput = "";
 				this.setStatus(this.questions?.resuming ? "running" : "waiting_answer");
 				return;
 			}
 			const interrupted = this.questionLoss;
 			this.revokeQuestions();
-			if (interrupted && !task.error && !aborted) {
+			if (!task || (!report && interrupted && !task.error && !aborted)) {
 				this.finalOutput = "";
 				return;
 			}
 			this.finalOutput = task.text;
-			const wake = this.recordTask(task, Date.now(), aborted);
+			const wake = report ? report.wake : this.recordTask(task, Date.now());
 			if (wake) this.completionWakeups.push(wake);
 		} finally {
 			this.scheduleSettleConfirm(client);
 		}
 	}
 
-	private recordTask(task: CompletedWorkerTask, completedAt: number, aborted: boolean): (() => void) | void {
-		const { error, startedAt, text, sessionId } = task;
+	private recordTask(task: CompletedWorkerTask, completedAt: number): (() => void) | void {
+		const { error, aborted, startedAt, text, sessionId } = task;
 		const elapsedSec = startedAt === undefined ? 0 : Math.max(1, Math.round((completedAt - startedAt) / 1000));
 		const truncation = task.modelTruncated ? { modelTruncated: true as const } : {};
 		const output = !error && !aborted && text.trim() ? { text, sessionId, completedAt, ...truncation } : undefined;
-		const workerId = this.port.workerId();
-		let event: ChristinaWorkerEventPayload;
-		if (error) {
-			event = {
-				eventType: "worker_stopped_with_error",
-				elapsedSeconds: elapsedSec,
-				summary: `Worker stopped with error after ${elapsedSec}s. Inspect status or the session tree and nodes and inform the user.`,
-				workerError: workerText(sanitizeControlText(error, 240)),
-				nextActions: [
-					{ tool: "christina_status", args: { workerId } },
-					{ tool: "christina_status", args: { workerId, view: "tree" } },
-				],
-			};
-		} else if (aborted) {
-			event = {
-				eventType: "worker_aborted",
-				elapsedSeconds: elapsedSec,
-				summary: `Worker aborted after ${elapsedSec}s and preserved its session context.`,
-				nextActions: [{ tool: "christina_status", args: { workerId } }],
-			};
-		} else {
-			const hasTextOutput = Boolean(output);
-			let summary: string;
-			if (task.modelTruncated) {
-				summary = `Worker reached the model output limit after ${elapsedSec}s. ` + (hasTextOutput
-					? "The report is incomplete. Review the partial text before deciding how to continue."
-					: "No report text was produced. Inspect the session tree and nodes.");
-			} else {
-				summary = hasTextOutput
-					? `Worker finished in ${elapsedSec}s. Read the full report and explain it clearly to the user.`
-					: `Worker finished in ${elapsedSec}s without assistant text output. Inspect the session tree and nodes to review tool or turn results.`;
-			}
-			event = {
-				eventType: "worker_finished",
-				elapsedSeconds: elapsedSec,
-				hasTextOutput,
-				...truncation,
-				summary,
-				nextActions: [
-					{ tool: "christina_status", args: { workerId, view: "tree" } },
-					{ tool: "christina_status", args: { workerId } },
-				],
-			};
-		}
-
+		const event = completionNotice(this.port.workerId(), elapsedSec, task, !!output);
 		return this.port.recordRunCompletion(event, output);
 	}
 

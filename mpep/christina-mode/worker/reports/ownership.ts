@@ -11,6 +11,7 @@ import type { ReportDispatchOwner } from "./dispatch.ts";
 export interface ReportScope {
 	store: ChristinaRosterStore;
 	inbox: ReportInbox;
+	receiveReport?: ReportDispatchOwner["receiveReport"];
 	mainSessionId: string;
 	mainSessionFile?: string;
 	storageKey: string;
@@ -43,5 +44,6 @@ export function captureReportOwner(
 	return {
 		mainSessionId: scope.mainSessionId, storageKey: scope.storageKey, inbox: scope.inbox,
 		workerId, sessionId, sessionFile, archive: archive.proof, current, attached: scope.attached,
+		receiveReport: scope.receiveReport,
 	};
 }

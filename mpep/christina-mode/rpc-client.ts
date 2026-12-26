@@ -575,6 +575,7 @@ export class ChristinaRpcClient {
 			if (message.success) {
 				entry?.resolve(message.data);
 				if (command === "prompt") {
+					if ((message.data as { disposition?: unknown })?.disposition === "started") this.reports?.started(id);
 					try {
 						// A multi-part operation can commit synchronously at the
 						// wire ACK, before a later cancellation or process close.
@@ -734,7 +735,13 @@ export class ChristinaRpcClient {
 
 	/** Capture at Ask registration. Null means a protected binding has no
 	 * witnessed task; only undefined denotes an ordinary legacy client. */
-	get reportTask(): string | null | undefined { return this.reports ? this.reports.task ?? null : undefined; }
+	get reportTask(): string | null | undefined {
+		return this.reports || this.guardChannel?.offersReports ? this.reports?.task ?? null : undefined;
+	}
+
+	collectReport(cursor: "settled" | "previous") {
+		return this.reports?.collect(cursor);
+	}
 
 	send(
 		command: Record<string, unknown>,

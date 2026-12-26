@@ -1,13 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type { ReportInbox } from "../../storage/report-handoff.ts";
-import type { ReportIdentity } from "../../storage/report-mailbox.ts";
+import type { ReportIdentity, TerminalReport } from "../../storage/report-mailbox.ts";
 import {
 	openFrame, protect, reportBindingKey, REPORT_PROBE, REPORT_PROMPT,
 	type ReportAnswer, type ReportHello, type ReportOwner, type ReportReceipt,
 } from "./protocol.ts";
 
+/** Only a fresh, committed claim may advance live activity. Notification
+ * remains deferred until the existing task handoff or idle confirmation. */
+export interface LiveReport {
+	terminal: TerminalReport;
+	wake(): void;
+}
+
 export interface ReportDispatchOwner extends ReportOwner {
 	inbox: ReportInbox;
+	receiveReport?(identity: ReportIdentity, boundary: TerminalReport["boundary"]): LiveReport | undefined;
 	/** Managed launches require both the actual RPC file and the independent child pin. */
 	archive?: string;
 	sessionFile?: string;
@@ -25,6 +33,9 @@ export class ReportDispatch {
 	readonly #pending = new Map<string, ReportIdentity>();
 	#phase: "opening" | "proved" | "active" | "invalid" = "opening";
 	#task?: string;
+	#starting?: string;
+	#active?: ReportIdentity;
+	#previous?: { identity: ReportIdentity; boundary: TerminalReport["boundary"] };
 
 	constructor(
 		private readonly owner: ReportDispatchOwner,
@@ -66,6 +77,42 @@ export class ReportDispatch {
 
 	invalidate() { this.#phase = "invalid"; }
 
+	/** A new ordinary preflight is negative evidence only: the old task
+	 * can no longer update the next run, even if that run's take is lost.
+	 * Ask replies, management commands and continuations have no new grant.
+	 * Neither this ACK nor a missing take can cancel the durable ticket. */
+	started(id: string): void {
+		if (this.#phase !== "active" || !this.#pending.has(id)) return;
+		if (this.#starting) this.#pending.delete(this.#starting);
+		this.#starting = id;
+		if (this.#active) this.#previous = { identity: this.#active, boundary: "settled" };
+		this.#active = undefined;
+		this.#task = undefined;
+	}
+
+	/** The authenticated take of B precedes the follow-up boundary for A.
+	 * Keep only those two original identities, never select by a hint from
+	 * stdout. Older, unconfirmed registrations stay with the original inbox. */
+	collect(cursor: "previous" | "settled"): LiveReport | undefined {
+		const target = cursor === "previous" ? this.#previous : this.#active && {
+			identity: this.#active, boundary: "settled" as const,
+		};
+		if (!target || this.#phase !== "active" || !this.owner.receiveReport) return;
+		try {
+			this.check();
+			const report = this.owner.receiveReport(target.identity, target.boundary);
+			if (report) {
+				this.#previous = undefined;
+				if (cursor === "settled") this.#active = undefined;
+			}
+			return report;
+		} catch {
+			// An unreadable or incomplete mailbox is not a failed model call.
+			// Preserve the durable ticket; never fall back to the RPC body.
+			return;
+		}
+	}
+
 	/** An upgraded probe carries its proof in that very get_state response.
 	 * Losing a preceding notice cannot turn a protected worker into a legacy one. */
 	prove(id: string, encoded: unknown) {
@@ -87,14 +134,24 @@ export class ReportDispatch {
 				if (!receipt.challenge) throw new Error();
 				this.#key = reportBindingKey(this.#key, { ...this.#hello, challenge: receipt.challenge });
 				this.#task = undefined;
+				this.#starting = undefined;
+				this.#active = undefined;
+				this.#previous = undefined;
 				this.#pending.clear();
 				return;
 			}
 			const identity = this.#pending.get(receipt.id);
 			if (!identity) return; // Duplicate or already retired; never reopen a ticket.
 			if (identity.reportId !== receipt.reportId) throw new Error();
-			if (receipt.kind === "taken") this.#task = identity.reportId;
-			else if (receipt.kind === "unused" || receipt.kind === "withdrawn") this.owner.inbox.cancelUndispatched(identity);
+			if (receipt.kind === "taken") {
+				// A missing take for a previously started run must not move the
+				// cursor backwards if that old frame appears after this one.
+				if (this.#starting && this.#starting !== receipt.id) this.#pending.delete(this.#starting);
+				this.#starting = undefined;
+				if (this.#active) this.#previous = { identity: this.#active, boundary: "followUp" };
+				this.#active = identity;
+				this.#task = identity.reportId;
+			} else if (receipt.kind === "unused" || receipt.kind === "withdrawn") this.owner.inbox.cancelUndispatched(identity);
 			else throw new Error();
 			this.#pending.delete(receipt.id);
 		} catch { this.#phase = "invalid"; }

@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ReportScope } from "../worker/reports/ownership.ts";
 import type { AskBridge } from "../../shared/ask.ts";
+import type { ReportIdentity, TerminalReport } from "../storage/report-mailbox.ts";
+import { linkOutput, reportNotice } from "../worker/control/completion.ts";
+import type { LiveReport } from "../worker/reports/dispatch.ts";
+import type { ReportScope } from "../worker/reports/ownership.ts";
 import {
 	attachWorkerId,
 	isChristinaWorkerNoticeEvent,
@@ -148,6 +151,7 @@ export class FleetSession {
 					current: () => this.reportScope === scope && !this.retired && manager.workerId === id &&
 						this.roster.owns(id, manager) && scope.current(),
 					attached: () => this.bindingCommitted && !!this.binding && scope.attached(),
+					receiveReport: (identity, boundary) => this.receiveReport(manager, identity, boundary),
 				};
 			},
 			// The fleet survives reload. Resolve the current owner for each lookup,
@@ -171,6 +175,38 @@ export class FleetSession {
 		else this.notices.push(notice);
 	}
 
+	private deferWorkerWake(id: string, manager: ChristinaWorkerManager, notice: ChristinaWorkerEventPayload): () => void {
+		let delivered = false;
+		return () => {
+			if (delivered) return;
+			delivered = true;
+			this.deliverWorkerWake(id, manager, notice);
+		};
+	}
+
+	private receiveReport(
+		manager: ChristinaWorkerManager,
+		identity: ReportIdentity,
+		boundary: TerminalReport["boundary"],
+	): LiveReport | undefined {
+		const { workerId } = identity;
+		const scope = this.reportScope;
+		if (!scope || this.retired || !this.roster.owns(workerId, manager) || !scope.current()) return;
+
+		// The formatter runs only for a fresh seal. A received ticket can
+		// replay its notice during recovery but cannot finish another run.
+		let terminal: TerminalReport | undefined;
+		const event = scope.inbox.receive(identity, (result, output) => {
+			terminal = result;
+			return reportNotice(workerId, result, output);
+		}, boundary);
+		if (!terminal || !event) return;
+		const notice: unknown = JSON.parse(event.message);
+		if (!isChristinaWorkerNoticeEvent(notice) || notice.workerId !== workerId) return;
+		(this.noticeIds ??= new WeakMap()).set(notice, event.id);
+		return { terminal, wake: this.deferWorkerWake(workerId, manager, notice) };
+	}
+
 	private runCompletionHook(id: string, getManager: () => ChristinaWorkerManager): NonNullable<ChristinaWorkerHooks["onRunCompletion"]> {
 		const settle = (payload: ChristinaWorkerEventPayload, completion?: WorkerCompletionOutput) => {
 			const manager = getManager();
@@ -180,12 +216,7 @@ export class FleetSession {
 			this.saveWorkerUnread(id, notice);
 			// The idle probe can finish after a reload or another run. Deliver to the
 			// current binding (or buffer), without calling the combined wakeup hook.
-			let delivered = false;
-			return () => {
-				if (delivered) return;
-				delivered = true;
-				this.deliverWorkerWake(id, manager, notice);
-			};
+			return this.deferWorkerWake(id, manager, notice);
 		};
 		Object.defineProperty(settle, RUN_COMPLETION_HOOK, { value: true });
 		return settle;
@@ -283,15 +314,7 @@ export class FleetSession {
 	private withStoredOutput(id: string, payload: ChristinaWorkerEventPayload, completion?: WorkerCompletionOutput): ChristinaWorkerEventPayload {
 		if (payload.eventType === "worker_finished" && payload.hasTextOutput && completion) {
 			try {
-				const { outputId, totalLength } = this.outputStorage().persist(id, completion);
-				const reference = { outputId, totalLength };
-				return {
-					...payload, ...reference,
-					nextActions: [
-						{ tool: "christina_status", args: { workerId: id, view: "output", outputId } },
-						...payload.nextActions,
-					],
-				};
+				return linkOutput(id, payload, this.outputStorage().persist(id, completion));
 			} catch (error) {
 				const detail = `Failed to save christina worker ${id} output: ${error instanceof Error ? error.message : String(error)}`;
 				try {
