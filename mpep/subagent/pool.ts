@@ -53,7 +53,7 @@ import {
 import { finishStartupArtifacts, trackStartupArtifacts } from "./startup/artifacts.ts";
 import { matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup/directory.ts";
 import { finishRunTiming } from "./mailbox/timing.ts";
-import { RunReferences } from "./mailbox/run-ref.ts";
+import { committedRunRef, RunReferences } from "./mailbox/run-ref.ts";
 import {
 	META_FILE, SAFE_ID,
 	isValidMeta, probeMailboxIdentity, readKeptReadIntent, readMeta, readStoredMeta, reconcileReadIntent,
@@ -139,6 +139,8 @@ interface DropAttempt {
 interface FailedDrop {
 	readonly attempt: DropAttempt;
 	readonly meta: InstanceMeta;
+	/** A failed pre-storage check revoked delivery but never stopped the writer. */
+	readonly interruptedRunRef?: string;
 	sealed?: true;
 }
 
@@ -1113,7 +1115,7 @@ export class InstancePool {
 		this.uncertainMoves.delete(instance);
 	}
 
-	private stageFailedDrop(instance: Instance, attempt: DropAttempt, error: unknown): void {
+	private stageFailedDrop(instance: Instance, attempt: DropAttempt, error: unknown, interruptedRunRef?: string): void {
 		if (!sameDispatch(instance.meta, attempt.dispatch)) return;
 		instance.starting = false;
 		// Preserve the first failed interruption across later attempts. An abort
@@ -1128,7 +1130,7 @@ export class InstancePool {
 			resultSuppressed: true,
 		});
 		finishRunTiming(meta);
-		this.pendingFailedDrops.set(instance, { attempt, meta });
+		this.pendingFailedDrops.set(instance, { attempt, meta, interruptedRunRef });
 	}
 
 	private publishFailedDrop(instance: Instance, lease: InstanceLease): void {
@@ -1143,10 +1145,24 @@ export class InstancePool {
 		if (lease !== attempt.lease || instance.delivery !== attempt.delivery || !this.matchesOriginalClient(instance, attempt.client)) {
 			throw new Error("Failed drop's timing source, writer or lease was replaced.");
 		}
-		this.assertLiveMailbox(instance, lease, attempt.dispatch);
 		// A late RPC observation replaces only the first failure's estimated end.
 		// Never stamp a retry time or restore an older read/keep decision.
 		const meta = { ...base, runEndedAt: endedAt };
+		const recoveryRef = !sealed && failed.interruptedRunRef;
+		if (recoveryRef) {
+			// No stop was attempted. Wait for this prompt's own end, then independently
+			// verify its pinned selector. The failed drop guard itself stays revoked.
+			if (observed === undefined || this.closed || this.pendingAborts.has(instance)) return;
+			if (instance.meta.status !== "running" || instance.meta.createdAt !== base.createdAt ||
+				instance.meta.task !== base.task || instance.starting) return;
+			this.runs.require(instance, recoveryRef);
+		}
+		const saved = this.assertLiveMailbox(instance, lease, attempt.dispatch);
+		if (recoveryRef && (saved.createdAt !== base.createdAt || saved.task !== base.task ||
+			(saved.status !== "running" && metaText(saved) !== metaText(meta)))) {
+			// A retry may see our own unsealed write, never overwrite another terminal result.
+			throw new Error("The interrupted dispatch or its terminal record changed.");
+		}
 		publishDurable(path.join(instance.dir, META_FILE), `${JSON.stringify(meta, null, 2)}\n`);
 		instance.meta = meta;
 		if (!sealed) instance.finalOutput = "";
@@ -1234,10 +1250,28 @@ export class InstancePool {
 		// An uncertain move must be resolved before probing the live path again.
 		if (!this.deleting.has(instance) && !this.uncertainMoves.has(instance)) this.assertKeepAbandonment(instance, attempt);
 		if (!retrying) this.discardStagedResult(instance, lease);
+		// Only an active, committed dispatch can lose its delivery here. Never turn
+		// a temporary startup/legacy selector into a new grant after the drain.
+		const delivery = attempt.delivery;
+		const activeDelivery = delivery && !delivery.cancel.signal.aborted && delivery.dispatchId === attempt.dispatch.dispatchId &&
+			instance.meta.status === "running" && !instance.starting && !this.activeStartups.has(instance);
+		const runRef = explicit && verifyRun && !retrying && activeDelivery
+			? committedRunRef(this.sessionKey, instance.meta) : undefined;
 		const drain = onAdmitted?.();
 		const target = instance;
 		const pending = Promise.resolve(drain).then(() => {
-			verifyRun?.();
+			try { verifyRun?.(); }
+			catch (error) {
+				// A failed binding probe carries its cause. A stale selector, a proven
+				// lease loss or a replacement must not acquire a recovery record.
+				if (runRef && delivery?.cancel.signal.aborted && error instanceof Error &&
+					error.cause !== undefined && !(error.cause instanceof LeaseLostError) &&
+					this.get(attempt.dispatch.id) === target && this.leases.get(target) === lease &&
+					target.delivery === delivery && !target.starting && this.processFor(target) === attempt.client) {
+					this.stageFailedDrop(target, attempt, error, runRef);
+				}
+				throw error;
+			}
 			return this.dropOwned(target, lease, attempt);
 		});
 		this.dropAttempts.set(target, attempt);
