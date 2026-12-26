@@ -6,7 +6,7 @@ import { t } from "../shared/i18n/index.ts";
 import { createMediaReader } from "../shared/media/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
 import { captureAudioSession, createToolAudioStore } from "../shared/tool-audio.ts";
-import { emptyMediaRules, loadMediaRules } from "./config.ts";
+import { bindMediaRules, emptyMediaRules, loadMediaRules } from "./config.ts";
 import { installMediaPermissions } from "./access/permissions.ts";
 import { installMediaRouting } from "./access/routing.ts";
 import { createMediaTool } from "./tool/definition.ts";
@@ -50,10 +50,12 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		const manager = ctx.sessionManager;
 		const owner = captureAudioSession(manager);
 		let detach: (() => void) | undefined;
+		let unbindRules: (() => void) | undefined;
 		const dispose = () => {
 			if (active?.dispose !== dispose) return;
 			active = undefined;
 			unregister();
+			unbindRules?.();
 			detach?.();
 		};
 		// The store owns normal session changes. SDK disposal can skip shutdown.
@@ -76,9 +78,12 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		active = { owner, registry: ctx.modelRegistry, dispose };
 
 		// A failed or superseded config load must never carry over an opt-in.
-		const rules = await loadMediaRules(join(getAgentDir(), "models.json")).catch(emptyMediaRules);
+		const path = join(getAgentDir(), "models.json");
+		const ceiling = await loadMediaRules(path).catch(emptyMediaRules);
 		if (active?.dispose !== dispose || !owner.matches(ctx.sessionManager)) return;
-		detach = installMediaRouting(ctx, rules, permissions, audio);
+		const binding = bindMediaRules(ctx, path, ceiling);
+		unbindRules = binding.dispose;
+		detach = installMediaRouting(ctx, binding.rules, permissions, audio);
 	});
 	pi.on("session_shutdown", () => active?.dispose());
 }
