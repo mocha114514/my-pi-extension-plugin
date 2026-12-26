@@ -1,8 +1,15 @@
-import { dirname, isAbsolute, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { getCurrentTools, type Api, type Model, type Tool } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolInfo } from "@earendil-works/pi-coding-agent";
+import {
+    createToolSearchExtension, getPackageDir,
+    type ExtensionAPI, type ExtensionContext, type ToolDefinition, type ToolInfo,
+} from "@earendil-works/pi-coding-agent";
+import { resolve as resolveImport } from "import-meta-resolve";
 import { createMediaTool, getMediaDeclaration } from "../../media-reader/tool/definition.ts";
 import { usesNativeVideo } from "../../shared/media/access.ts";
 import { responsesSource } from "../responses-source.ts";
@@ -55,25 +62,27 @@ function provenance(branch: Branch) {
     return sources;
 }
 
-/** Pi loads the reader and BTW in separate Jiti graphs. Verify the physical
- * entry and compare inert data, not the identities of the two schema objects.
- * Package installs report the package source instead of a top-level label. */
-function readerReference(reader: Tool, registered: ToolInfo) {
+/** Media extensions live in separate Jiti graphs. Package installs report
+ * the package source instead of a top-level label. */
+function mediaOrigin(registered: ToolInfo, entry: string) {
     const { path, origin, source, scope, baseDir } = registered.sourceInfo;
-    requireEvidence(isAbsolute(path) && resolve(path) === readerPath);
-    const readerDir = dirname(readerPath);
+    requireEvidence(isAbsolute(path) && resolve(path) === entry);
+    const entryDir = dirname(entry);
     if (origin === "package") {
         // Pi can load the single entry, the mpep workspace or the root manifest.
-        const workspace = dirname(readerDir);
+        const workspace = dirname(entryDir);
         requireEvidence(source && baseDir && isAbsolute(baseDir) &&
-            [readerDir, workspace, dirname(workspace)].includes(resolve(baseDir)));
+            [entryDir, workspace, dirname(workspace)].includes(resolve(baseDir)));
     } else {
         requireEvidence(origin === "top-level" && (source === "local" ||
             (source === "cli" && scope === "temporary") || (source === "auto" && scope !== "temporary")));
-        if (source === "local" && scope === "temporary") requireEvidence(baseDir === readerDir);
+        if (source === "local" && scope === "temporary") requireEvidence(baseDir === entryDir);
     }
     requireEvidence(registered.exposure === "direct" && !registered.namespace && !registered.reachesTools);
+}
 
+function readerReference(reader: Tool, registered: ToolInfo) {
+    mediaOrigin(registered, readerPath);
     const unavailable = (): never => { throw new Error("Declaration only"); };
     const { name, label, description, parameters, outputSchema } = createMediaTool({
         getReader: unavailable, requireAccess: unavailable, stageAudio: unavailable,
@@ -213,13 +222,196 @@ function checkCodemode(scope: SnapshotScope, active: Set<string>, catalog: ToolI
     }
 }
 
+type Search = typeof import("@earendil-works/pi-codemode/discovery").searchCatalog;
+type Declarable = typeof import("@earendil-works/pi-mcp").isMcpInputSchemaDeclarable;
+
+/** Resolve only Pi's locked, pure discovery helpers. Never execute a live
+ * tool, call its reachability hook, or change the session's active set. */
+function discovery() {
+    const source = responsesSource();
+    requireEvidence(source);
+    const bundled = source.root.getCurrentTools !== getCurrentTools;
+    // This existing witness checks the installed 1.11 host and SDK identities.
+    // No Codemode loadout is constructed or enabled here.
+    requireEvidence(source.codemodeFactories(bundled));
+    const host = realpathSync.native(getPackageDir());
+    const parent = pathToFileURL(join(host, "package.json"));
+    const load = createRequire(parent);
+    const index = join(host, bundled ? "dist/bundle" : "dist", "index.js");
+    requireEvidence(load(index).createToolSearchExtension === createToolSearchExtension);
+
+    function pinned(file: string, digest: string) {
+        requireEvidence(realpathSync.native(file) === file &&
+            createHash("sha256").update(readFileSync(file)).digest("hex") === digest);
+        return file;
+    }
+    if (!bundled) {
+        const dir = join(host, "dist/extensions/tool-search");
+        pinned(join(dir, "index.js"), "1b989bcfd70485fc71535c33b3c1d02e12ec7450589e5b9da3fccbdf7f8451d7");
+        pinned(join(dir, "tool.js"), "81d017e039487aacfd367f26a05b116fbebd3323b6e8216f211750bd78e179cb");
+    }
+    function dependency(name: string, entry: string) {
+        const file = fileURLToPath(resolveImport(name, parent.href));
+        const modules = dirname(dirname(host));
+        requireEvidence(file === join(modules, entry) || file === join(host, "node_modules", entry));
+        return dirname(file);
+    }
+    const code = dependency("@earendil-works/pi-codemode/discovery", "@earendil-works/pi-codemode/dist/discovery.js");
+    const mcp = dependency("@earendil-works/pi-mcp", "@earendil-works/pi-mcp/dist/index.js");
+    pinned(join(code, "ranking.js"), "1dfe64574761761d9dd6468d54969745de9bca63d31d133231c03428104e5859");
+    const discoveryFile = pinned(join(code, "discovery.js"),
+        "b1523540261a6bc14fbab1f8a28dcf9503e961d3b5a89000d0ffdd97ec3b9fec");
+    const schemaFile = pinned(join(mcp, "input-schema.js"),
+        "55d8dc06db3909b67e2eade0e1f70557e2d4c56c596c1e40be37eee53b039480");
+    const { searchCatalog }: { searchCatalog: Search } = load(discoveryFile);
+    const { isMcpInputSchemaDeclarable }: { isMcpInputSchemaDeclarable: Declarable } = load(schemaFile);
+    return { searchCatalog, isMcpInputSchemaDeclarable };
+}
+
+let discoveryHelpers: ReturnType<typeof discovery> | undefined;
+
+function searchReference(registered: ToolInfo) {
+    const { path, origin, source, scope } = registered.sourceInfo;
+    requireEvidence(path === "builtin:tool-search" && source === "builtin" &&
+        origin === "top-level" && scope === "temporary");
+    requireEvidence(registered.exposure === "model-only" && !registered.namespace &&
+        typeof registered.reachesTools === "function" && registered.outputSchema === undefined);
+    const helpers = (discoveryHelpers ??= discovery());
+    let reference: Pick<ToolDefinition, "name" | "description" | "parameters"> | undefined;
+    const sink: Pick<ExtensionAPI, "registerTool"> = {
+        registerTool(definition) { reference = definition; },
+    };
+    createToolSearchExtension()(sink as ExtensionAPI);
+    requireEvidence(reference && reference.parameters === registered.parameters &&
+        reference.description === registered.description);
+    // Identity rejects copies. Pin the data too, since the schema is shared.
+    requireEvidence(fingerprint([reference.name, reference.description, copyData(reference.parameters)]) ===
+        "e50a2d2c33e699a9c9aa13f1f1a5c2bda985016fdaf247e7227c86e0a775c2cf");
+    return helpers;
+}
+
+/** Reconstruct the candidate set as it stood immediately before this call.
+ * Neither a successful-looking result nor a matching final loadout is enough. */
+function matchesFor(
+    args: Record<string, unknown>, catalog: ToolInfo[], seen: Set<string>, helpers: ReturnType<typeof discovery>,
+) {
+    const { query, limit = 8 } = args;
+    requireEvidence(typeof query === "string" && query.trim() && typeof limit === "number" &&
+        Number.isInteger(limit) && limit > 0 && Object.keys(args).every(key => key === "query" || key === "limit"));
+    const tools = [];
+    const namespaces = [];
+    for (const entry of catalog) {
+        if (seen.has(entry.name) || (entry.exposure !== "deferred" && entry.exposure !== "codemode")) continue;
+        const inputSchema = copyData(entry.parameters) as Record<string, unknown>;
+        if (!helpers.isMcpInputSchemaDeclarable(inputSchema)) continue;
+        const namespace = entry.namespace && copyData(entry.namespace) as typeof entry.namespace;
+        if (namespace) namespaces.push(namespace);
+        tools.push({ name: entry.name, description: entry.description, inputSchema, namespace: namespace?.name });
+    }
+    return helpers.searchCatalog({ tools, namespaces }, query, limit).map(tool => tool.name);
+}
+
+/** This path covers plain, append-only Tool Search on a physical Responses
+ * model. Keep the two timelines separate: registrations attest definitions;
+ * only a committed declaration makes a name available for a later call. */
+function checkSearchHistory(
+    model: Model<"openai-responses">, branch: Branch, view: Projection, catalog: ToolInfo[], active: string[],
+) {
+    requireEvidence(model.api === "openai-responses" && model.compat?.supportsMidConvoSystemMessages === true &&
+        model.compat.supportsAdditionalTools === true);
+    const head = view.messages[0];
+    requireEvidence(head.role === "system" && head.toolsAdded && !head.toolsRemoved);
+    const registry = new Map(catalog.map(t => [t.name, t]));
+    const search = registry.get("tool_search");
+    requireEvidence(search && registry.size === catalog.length);
+    const helpers = searchReference(search);
+    const seen = new Set<string>();
+    for (const tool of head.toolsAdded) {
+        const entry = registry.get(tool.name);
+        requireEvidence(entry && !seen.has(tool.name) && entry.description === tool.description);
+        requireEvidence(entry.exposure === "direct" || entry.exposure === "model-only");
+        // getAllTools omits sampling. Only the locked direct built-ins below
+        // supply this option in the supported initial loadout.
+        const strict = entry.sourceInfo.source === "builtin" && entry.sourceInfo.path === `builtin:${tool.name}` &&
+            ["read", "bash", "edit", "write"].includes(tool.name);
+        const sampling = strict ? { type: "json_schema", strict: "prefer" } : undefined;
+        requireEvidence(isDeepStrictEqual(tool.constrainedSampling, sampling));
+        if (tool.name === "read_media") {
+            readerReference(tool, entry);
+        } else if (tool.name === "attach_video") {
+            mediaOrigin(entry, hostedPath);
+            // registerAttachment creates a fresh schema in each Jiti graph.
+            requireEvidence(entry.outputSchema === undefined &&
+                fingerprint([tool.name, tool.description, tool.parameters]) ===
+                "16ed59362c77c4f94683ee4dad8a1fba00e72cad5b007c181de2e4f9d232ee26");
+        }
+        seen.add(tool.name);
+    }
+    requireEvidence(seen.has(search.name));
+
+    // project() already checks unique call IDs and complete call/result pairs.
+    // Read loaded names only from their actual session rows, never the hook or
+    // a provider payload. The details are witnesses, not side-chat messages.
+    const committed = new Set(branch.entries.flatMap(({ sourceEntry, messages }) =>
+        sourceEntry.type === "message" && messages.length === 1 && messages[0] === sourceEntry.message ? messages : []));
+    let pending: string[] | undefined;
+    for (const [index, message] of view.messages.entries()) {
+        const raw = branch.messages[index];
+        if (message.role === "system") {
+            requireEvidence(raw.role === "system" && committed.has(raw));
+            if (index === 0) continue;
+            requireEvidence(pending?.length && message.content === "" && message.toolsAdded &&
+                Object.getOwnPropertyNames(raw).every(key => ["role", "content", "timestamp", "toolsAdded"].includes(key)));
+            requireEvidence(isDeepStrictEqual(message.toolsAdded.map(t => t.name), pending));
+            for (const tool of message.toolsAdded) {
+                const entry = registry.get(tool.name);
+                requireEvidence(entry && !seen.has(tool.name) && entry.exposure === "deferred" &&
+                    !entry.namespace && !entry.reachesTools && tool.constrainedSampling === undefined &&
+                    entry.description === tool.description);
+                const { source, path, scope, origin } = entry.sourceInfo;
+                requireEvidence(source === "sdk"
+                    ? path === `<sdk:${tool.name}>` && scope === "temporary" && origin === "top-level"
+                    : isAbsolute(path) && (origin === "top-level" || origin === "package"));
+                seen.add(tool.name);
+            }
+            pending = undefined;
+            continue;
+        }
+        if (message.role !== "assistant") continue;
+        const calls = message.content.filter(block => block.type === "toolCall");
+        for (const call of calls) {
+            requireEvidence(message.stopReason === "toolUse" && call.namespace === undefined && /^[^|]+\|fc_[^|]+$/.test(call.id));
+            requireEvidence(seen.has(call.name) && call.name !== "attach_video");
+            if (call.name !== search.name) continue;
+            const result = view.messages[index + 1];
+            const original = branch.messages[index + 1];
+            requireEvidence(calls.length === 1 && committed.has(raw) && committed.has(original));
+            requireEvidence(original?.role === "toolResult" && result?.role === "toolResult" &&
+                !result.isError && result.toolCallId === call.id);
+            const loaded = matchesFor(call.arguments, catalog, seen, helpers);
+            const details = Object.getOwnPropertyDescriptor(original, "details")?.value;
+            requireEvidence(isDeepStrictEqual(copyData(details), { loaded }));
+            const text = loaded.length === 0 ? "No matching tools found." :
+                `Loaded ${loaded.length} tool${loaded.length === 1 ? "" : "s"}. They are available from your next call:\n` +
+                loaded.map(name => `- ${name}: ${registry.get(name)!.description.trim().split(/\r?\n/)[0]}`).join("\n");
+            requireEvidence(isDeepStrictEqual(result.content, [{ type: "text", text }]));
+            if (loaded.length) {
+                requireEvidence(view.messages[index + 2]?.role === "system");
+                pending = loaded;
+            }
+        }
+    }
+    requireEvidence(!pending && isDeepStrictEqual([...seen], active));
+}
+
 /** Only the direct-declaration modes attested by the installed factories are
  * supported. Never strip arbitrary tools by name or relax a system section.
  * These are expected projections for comparison, not a fallback request. */
 export function inspectBranch(scope: SnapshotScope, branch: Branch) {
     const sources = provenance(branch);
     const view = project(branch.messages, scope.model);
-    const active = new Set(scope.api.getActiveTools());
+    const activeNames = scope.api.getActiveTools();
+    const active = new Set(activeNames);
     const catalog = scope.api.getAllTools();
     const declared = getCurrentTools(view.messages);
     let changed = false;
@@ -259,8 +451,24 @@ export function inspectBranch(scope: SnapshotScope, branch: Branch) {
     const native = usesNativeVideo(scope.registry, scope.model);
     const head = view.messages.find(message => message.role === "system");
     requireEvidence(head?.toolsAdded && !head.toolsRemoved?.length);
-    requireEvidence(view.messages.filter(message => message.role === "system").length === 1 &&
-        head.toolsAdded.length === declared.length);
+    requireEvidence(!attachment || head.toolsAdded.includes(attachment));
+    requireEvidence(!reader || head.toolsAdded.includes(reader));
+    if (view.messages.filter(message => message.role === "system").length === 1) {
+        requireEvidence(head.toolsAdded.length === declared.length);
+        // A successful native load cannot already have been in the initial
+        // declaration. Do not let folding the entire delta select this path.
+        if (catalog.some(t => t.name === "tool_search" && t.sourceInfo.path === "builtin:tool-search")) {
+            for (const message of branch.messages) {
+                if (message.role !== "toolResult" || message.toolName !== "tool_search" || message.isError) continue;
+                const details = Object.getOwnPropertyDescriptor(message, "details")?.value;
+                const loaded = details && Object.getOwnPropertyDescriptor(details, "loaded")?.value;
+                requireEvidence(!Array.isArray(loaded) || !loaded.length);
+            }
+        }
+    } else {
+        requireEvidence(!native && !changed && !declared.some(tool => tool.name === "codemode"));
+        checkSearchHistory(model, branch, view, catalog, activeNames);
+    }
     const tools: Tool[] = [];
     for (const tool of head.toolsAdded) {
         if (tool === attachment) continue;
