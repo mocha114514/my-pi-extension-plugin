@@ -112,10 +112,10 @@ export class ListCompaction {
 			isRecord(entry.data) && entry.data.compactionId === id,
 		);
 		if (saved?.type === "custom") {
-			// A fork may copy a sibling's snapshot without its formal list state.
-			// Neither replay that snapshot nor substitute the fork's current list.
+			// A fork can inherit a sibling's snapshot without the corresponding
+			// list revision. Older snapshots are valid point-in-time records.
 			const record = parseSnapshot(saved.data);
-			if (record.list.id !== state.id) return;
+			if (record.list.id !== state.id || record.list.revision > state.revision) return;
 			this.snapshot = record;
 		} else {
 			if (!newId) return;

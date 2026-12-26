@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import list from "../../mpep/list/index.ts";
 import { LIST_SNAPSHOT_ENTRY, LIST_SNAPSHOT_MESSAGE } from "../../mpep/list/compaction.ts";
 import { completeItem, createList, updateItem } from "../../mpep/list/model.ts";
@@ -70,6 +70,55 @@ for (const path of ["saved only", "delivered", "no formal list"] as const) {
 			const expected = raw.filter(m => m.role !== "custom" || m.customType !== LIST_SNAPSHOT_MESSAGE);
 			assert.deepEqual(preparation.messagesToSummarize, expected);
 			assert.deepEqual(preparation.turnPrefixMessages, expected);
+			assert.deepEqual(h.manager.getEntries(), archive);
+		}
+	});
+}
+
+for (const scenario of ["ahead, saved only", "ahead, delivered", "older", "equal"] as const) {
+	test(`list: fork checks the snapshot revision against the same checklist (${scenario})`, async t => {
+		const { h, call } = withTools(t);
+		const open = createList("A", "Plan", "Fork goal", [{ id: "1", title: "Work" }]);
+		const done = completeItem(open, "1");
+		const origin = h.manager.appendCustomEntry(LIST_STATE_ENTRY, open);
+		const ahead = scenario.startsWith("ahead");
+		if (scenario !== "older") h.manager.appendCustomEntry(LIST_STATE_ENTRY, done);
+		h.emit("session_start");
+		if (ahead) {
+			// The parent session still owns v2, but this path only carries v1 into the fork.
+			h.manager.branch(origin);
+			h.emit("session_tree");
+		}
+		h.manager.appendCompaction("cut", null, 700);
+		h.emit("session_compact");
+		assert.equal(h.queue.length, 1);
+		const snapshot = h.queue[0];
+		assert.match(String(snapshot.content), scenario === "older" ? /revision: 1/ : /revision: 2/);
+		if (scenario === "ahead, saved only") h.queue.length = 0;
+		else {
+			h.flush();
+			assert.ok(h.project().some(m => m.role === "custom" && m.content === snapshot.content));
+		}
+		if (scenario === "older") await call("list_write", { action: "complete", itemId: "1" });
+
+		const user = h.manager.appendMessage({ role: "user", content: "Continue", timestamp: 1 });
+		h.manager.createBranchedSession(h.manager.getEntry(user)!.parentId!);
+		const archive = structuredClone(h.manager.getEntries());
+		for (const reason of ["fork", "reload"]) {
+			h.emit("session_start", { reason });
+			const current = await call("list_read", {});
+			assert.deepEqual(current.details, {
+				listId: open.id, revision: ahead ? 1 : 2, done: ahead ? 0 : 1, total: 1, listNumber: 1, historical: false,
+			});
+			assert.equal(h.queue.length, 0);
+			// A delivered passive message survives in the log. Check what Pi sends, not just the queue.
+			const input = convertToLlm(h.project());
+			const expected = h.manager.buildSessionProjection().messages.filter(m =>
+				!ahead || m.role !== "custom" || m.customType !== LIST_SNAPSHOT_MESSAGE,
+			);
+			assert.deepEqual(input, convertToLlm(expected));
+			h.emit("agent_settled");
+			assert.equal(h.queue.length, 0);
 			assert.deepEqual(h.manager.getEntries(), archive);
 		}
 	});
