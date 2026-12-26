@@ -1,10 +1,10 @@
-import { decodeAudio, planAudio } from "./audio/read.ts";
+import { decodeAudio, decodePreparedAudio, planAudio, prepareAudio } from "./audio/read.ts";
 import { localMediaFile } from "./ffmpeg/input.ts";
 import { probeFile, type SourceInfo } from "./ffmpeg/probe.ts";
 import { checkAbort, waitForSetup, withMediaSlot } from "./ffmpeg/process.ts";
 import type { MediaFileVersion, MediaReader, TrackReader, VideoReader } from "./types.ts";
 import { decodeFrames } from "./video/read.ts";
-import { planFrames } from "./video/sampling.ts";
+import { checkFrameSource, planFrames } from "./video/sampling.ts";
 
 type ResolveBinaries = (signal?: AbortSignal) => Promise<{ ffmpeg: string; ffprobe: string }>;
 
@@ -62,12 +62,18 @@ export function createReader(
 				const audioPlan = selection.audio && planAudio(selection.audio);
 
 				await verify();
+				const output = audioPlan && prepareAudio(source, audioPlan);
+				if (framesPlan && output?.overLimit) {
+					// Preserve the frame errors already knowable before decoding.
+					checkFrameSource(framesPlan, source);
+					throw output.error;
+				}
 				const frames = framesPlan ? await decodeFrames(ffmpeg, file, source, framesPlan, signal) : [];
 				if (framesPlan) {
 					selection.validateFrames?.(frames);
 					await verify();
 				}
-				const audio = audioPlan && await decodeAudio(ffmpeg, file, source, audioPlan, signal);
+				const audio = output && await decodePreparedAudio(ffmpeg, file, output, signal);
 				if (audio) await verify();
 				const result = { source: source.probe, frames, audio };
 				return typeof path === "string" ? result : { ...result, verified: version };

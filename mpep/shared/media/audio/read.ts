@@ -6,14 +6,15 @@ import type { MediaAudio, ReadAudioOptions } from "../types.ts";
 const HEADER_BYTES = 44;
 const BYTES_PER_SAMPLE = 2;
 
-function checkRate(rate: number): void {
-	if (!Number.isInteger(rate) || rate < 1 || rate > 384000) throw new RangeError("Invalid audio sample rate");
+function rateError(rate: number): RangeError | undefined {
+	if (!Number.isInteger(rate) || rate < 1 || rate > 384000) return new RangeError("Invalid audio sample rate");
 }
 
 export function planAudio(options: ReadAudioOptions): ReadAudioOptions {
 	checkInterval(options);
 	const { startSeconds, endSeconds, sampleRate } = options;
-	if (sampleRate !== undefined) checkRate(sampleRate);
+	const error = sampleRate === undefined ? undefined : rateError(sampleRate);
+	if (error) throw error;
 	return { startSeconds, endSeconds, sampleRate };
 }
 
@@ -41,16 +42,23 @@ export function wavFromPcm(pcm: Buffer, rate: number, channels: number): Buffer 
 export async function decodeAudio(
 	ffmpeg: string,
 	file: string,
-	{ audio, probe }: SourceInfo,
+	source: SourceInfo,
 	options: ReadAudioOptions,
 	signal?: AbortSignal,
 ): Promise<MediaAudio> {
-	if (!audio) throw new Error("Media has no audio track");
+	return decodePreparedAudio(ffmpeg, file, prepareAudio(source, options), signal);
+}
+
+/** Plan once from the existing probe. Only a definite capacity failure may
+ * preempt frame decoding; other audio errors wait for the normal audio stage. */
+export function prepareAudio({ audio, probe }: SourceInfo, options: ReadAudioOptions) {
+	if (!audio) return { error: new Error("Media has no audio track") };
 	const { startSeconds, endSeconds } = options;
-	if (endSeconds > probe.durationSeconds) throw new RangeError("Audio time out of range");
+	if (endSeconds > probe.durationSeconds) return { error: new RangeError("Audio time out of range") };
 	const rate = options.sampleRate ?? audio.sampleRate;
-	checkRate(rate);
-	if (!Number.isInteger(audio.channels) || audio.channels < 1) throw new Error("Invalid audio channels");
+	const error = rateError(rate);
+	if (error) return { error };
+	if (!Number.isInteger(audio.channels) || audio.channels < 1) return { error: new Error("Invalid audio channels") };
 	// A classic PCM header is widely playable for mono and stereo.
 	const channels = Math.min(audio.channels, 2);
 	const blockAlign = channels * BYTES_PER_SAMPLE;
@@ -65,9 +73,19 @@ export async function decodeAudio(
 	// block. Only a metadata boundary gets this allowance, never a user cut.
 	const rounding = estimatedEnd === trackEnd ? 0.5e-6 : 0;
 	if (estimatedEnd > capacityEnd + rounding) {
-		throw new RangeError("Audio output limit exceeded");
+		return { overLimit: true, error: new RangeError("Audio output limit exceeded") };
 	}
+	return { index: audio.index, startSeconds, endSeconds, rate, channels, blockAlign, maxSamples };
+}
 
+export async function decodePreparedAudio(
+	ffmpeg: string,
+	file: string,
+	plan: ReturnType<typeof prepareAudio>,
+	signal?: AbortSignal,
+): Promise<MediaAudio> {
+	if (plan.error) throw plan.error;
+	const { index, startSeconds, endSeconds, rate, channels, blockAlign, maxSamples } = plan;
 	// Metadata can understate the audio length. Trim only to the requested
 	// interval and reject oversized PCM at the pipe, not by truncating it.
 	const samples = Math.ceil((endSeconds - startSeconds) * rate);
@@ -81,7 +99,7 @@ export async function decodeAudio(
 		`atrim=end_sample=${samples}`,
 	];
 	const { data } = await runMediaProcess(ffmpeg, [
-		...decodeArgs(file, audio.index, startSeconds),
+		...decodeArgs(file, index, startSeconds),
 		"-af", filters.join(","),
 		"-ar", String(rate), "-ac", String(channels),
 		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",

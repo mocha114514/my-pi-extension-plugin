@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Compile } from "typebox/compile";
 import type { MediaMode } from "../../mpep/shared/media/access.ts";
@@ -204,6 +204,109 @@ test("read_media: frame and WAV reads share the interval; images keep their orig
 	assert.deepEqual(result.structuredContent, {
 		...source, frames: [{ type: "image", mimeType: "image/jpeg", data: "/9j/", timestampSeconds: 3.125 }],
 	});
+});
+
+// Exercise the shared track pipeline without opening a file or starting a process.
+// Four bytes stand in for a decoded stereo sample even at the 64 MiB boundary.
+async function capacityFixture(t: TestContext) {
+	const { createReader } = await import("../../mpep/shared/media/reader.ts");
+	const input = await import("../../mpep/shared/media/ffmpeg/input.ts");
+	const processes = await import("../../mpep/shared/media/ffmpeg/process.ts");
+	const stages: string[] = [];
+	const limits: number[] = [];
+	const track = { sample_rate: "48000", channels: 2, start_time: "0", duration: "600" };
+	const controls = { changed: false, badFrame: false };
+	t.mock.method(input, "localMediaFile", async () => ({
+		file: filename,
+		async checkRevision() {
+			if (controls.changed) throw new Error("Local media file unavailable");
+		},
+	}));
+	t.mock.method(processes, "runMediaProcess", async (binary: string, args: string[], limit: number) => {
+		if (binary === "probe") {
+			stages.push("probe");
+			const streams = [
+				{ index: 0, codec_type: "video", width: 32, height: 32, duration: "600", nb_frames: "600" },
+				{ index: 1, codec_type: "audio", ...track },
+			];
+			const format = { start_time: "0", duration: "600" };
+			return { data: Buffer.from(JSON.stringify({ format, streams })), stats: Buffer.alloc(0) };
+		}
+		if (args.includes("-vf")) {
+			stages.push("frames");
+			const data = controls.badFrame ? Buffer.alloc(4) : Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+			return { data, stats: Buffer.from("0 1/1 4\n") };
+		}
+		stages.push("audio");
+		limits.push(limit);
+		return { data: Buffer.alloc(4), stats: Buffer.alloc(0) };
+	});
+	const reader = createReader(async () => ({ ffprobe: "probe", ffmpeg: "decode" }));
+	const tool = createMediaTool({
+		getReader: () => reader,
+		requireAccess: () => ({ mode: "full", model: { api: "test", provider: "test", id: "test" } }),
+		stageAudio() {
+			stages.push("stage");
+			return audioRef;
+		},
+	});
+	const execute = (options: Partial<MediaInput>) => tool.execute(
+		"call", { path: "sample.mp4", ...options }, undefined, undefined, { cwd } as ExtensionToolContext,
+	);
+	return { execute, track, controls, limits, stages };
+}
+
+test("read_media: reject a known oversized WAV before decoding any frames", async t => {
+	const { execute, stages } = await capacityFixture(t);
+	await assert.rejects(execute({ audio: true, timestamps: [0] }), /Audio output limit exceeded/);
+	assert.deepEqual(stages.splice(0), ["probe"]);
+	await assert.rejects(execute({ audio: true }), /Audio output limit exceeded/);
+	assert.deepEqual(stages.splice(0), ["probe"]);
+	await execute({ timestamps: [0] });
+	assert.deepEqual(stages.splice(0), ["probe", "frames"]);
+	await execute({ timestamps: [0], audio: true, endSeconds: 1 });
+	assert.deepEqual(stages.splice(0), ["probe", "frames", "audio", "stage"]);
+	await execute({ audio: true, endSeconds: 1 });
+	assert.deepEqual(stages, ["probe", "audio", "stage"]);
+});
+
+test("read_media: mixed preflight counts short tracks and rounds only the metadata endpoint", async t => {
+	const { execute, track, stages, limits } = await capacityFixture(t);
+	const mixed = { audio: true, timestamps: [0] };
+	const pcmBytes = 64 * 1024 * 1024 - 44;
+	track.duration = "60";
+	await execute(mixed);
+	assert.deepEqual(stages.splice(0), ["probe", "frames", "audio", "stage"]);
+	track.start_time = "400"; // Leading silence alone exceeds the budget.
+	await assert.rejects(execute(mixed), /Audio output limit exceeded/);
+	assert.deepEqual(stages.splice(0), ["probe"]);
+
+	track.start_time = "0";
+	track.sample_rate = "44100";
+	const rounded = (pcmBytes / 4 / 44100).toFixed(6);
+	track.duration = rounded;
+	await execute(mixed);
+	assert.deepEqual(stages.splice(0), ["probe", "frames", "audio", "stage"]);
+	assert.deepEqual(limits, [pcmBytes, pcmBytes]);
+	track.duration = "600";
+	await assert.rejects(execute({ ...mixed, endSeconds: Number(rounded) }), /Audio output limit exceeded/);
+	assert.deepEqual(stages, ["probe"]);
+});
+
+test("read_media: mixed capacity checks preserve revision, frame and non-capacity error order", async t => {
+	const { execute, track, controls, stages } = await capacityFixture(t);
+	controls.changed = true;
+	await assert.rejects(execute({ audio: true, frameIndices: [600] }), /Local media file unavailable/);
+	controls.changed = false;
+	await assert.rejects(execute({ audio: true, frameIndices: [600] }), /Frame index out of range/);
+	assert.deepEqual(stages.splice(0), ["probe", "probe"]);
+
+	track.channels = 0;
+	controls.badFrame = true;
+	await assert.rejects(execute({ audio: true, timestamps: [0] }), /Incomplete frame image/);
+	controls.badFrame = false;
+	await assert.rejects(execute({ audio: true, timestamps: [0] }), /Invalid audio channels/);
+	assert.deepEqual(stages, ["probe", "frames", "probe", "frames"]);
 });
 
 test("read_media: a short WAV reports its PCM end without changing the request or video metadata", async t => {
