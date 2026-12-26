@@ -20,11 +20,12 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
 import { registerSubagentActivity } from "../shared/subagent-activity.ts";
+import { registerSubagentSources } from "../shared/subagent-continuation.ts";
 import { notifyRadiusPayg } from "./radius.ts";
 import { attachRunner } from "./lifecycle/runner.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents/catalog.ts";
@@ -36,7 +37,9 @@ import { emptyUsage, InstancePool, runningStatus, type Instance, type InstanceMe
 import { UnconfirmedPreflightStop } from "./preflight/run.ts";
 import { DiscoveryRetry } from "./storage/discovery-retry.ts";
 import { installSubagentNotices } from "./delivery/notices.ts";
-import { createRunDispatcher, startUnconfirmedNotice, TOKEN_LIMIT_NOTICE } from "./delivery/dispatcher.ts";
+import {
+	bindDispatchSource, createRunDispatcher, startUnconfirmedNotice, TOKEN_LIMIT_NOTICE,
+} from "./delivery/dispatcher.ts";
 import {
 	hasProjectedRecoveryReminder,
 	markRecoveryReminderProjected,
@@ -208,7 +211,7 @@ export default function (pi: ExtensionAPI): void {
 	// registration-time snapshot. Reload the main session after adding or renaming a role.
 	const agentsSummary = discoverAgents().map((a) => `${a.name}: ${a.description}`).join("; ") || "none yet";
 
-	pi.registerTool({
+	const subagent = defineTool({
 		name: "subagent",
 		label: "Subagent",
 		description:
@@ -246,6 +249,7 @@ export default function (pi: ExtensionAPI): void {
 
 		async execute(_toolCallId, params, signal, _onUpdate, context) {
 			const currentPool = ensurePool(context, params.instance);
+			const source = captureSource(this, context);
 			const task = params.task;
 			let instance: Instance;
 			let agent: AgentConfig | undefined;
@@ -447,6 +451,11 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			const runRef = committedRunRef(currentPool.sessionKey, instance.meta);
+			// Only the successful commit reaches here. During startup the old
+			// mailbox and temporary selectors cannot prove this new dispatch.
+			if (source && pool === currentPool && sameStartup()) {
+				bindDispatchSource(source, currentPool, instance, runRef);
+			}
 			return {
 				content: [{
 					type: "text" as const,
@@ -468,6 +477,8 @@ export default function (pi: ExtensionAPI): void {
 		renderCall: (args, theme) => renderSubagentCall(args as Record<string, unknown>, theme),
 		renderResult: (result, { expanded }, theme) => renderSubagentResult(result, { expanded }, theme),
 	});
+	const captureSource = registerSubagentSources(subagent);
+	pi.registerTool(subagent);
 
 	pi.registerTool({
 		name: "subagent_decide",

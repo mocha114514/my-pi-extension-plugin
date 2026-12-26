@@ -3,6 +3,7 @@ import {
 	lostRpcContact, RpcFrameTooLargeError, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess, RpcTransportError,
 } from "../rpc/client.ts";
 import type { AskBridge } from "../../shared/ask.ts";
+import type { RecordSubagentSource } from "../../shared/subagent-continuation.ts";
 import { AnswerWait } from "./answer-wait.ts";
 import { snapshotTerminal } from "./terminal-snapshot.ts";
 import { committedRunRef } from "../mailbox/run-ref.ts";
@@ -36,6 +37,35 @@ interface DeliveryControls {
 	needsReap: WeakSet<RpcSubprocess>;
 	pendingPrompts: WeakSet<RpcSubprocess>;
 	queueNotice(content: string, guard?: SubagentNoticeGuard): void;
+}
+
+type Delivery = NonNullable<Instance["delivery"]>;
+const sources = new WeakMap<Delivery, (guard: SubagentNoticeGuard) => void>();
+
+/** The dispatcher has installed its delivery synchronously but completion
+ * awaits the prompt and then the mailbox. Pin the committed selector in
+ * that gap, after trackStartup has released its original reservation. */
+export function bindDispatchSource(
+	record: RecordSubagentSource, pool: InstancePool, instance: Instance, runRef: string | undefined,
+): void {
+	try {
+		const { delivery, meta } = instance;
+		const { id: instanceId, sessionId, dispatchId } = meta;
+		if (!delivery || !instance.client || instance.starting || meta.status !== "running") return;
+		if (!runRef || !dispatchId || delivery.dispatchId !== dispatchId) return;
+		// require() pins the exact lease and holding. Resolving a fresh guard
+		// at completion could silently accept a reacquired lease instead.
+		const verify = pool.runs.require(instance, runRef);
+		sources.set(delivery, guard => {
+			const { isLive } = guard;
+			record(guard, { instanceId, sessionId, dispatchId, runRef }, () => {
+				if (!isLive() || instance.meta.status === "running" || instance.starting || instance.delivery !== delivery ||
+					pool.ownershipState(instance) !== "owned") return false;
+				verify();
+				return true;
+			});
+		});
+	} catch { /* A committed dispatch is never rolled back for missing provenance. */ }
 }
 
 /** Each runner owns its own RPC listeners, prompt generations and publication authority. */
@@ -182,10 +212,15 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					: result.outputTruncated ? `has completed with partial output ${TOKEN_LIMIT_NOTICE}.` : "has completed.";
 			const runRef = committedRunRef(currentPool.sessionKey, instance.meta);
 			const check = JSON.stringify({ instance: instance.meta.id, runRef });
+			const guard = { key: noticeKey, isLive: () => current() && instance.meta.unread === true };
+			// Keep observation outside the retryable write and off warning paths.
+			// Do not modify the guard or let a failed check suppress its notice.
+			const observe = sources.get(delivery);
+			sources.delete(delivery);
+			try { observe?.(guard); }
+			catch { /* Ordinary delivery is independent of provenance. */ }
 			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary} ` +
-				`Call subagent_check(${check}) for details before continuing or dropping it.`, {
-					key: noticeKey, isLive: () => current() && instance.meta.unread === true,
-				});
+				`Call subagent_check(${check}) for details before continuing or dropping it.`, guard);
 		})().catch((error: unknown) => {
 			if (current()) queueNotice(`Subagent "${instance.meta.id}" could not deliver its mailbox: ${String(error)}`, {
 				key: noticeKey, isLive: current,
