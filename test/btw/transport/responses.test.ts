@@ -44,9 +44,50 @@ function stream(id: string, text: string, tool = false) {
         events.push({ type: "response.output_item.done", item: part, output_index });
     }
     events.push({ type: "response.completed", response: { id, status: "completed", output } });
+    return sse(events);
+}
+
+function sse(events: Output[]) {
     return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
         headers: { "content-type": "text/event-stream" },
     });
+}
+
+// Synthetic protocol contradictions, not reports about any live provider.
+function httpCases(): Array<[string, Output[], string | undefined]> {
+    const message = (id: string | undefined, ...texts: string[]) => ({
+        type: "message", role: "assistant", id, status: "completed",
+        content: texts.map(text => ({ type: "output_text", text, annotations: [] })),
+    });
+    const complete = (...output: Output[]) => ({
+        type: "response.completed", response: { id: "owned", status: "completed", output },
+    });
+    const created = { type: "response.created", response: { id: "owned" } };
+    const added = { type: "response.output_item.added", output_index: 0, item: { ...message("a"), status: "in_progress" } };
+    const delta = { type: "response.output_text.delta", output_index: 0, item_id: "a", content_index: 0, delta: "Seen" };
+    const done = { type: "response.output_item.done", output_index: 0, item: message("a", "Seen!") };
+    const end = complete(done.item);
+    const second = { ...added, output_index: 1, item: { ...added.item, id: "b" } };
+    const refusal = { type: "response.refusal.delta", output_index: 1, item_id: "b", content_index: 0, delta: "No" };
+    const refused = { ...message("b"), content: [{ type: "refusal", refusal: "No." }] };
+    return [
+        ["foreign completion", [created, added, delta, done, { ...end, response: { ...end.response, id: "other" } }], undefined],
+        ["foreign response on delta", [created, added, { ...delta, response_id: "other" }, end], undefined],
+        ["foreign delta item", [added, { ...delta, item_id: "b" }, end], undefined],
+        ["foreign done item", [added, delta, { ...done, item: message("b", "Seen!") }, end], undefined],
+        ["foreign terminal item", [added, delta, done, complete(message("b", "Seen!"))], undefined],
+        ["item reused across slots", [added, { ...added, output_index: 1 }, end], undefined],
+        ["replaced visible text", [created, added, delta, done, complete(message("a", "Other"))], undefined],
+        ["moved to a different part", [added, delta, complete(message("a", "Other", "Seen!"))], undefined],
+        ["partial IDs and suffix", [added, { ...delta, item_id: undefined }, complete(message(undefined, "Seen!"))], "Seen!"],
+        ["completion only", [{ ...end, response: { status: "completed", output: [message(undefined, "Last")] } }], "Last"],
+        ["undisplayed delta without added", [delta, complete(message("a", "Final only"))], "Final only"],
+        ["interleaved slots and parts", [
+            created, added, second, { ...delta, delta: "Se" }, refusal,
+            { ...delta, delta: "en" }, { ...delta, content_index: 1, delta: "More" },
+            complete(message("a", "Seen!", "More."), refused),
+        ], "Seen!More.No."],
+    ];
 }
 
 function ask(lease: BtwSnapshot, overrides: Partial<BtwRequest> = {}) {
@@ -171,6 +212,38 @@ test("BTW HTTP: authorized Pi background, independent one-shot requests and canc
         assert.equal(wire.length, prior + 1);
         assert.deepEqual(h.baseline(), before);
     });
+
+    for (const [name, frames, expected] of httpCases()) {
+        await t.test(`HTTP history: ${name}`, async () => {
+            const prior = wire.length;
+            const question = `Probe ${name}`;
+            reply = () => sse(frames);
+            side.setDraft(question);
+            settle = Promise.withResolvers<void>();
+            assert.ok(side.send());
+            await settle.promise;
+            const turn = side.state.turns.at(-1)!;
+            assert.equal(wire.length, prior + 1);
+
+            // Read the next real POST, not just the rendered transcript. A
+            // failed pair must disappear as a unit, without an automatic retry.
+            const next = await send(`After ${name}`, "Next answer");
+            const input = next.body.input;
+            const previous = wire[prior].body.input;
+            assert.equal(wire.length, prior + 2);
+            if (expected === undefined) {
+                assert.equal(turn.outcome, "failed");
+                if (name === "replaced visible text") assert.equal(turn.answer, "Seen");
+                assert.deepEqual(input.slice(0, -1), previous.slice(0, -1));
+            } else {
+                assert.deepEqual(turn, { question, outcome: "done", answer: expected });
+                assert.deepEqual(input.slice(0, -2), previous);
+                assert.equal(input.at(-2)?.role, "assistant");
+                assert.deepEqual(input.at(-2)?.content, [{ type: "output_text", text: expected, annotations: [] }]);
+            }
+            assert.deepEqual(h.baseline(), before);
+        });
+    }
 
     await t.test("no truncation, retry, raw diagnostics or automatic tool continuation", async () => {
         const question = "full input ".repeat(12000);
