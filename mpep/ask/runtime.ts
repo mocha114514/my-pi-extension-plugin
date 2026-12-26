@@ -73,10 +73,11 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		if (!owner) return retire();
 		if (!current || !sameAskOwner(current, owner)) {
 			retire();
-			const { manager, sessionId, header } = owner;
-			const history = new AskHistory(pi, manager);
+			const history = new AskHistory(pi, owner.manager);
+			// Direct SDK disposal invalidates the runner without changing the manager
+			// or emitting shutdown. Check the captured context before a delayed flush.
 			const delivery: AskDelivery = new AskDelivery(pi, ctx, () =>
-				current?.inbox.delivery === delivery && manager.getSessionId() === sessionId && manager.getHeader() === header,
+				current?.inbox.delivery === delivery && matches(current, ctx),
 				history,
 			);
 			const inbox = new AskInbox(delivery, history);
