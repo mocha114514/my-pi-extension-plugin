@@ -8,6 +8,10 @@ import {
 
 export interface ReportDispatchOwner extends ReportOwner {
 	inbox: ReportInbox;
+	/** Managed launches require both the actual RPC file and the independent child pin. */
+	archive?: string;
+	sessionFile?: string;
+	attached?(): boolean;
 	/** Lease, manager generation, client and original worker session. */
 	current(): boolean;
 }
@@ -17,7 +21,7 @@ export interface ReportDispatchOwner extends ReportOwner {
  * prompt copy or a per-task secret in the remote command table. */
 export class ReportDispatch {
 	readonly #hello: ReportHello;
-	readonly #key: Buffer;
+	#key: Buffer;
 	readonly #pending = new Map<string, ReportIdentity>();
 	#phase: "opening" | "proved" | "active" | "invalid" = "opening";
 	#task?: string;
@@ -29,15 +33,16 @@ export class ReportDispatch {
 		private readonly current: () => boolean,
 	) {
 		const { workerId, mainSessionId, sessionId, storageKey } = owner;
-		this.#hello = { workerId, mainSessionId, sessionId, storageKey, instanceId, challenge: randomUUID() };
+		this.#hello = { workerId, mainSessionId, sessionId, storageKey, instanceId, challenge: randomUUID(), archive: owner.archive };
 		this.#key = reportBindingKey(launch, this.#hello);
 	}
 
-	private check() {
+	private check(dispatch = false) {
 		if (this.#phase === "invalid" || !this.current() || !this.owner.current()) {
 			this.#phase = "invalid";
 			throw new Error("Worker report binding changed.");
 		}
+		if (dispatch && this.owner.attached?.() === false) throw new Error("Worker report foreground is detached.");
 	}
 
 	async negotiate(launch: Buffer, send: (command: object) => Promise<unknown>): Promise<boolean> {
@@ -48,7 +53,11 @@ export class ReportDispatch {
 		// Pi replies after processing the complete get_state line. A legacy
 		// reader ignores the optional field; no prompt or grant was sent.
 		if (this.#phase === "opening") return false;
-		if (this.#phase !== "proved") throw new Error("Unverified report negotiation.");
+		if (this.#phase !== "proved" || (this.owner.archive &&
+			(state as { sessionFile?: unknown }).sessionFile !== this.owner.sessionFile)) {
+			this.invalidate();
+			throw new Error("Unverified report negotiation.");
+		}
 		this.#phase = "active";
 		return true;
 	}
@@ -61,8 +70,8 @@ export class ReportDispatch {
 	 * Losing a preceding notice cannot turn a protected worker into a legacy one. */
 	prove(id: string, encoded: unknown) {
 		try {
-			const proof = openFrame(this.#key, "ready:" + id, encoded) as { ready: boolean };
-			if (this.#phase !== "opening" || proof.ready !== true) throw new Error();
+			const proof = openFrame(this.#key, "ready:" + id, encoded) as { ready: boolean; archive?: string };
+			if (this.#phase !== "opening" || proof.ready !== true || proof.archive !== this.#hello.archive) throw new Error();
 			this.#phase = "proved";
 		} catch { this.#phase = "invalid"; }
 	}
@@ -72,6 +81,15 @@ export class ReportDispatch {
 			this.check();
 			const receipt = openFrame(this.#key, "receipt", encoded) as ReportReceipt;
 			if (this.#phase !== "active") throw new Error();
+			if (receipt.kind === "branch") {
+				// The existing channel authenticates a fresh branch, not a replay
+				// of a prompt sealed before navigation. Unknown tickets stay on disk.
+				if (!receipt.challenge) throw new Error();
+				this.#key = reportBindingKey(this.#key, { ...this.#hello, challenge: receipt.challenge });
+				this.#task = undefined;
+				this.#pending.clear();
+				return;
+			}
 			const identity = this.#pending.get(receipt.id);
 			if (!identity) return; // Duplicate or already retired; never reopen a ticket.
 			if (identity.reportId !== receipt.reportId) throw new Error();
@@ -86,7 +104,7 @@ export class ReportDispatch {
 	 * A steer may start when it reaches Pi. Reserve provisionally and release
 	 * only on proof that it actually joined another run as a steering object. */
 	prepare(id: string, command: Record<string, unknown>, resume?: ReportAnswer) {
-		this.check();
+		this.check(true);
 		const { message, streamingBehavior } = command;
 		if (this.#phase !== "active" || typeof message !== "string" ||
 			(streamingBehavior !== "steer" && streamingBehavior !== "followUp")) throw new Error("Report dispatch is not ready.");
@@ -100,7 +118,7 @@ export class ReportDispatch {
 			this.#pending.delete(id);
 		};
 		try {
-			this.check();
+			this.check(true);
 			if (grant && (grant.identity.storageKey !== storageKey || grant.identity.mainSessionId !== mainSessionId ||
 				grant.identity.sessionId !== sessionId || grant.identity.workerId !== workerId || grant.identity.instanceId !== instanceId)) {
 				throw new Error("Wrong foreground report owner.");

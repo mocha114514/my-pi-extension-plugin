@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerSigintCleanup } from "../../shared/sigint.ts";
+import { ReportInbox } from "../storage/report-handoff.ts";
 import { FleetSession } from "./fleet-session.ts";
 import { buildWorkerSessionKey } from "../paths.ts";
 import type { ChristinaNoticeEvent } from "../protocol.ts";
@@ -90,6 +91,29 @@ export function getForegroundSessionId(manager: ForegroundOwner["sessionManager"
 export function matchesForeground(owner: ForegroundOwner, manager: ForegroundOwner["sessionManager"]): boolean {
 	return manager === owner.sessionManager && getForegroundSessionId(manager) === owner.sessionId &&
 		(!owner.storageKey || owner.storageKey === foregroundStorageKey(manager));
+}
+
+/** Explicit readiness seam for future launches only. Do not call from the
+ * normal activation path until live collection and cold receipt are wired. */
+export function prepareFleetReports(): ReportInbox {
+	const state = getSharedLifecycle();
+	const { owner, fleet } = state;
+	if (!owner || !fleet || !owner.storageKey || owner.storageKey !== fleet.key) throw new Error("Missing report owner.");
+	const { storageKey, sessionId: mainSessionId, sessionManager } = owner;
+	const mainSessionFile = sessionManager.getSessionFile();
+	const { store } = fleet;
+	const current = () => {
+		if (state.owner !== owner || state.fleet !== fleet || fleet.store !== store || owner.storageKey !== storageKey ||
+			owner.sessionId !== mainSessionId || !matchesForeground(owner, sessionManager) ||
+			sessionManager.getSessionFile() !== mainSessionFile) return false;
+		store.assertOpen();
+		return true;
+	};
+	const attached = () => !!owner.runtime && owner.context?.mode === "tui" && owner.context.hasUI &&
+		owner.context.sessionManager === sessionManager;
+	if (!current() || !attached()) throw new Error("Inactive report owner.");
+	const inbox = new ReportInbox(store, { mainSessionId, storageKey });
+	return fleet.prepareReports({ store, inbox, mainSessionId, mainSessionFile, storageKey, current, attached });
 }
 
 function ephemeralToken(manager: ForegroundOwner["sessionManager"], sessionId: string): string | undefined {

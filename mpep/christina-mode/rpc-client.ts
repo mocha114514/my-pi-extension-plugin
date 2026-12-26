@@ -19,7 +19,7 @@ import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
 import { ReportDispatch, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
-import { reportLaunchKey, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
+import { reportLaunchKey, REPORT_ENV, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
 import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
 import { waitWithSignal } from "./worker/control/queue.ts";
 import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
@@ -311,6 +311,7 @@ export class ChristinaRpcClient {
 		}
 		if (this.preparing || this.alive || !this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous christina containment is still active.");
 		delete spawnEnv[GUARD_TOKEN_ENV];
+		if (this.env?.[REPORT_ENV] !== "1") delete spawnEnv[REPORT_ENV];
 		this.guardChannel = this.env?.[DELETE_GUARD_CHILD_ENV] === "1" ? new WorkerGuardChannel() : undefined;
 		this.guardChannel?.setApprovalRequired(this.approvalRequired);
 		this.radius = this.guardChannel && new RadiusReceiver(this.guardChannel.token);
@@ -707,7 +708,13 @@ export class ChristinaRpcClient {
 		const { proc, guardChannel: guard, treeChannel: tree } = this;
 		const binding = this.abortQueue.binding;
 		if (this.reports) throw new Error("Worker report negotiation already attempted.");
-		if (!tree?.pages || !guard || !binding) return false;
+		// Unadvertised residents keep their original path. An explicit managed
+		// offer, however, may not silently downgrade on a missing proof.
+		if (owner.archive && !guard?.offersReports) return false;
+		if (!tree?.pages || !guard || !binding) {
+			if (owner.archive) throw new Error("Incomplete managed report binding.");
+			return false;
+		}
 		const admission = guard.admission;
 		const current = () => this.alive && !this.hasExited() && this.proc === proc && tree.proc === proc &&
 			this.treeChannel === tree && this.guardChannel === guard && guard.ready && guard.admission === admission &&
@@ -717,6 +724,10 @@ export class ChristinaRpcClient {
 		const launch = reportLaunchKey(guard.token);
 		const dispatch = this.reports = new ReportDispatch(owner, tree.pages.instanceId, launch, current);
 		const supported = await dispatch.negotiate(launch, command => this.sendWithTimeout({ ...command }, 5_000, signal));
+		if (!supported && owner.archive) {
+			dispatch.invalidate();
+			throw new Error("Missing managed report handshake.");
+		}
 		if (!supported && this.reports === dispatch) this.reports = undefined;
 		return supported;
 	}
@@ -747,6 +758,10 @@ export class ChristinaRpcClient {
 		const type = typeof command.type === "string" && command.type ? command.type : "unknown";
 		return new Promise((resolve, reject) => {
 			const instruction = command.streamingBehavior === "steer" || command.streamingBehavior === "followUp";
+			if (this.guardChannel?.offersReports && !this.reports &&
+				((type === "prompt" && instruction) || type === "steer" || type === "follow_up" || type === REPORT_PROMPT)) {
+				throw new Error("Managed worker report negotiation is incomplete.");
+			}
 			if ((type === "steer" || type === "follow_up" || type === REPORT_PROMPT) && this.reports) {
 				throw new Error("Use the authorized worker prompt route.");
 			}

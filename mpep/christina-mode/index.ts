@@ -244,9 +244,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		if (registeredWorkerApis.has(pi as unknown as object)) return;
 		registeredWorkerApis.add(pi as unknown as object);
 		registerWorkerAskAvailability(pi);
-		registerWorkerNavigation(pi);
+		const readInstanceId = registerWorkerNavigation(pi);
 		registerWorkerReleaseGuard(pi);
-		registerWorkerTaskBoundaries(pi);
+		registerWorkerTaskBoundaries(pi, undefined, readInstanceId);
 		const trustedCwd = process.env[CHRISTINA_TRUSTED_CWD_ENV];
 		if (trustedCwd && trustedCwd.length > 0) {
 			// Scope inherited foreground project trust strictly to the exact

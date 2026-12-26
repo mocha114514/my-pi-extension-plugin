@@ -149,6 +149,8 @@ export interface OwnerLock {
 }
 
 export interface ChristinaWorkerHooks {
+	/** Only supplied for opted-in launches owned by a live foreground fleet. */
+	reportScope?(): import("./reports/ownership.ts").ReportScope | undefined;
 	askBridge?(): AskBridge | undefined;
 	onRadiusPayg?(): void;
 	onWakeup(event: ChristinaWorkerEventPayload): void;

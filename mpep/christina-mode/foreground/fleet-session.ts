@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { ReportScope } from "../worker/reports/ownership.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import {
 	attachWorkerId,
@@ -58,6 +59,7 @@ export class FleetSession {
 	readonly roster: ChristinaRoster;
 	private binding?: FleetBinding;
 	private bindingCommitted = false;
+	private reportScope?: ReportScope;
 	private readonly notices: ChristinaNoticeEvent[] = [];
 	private unreadEvents?: ChristinaUnreadEvents;
 	private pendingUnread?: Map<string, ChristinaUnreadEvent>;
@@ -121,6 +123,15 @@ export class FleetSession {
 		);
 	}
 
+	/** Does not touch resident clients, completion hooks or restore scheduling. */
+	prepareReports(scope: ReportScope): ReportScope["inbox"] {
+		if (this.retired || !this.bindingCommitted || this.store !== scope.store || this.key !== scope.storageKey ||
+			this.ephemeral !== !scope.mainSessionFile || !scope.current() || !scope.attached()) throw new Error(RELOADING);
+		if (this.reportScope && !this.reportScope.current()) throw new Error(RELOADING);
+		this.reportScope ??= scope;
+		return this.reportScope.inbox;
+	}
+
 	private createManager(id: string, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager {
 		if (!this.binding) throw new Error(RELOADING);
 		const wake = (payload: ChristinaWorkerEventPayload) => {
@@ -129,6 +140,16 @@ export class FleetSession {
 		};
 		Object.defineProperty(wake, MANAGER_UNREAD_HOOK, { value: true });
 		const manager: ChristinaWorkerManager = this.binding.make(id, {
+			reportScope: () => {
+				const scope = this.reportScope;
+				if (!scope) return;
+				return {
+					...scope,
+					current: () => this.reportScope === scope && !this.retired && manager.workerId === id &&
+						this.roster.owns(id, manager) && scope.current(),
+					attached: () => this.bindingCommitted && !!this.binding && scope.attached(),
+				};
+			},
 			// The fleet survives reload. Resolve the current owner for each lookup,
 			// never the ExtensionAPI that happened to launch this process.
 			askBridge: () => this.bindingCommitted && this.roster.owns(id, manager)

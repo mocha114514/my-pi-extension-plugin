@@ -31,6 +31,8 @@ import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-queue/bou
 import { isRelayApprovalId, WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals/broker.ts";
 import type { DirectRetirement } from "./approvals/lifetime.ts";
 import { WorkerRelayApprovals } from "./approvals/relay.ts";
+import { captureReportOwner } from "./reports/ownership.ts";
+import { REPORT_ENV } from "./reports/protocol.ts";
 import { planWorkerLaunch } from "./launch/plan.ts";
 import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch/settings.ts";
 import { cleanupPreservedEphemeralWorkerDir } from "./session/ephemeral-cleanup.ts";
@@ -486,6 +488,8 @@ export class ChristinaWorkerManager {
 		this.meta.model = model;
 		this.meta.thinking = thinking;
 		this.writeMeta(this.meta);
+		const scope = this.hooks.reportScope?.();
+		if (scope) env[REPORT_ENV] = "1";
 		const client = createManagedRpcClient(this.meta.cwd, args, env);
 		client.setApprovalRequired(this.approvalRequired);
 		this.client = client;
@@ -510,6 +514,13 @@ export class ChristinaWorkerManager {
 
 		try {
 			signal?.throwIfAborted();
+			// Pin before yielding to process startup. The same client, manager
+			// generation and both original leases must still own every new send.
+			const owner = scope && captureReportOwner(scope, this.workerId, this.dir, this.dirLock, () => this.meta, () =>
+				!this.disposed && this.generation === expectedGen && this.client === client &&
+				this.mainSessionId === scope.mainSessionId && this.storageKey === scope.storageKey &&
+				this.mainSessionFile === scope.mainSessionFile && this.ephemeral === !scope.mainSessionFile &&
+				this.roster === scope.store && ChristinaRosterStore.current(this.storageKey, this.launchCwd) === scope.store);
 			await client.start((pid) => {
 				// The supervisor still holds the writer at its gate. Throwing here
 				// prevents authorization; after publication, report the actual startup result.
@@ -523,6 +534,9 @@ export class ChristinaWorkerManager {
 				await client.gracefulStop().catch(() => client.killSync());
 				return false;
 			}
+			// Startup is already committed. A caller losing interest after spawn
+			// must not leave a half-negotiated client usable as a legacy one.
+			if (owner) await client.negotiateReports(owner, this.generationAbort.signal);
 			this.startingClient = undefined;
 			await this.refreshStateFromRpc(client);
 			if (this.disposed || expectedGen !== this.generation || this.client !== client) {

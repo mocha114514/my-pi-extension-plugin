@@ -27,12 +27,15 @@ export class WorkerGuardChannel {
 	private guard?: "registered" | "disabled";
 	private required = false;
 	private restartRequired = false;
+	private reports = false;
 
 	constructor(private readonly enabled = () => isPluginEnabled("delete-guard")) {
 		this.initial = enabled();
 	}
 
 	get ready(): boolean { return this.phase === "ready"; }
+	// Once advertised, a loading or replaced runner is not a legacy peer.
+	get offersReports(): boolean { return this.reports; }
 
 	// A valid disabled handshake permits management, not proof of approval.
 	// Once restricted, this launch cannot requalify by changing runners.
@@ -52,7 +55,7 @@ export class WorkerGuardChannel {
 		const prefix = GUARD_NOTICE + this.token + ":";
 		if (!message.startsWith(prefix) || this.phase === "invalid") return true;
 		try {
-			const { phase, generation, guard } = JSON.parse(message.slice(prefix.length));
+			const { phase, generation, guard, reports } = JSON.parse(message.slice(prefix.length));
 			if (phase === "loading" && generation === this.generation + 1 && this.phase !== "loading") {
 				this.generation = generation;
 				this.phase = "loading";
@@ -62,6 +65,7 @@ export class WorkerGuardChannel {
 				guard === ((generation === 1 ? this.initial : this.enabled()) ? "registered" : "disabled")) {
 				this.phase = "ready";
 				this.guard = guard;
+				this.reports ||= reports === 2;
 				if (this.required && guard === "disabled") this.restartRequired = true;
 				return true;
 			}

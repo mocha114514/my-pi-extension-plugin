@@ -430,7 +430,7 @@ export function installWorkerTaskQueue(observeReports = false) {
 	return {
 		bindCompactionQueue,
 		reportSession(ctx: ExtensionContext) {
-			if (ctx.mode !== "rpc" || !observeReports) return;
+			if (ctx.mode !== "rpc" || VERSION !== "1.11.0") return;
 			const session = probeSession(ctx).session;
 			const transport = session && shared.reportTransports?.get(session);
 			if (session?.agent && transport?.subscribers === 1) return { session, agent: session.agent, transport };

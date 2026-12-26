@@ -3,12 +3,14 @@ import type { ReportGrant, ReportIdentity } from "../../storage/report-mailbox.t
 
 // Only v2 proves worker-side adjudication and binds an answer to its card.
 // This is a transport version, independent of the on-disk grant and mailbox.
+// Opt in only on a newly managed child. This marker conveys no authority.
+export const REPORT_ENV = "MPEP_CHRISTINA_REPORT_V2";
 export const REPORT_PROBE = "mpepReportV2";
 export const REPORT_NOTICE = "mpep:christina-report:v2:";
 export const REPORT_PROMPT = REPORT_NOTICE + "prompt";
 
 export type ReportOwner = Pick<ReportIdentity, "storageKey" | "mainSessionId" | "workerId" | "sessionId">;
-export type ReportHello = ReportOwner & { instanceId: string; challenge: string };
+export type ReportHello = ReportOwner & { instanceId: string; challenge: string; archive?: string };
 /** The card comes from the parent's WorkerQuestions registration, never
  * from parsing the instruction, an answer string or the last Ask result. */
 export type ReportAnswer = { reportId: string; questionId: string };
@@ -16,7 +18,7 @@ export type ReportInstruction = {
 	message: string;
 	streamingBehavior: "steer" | "followUp";
 } & ({ grant: ReportGrant; resume?: never } | { resume: ReportAnswer; grant?: never });
-export type ReportReceipt = {
+export type ReportReceipt = { kind: "branch"; challenge: string } | {
 	kind: "unused" | "withdrawn" | "taken";
 	id: string;
 	reportId: string;

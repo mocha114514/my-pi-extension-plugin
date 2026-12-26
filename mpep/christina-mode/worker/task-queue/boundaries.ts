@@ -4,6 +4,7 @@ import {
 	type CompactionClaim, type CompactionRequest, type CompactionSignal,
 } from "../../../shared/compaction-request.ts";
 import { bindReportEmission, readReportSignal, type ReportEmissionPort, type ReportSignal } from "../reports/emission.ts";
+import { takeManagedReceiver } from "../reports/managed.ts";
 import type { WorkerReportReceiver } from "../reports/receiver.ts";
 import { registerQueueWithdrawal } from "./withdrawal.ts";
 import { installWorkerTaskQueue } from "./runtime.ts";
@@ -121,6 +122,7 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding,
 export function registerWorkerTaskBoundaries(
 	pi: ExtensionAPI,
 	reportPort?: ((ctx: ExtensionContext) => ReportEmissionPort | undefined) | WorkerReportReceiver,
+	readInstanceId?: () => string | undefined,
 ): void {
 	const queue = installWorkerTaskQueue(!!reportPort);
 	let receiver: ReturnType<WorkerReportReceiver["bind"]> | undefined;
@@ -141,10 +143,16 @@ export function registerWorkerTaskBoundaries(
 		// queue binding or before the real RPC emitter is protected.
 		reports?.dispose();
 		reports = undefined;
-		if (!binding || !reportPort) return;
-		if (typeof reportPort !== "function") {
+		if (!binding) return;
+		let source = reportPort;
+		if (!source && readInstanceId) {
+			const managed = queue.reportSession(ctx);
+			if (managed) source = takeManagedReceiver(managed.session, readInstanceId);
+		}
+		if (!source) return;
+		if (typeof source !== "function") {
 			const holds = { answers: binding.answers, compaction: () => !!requests?.pending };
-			receiver = reportPort.bind(ctx, holds, port => {
+			receiver = source.bind(ctx, holds, port => {
 				const target = queue.reportSession(ctx);
 				if (!target || reports) return;
 				const admit = binding.reportAdmission();
@@ -155,14 +163,18 @@ export function registerWorkerTaskBoundaries(
 			});
 		} else {
 			const target = ctx.isIdle() && queue.reportSession(ctx);
-			const port = target && reportPort(ctx);
+			const port = target && source(ctx);
 			if (target && port) {
 				reports = bindReportEmission(target, port);
 				port.ready();
 			}
 		}
 	});
-	pi.on("session_tree", () => requests?.cancel());
+	pi.on("session_tree", () => {
+		reports?.unidentifiedDelivery();
+		receiver?.branch();
+		requests?.cancel();
+	});
 	pi.on("session_shutdown", () => {
 		receiver?.dispose();
 		receiver = undefined;

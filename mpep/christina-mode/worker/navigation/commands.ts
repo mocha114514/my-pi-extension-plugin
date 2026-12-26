@@ -332,7 +332,7 @@ function sendReceipt(ui: ExtensionCommandContext["ui"], nonce: string, result: N
 }
 
 /** Register only inside the RPC worker. The command owns one navigation at a time. */
-export function registerWorkerNavigation(pi: ExtensionAPI): void {
+export function registerWorkerNavigation(pi: ExtensionAPI): () => string | undefined {
 	const readInstanceId = registerWorkerTreeChannel(pi);
 	// Separate unrelated tree operations from those initiated by our command.
 	// Descendant hooks can still navigate, so each event also needs a structural match.
@@ -514,4 +514,5 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 			});
 		},
 	});
+	return readInstanceId;
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { withReportFile } from "../../storage/report-files.ts";
@@ -14,6 +15,7 @@ import { observeRpcInput } from "./rpc-input.ts";
 interface WorkerOwner extends Pick<ReportEmissionPort, "slot" | "entry"> {
 	/** Independent local witness from the original managed launch and tree binding. */
 	instanceId(): string | undefined;
+	archive?: string;
 }
 
 type Activation = { admit: Admit; current(): boolean };
@@ -43,7 +45,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		let currentId: string | undefined;
 		let parked = false;
 		let binding: { hello: ReportHello; key: Buffer; target: Activation } | undefined;
-		const deliveries = new WeakMap<object, Delivery>();
+		let deliveries = new WeakMap<object, Delivery>();
 		const valid = () => !closed && !!instanceId && owner.instanceId() === instanceId &&
 			manager === ctx.sessionManager && manager.getSessionId() === sessionId;
 		const current = () => valid() && !!binding?.target.current() && input.current();
@@ -78,7 +80,8 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		function open(id: string, encoded: unknown) {
 			if (negotiated || !input.current() || !valid() || !ctx.isIdle() || ctx.hasPendingMessages()) throw new Error();
 			const hello = openFrame(launch, "open", encoded) as ReportHello;
-			if (hello.sessionId !== sessionId || hello.instanceId !== instanceId || !hello.challenge) throw new Error();
+			if (hello.sessionId !== sessionId || hello.instanceId !== instanceId || !hello.challenge ||
+				hello.archive !== owner.archive) throw new Error();
 			// Prove the intended slot against local physical storage before
 			// offering anything. The foreground never supplies a directory.
 			reportSlotPin(owner.slot, reportIdentity({ ...hello, reportId: hello.challenge }));
@@ -105,7 +108,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			if (!protectedOutput || !target || !target.current()) throw new Error();
 			binding = { hello, key, target };
 			negotiated = true;
-			return protect(key, "ready:" + id, { ready: true });
+			return protect(key, "ready:" + id, { ready: true, archive: owner.archive });
 		}
 
 		function dispatch(id: string, frame: unknown, forward: (line: string) => void) {
@@ -113,7 +116,8 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			if (!binding || !current() || !Number.isSafeInteger(sequence) || id !== "req-" + sequence || sequence <= lastRequest) {
 				throw new Error();
 			}
-			const { grant, resume, message, streamingBehavior } = openFrame(binding.key, id, frame) as ReportInstruction;
+			const { key } = binding;
+			const { grant, resume, message, streamingBehavior } = openFrame(key, id, frame) as ReportInstruction;
 			if (typeof message !== "string" || (streamingBehavior !== "steer" && streamingBehavior !== "followUp")) throw new Error();
 			const assignment = grant ? { grant, identity: reportIdentity(grant.identity) } : active;
 			if (!assignment || !matches(assignment.identity)) throw new Error();
@@ -135,7 +139,8 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				mode: streamingBehavior, unused,
 				check() {
 					try {
-						if (!current() || (resume && (assignment !== active || !holds.answers?.ownsQuestion(resume.questionId)))) {
+						if (!current() || binding?.key !== key ||
+							(resume && (assignment !== active || !holds.answers?.ownsQuestion(resume.questionId)))) {
 							throw new Error();
 						}
 						// The preflight can outlive a slot replacement. Validate the
@@ -178,6 +183,17 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				(command.type === "prompt" && command.streamingBehavior !== undefined));
 		});
 		return {
+			branch() {
+				if (!binding || closed) return;
+				active = currentId = undefined;
+				parked = false;
+				deliveries = new WeakMap();
+				const challenge = randomUUID();
+				const receipt = protect(binding.key, "receipt", { kind: "branch", challenge });
+				binding.key = reportBindingKey(binding.key, { ...binding.hello, challenge });
+				try { ctx.ui.notify(REPORT_NOTICE + receipt, "info"); }
+				catch { /* A lost notice cannot restore the old branch key. */ }
+			},
 			steered(message: object) {
 				const delivery = deliveries.get(message);
 				deliveries.delete(message);

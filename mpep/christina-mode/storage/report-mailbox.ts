@@ -52,7 +52,7 @@ export function reportIdentity(value: ReportIdentity): ReportIdentity {
 	return { storageKey, mainSessionId, workerId, sessionId, instanceId, reportId };
 }
 
-export function reportSlotPin(slot: string, identity: ReportIdentity): string {
+export function reportSlotPin(slot: string, identity: Pick<ReportIdentity, "workerId" | "storageKey">): string {
 	const workers = path.dirname(slot);
 	const archive = path.dirname(workers);
 	if (!path.isAbsolute(slot) || path.basename(slot) !== identity.workerId || path.basename(workers) !== "workers" ||
