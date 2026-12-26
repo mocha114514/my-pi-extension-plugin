@@ -16,7 +16,7 @@ export function onResponsesSession(
 
     pi.on("session_start", (_event, ctx) => {
         detach?.();
-        const id = ctx.sessionManager.getSessionId();
+        const manager = ctx.sessionManager;
         try {
             owner = registerResponsesOwner(ctx.modelRegistry);
         } catch {
@@ -25,11 +25,11 @@ export function onResponsesSession(
         }
 
         const unregister = registerSessionResourceCleanup(sessionId => {
+            if (detach !== release) return;
             if (sessionId !== undefined) {
-                if (sessionId !== id) return;
-                // Pi 1.11 invalidates the disposing runner *before* broadcasting
-                // its string ID. This getter only asserts runner liveness and
-                // returns the facade. A live namesake must ignore the broadcast.
+                // Pi 1.11 broadcasts the manager's current ID, not necessarily the
+                // one at bind time. A live namesake still has a readable registry.
+                if (sessionId !== manager.getSessionId()) return;
                 try {
                     void ctx.modelRegistry;
                     return;
@@ -37,15 +37,16 @@ export function onResponsesSession(
                     // The runner has been invalidated. No further ctx or pi calls.
                 }
             }
-            detach?.();
+            release();
             onSdkDispose?.();
         });
-        detach = () => {
+        function release() {
             unregister();
             owner?.dispose();
             owner = undefined;
             detach = undefined;
-        };
+        }
+        detach = release;
         return start?.(ctx);
     });
 

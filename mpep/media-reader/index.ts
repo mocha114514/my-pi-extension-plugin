@@ -47,7 +47,8 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		// Keep both the store and the routing snapshot of an in-flight request.
 		if (active && active.registry === ctx.modelRegistry && active.owner.matches(ctx.sessionManager)) return;
 		active?.dispose();
-		const owner = captureAudioSession(ctx.sessionManager);
+		const manager = ctx.sessionManager;
+		const owner = captureAudioSession(manager);
 		let detach: (() => void) | undefined;
 		const dispose = () => {
 			if (active?.dispose !== dispose) return;
@@ -59,9 +60,9 @@ export default function mediaReaderExtension(pi: ExtensionAPI): void {
 		const unregister = registerSessionResourceCleanup(id => {
 			if (active?.dispose !== dispose) return;
 			if (id !== undefined) {
-				if (id !== owner.id) return;
-				// Pi 1.11 invalidates the disposing runner before broadcasting its ID.
-				// A live namesake still has a readable registry. Global cleanup has no ID.
+				// Pi 1.11 broadcasts the manager's current ID, even if newSession()
+				// changed it without rebinding. Only runner invalidation proves disposal.
+				if (id !== manager.getSessionId()) return;
 				try {
 					void ctx.modelRegistry;
 					return;
