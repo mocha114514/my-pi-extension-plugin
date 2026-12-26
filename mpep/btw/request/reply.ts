@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { SnapshotModel } from "./evidence.ts";
-import { fingerprint, project, requireEvidence, requirePublicString } from "./transcript.ts";
+import { fingerprint, project, requireEvidence } from "./transcript.ts";
 
 interface OutputItem {
     type: string;
@@ -74,8 +74,7 @@ export function finalReply(reply: Reply, model: SnapshotModel, message: Assistan
     const final = view.messages[0];
     requireEvidence(final.role === "assistant");
     final.content = final.content.map(block => {
-        requireEvidence(block.type === "text");
-        requirePublicString(block.text);
+        requireEvidence(block.type === "text" && block.text.trim());
         return { type: "text", text: block.text };
     });
     return { message: final, digest: fingerprint(view) };

@@ -26,23 +26,34 @@ export function requireEvidence(value: unknown): asserts value {
     if (!value) throw new Error("Unverified BTW context");
 }
 
-// Defense in depth, NOT a credential detector for arbitrary prose. The owner
-// must positively authorize the exact candidate before it can leave this layer.
+// Credentials and metadata are not prompt prose. Keep these checks on all
+// structural keys and on values outside the explicit text slots below.
+const embeddedData = /data:[^\s,]*;base64,/i;
 const sensitiveName = /^(?:authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|password|secret|(?:access|refresh|session)[-_]?token|token|private[-_]?key|encrypted_content|thinkingSignature|thoughtSignature|audio_url|image_url|video_id|file_id)$/i;
-const sensitiveText = /(?:\b(?:bearer|basic)\s+[\w+/.=-]+|\b(?:api[-_]?key|authorization|password|secret|token|cookie)\s*["']?\s*[:=]\s*\S|\bsk-[\w-]{6,}|-----BEGIN [\w ]*PRIVATE KEY-----|\w+:\/\/[^\s/]+@|data:[^\s,]*;base64,)/i;
+const sensitiveText = /(?:\b(?:bearer|basic)\s+[\w+/.=-]+|\b(?:api[-_]?key|authorization|password|secret|token|cookie)\s*["']?\s*[:=]\s*\S|\bsk-[\w-]{6,}|-----BEGIN [\w ]*PRIVATE KEY-----|\w+:\/\/[^\s/]+@)/i;
+
+function sensitive(value: string): boolean {
+    return embeddedData.test(value) || sensitiveText.test(value);
+}
 
 export function requirePublicString(value: unknown): asserts value is string {
-    requireEvidence(typeof value === "string" && value.trim() && !sensitiveText.test(value));
+    requireEvidence(typeof value === "string" && value.trim() && !sensitive(value));
 }
 
 /** Copy only inert JSON data. In particular, structuredClone and JSON.stringify
  * alone can invoke getters or serializers owned by another extension. */
 export function copyData(value: unknown): unknown {
     if (typeof value === "string") {
-        requireEvidence(!sensitiveText.test(value));
+        requireEvidence(!sensitive(value));
         return value;
     }
     if (value === null || typeof value === "boolean" || Number.isFinite(value)) return value;
+    return copyFields(value, copyData);
+}
+
+// The caller selects how to copy immediate values only. Descriptors, keys,
+// prototypes and dense array checks are identical for every kind of content.
+function copyFields(value: unknown, copy: (item: unknown, key: string) => unknown): unknown {
     requireEvidence(value && typeof value === "object");
     const array = Array.isArray(value);
     const prototype = Object.getPrototypeOf(value);
@@ -52,13 +63,36 @@ export function copyData(value: unknown): unknown {
         const field = Object.getOwnPropertyDescriptor(value, key);
         requireEvidence(field && "value" in field && key !== "__proto__" && key !== "toJSON");
         if (field.value === undefined) continue;
-        requireEvidence(!sensitiveName.test(key) && !sensitiveText.test(key));
+        requireEvidence(!sensitiveName.test(key) && !sensitive(key));
         if (array) requireEvidence(key === String(entries.length));
-        entries.push([key, copyData(field.value)]);
+        entries.push([key, copy(field.value, key)]);
     }
     if (!array) return Object.fromEntries(entries);
     requireEvidence(entries.length === value.length);
     return entries.map(([, item]) => item);
+}
+
+// The branch, hook and POST must still agree on the exact text. Its wording
+// is not evidence about credentials; embedded media is never plain prose.
+function copyText(value: unknown): string {
+    requireEvidence(typeof value === "string" && !embeddedData.test(value));
+    return value;
+}
+
+function copyTextBlock(block: unknown): unknown {
+    return copyFields(block, (value, key) => key === "text" ? copyText(value) : copyData(value));
+}
+
+// Only projected message fields reach here, never tool schemas or arguments.
+// Pi renders section values and summary strings as part of the effective prompt.
+function copyPromptField(key: string, value: unknown): unknown {
+    if (key === "content") return Array.isArray(value) ? copyFields(value, copyTextBlock) : copyText(value);
+    if (key === "summary") return copyText(value);
+    if (key === "sections" && value !== null) {
+        requireEvidence(!Array.isArray(value));
+        return copyFields(value, section => section === null ? null : copyText(section));
+    }
+    return copyData(value);
 }
 
 function keysOnly(value: object, allowed: string[]): void {
@@ -177,7 +211,7 @@ export function project(source: Transcript, model: Pick<Model<Api>, "api" | "pro
             if (!field) continue;
             requireEvidence("value" in field);
             if (role !== "assistant" || key !== "content") {
-                if (field.value !== undefined) item[key] = copyData(field.value);
+                if (field.value !== undefined) item[key] = copyPromptField(key, field.value);
                 continue;
             }
 
@@ -194,8 +228,9 @@ export function project(source: Transcript, model: Pick<Model<Api>, "api" | "pro
             const visible: unknown[] = [];
             for (let index = 0; index < blocks.length; index++) {
                 const block = Object.getOwnPropertyDescriptor(blocks, index)?.value;
-                if (Object.getOwnPropertyDescriptor(block, "type")?.value !== "thinking") {
-                    visible.push(copyData(block));
+                const type = Object.getOwnPropertyDescriptor(block, "type")?.value;
+                if (type !== "thinking") {
+                    visible.push(type === "text" ? copyTextBlock(block) : copyData(block));
                     ordinal++;
                     continue;
                 }
@@ -239,7 +274,7 @@ function emptyUsage(): AssistantMessage["usage"] {
 /** A render witness must cover the exact public text, not a partial tool or
  * thinking block. Only model-visible text is copied from the in-flight reply. */
 export function publicTail(message: AssistantMessage, displayed: string): AssistantMessage {
-    requirePublicString(displayed);
+    requireEvidence(copyText(displayed).trim());
     requireEvidence(Number.isFinite(message.timestamp));
     const visible = message.content.filter(block => Object.getOwnPropertyDescriptor(block, "type")?.value === "text");
     requireEvidence(visible.length === 1 && displayed === Object.getOwnPropertyDescriptor(visible[0], "text")?.value);

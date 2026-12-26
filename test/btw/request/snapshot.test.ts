@@ -1,21 +1,16 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import test, { after, before } from "node:test";
-import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+import type { AssistantMessage, Message, Model, ToolCall } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ModelRegistry, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import { isolate } from "./offline.ts";
 
-const dir = join(process.cwd(), "vb-test", `btw-snapshot-${randomUUID()}`);
-const previous = process.env;
-const originalFetch = globalThis.fetch;
-let unexpected = 0;
+let dir: string;
+let offline: ReturnType<typeof isolate>["state"];
 let runtime: ModelRuntime;
 let registry: ModelRegistry;
-before(async () => {
-    process.env = {
-        HOME: dir, USERPROFILE: dir, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: "1", GOOGLE_CLOUD_API_KEY: "offline-vertex",
-    };
-    globalThis.fetch = async () => { unexpected++; throw new Error("Unexpected network"); };
+before(async t => {
+    assert.ok("mock" in t);
+    ({ dir, state: offline } = isolate(t));
     const sdk = await import("@earendil-works/pi-coding-agent");
     const ai = await import("@earendil-works/pi-ai");
     runtime = await sdk.ModelRuntime.create({
@@ -26,9 +21,7 @@ before(async () => {
 });
 after(() => {
     runtime.dispose();
-    process.env = previous;
-    globalThis.fetch = originalFetch;
-    assert.equal(unexpected, 0);
+    assert.equal(offline.network, 0);
 });
 
 const model = {
@@ -37,7 +30,7 @@ const model = {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     headers: { authorization: "Bearer HEADER_MARKER" },
 } satisfies Model<"openai-responses">;
-const system = (): Message => ({
+const system = (): Extract<Message, { role: "system" }> => ({
     role: "system", content: "Synthetic only", timestamp: 1,
     sections: { topic: "Fixture" },
     toolsAdded: [{ name: "lookup", description: "Offline", parameters: { type: "object", properties: {} } }],
@@ -147,6 +140,32 @@ test("BTW: re-encoding the frozen Pi transcript preserves the entire input and o
     assert.equal(JSON.stringify(snapshot), frozen);
 });
 
+test("BTW: preserve prose only in the effective prompt, including completed tool output", async () => {
+    const example = "authorization: fixture";
+    const url = "https://fake:pass@fixture.invalid";
+    const f = await fixture((manager, assistant) => {
+        manager.appendMessage(user(example));
+        manager.appendMessage({ role: "user", content: [{ type: "text", text: url }], timestamp: 3 });
+        manager.appendMessage({
+            ...assistant, content: [{ type: "text", text: "Here is the basic usage of the library." }, call],
+        });
+        manager.appendMessage({ ...result(), content: [{ type: "text", text: "## Basic usage" }] });
+        manager.appendCustomMessageEntry("note", "Basic example", false, { draft: "PRIVATE_DRAFT" });
+    });
+    assert.ok(f.confirm());
+    const opened = f.open();
+    assert.ok(opened.ok);
+    const replay = await encode([...opened.snapshot.messages]);
+    assert.deepEqual(JSON.parse(replay.body).input, JSON.parse(f.sent.body).input);
+    assert.doesNotMatch(JSON.stringify(opened.snapshot), /PRIVATE_DRAFT|DETAILS_MARKER|HEADER_MARKER/);
+
+    const ticket = f.source.begin(f.scope, f.raw);
+    assert.ok(ticket);
+    const body = f.sent.body.replace(example, "authorization: changed");
+    assert.notEqual(body, f.sent.body);
+    assert.equal(f.source.observePost(ticket, { ...f.sent, body }), false);
+});
+
 for (const stopReason of ["aborted", "error"] as const) {
     test(`BTW: a later user request matches Pi's omission of an entire ${stopReason} reply`, async () => {
         const f = await fixture((manager, assistant) => {
@@ -224,7 +243,7 @@ test("BTW: native compaction and context edits are authoritative; no raw entry r
     const f = await fixture(manager => {
         const kept = manager.appendMessage(user("before replacement"));
         const omitted = manager.appendMessage(user("omitted"));
-        manager.appendCompaction("visible summary", kept, 1000);
+        manager.appendCompaction("Basic summary", kept, 1000);
         manager.appendContextEdit(kept, { content: "after replacement" });
         manager.appendContextEdit(omitted, null);
     });
@@ -232,7 +251,7 @@ test("BTW: native compaction and context edits are authoritative; no raw entry r
     const opened = f.open();
     assert.ok(opened.ok);
     const json = JSON.stringify(opened.snapshot.messages);
-    assert.match(json, /visible summary/);
+    assert.match(json, /Basic summary/);
     assert.match(json, /after replacement/);
     assert.doesNotMatch(json, /first|omitted|before replacement/);
     f.manager.appendContextEdit(f.latest, null);
@@ -248,11 +267,11 @@ test("BTW: the rendered fragment must match this response; pending arguments and
         ...f.assistant, responseId: f.sent.responseId, stopReason: "pending" as const,
         content: [
             { type: "thinking" as const, thinking: "HIDDEN" },
-            { type: "text" as const, text: "visible fragment" },
+            { type: "text" as const, text: "Bearer synthetic-key" },
             { ...call, id: "live", arguments: { draft: "UNFINISHED" } },
         ],
     };
-    const published = { message: partial, text: "visible fragment" };
+    const published = { message: partial, text: "Bearer synthetic-key" };
     const open = () => f.source.open(f.ticket, f.scope, { ...approved, published });
     const first = open();
     assert.ok(first.ok && first.snapshot.hasPublicTail);
@@ -270,11 +289,11 @@ test("BTW: the rendered fragment must match this response; pending arguments and
     assert.deepEqual(open(), unavailable);
 });
 
-for (const fault of ["wrong response", "draft", "wrong model", "secret"] as const) {
+for (const fault of ["wrong response", "draft", "wrong model", "blank", "media"] as const) {
     test(`BTW: reject an unverified fragment (${fault})`, async () => {
         const f = await fixture();
         assert.ok(f.confirm());
-        const text = fault === "secret" ? "Bearer synthetic-key" : "visible";
+        const text = fault === "media" ? "data:image/png;base64,AA==" : fault === "blank" ? "  " : "Bearer synthetic-key";
         const message = {
             ...f.assistant, responseId: fault === "wrong response" ? "other" : f.sent.responseId,
             model: fault === "wrong model" ? "other" : model.id, stopReason: "pending" as const,
@@ -308,11 +327,14 @@ test("BTW: compare the hook, physical transcript and serialized create independe
 
 test("BTW: refuse unsupported, hidden, executable or unpaired transcript data without invoking it", async () => {
     const f = await fixture();
+    const { project } = await import("../../../mpep/btw/request/transcript.ts");
     let invoked = 0;
     const execute = () => { invoked++; };
     const trap = Object.defineProperty({ type: "text" }, "text", { enumerable: true, get: execute });
     for (const item of [
-        user("authorization: fixture"), user("https://fake:pass@fixture.invalid"), user("data:audio/wav;base64,AA=="),
+        user("data:audio/wav;base64,AA=="),
+        { ...user("x"), content: [{ type: "text", text: "See data:video/mp4;base64,AA==" }] },
+        { ...f.assistant, stopReason: "stop", content: [{ type: "text", text: "data:image/png;base64,AA==" }] },
         { ...user("x"), content: [{ type: "image", data: "fake", mimeType: "image/png" }] },
         { ...user("x"), content: [trap] }, { ...user("x"), content: [{ type: "text", text: "ok", toJSON: execute }] },
         { ...system(), toolsAdded: [{ name: "fixture", parameters: {}, description: "test", execute }] },
@@ -321,9 +343,28 @@ test("BTW: refuse unsupported, hidden, executable or unpaired transcript data wi
         { ...f.assistant, content: [{ ...call, arguments: { token: "fake" } }] },
         f.assistant, result(),
     ]) {
-        assert.equal(f.source.begin(f.scope, [user("base"), item] as Message[]), undefined);
+        // A mismatched branch alone would also fail begin(). Exercise the data guard directly.
+        const messages = [user("base"), item] as Message[];
+        assert.throws(() => project(messages, model));
+        assert.equal(f.source.begin(f.scope, messages), undefined);
     }
     assert.equal(invoked, 0);
+});
+
+test("BTW: matching text-shaped objects in tool definitions and paired arguments stay strict", async () => {
+    const { project } = await import("../../../mpep/btw/request/transcript.ts");
+    const { assistant } = await fixture();
+    const prose = { type: "text", text: "Bearer synthetic-key" };
+    const inputs: ToolCall["arguments"][] = [{ token: "fake" }, { note: prose.text }, { content: [prose] }];
+    for (const args of inputs) {
+        const issuer = { ...assistant, content: [{ ...call, arguments: args }] };
+        assert.throws(() => project([user("base"), issuer, result()], model));
+    }
+    const prompt = { ...system(), content: "Basic usage", sections: { topic: prose.text } };
+    assert.deepEqual(project([prompt, user("base")], model).messages[0], prompt);
+    const declaration = { name: "lookup", description: prose.text, parameters: {} };
+    assert.throws(() => project([{ ...system(), toolsAdded: [declaration] }, user("base")], model));
+    assert.throws(() => project([{ ...system(), sections: { authorization: "fake" } }, user("base")], model));
 });
 
 test("BTW: fail closed on stale ownership, changed branch, same-ID reset, or a new physical model", async () => {
