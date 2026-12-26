@@ -20,6 +20,23 @@ import {
 const limit = 4096;
 const timeout = 2500;
 
+// Reload can replace the module graph without replacing the JS realm. Share only
+// exact digests of confirmed local closures, never receivers or their tickets.
+const retiredSlot = Symbol.for("mpep.usage.retired-price-endpoints.v1");
+const shared = globalThis as typeof globalThis & { [retiredSlot]?: Set<string> };
+const retired = shared[retiredSlot] ??= new Set<string>();
+const retirementLimit = 4096;
+
+function endpointDigest({ config, port, token }: PriceEndpoint): string {
+	return createHash("sha256").update(`${config}:${port}:${token}`).digest("hex");
+}
+
+function rememberRetirement(digest: string): void {
+	retired.add(digest);
+	// Eviction restores ordinary probing, never an assumption about liveness.
+	if (retired.size > retirementLimit) retired.delete(retired.values().next().value!);
+}
+
 function validEndpoint(value: unknown): value is PriceEndpoint {
 	return (
 		isObject(value) &&
@@ -62,26 +79,30 @@ export async function notificationHeader(
 	}
 }
 
-// Only a failure before dispatch is safe to retry. A negative reply or a
+type RefreshResult = "confirmed" | "failed" | "retired";
+
+// Only an undelivered attempt (undefined) can be retried. A negative reply or
 // lost acknowledgement may already include the peer's one model switch.
-function requestRefresh(endpoint: PriceEndpoint): Promise<boolean | undefined> {
+function requestRefresh(endpoint: PriceEndpoint, digest: string): Promise<RefreshResult | undefined> {
 	return new Promise((resolve) => {
 		const socket = createConnection({ host: "127.0.0.1", port: endpoint.port });
 		let response = "";
 		let finished = false;
 		let sent = false;
-		const finish = (ok?: boolean) => {
+		const finish = (result?: RefreshResult) => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
 			socket.destroy();
-			resolve(ok ?? (sent ? false : undefined));
+			resolve(result ?? (sent ? "failed" : undefined));
 		};
 		const timer = setTimeout(() => finish(), timeout);
 		socket.on("error", () => finish());
 		socket.on("close", () => finish());
 		socket.on("connect", () => {
 			if (finished) return;
+			// The listener may have retired while the connection was pending.
+			if (retired.has(digest)) return finish("retired");
 			sent = true;
 			socket.write(
 				`${JSON.stringify({ version: 1, type: "models_changed", token: endpoint.token, config: endpoint.config })}\n`,
@@ -89,14 +110,29 @@ function requestRefresh(endpoint: PriceEndpoint): Promise<boolean | undefined> {
 		});
 		socket.on("data", (data: Buffer) => {
 			response += data.toString("utf8");
-			if (response.length > limit) finish(false);
-			else if (response.includes("\n")) finish(response === "OK\n");
+			if (response.length > limit) finish("failed");
+			else if (response.includes("\n")) finish(response === "OK\n" ? "confirmed" : "failed");
 		});
 	});
 }
 
+async function deliverRefresh(endpoint: PriceEndpoint, digest: string): Promise<RefreshResult> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		// Check again after the owner probe and before retrying a failed connection.
+		if (retired.has(digest)) return "retired";
+		const result = await requestRefresh(endpoint, digest);
+		if (result !== undefined) return result;
+	}
+	return retired.has(digest) ? "retired" : "failed";
+}
+
 export async function sendPriceRefresh(endpoint: PriceEndpoint): Promise<boolean> {
-	return (await requestRefresh(endpoint)) ?? (await requestRefresh(endpoint)) ?? false;
+	return (await deliverRefresh(endpoint, endpointDigest(endpoint))) === "confirmed";
+}
+
+interface Receiver {
+	server: Server;
+	digest?: string;
 }
 
 export class PriceSync {
@@ -105,7 +141,7 @@ export class PriceSync {
 	private readonly refresh: () => Promise<void>;
 	private readonly probe: Probe;
 	private readonly sockets = new Set<Socket>();
-	private server: Server | undefined;
+	private receiver: Receiver | undefined;
 	private queue = Promise.resolve();
 	private broadcast = Promise.resolve();
 	private stopped = false;
@@ -172,7 +208,8 @@ export class PriceSync {
 				);
 			});
 		});
-		this.server = server;
+		const receiver: Receiver = { server };
+		this.receiver = receiver;
 		await new Promise<void>((resolve, reject) => {
 			server.once("error", reject);
 			server.listen(0, "127.0.0.1", () => {
@@ -186,6 +223,8 @@ export class PriceSync {
 		if (!address || typeof address === "string")
 			throw new Error("Price receiver did not start");
 		this.endpoint = { port: address.port, token, config: this.config };
+		// Bind proof to this listener before exposing its mutable ticket to callers.
+		receiver.digest = endpointDigest(this.endpoint);
 		return this.endpoint;
 	}
 
@@ -221,9 +260,9 @@ export class PriceSync {
 						endpoint.token === this.endpoint?.token
 					)
 						continue;
-					const key = `${endpoint.port}:${endpoint.token}`;
-					if (seen.has(key)) continue;
-					seen.add(key);
+					const digest = endpointDigest(endpoint);
+					if (retired.has(digest) || seen.has(digest)) continue;
+					seen.add(digest);
 					const owner = JSON.stringify(header.owner);
 					if (!owners.has(owner))
 						owners.set(
@@ -231,7 +270,7 @@ export class PriceSync {
 							this.probe(header.owner).catch(() => "unknown"),
 						);
 					if ((await owners.get(owner)) !== "alive") continue;
-					if (!(await sendPriceRefresh(endpoint))) failed++;
+					if ((await deliverRefresh(endpoint, digest)) === "failed") failed++;
 				}
 				if (failed && !this.stopped) onFailure(failed);
 			})
@@ -247,12 +286,17 @@ export class PriceSync {
 
 	/** Roll back just the listener on a failed startup. A retry still needs the refresh queue. */
 	async stopReceiver(): Promise<void> {
-		const server = this.server;
-		this.server = undefined;
+		const receiver = this.receiver;
+		this.receiver = undefined;
 		this.endpoint = undefined;
 		for (const socket of this.sockets) socket.destroy();
-		if (server?.listening) {
-			await new Promise<void>((resolve) => server.close(() => resolve()));
+		if (receiver?.server.listening) {
+			await new Promise<void>((resolve) => {
+				receiver.server.close(error => {
+					if (!error && receiver.digest) rememberRetirement(receiver.digest);
+					resolve();
+				});
+			});
 		}
 	}
 

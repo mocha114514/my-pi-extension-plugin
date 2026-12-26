@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test, { before, beforeEach } from "node:test";
 import { getKeybindings, stripTerminalSequences, TuiAltScreen } from "@earendil-works/pi-tui";
 
@@ -26,7 +26,7 @@ const original = JSON.stringify({
 	},
 });
 const save = "\x13";
-let priceActions, refreshPrices, PriceSync, sendPriceRefresh;
+let priceActions, refreshPrices, PriceSync, ReloadedPriceSync, sendPriceRefresh;
 let PriceEditor, MemoryTerminal, translate, reloadLanguageSettings;
 
 // Bind only the pricing modules' I/O. The real JSONC editor, refresh queue,
@@ -35,8 +35,10 @@ before(async () => {
 	process.env.PI_CODING_AGENT_DIR = root;
 	const prices = new URL("../../mpep/usage/pricing/prices.ts", import.meta.url).href;
 	const sync = new URL("./sync.ts", prices).href;
+	// A second module identity simulates the new extension graph after a reload.
+	const reloaded = sync + "?reloaded";
 	const sources = new Set([
-		prices, sync, ...["data", "types", "storage"].map(name => new URL("../" + name + ".ts", prices).href),
+		prices, sync, reloaded, ...["data", "types", "storage"].map(name => new URL("../" + name + ".ts", prices).href),
 	]);
 	const virtual = new Set([
 		"node:fs/promises", "node:net", "../process/index.ts", "../../shared/write-claim.ts",
@@ -48,10 +50,11 @@ before(async () => {
 			return { format: "module", source, shortCircuit: true };
 		},
 		resolve(name, context, next) {
+			if (name === reloaded) return { url: reloaded, shortCircuit: true };
 			if (sources.has(context.parentURL) && name.endsWith("/shared/i18n/index.ts")) {
 				return { url: import.meta.url, shortCircuit: true };
 			}
-			if ((context.parentURL === prices || context.parentURL === sync) && virtual.has(name)) {
+			if ([prices, sync, reloaded].includes(context.parentURL) && virtual.has(name)) {
 				return { url: import.meta.url, shortCircuit: true };
 			}
 			return next(name, context);
@@ -60,6 +63,7 @@ before(async () => {
 	try {
 		({ priceActions, refreshPrices } = await import(prices));
 		({ PriceSync, sendPriceRefresh } = await import(sync));
+		({ PriceSync: ReloadedPriceSync } = await import(reloaded));
 	} finally {
 		hooks.deregister();
 	}
@@ -79,41 +83,65 @@ beforeEach(() => {
 	state = {
 		writes: 0, claims: 0, held: false, peers: 0, refreshes: 0,
 		selections: [], restores: [], thinking: "high", connections: 0,
+		listeners: new Map(), nextPort: 12345, dispatched: 0,
 	};
 });
 
 function forbidden() { assert.fail("Unexpected host operation"); }
-export { forbidden as probeOwner, forbidden as readdir, forbidden as mkdir };
+export { forbidden as probeOwner, forbidden as mkdir };
+export async function readdir(path) {
+	assert.equal(path, join(root, "now"));
+	if (!state.headers) forbidden();
+	return [...state.headers.keys()].map(path => basename(path));
+}
 
 // Loop the production sender and receiver through memory only. In particular,
 // a negative acknowledgement must not dispatch a second selection attempt.
 export function createServer(accept) {
-	state.accept = accept;
 	const server = new EventEmitter();
-	server.listen = (_port, _host, ready) => ready();
-	server.address = () => ({ port: 12345 });
+	const port = state.nextPort++;
+	server.listen = (_port, _host, ready) => {
+		assert.ok(!state.listeners.has(port));
+		state.listeners.set(port, accept);
+		server.listening = true;
+		ready();
+	};
+	server.close = done => {
+		state.listeners.delete(port);
+		server.listening = false;
+		done(state.closeError);
+	};
+	server.address = () => ({ port });
 	server.unref = () => {};
 	return server;
 }
-export function createConnection() {
+export function createConnection({ port }) {
 	state.connections++;
 	const sender = new EventEmitter();
 	const receiver = new EventEmitter();
 	sender.destroy = () => sender.emit("close");
-	receiver.destroy = () => receiver.emit("close");
+	receiver.destroy = () => {
+		receiver.emit("close");
+		sender.emit("close");
+	};
 	receiver.unref = () => {};
 	receiver.end = reply => {
-		if (state.loseReply) sender.emit("close");
-		else sender.emit("data", Buffer.from(reply));
+		if (!state.loseReply) sender.emit("data", Buffer.from(reply));
 		receiver.destroy();
+		state.afterReply?.();
 	};
-	sender.write = message => receiver.emit("data", Buffer.from(message));
+	sender.write = message => {
+		state.dispatched++;
+		receiver.emit("data", Buffer.from(message));
+	};
 	queueMicrotask(() => {
-		if (state.failFirstConnect && state.connections === 1) {
+		const accept = state.listeners.get(port);
+		if (!accept || state.offline?.has(port) || (state.failFirstConnect && state.connections === 1)) {
+			state.onRefused?.();
 			sender.emit("error", new Error("connection refused"));
 			return;
 		}
-		state.accept(receiver);
+		accept(receiver);
 		sender.emit("connect");
 	});
 	return sender;
@@ -135,6 +163,14 @@ export function tryWriteClaim() {
 	};
 }
 export async function open(path, flags) {
+	if (flags === "r" && state.headers) {
+		const data = state.headers.get(path);
+		assert.ok(data);
+		return {
+			async read(buffer) { return { bytesRead: data.copy(buffer) }; },
+			async close() {},
+		};
+	}
 	assert.ok(state.held && path.endsWith(".pending"));
 	assert.equal(flags, "wx");
 	return {
@@ -443,6 +479,143 @@ test("retry a failed connection, not a lost acknowledgement after dispatch", asy
 	state.loseReply = true;
 	assert.equal(await receive(sync), false);
 	assert.deepEqual([state.connections, state.refreshes, state.selections.length], [2, 1, 1]);
+});
+
+// Keep every published header, including those of receivers that have closed.
+// All windows share the same process identity, not the same transport lifetime.
+function windows(t) {
+	const owner = { platform: "test", host: "memory", pid: 31415, start: "1" };
+	const refreshed = [];
+	state.headers = new Map();
+	function publish(notify) {
+		const id = "source-" + state.headers.size;
+		const header = { type: "header", version: 1, id, owner, notify };
+		state.headers.set(join(root, "now", id + ".jsonl"), Buffer.from(JSON.stringify(header) + "\n"));
+	}
+	async function start(name, Type = PriceSync) {
+		const sync = new Type(root, file, async () => {
+			refreshed.push(name);
+			if (state.rejectRefresh) throw new Error("refresh failed");
+		}, async identity => {
+			assert.deepEqual(identity, owner);
+			await state.duringProbe?.();
+			return "alive";
+		});
+		t.after(() => sync.close());
+		publish(await sync.start());
+		return sync;
+	}
+	async function broadcast(sender) {
+		const { connections, dispatched } = state;
+		const failures = [];
+		refreshed.length = 0;
+		sender.notifyPeers(count => failures.push(count));
+		await sender.flush();
+		return [state.connections - connections, state.dispatched - dispatched, refreshed.slice(), failures];
+	}
+	return { publish, start, broadcast };
+}
+
+test("reload and new session keep old headers but refresh each live same-PID peer once", async t => {
+	assert.notEqual(PriceSync, ReloadedPriceSync);
+	const { start, broadcast, publish } = windows(t);
+	const first = await start("first");
+	const peer = await start("peer");
+	const once = [1, 1, ["peer"], []];
+	assert.deepEqual(await broadcast(first), once);
+	const retired = first.endpoint;
+	await first.close();
+	const reload = await start("reload", ReloadedPriceSync);
+	assert.deepEqual(await broadcast(reload), once);
+	await reload.close();
+	const next = await start("new");
+	assert.equal(state.headers.size, 4);
+	assert.deepEqual(await broadcast(next), once);
+
+	// A different ticket on the very same port is a new receiver, not the old one.
+	await next.stopReceiver();
+	state.nextPort = retired.port;
+	publish(await next.start());
+	assert.deepEqual(await broadcast(peer), [1, 1, ["new"], []]);
+	const before = state.connections;
+	assert.equal(await sendPriceRefresh(retired), false);
+	assert.equal(state.connections, before);
+});
+
+test("a refusal still retries and unreachable live receivers are counted once each", async t => {
+	const { start, broadcast, publish } = windows(t);
+	const sender = await start("sender");
+	const a = await start("a");
+	state.failFirstConnect = true;
+	assert.deepEqual(await broadcast(sender), [2, 1, ["a"], []]);
+	const b = await start("b");
+	publish(a.endpoint);
+	state.offline = new Set([a.endpoint.port, b.endpoint.port]);
+	assert.deepEqual(await broadcast(sender), [4, 0, [], [2]]);
+	state.offline.clear();
+	assert.deepEqual(await broadcast(sender), [2, 2, ["a", "b"], []]);
+});
+
+test("retirement during owner lookup or before a retry skips only undelivered requests", async t => {
+	const { start, broadcast } = windows(t);
+	const sender = await start("sender");
+	const first = await start("first");
+	state.duringProbe = () => first.stopReceiver();
+	assert.deepEqual(await broadcast(sender), [0, 0, [], []]);
+	state.duringProbe = undefined;
+	const second = await start("second");
+	state.offline = new Set([second.endpoint.port]);
+	state.onRefused = () => { void second.stopReceiver(); };
+	assert.deepEqual(await broadcast(sender), [1, 0, [], []]);
+});
+
+for (const reason of ["negative acknowledgement", "lost acknowledgement"]) {
+	test("retirement after dispatch cannot hide a " + reason, async t => {
+		const { start, broadcast } = windows(t);
+		const sender = await start("sender");
+		const peer = await start("peer");
+		state.loseReply = reason === "lost acknowledgement";
+		state.rejectRefresh = !state.loseReply;
+		state.afterReply = () => { void peer.stopReceiver(); };
+		assert.deepEqual(await broadcast(sender), [1, 1, ["peer"], [1]]);
+		assert.deepEqual(await broadcast(sender), [0, 0, [], []]);
+	});
+}
+
+test("a retired token alone cannot suppress a different port or configuration", async t => {
+	const { start } = windows(t);
+	const peer = await start("peer");
+	const retired = peer.endpoint;
+	await peer.stopReceiver();
+	assert.equal(await sendPriceRefresh(retired), false);
+	assert.equal(state.connections, 0);
+	assert.equal(await sendPriceRefresh({ ...retired, port: retired.port + 1 }), false);
+	assert.equal(await sendPriceRefresh({ ...retired, config: "a".repeat(64) }), false);
+	assert.equal(state.connections, 4);
+});
+
+test("an unconfirmed close does not suppress the normal probe and warning", async t => {
+	const { start, broadcast } = windows(t);
+	const sender = await start("sender");
+	const peer = await start("peer");
+	state.closeError = new Error("close not confirmed");
+	await peer.stopReceiver();
+	state.closeError = undefined;
+	assert.deepEqual(await broadcast(sender), [2, 0, [], [1]]);
+});
+
+test("only the latest 4096 exact retirements suppress connection attempts", async t => {
+	const { start, broadcast, publish } = windows(t);
+	const sender = await start("sender");
+	const receiver = await start("expiring");
+	await receiver.stopReceiver();
+	for (let i = 0; i < 4096; i++) {
+		const endpoint = await receiver.start();
+		if (i === 0 || i === 4095) publish(endpoint);
+		await receiver.stopReceiver();
+	}
+	// The evicted header is unknown again: two attempts, one warning.
+	assert.deepEqual(await broadcast(sender), [2, 0, [], [1]]);
 });
 
 test("peer refresh still runs after a failed local refresh without replaying the save", async t => {
