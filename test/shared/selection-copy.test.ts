@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import {
 	CURSOR_MARKER,
 	encodeKitty,
@@ -164,6 +167,73 @@ test("a mounted Pi prompt keeps narrow OSC 133 zones and drops even cached neste
 		assert.match(stripTerminalSequences(transcript), /hi/);
 	}
 	assert.ok(cached[0]!.includes(PRIVATE_OSC), "the child cache was not mutated");
+});
+
+test("fullscreen: Pi-loaded Markdown and bubbles keep prior code out of a paragraph drag", async (t) => {
+	const cwd = process.cwd();
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	const agentDir = resolve(cwd, "vb-test/selection-copy", randomUUID());
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+	});
+
+	const sdk = await import("@earendil-works/pi-coding-agent");
+	const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+	const { resolve: resolveModule } = await import("import-meta-resolve");
+	const entry = resolveModule("@earendil-works/pi-coding-agent", pathToFileURL(resolve(cwd, "package.json")).href);
+	const { loadExtensions } = await import(new URL("./core/extensions/loader.js", entry).href);
+	assert.equal(sdk.getAgentDir(), agentDir);
+	sdk.initTheme("dark", false);
+
+	// Pi loads each entry in its own module graph. Importing all three factories
+	// directly in this test would accidentally give them one module-local counter.
+	const paths = ["turn-fold", "markdown-enhancer", "user-bubble"].map(name => resolve(cwd, "mpep", name, "index.ts"));
+	const loaded = await loadExtensions(paths, cwd);
+	const runner = new sdk.ExtensionRunner(
+		loaded.extensions, loaded.runtime, cwd, sdk.SessionManager.inMemory(cwd), {} as ModelRegistry,
+	);
+	t.after(async () => { await runner.emit({ type: "session_shutdown", reason: "quit" }); });
+	assert.deepEqual(loaded.errors, []);
+	const transforms = runner.getMarkdownTransformers();
+	const prompt = (text: string) => new sdk.UserMessageComponent(text, undefined, 1, transforms);
+	const terminal = new RecordingTerminal(48, 24);
+	const copied: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: true,
+		copySelection: async text => { copied.push(text); return true; },
+	});
+	const message = fauxAssistantMessage("~~~\nOLD_ONE\nOLD_TWO\n~~~");
+	await runner.emit({ type: "message_start", message });
+	await runner.emitMessageEnd({ type: "message_end", message });
+	tui.addChild(prompt("HELLO"));
+	tui.addChild(new sdk.AssistantMessageComponent(message, false, undefined, undefined, 1, transforms));
+	tui.addChild(prompt("FIRST_PART\n\nLAST_PART"));
+	tui.start();
+	try {
+		tui.renderNow();
+		const lines = tui.getScreenLines().map(stripTerminalSequences);
+		const first = lines.findIndex(line => line.includes("FIRST_PART"));
+		const last = lines.findIndex(line => line.includes("LAST_PART"));
+		assert.ok(first > 0 && last === first + 2);
+		assert.ok(lines.slice(0, first).some(line => line.includes("OLD_TWO")));
+		const x = lines[first].indexOf("FIRST_PART") + 1;
+		const end = lines[last].indexOf("LAST_PART") + "LAST_PART".length;
+		terminal.input!(`\x1b[<0;${x};${first + 1}M`);
+		terminal.input!(`\x1b[<32;${end};${last + 1}M`);
+		tui.renderNow();
+		terminal.input!(`\x1b[<0;${end};${last + 1}m`);
+		await Promise.resolve();
+		assert.deepEqual(copied, ["FIRST_PART\n\nLAST_PART"]);
+
+		const frames = tui.render(terminal.columns).map(line => parseSelectionMarkers(line).frame);
+		const ids = frames.filter(frame => frame?.role === "top").map(frame => frame!.id);
+		assert.equal(ids.length, 3);
+		assert.equal(new Set(ids).size, 3);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
 });
 
 test("regular: stable bubble IDs do not replay history, and cached edges survive a real redraw", (t) => {

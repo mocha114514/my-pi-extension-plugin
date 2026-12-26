@@ -71,6 +71,7 @@ interface RowRef {
 
 interface FramePieceCopy {
 	kind: "frame";
+	row: number;
 	id: number;
 	src: number;
 	source: string | undefined;
@@ -435,6 +436,18 @@ function codeTailEnd(line: string, inner: { start: number; end: number }, source
 	return inner.start + visibleWidth(source.slice(content.length - text.length));
 }
 
+/**
+ * Only a selection starting inside a frame needs to look above the drag.
+ * Stay within its contiguous body. A top without a payload is still a boundary.
+ */
+function frameSourceAbove(lines: readonly string[], row: number, id: number): string[] | undefined {
+	for (let index = row - 1; index >= 0; index--) {
+		const { frame, frameSource } = parseSelectionMarkers(lines[index] ?? "");
+		if (frame?.id !== id || frame.role === "bottom") return;
+		if (frame.role === "top" || frameSource) return frameSource;
+	}
+}
+
 function planBlocks(
 	lines: readonly string[],
 	rows: readonly RowRef[],
@@ -447,21 +460,20 @@ function planBlocks(
 
 	const highlight = new Map<number, HighlightAction>();
 	const pieces: CopyPiece[] = [];
-	const sources = new Map<number, string[] | undefined>();
-	const sourceFor = (row: number, id: number, src: number): string | undefined => {
-		if (!sources.has(id)) {
-			const found = findMarkedAbove(
-				lines,
-				row,
-				(parsed) => parsed.frame?.id === id && parsed.frameSource !== undefined,
-			);
-			sources.set(id, found?.frameSource);
-		}
-		return sources.get(id)?.[src];
-	};
+	let frameId: number | undefined;
+	let sourceLines: string[] | undefined;
 
 	for (const row of rows) {
 		const frame = row.parsed.frame;
+		// Track the current occurrence, not all rows that ever used this ID.
+		// Nested frames own their own source; the enclosing bubble has none.
+		if (copy && (frame?.role !== "body" || frame.id !== frameId || row.parsed.frameSource)) {
+			frameId = frame?.id;
+			sourceLines = row.parsed.frameSource;
+			if (row === rows[0] && frame?.role === "body" && !row.parsed.wrap && !sourceLines) {
+				sourceLines = frameSourceAbove(lines, row.row, frame.id);
+			}
+		}
 		const inner = frameInner(row.parsed);
 		if (frame && !inner) {
 			highlight.set(row.row, { kind: "none" });
@@ -495,7 +507,7 @@ function planBlocks(
 				});
 				continue;
 			}
-			const source = sourceFor(row.row, frame.id, frame.src);
+			const source = sourceLines?.[frame.src];
 			const tailEnd = source !== undefined && frame.partCount > 1 && frame.part === frame.partCount - 1
 				? codeTailEnd(row.line, inner, source)
 				: undefined;
@@ -504,6 +516,7 @@ function planBlocks(
 			const slice = expandCopiedText(sliceByColumn(row.line, start, width, true));
 			pieces.push({
 				kind: "frame",
+				row: row.row,
 				id: frame.id,
 				src: frame.src,
 				source,
@@ -723,7 +736,12 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 		index += 1;
 		while (index < pieces.length) {
 			const next = pieces[index];
-			if (!next || next.kind !== "frame" || next.id !== piece.id || next.src !== piece.src) break;
+			// Borders are omitted from pieces, so verify adjacency in the original rows.
+			const previous = group[group.length - 1]!;
+			if (
+				!next || next.kind !== "frame" || next.id !== piece.id || next.src !== piece.src ||
+				next.row !== previous.row + 1 || next.part !== previous.part + 1
+			) break;
 			group.push(next);
 			index += 1;
 		}

@@ -74,11 +74,15 @@ export interface FramePiece {
 	partCount: number;
 }
 
-let nextBlockId = 1;
+// Pi loads extensions in separate module graphs. Their marked rows share one
+// transcript, including cached rows that can survive an extension reload.
+const blockIdSlot = Symbol.for("mpep.selection-markers.block-id");
+const shared = globalThis as typeof globalThis & { [blockIdSlot]?: number };
 
 export function allocSelectionBlockId(): number {
-	nextBlockId += 1;
-	return nextBlockId;
+	const id = (shared[blockIdSlot] ?? 0) + 1;
+	shared[blockIdSlot] = id;
+	return id;
 }
 
 function osc(payload: string): string {
