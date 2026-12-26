@@ -231,6 +231,153 @@ test("Ctrl+T moves a selection below a live thinking preview and clears a hidden
 	await f.verify();
 });
 
+async function livePreview(t: TestContext, kind: "thinking" | "tool", initial: string) {
+	const f = await setup(t);
+	const { AssistantMessageComponent } = await import("@earendil-works/pi-coding-agent");
+	f.replay();
+	f.state.markRunStart();
+	const call = { type: "toolCall" as const, id: "live", name: "read", arguments: { path: "memory" } };
+	const block = (value: string) => kind === "tool" ? call : { ...thought, thinking: value };
+	const message = f.assistant(block(initial));
+	f.state.observeAssistant(message, true);
+	const component = new AssistantMessageComponent(message);
+	f.chat.addChild(component);
+	const update = (value: string, finish = false) => {
+		if (kind === "tool") f.state.observeToolResult(call.id, { content: [text(value)] }, !finish, false);
+		const next = { ...message, content: [block(value), ...(finish ? [text("Z999 late answer\nY888 next line")] : [])] };
+		f.state.observeAssistant(next);
+		component.updateContent(next, true);
+		f.paint();
+	};
+	update(initial);
+	f.tui.setCopyOnSelect(true);
+	function hold(value: string, occurrence = 0, pressOnly = false) {
+		const p = f.point(value, occurrence);
+		f.terminal.mouse(0, p.x, p.y);
+		if (!pressOnly) f.terminal.mouse(32, p.end, p.y);
+		f.paint();
+		if (!pressOnly) assert.deepEqual(f.highlights(), [{ y: p.y, value }]);
+		return async (expected?: string) => {
+			assert.equal(f.active(), expected);
+			if (!expected) assert.deepEqual(f.highlights(), []);
+			f.terminal.mouse(0, p.end, p.y, true);
+			await Promise.resolve();
+			f.paint();
+			assert.deepEqual(f.copied, expected ? [expected] : []);
+			assert.equal(f.active(), expected);
+		};
+	}
+	return { ...f, update, hold, component, message };
+}
+
+const previewLines = "A001\nB002\nC003\nD004";
+for (const kind of ["thinking", "tool"] as const) {
+	test(`${kind} preview: a stationary drag follows its original row through append and rollover`, async t => {
+		const f = await livePreview(t, kind, previewLines);
+		const release = f.hold("B002");
+		const y = f.point("B002").y;
+		f.update(previewLines + "-more");
+		assert.deepEqual(f.highlights(), [{ y, value: "B002" }]);
+		f.update(previewLines + "-more\n \nE005");
+		assert.deepEqual(f.highlights(), [{ y: y - 1, value: "B002" }]);
+		await release("B002");
+	});
+
+	test(`${kind} preview: eviction cancels the gesture even when an identical row takes its place`, async t => {
+		const repeated = "A001\nA001\nB002\nC003";
+		const f = await livePreview(t, kind, repeated);
+		const release = f.hold("A001");
+		f.update(repeated + "\nD004");
+		f.point("A001");
+		await release();
+	});
+
+	test(`${kind} preview: appending to the selected last line preserves just the selected prefix`, async t => {
+		const f = await livePreview(t, kind, previewLines);
+		const release = f.hold("D004");
+		f.update(previewLines + "-more");
+		assert.deepEqual(f.highlights(), [{ y: f.point("D004-more").y, value: "D004" }]);
+		await release("D004");
+	});
+
+	test(`${kind} preview: a new source cannot inherit identical output at the same position`, async t => {
+		const f = await livePreview(t, kind, previewLines);
+		const y = f.point("B002").y;
+		const release = f.hold("B002");
+		const other = kind === "tool"
+			? { type: "toolCall" as const, id: "other", name: "read", arguments: { path: "memory" } }
+			: { ...thought, thinking: previewLines };
+		const next = { ...f.message, content: [...f.message.content, other] };
+		f.state.observeAssistant(next);
+		if (kind === "tool") f.state.observeToolResult("other", { content: [text(previewLines)] }, true, false);
+		f.component.updateContent(next, true);
+		f.paint();
+		assert.equal(f.point("B002").y, y);
+		await release();
+	});
+
+	test(`${kind} preview: closing into answer text cancels the drag before release`, async t => {
+		const f = await livePreview(t, kind, previewLines);
+		const release = f.hold("A001");
+		f.update(previewLines, true);
+		f.point("Z999");
+		await release();
+	});
+}
+
+test("preview: a drag spanning the rolling tail and a fixed row cannot stretch on rollover", async t => {
+	const f = await livePreview(t, "tool", previewLines);
+	f.chat.addChild(new f.Text("outside-preview", 0, 0));
+	f.paint();
+	const start = f.point("B002");
+	const end = f.point("outside-preview");
+	f.terminal.mouse(0, start.x, start.y);
+	f.terminal.mouse(32, end.end, end.y);
+	f.paint();
+	assert.match(f.active(), /B002[\s\S]+outside-preview/);
+	f.update(previewLines + "\nE005");
+	assert.deepEqual(f.highlights(), []);
+	f.terminal.mouse(0, end.end, end.y, true);
+	await Promise.resolve();
+	assert.deepEqual(f.copied, []);
+	await f.verify();
+	f.select("outside-preview");
+	assert.deepEqual(f.copied, ["outside-preview"]);
+});
+
+test("preview: a rewrite cannot preserve a matching row by text alone", async t => {
+	const f = await livePreview(t, "tool", previewLines);
+	f.select("B002");
+	f.update("NEW1\nB002\nC003\nD004");
+	await f.verify();
+});
+
+test("preview: an off-screen measurement is not evidence for the last painted drag", async t => {
+	const f = await livePreview(t, "thinking", previewLines);
+	const release = f.hold("B002");
+	f.component.render(40);
+	f.update(previewLines + "\nE005");
+	await release();
+});
+
+test("preview: a press with no range cannot start a drag from an evicted anchor", async t => {
+	const f = await livePreview(t, "thinking", previewLines);
+	const release = f.hold("A001", 0, true);
+	f.update(previewLines + "\nE005");
+	const p = f.point("B002");
+	f.terminal.mouse(32, p.end, p.y);
+	await release();
+});
+
+test("preview: an editor mouse selection is not part of the rolling transcript", async t => {
+	const f = await livePreview(t, "tool", previewLines);
+	f.editor.setText("editor-only");
+	f.paint();
+	f.select("editor-only");
+	f.update(previewLines + "\nE005");
+	await f.verify("editor-only");
+});
+
 test("wide graphemes and a soft-wrapped code selection retain exact clipboard text and highlight", async t => {
 	const f = await setup(t);
 	const { applyCodeBlockPatch } = await import("../../mpep/markdown-enhancer/markdown-rendering-enhancer.ts");

@@ -51,21 +51,25 @@ export function toolHeader(tool: ToolRecord): string {
 export const PREVIEW_FIXED_LINES = 5;
 
 export function formatPreview(preview: ActivePreview, theme: DisplayTheme, width: number): string[] {
+	return previewWindow(preview, theme, width).lines;
+}
+
+/** Keep the nonblank source ordinal alongside the exact rows used for painting. */
+export function previewWindow(preview: ActivePreview, theme: DisplayTheme, width: number) {
 	const fit = (text: string) => truncateToWidth(text.replace(/[\r\n\t]/g, " "), Math.max(1, width), "...");
 	const lines = [fit(`  ↳ ${preview.header}`)];
-	const output = preview.output
-		.split("\n")
-		.filter((line) => line.trim())
-		.slice(-(PREVIEW_FIXED_LINES - 1));
-	for (const line of output) {
+	const output = preview.output.split("\n").filter(line => line.trim());
+	const first = Math.max(0, output.length - (PREVIEW_FIXED_LINES - 1));
+	for (const line of output.slice(first)) {
 		const text = theme.fg(
 			preview.isError ? "error" : preview.type === "thinking" ? "thinkingText" : "toolOutput",
 			fit(`  ${line}`),
 		);
 		lines.push(preview.type === "thinking" ? theme.italic(text) : text);
 	}
+	const count = lines.length - 1;
 	while (lines.length < PREVIEW_FIXED_LINES) lines.push("");
-	return lines;
+	return { lines, first, count };
 }
 
 export function getActivePreview(group: TurnState, hideThinking = false): (ActivePreview & { source: object }) | undefined {

@@ -31,7 +31,7 @@ import {
 	handleBlankTurnClick,
 } from "./mouse-interaction-handler.ts";
 import {
-	formatPreview,
+	previewWindow,
 	getActivePreview,
 	getLatestTheme,
 	renderSummaryLines,
@@ -135,6 +135,28 @@ function thinkingMarkdown(
 // visible rows can be a later occurrence after more output arrives.
 const previews = new WeakMap<object, { output: string }>();
 
+export interface PaintedPreview {
+	source: object;
+	output: string;
+	first: number;
+	count: number;
+	path: readonly Component[];
+}
+
+// Only the open group contributes a preview. Scope the observation to the
+// renderer's synchronous layout pass, not unrelated render() calls or sessions.
+let reportPreview: ((preview: PaintedPreview) => void) | undefined;
+
+export function capturePreview(paint: () => void, report: (preview: PaintedPreview) => void): void {
+	const previous = reportPreview;
+	reportPreview = report;
+	try {
+		paint();
+	} finally {
+		reportPreview = previous;
+	}
+}
+
 class ActivityGroupComponent extends Container {
 	private groupId: number;
 	private host: AssistantInternals;
@@ -164,7 +186,16 @@ class ActivityGroupComponent extends Container {
 					owner = { output: preview.output };
 					previews.set(preview.source, owner);
 				}
-				this.addChild(identifyRows(new FixedLines(formatPreview(preview, theme, width)), owner));
+				const { lines, first, count } = previewWindow(preview, theme, width);
+				const body = identifyRows(new FixedLines(lines), owner);
+				this.addChild(body);
+				reportPreview?.({
+					source: preview.source,
+					output: preview.output,
+					first,
+					count,
+					path: [this.host, this.host.contentContainer, this, body],
+				});
 			}
 		} else {
 			for (const activity of group.activities) {
@@ -232,7 +263,7 @@ class ActivityGroupComponent extends Container {
 }
 
 // Pi does not expose an assistant renderer hook. Keep private-field access in this adapter only.
-interface AssistantInternals {
+interface AssistantInternals extends Component {
 	contentContainer: Container;
 	hideThinkingBlock: boolean;
 	markdownTheme: MarkdownTheme;
