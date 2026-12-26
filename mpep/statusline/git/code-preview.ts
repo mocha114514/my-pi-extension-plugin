@@ -326,12 +326,12 @@ export class GitCodePreviewPanel implements Component {
 				return lines;
 			}
 		};
-		// Highlight each complete version independently. Highlighting isolated
-		// diff rows would lose multi-line comment/string state at hunk borders.
+		// Match render's source choice across the entire diff, not just the viewport.
+		// Highlight each referenced version in full to preserve multi-line tokens.
 		this.highlighted = {
 			theme,
-			before: colorize(before),
-			after: colorize(after),
+			before: data.rows.some(row => row.kind === "removed") ? colorize(before) : [],
+			after: data.rows.some(row => row.kind !== "removed") ? colorize(after) : [],
 			maxWidth: [...before, ...after].reduce((max, line) => Math.max(max, visibleWidth(line)), 0),
 		};
 		return this.highlighted;
