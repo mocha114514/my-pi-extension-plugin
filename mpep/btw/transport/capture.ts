@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { VERSION } from "@earendil-works/pi-coding-agent";
 import type { BtwCapture, BtwRequest, BtwResult, BtwSnapshot } from "../core/contracts.ts";
 import type { Snapshot, SnapshotResult } from "../request/snapshot.ts";
 import { physical, type Access } from "./access.ts";
@@ -68,7 +69,12 @@ export function createResponsesCapture(host: ResponsesHost): BtwCapture {
             if (!result.ok || !Object.isFrozen(result.snapshot) || !Object.isFrozen(result.snapshot.messages)) return;
             const { transport } = result.snapshot;
             if (transport !== "http" && transport !== "websocket") return;
-            physical(access, result.snapshot.model);
+            const model = physical(access, result.snapshot.model);
+            // Pi 1.11.0 requests encrypted reasoning on this route even with
+            // reasoning off. checkedFetch rejects that include on both transports,
+            // so never offer this lease as a replacement for a usable chat.
+            if (VERSION === "1.11.0" && model.api === "openai-responses" &&
+                model.provider === "xai" && model.reasoning === true) return;
             if (!signal.aborted) return new Lease(access, result.snapshot);
         } catch {
             return undefined;
