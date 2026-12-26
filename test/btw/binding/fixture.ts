@@ -20,9 +20,9 @@ interface Body {
     stream?: boolean;
 }
 
-export function answer(key: string, text: string, tool = false) {
+export function answer(key: string, text: string, tool = false, phase?: "commentary" | "final_answer") {
     const item = {
-        type: "message", id: `msg_${key}`, role: "assistant", status: "completed",
+        type: "message", id: `msg_${key}`, role: "assistant", status: "completed", phase,
         content: [{ type: "output_text", text, annotations: [] }],
     };
     const call = {
@@ -40,9 +40,12 @@ export function answer(key: string, text: string, tool = false) {
     return { start, end, all: [...start, ...end] };
 }
 
+type Write = (frames: Frame[]) => void;
+
 export interface Reply {
     frames: Frame[];
-    hold?: (finish: (frames: Frame[]) => void) => void;
+    /** Deliver another public delta without completing the main stream. */
+    hold?: (finish: Write, write: Write) => void;
 }
 
 /** A physical oracle only. No synthetic extension invokes a snapshot method,
@@ -76,9 +79,10 @@ export async function fixture(t: TestContext, websocket = false, full = true) {
         assert.equal(url.href, "wss://fixture.invalid/v1/responses");
         const socket = new Socket(serialized => {
             const { frames, hold } = route("ws", JSON.parse(serialized));
-            hold?.(rest => {
+            const write: Write = rest => {
                 for (const frame of rest) socket.emit("message", JSON.stringify(frame), false);
-            });
+            };
+            hold?.(write, write);
             return frames;
         });
         return socket;
@@ -95,7 +99,7 @@ export async function fixture(t: TestContext, websocket = false, full = true) {
                 write(frames);
                 if (!hold) return controller.close();
                 req.signal.addEventListener("abort", () => controller.error(new Error("cancelled")), { once: true });
-                hold(rest => { write(rest); controller.close(); });
+                hold(rest => { write(rest); controller.close(); }, write);
             },
         }), { headers: { "content-type": "text/event-stream" } });
     });

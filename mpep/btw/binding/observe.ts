@@ -6,6 +6,15 @@ import type { RequestOverlay } from "../../shared/request-overlay.ts";
 import { ResponsesSnapshots, sessionAccess, type SnapshotAccess, type SnapshotScope } from "../request/snapshot.ts";
 import { requireEvidence, type Transcript } from "../request/transcript.ts";
 
+interface FinalAnswer {
+    itemId: string;
+    outputIndex: number;
+    part?: number;
+    pendingDeltas: number;
+    done?: boolean;
+    slot?: { index: number; partial: WeakRef<AssistantMessage>; block: WeakRef<object> };
+}
+
 interface Attempt {
     ticket: symbol;
     signal: AbortSignal;
@@ -14,21 +23,51 @@ interface Attempt {
     checked?: boolean;
     closing?: boolean;
     finished?: boolean;
+    responseId?: string;
+    finalAnswer?: FinalAnswer;
     fragment?: string;
     published?: SnapshotAccess["published"];
+}
+
+/** Pi 1.11 marks the whole partial as stopped when it creates a final_answer
+ * slot. Only the attested provider stream sees that phase before text_end.
+ * Count its deltas, but never take text from a frame ahead of publication. */
+function observePhase(attempt: Attempt, data: unknown) {
+    const event = data as {
+        type: string; response: { id: string };
+        output_index: number; content_index: number; item_id: string;
+        item: { type: string; id: string; role: string; phase?: string };
+    };
+    const { type, item, output_index: output } = event;
+    if (type === "response.created") attempt.responseId = event.response.id;
+    const answer = attempt.finalAnswer;
+    if (type === "response.output_item.added" && item.type === "message" && item.phase === "final_answer") {
+        requireEvidence(!answer && item.role === "assistant" && typeof item.id === "string" && item.id.trim());
+        requireEvidence(Number.isSafeInteger(output) && output >= 0);
+        attempt.finalAnswer = { itemId: item.id, outputIndex: output, pendingDeltas: 0 };
+    } else if (answer && type === "response.output_text.delta") {
+        requireEvidence(!answer.done && output === answer.outputIndex && event.item_id === answer.itemId);
+        const part = event.content_index;
+        requireEvidence(Number.isSafeInteger(part) && part >= 0 && (answer.part === undefined || answer.part === part));
+        answer.part = part;
+        answer.pendingDeltas++;
+    } else if (answer && type === "response.output_item.done" && output === answer.outputIndex) {
+        requireEvidence(!answer.done && item.type === "message" && item.role === "assistant" && item.id === answer.itemId);
+        answer.done = true;
+    }
 }
 
 /** Never retain Pi's mutable partial: it can advance while a listener is
  * awaiting another event. Keep only the public text slot and reply identity.
  * The request layer checks the same response and validates the text on open. */
-function publish(attempt: Attempt, message: AssistantMessage, text: string) {
+function publish(attempt: Attempt, message: AssistantMessage, text: string, stopReason: "pending" | "toolUse") {
     // Whitespace can be a delta of its own. Keep it for the next comparison,
     // but never offer a blank assistant or guess from an advanced partial.
     attempt.fragment = text;
     attempt.published = undefined;
     const blocks = message.content.filter(block => block.type === "text");
     if (blocks.length !== 1 || blocks[0].text !== text) return;
-    const { role, api, provider, model, responseId, timestamp, stopReason, usage } = message;
+    const { role, api, provider, model, responseId, timestamp, usage } = message;
     attempt.published = {
         text,
         message: { role, api, provider, model, responseId, timestamp, stopReason, usage, content: [{ type: "text", text }] },
@@ -91,7 +130,11 @@ export function observeMain(pi: ExtensionAPI, ctx: ExtensionContext) {
                     return call(input, init);
                 };
                 const onProviderStreamEvent: StreamOptions["onProviderStreamEvent"] = (data, route) => {
-                    observe(attempt, () => source.providerEvent(attempt.ticket, route, data));
+                    observe(attempt, () => {
+                        if (!source.providerEvent(attempt.ticket, route, data)) return false;
+                        observePhase(attempt, data);
+                        return true;
+                    });
                     return options.onProviderStreamEvent?.(data, route);
                 };
                 return { context, options: { ...options, onPayload, fetch, onProviderStreamEvent } };
@@ -120,15 +163,53 @@ export function observeMain(pi: ExtensionAPI, ctx: ExtensionContext) {
             });
         },
         update({ message, assistantMessageEvent: event }: MessageUpdateEvent) {
-            if (!active || message.role !== "assistant" || message.stopReason !== "pending") return;
-            if (event.type !== "text_delta" && event.type !== "text_end") return;
+            const attempt = active;
+            if (!attempt || attempt.closing || attempt.finished || message.role !== "assistant") return;
+            if (attempt.signal.aborted || ctx.signal !== attempt.signal) return;
+            if (event.type !== "text_start" && event.type !== "text_delta" && event.type !== "text_end") return;
+
+            const answer = message.stopReason === "stop" ? attempt.finalAnswer : undefined;
+            if (!answer && (message.stopReason !== "pending" || event.type === "text_start")) return;
             const block = message.content[event.contentIndex];
             requireEvidence(block?.type === "text" && message.content === event.partial.content);
-            const text = event.type === "text_end" ? event.content : (active.fragment ?? "") + event.delta;
-            publish(active, message, text);
+            if (answer) {
+                requireEvidence(attempt.responseId && message.responseId === attempt.responseId &&
+                    event.partial.responseId === attempt.responseId);
+            }
+            if (event.type === "text_start") {
+                // Pi's contentIndex is not the provider's output_index. Pin the
+                // actual text_start objects without retaining the live reply.
+                requireEvidence(answer && !answer.slot);
+                answer.slot = {
+                    index: event.contentIndex,
+                    partial: new WeakRef(event.partial),
+                    block: new WeakRef(block),
+                };
+                // Never join an earlier commentary slot to the new one. The
+                // single-text check in publish does not constrain committed turns.
+                attempt.fragment = undefined;
+                attempt.published = undefined;
+                return;
+            }
+            if (answer) {
+                const { slot } = answer;
+                requireEvidence(slot && slot.index === event.contentIndex && slot.partial.deref() === event.partial &&
+                    slot.block.deref() === block);
+                if (event.type === "text_delta") {
+                    requireEvidence(answer.pendingDeltas > 0);
+                    answer.pendingDeltas--;
+                } else {
+                    requireEvidence(answer.done && answer.pendingDeltas === 0);
+                    attempt.finalAnswer = undefined;
+                }
+            }
+            const text = event.type === "text_end" ? event.content : (attempt.fragment ?? "") + event.delta;
+            // Only this detached render witness is pending until message_end.
+            publish(attempt, message, text, "pending");
         },
         end(message: AssistantMessage) {
             if (!active) return;
+            active.finalAnswer = undefined;
             active.fragment = undefined;
             active.published = undefined;
             if (message.stopReason === "stop") active.closing = true;
@@ -136,7 +217,7 @@ export function observeMain(pi: ExtensionAPI, ctx: ExtensionContext) {
                 // The tool issuer is persisted before execution. Its visible
                 // text may be complete now; never copy the call or arguments.
                 const text = message.content.find(block => block.type === "text");
-                if (text) publish(active, message, text.text);
+                if (text) publish(active, message, text.text, "toolUse");
             } else invalidate();
         },
         finish(event: TurnEndEvent) {

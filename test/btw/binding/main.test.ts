@@ -20,17 +20,72 @@ async function ask(lease: BtwSnapshot, expected: "done" | "failed" = "done") {
 }
 
 function published(session: AgentSession, text: string) {
-    const event = Promise.withResolvers<void>();
+    const event = Promise.withResolvers<string>();
     const off = session.subscribe(update => {
-        if (update.type !== "message_update" || update.assistantMessageEvent.type !== "text_delta" ||
-            update.assistantMessageEvent.delta !== text) return;
+        if (update.type !== "message_update" || update.message.role !== "assistant" ||
+            update.assistantMessageEvent.type !== "text_delta" || update.assistantMessageEvent.delta !== text) return;
         off();
-        event.resolve();
+        event.resolve(update.message.stopReason);
     });
     return event.promise;
 }
 
 for (const ws of [false, true]) {
+    for (const phase of [undefined, "commentary", "final_answer"] as const) {
+        const via = ws ? "ws" : "http";
+        test(`BTW binding: ${via} ${phase ?? "no phase"} freezes only the text published at each capture`, async t => {
+            const f = await fixture(t, ws);
+            const { session, panel, manager } = await f.open();
+            const first = "Visible prefix";
+            const more = " and more";
+            const final = first + more + " at completion";
+            const { start } = answer("stream", first, false, phase);
+            let write: (frames: Frame[]) => void;
+            let finish: (frames: Frame[]) => void;
+            f.server.reply = () => ({
+                frames: start,
+                hold(close, push) { finish = close; write = push; },
+            });
+
+            const visible = published(session, first);
+            const main = session.prompt("Main only");
+            try {
+                const reason = phase === "final_answer" ? "stop" : "pending";
+                assert.equal(await Promise.race([main, visible]), reason);
+                const original = await open(t, panel.capture);
+                const next = published(session, more);
+                write!([{ ...start[2], delta: more }]);
+                assert.equal(await Promise.race([main, next]), reason);
+                const refreshed = await open(t, panel.capture);
+                assert.equal(f.wire.length, 1);
+
+                // Send after the partial has advanced. Neither lease may consult it again.
+                const prefix = f.wire[0].body.input;
+                async function checkTail(lease: BtwSnapshot, text: string) {
+                    await ask(lease);
+                    const { body } = f.wire.at(-1)!;
+                    assert.deepEqual(body.input.slice(0, prefix.length), prefix);
+                    assert.equal(body.input.length, prefix.length + 2);
+                    assert.deepEqual((body.input.at(-2) as { content: unknown }).content,
+                        [{ type: "output_text", text, annotations: [] }]);
+                    assert.doesNotMatch(JSON.stringify(body), /Side final|msg_stream/);
+                }
+                await checkTail(original, first);
+                assert.ok(session.isStreaming);
+                finish!(answer("stream", final, false, phase).end);
+                await main;
+                await checkTail(refreshed, first + more);
+                await checkTail(await open(t, panel.capture), final);
+                assert.equal(f.wire.length, 4);
+                assert.ok(f.wire.every(row => row.via === via));
+                assert.doesNotMatch(JSON.stringify(manager.getBranch()), /Side question|Side final/);
+            } finally {
+                if (session.isStreaming) await session.abort();
+                await main;
+            }
+        });
+    }
+
     test(`BTW binding: full Pi ${ws ? "WS" : "HTTP"} tool, published text, rebind and committed final`, async t => {
         const f = await fixture(t, ws);
         const { panel, session, manager, bind } = await f.open();
@@ -94,6 +149,27 @@ for (const ws of [false, true]) {
     });
 }
 
+test("BTW binding: an early stop cannot authorize a delta for a different output item", async t => {
+    const f = await fixture(t);
+    const { panel, session } = await f.open();
+    const [created, added, delta] = answer("mismatch", "Unverified", false, "final_answer").start;
+    // Pi routes by output_index alone; the item ID must still match the witnessed slot.
+    f.server.reply = () => ({
+        frames: [created, added, { ...delta, item_id: "msg_other" }],
+        hold() {},
+    });
+    const visible = published(session, "Unverified");
+    const main = session.prompt("Wrong item");
+    try {
+        assert.equal(await Promise.race([main, visible]), "stop");
+        assert.equal(await capture(panel.capture), undefined);
+        assert.equal(f.wire.length, 1);
+    } finally {
+        await session.abort();
+        await main;
+    }
+});
+
 test("BTW binding: only published text survives a burst with reasoning and an unfinished tool", async t => {
     const f = await fixture(t, true);
     const { panel, session } = await f.open();
@@ -102,7 +178,7 @@ test("BTW binding: only published text survives a burst with reasoning and an un
         if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_delta") pending.resolve();
     });
     t.after(off);
-    const [created, added, delta] = answer("burst", "Public ").start;
+    const [created, added, delta] = answer("burst", "Public ", false, "final_answer").start;
     const hidden = {
         type: "reasoning", id: "rs_hidden", summary: [{ type: "summary_text", text: "PRIVATE_SUMMARY" }],
         encrypted_content: "PRIVATE_ENCRYPTED",
@@ -142,7 +218,7 @@ test("BTW binding: same-name runners share a runtime, never a request, live text
     let finishB: (rest: Frame[]) => void;
     f.server.reply = body => {
         const first = JSON.stringify(body.input).includes("Question A");
-        const partial = answer("equal_id", first ? "A public" : "B public");
+        const partial = first ? answer("equal_id", "A public", false, "final_answer") : answer("equal_id", "B public");
         return { frames: partial.start, hold: done => { if (!first) finishB = done; } };
     };
     const runA = a.session.prompt("Question A");
