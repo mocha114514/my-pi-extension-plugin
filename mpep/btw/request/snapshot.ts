@@ -1,5 +1,5 @@
 import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
-import type { ExtensionContext, SessionProjection, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry, SessionProjection, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { expectResponsesAttempt, type ResponsesReceipt } from "../../shared/responses-observation.ts";
 import { authIdentity, cacheHint, cacheProof, type CacheHint, type CacheProof } from "./cache.ts";
 import { identify, matchesSnapshotModel, verifyCreate, type MainEffort, type SnapshotModel } from "./evidence.ts";
@@ -117,6 +117,26 @@ function current(candidate: Candidate, scope: SnapshotScope): boolean {
         matchesSnapshotModel(candidate.model, model);
 }
 
+/** Pi appends a bookmark to the current leaf even when Shift+L targets a
+ * sibling. Check that the target exists, but never follow it or copy its
+ * content. Only the parent chain below can lead to the confirmed answer. */
+function checkBookmark(
+    manager: Manager & Partial<Pick<ExtensionContext["sessionManager"], "getEntry">>,
+    entry: Extract<SessionEntry, { type: "label" }>,
+    parent: SessionEntry,
+) {
+    const fields = ["type", "id", "parentId", "timestamp", "targetId", "label"];
+    requireEvidence(Object.getPrototypeOf(entry) === Object.prototype && Reflect.ownKeys(entry).length === fields.length);
+    for (const key of fields) {
+        const field = Object.getOwnPropertyDescriptor(entry, key);
+        requireEvidence(field?.enumerable && "value" in field);
+    }
+    requireEvidence(typeof entry.timestamp === "string" && typeof entry.targetId === "string" &&
+        entry.targetId !== entry.id && (entry.label === undefined || typeof entry.label === "string"));
+    requireEvidence(manager.getEntry && manager.getEntry(entry.id) === entry &&
+        manager.getEntry(parent.id) === parent && manager.getEntry(entry.targetId)?.id === entry.targetId);
+}
+
 /** Only a committed reply can have a metadata tail. Pi keeps the raw entries
  * in its projection even when they contribute no messages. Walk the actual
  * parent chain; a search for the last visible message would skip edits, model
@@ -133,9 +153,10 @@ function replyPosition(candidate: Candidate, projection: SessionProjection) {
     while (entry.id !== final.entry) {
         const row = entries[index];
         requireEvidence(row?.sourceEntry === entry && row.messages.length === 0);
-        requireEvidence(entry.type === "session_info" || entry.type === "thinking_level_change");
         const parent = entries[index - 1]?.sourceEntry;
         requireEvidence(parent && entry.parentId === parent.id);
+        if (entry.type === "label") checkBookmark(candidate.owner, entry, parent);
+        else requireEvidence(entry.type === "session_info" || entry.type === "thinking_level_change");
         entry = parent;
         index--;
     }

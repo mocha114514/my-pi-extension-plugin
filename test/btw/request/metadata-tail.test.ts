@@ -53,6 +53,106 @@ for (const change of ["unchanged", "name", "level", "mixed tail"] as const) {
     });
 }
 
+// Shift+L in Pi's tree calls appendLabelChange, including undefined for
+// removal. The target can be outside the active branch; it is not the parent.
+for (const target of ["answer", "sibling"] as const) {
+    test(`BTW metadata: add, rename and clear a bookmark on the ${target}`, async t => {
+        const f = await fixture(t, false, false);
+        const { session, manager, panel } = await f.open();
+        const root = manager.getLeafId();
+        const sibling = manager.appendMessage({ role: "user", content: "Other branch", timestamp: 1 });
+        if (root) manager.branch(root);
+        else manager.resetLeaf();
+
+        await session.prompt(question);
+        const reply = manager.getLeafEntry();
+        assert.ok(reply?.type === "message" && reply.message.role === "assistant");
+        const targetId = target === "answer" ? reply.id : sibling;
+        const before = structuredClone(manager.buildSessionProjection().messages);
+        const signal = new AbortController().signal;
+        for (const label of ["Marker one", "Marker two", undefined]) {
+            if (label === "Marker two") session.setSessionName(title);
+            if (label === undefined) session.setThinkingLevel("high");
+            const parentId = manager.getLeafId();
+            const id = manager.appendLabelChange(targetId, label);
+            const entry = manager.getLeafEntry();
+            assert.ok(entry?.type === "label");
+            assert.deepEqual(entry, { type: "label", id, parentId, timestamp: entry.timestamp, targetId, label });
+            assert.equal(manager.getLabel(targetId), label);
+            const projection = manager.buildSessionProjection();
+            assert.equal(projection.entries.at(-1)?.sourceEntry, entry);
+            assert.deepEqual(projection.entries.at(-1)?.messages, []);
+            assert.deepEqual(projection.messages, before);
+            assert.equal(projection.messages.at(-1), reply.message);
+
+            const lease = await panel.capture(signal);
+            assert.ok(lease, label ?? "removed");
+            try {
+                const result = await lease.respond({ question: "Side question", history: [], signal, onDelta() {} });
+                assert.deepEqual(result, { kind: "done", text: "Side final" });
+            } finally {
+                lease.release();
+            }
+            const side = f.wire.at(-1)!.body;
+            assert.deepEqual(side.input.slice(0, -2), f.wire[0].body.input);
+            assert.deepEqual(side.tools, f.wire[0].body.tools);
+            assert.equal(side.tool_choice, "none");
+            assert.match(JSON.stringify(side.input.at(-2)), /Main final/);
+            assert.doesNotMatch(JSON.stringify(side), /Marker|Other branch|Synthetic session title/);
+            assert.equal(manager.getLeafEntry(), entry);
+        }
+        assert.equal(f.wire.length, 4);
+        assert.equal(panel.tools, 0);
+    });
+}
+
+for (const fault of [
+    "sibling reply", "replacement reply", "context edit", "custom", "reminder", "missing target",
+    "extra payload", "invalid label", "broken parent", "projected label", "substituted label", "substituted parent",
+] as const) {
+    test(`BTW metadata: bookmarks cannot conceal ${fault}`, async t => {
+        const f = await fixture(t, false, false);
+        const { session, manager, panel } = await f.open();
+        await session.prompt(question);
+        const reply = manager.getLeafEntry();
+        assert.ok(reply?.type === "message" && reply.message.role === "assistant" && reply.parentId);
+        const id = manager.appendLabelChange(reply.id, "Marker");
+        const bookmark = manager.getLeafEntry();
+        assert.ok(bookmark?.type === "label");
+        switch (fault) {
+            case "sibling reply":
+                manager.branch(reply.parentId);
+                manager.appendMessage(structuredClone(reply.message));
+                break;
+            case "replacement reply": reply.message = structuredClone(reply.message); break;
+            case "context edit": manager.appendContextEdit(reply.id, { content: "Main final" }); break;
+            case "custom": manager.appendCustomEntry("label", { targetId: id }); break;
+            case "reminder": manager.appendCustomMessageEntry("tips-reminder", "Synthetic reminder", false); break;
+            case "missing target": bookmark.targetId = "nonexistent"; break;
+            case "extra payload": Object.assign(bookmark, { content: "Unexpected" }); break;
+            case "invalid label": Object.assign(bookmark, { label: { text: "Marker" } }); break;
+            case "broken parent": bookmark.parentId = reply.parentId; break;
+            case "projected label":
+            case "substituted label":
+            case "substituted parent": {
+                const project = manager.buildSessionProjection.bind(manager);
+                t.mock.method(manager, "buildSessionProjection", () => {
+                    const result = project();
+                    const source = fault === "substituted parent" ? reply : bookmark;
+                    const row = result.entries.find(item => item.sourceEntry === source)!;
+                    if (fault === "projected label") row.messages = [reply.message];
+                    else row.sourceEntry = { ...source };
+                    return result;
+                });
+                break;
+            }
+        }
+        manager.appendLabelChange(reply.id, undefined);
+        assert.equal(await panel.capture(new AbortController().signal), undefined);
+        assert.equal(f.wire.length, 1);
+    });
+}
+
 for (const change of [
     "tree navigation", "sibling reply", "model round trip", "route", "user message", "compaction",
     "same-text context edit", "hidden custom entry", "changed reply", "broken link", "projected metadata",
