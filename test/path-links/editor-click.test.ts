@@ -84,15 +84,21 @@ for (const clipped of [false, true]) {
 const root = process.platform === "win32" ? "D:/项目/" : "/项目/";
 
 // The bar marks the expected insertion point in the original text. Coordinates
-// are zero-based terminal cells, including one cell of editor padding.
-for (const { name, marked, x, y = 1, width = 80 } of [
+// are zero-based terminal cells, including any editor padding.
+for (const { name, marked, x, y = 1, width = 80, paddingX = 1, painted } of [
 	{ name: "same name in directory", marked: `${root}pic.png/|pic.png`, x: 1 },
 	{ name: "second equal label", marked: `${root}pic.png ${root}b/pic.pn|g`, x: 15 },
 	{ name: "quoted space", marked: `中 "${root}My Folder/封面| 图.png"`, x: 9 },
 	{ name: "second cell of Chinese glyph", marked: `中 "${root}My Folder/封面 |图.png"`, x: 11 },
 	{ name: "combining mark", marked: `${root}a|e\u0301图.png`, x: 2 },
 	{ name: "after combined glyph", marked: `${root}ae\u0301|图.png`, x: 3 },
-	{ name: "hidden brackets", marked: `${root}[ab]|图.png`, x: 3 },
+	{ name: "opening bracket", marked: `${root}|[ab]图.png`, x: 0, paddingX: 0 },
+	{ name: "inside brackets without padding", marked: `${root}[a|b]图.png`, x: 2, paddingX: 0, painted: "[ab]图.png" },
+	{ name: "inside brackets with padding", marked: `${root}[a|b]图.png`, x: 3, painted: " [ab]图.png" },
+	{ name: "closing bracket", marked: `${root}[ab|]图.png`, x: 4 },
+	{ name: "wide glyph after brackets, first cell", marked: `${root}[ab]|图.png`, x: 5 },
+	{ name: "wide glyph after brackets, second cell", marked: `${root}[ab]|图.png`, x: 6 },
+	{ name: "last cell of bracketed filename", marked: `${root}[ab]图.pn|g`, x: 10 },
 	{ name: "wrapped continuation", marked: `${root}abcdefghijx|y图.png`, x: 2, y: 2, width: 12 },
 ]) {
 	test(`editor filename hit: ${name}`, t => {
@@ -106,7 +112,7 @@ for (const { name, marked, x, y = 1, width = 80 } of [
 			copyOnSelect: false,
 			copySelection: async () => true,
 		});
-		const editor = new Editor(tui, editorTheme, { paddingX: 1 });
+		const editor = new Editor(tui, editorTheme, { paddingX });
 		const input = marked.replace("|", "");
 		editor.setText(input);
 		tui.setLayoutRoot(editor);
@@ -114,7 +120,9 @@ for (const { name, marked, x, y = 1, width = 80 } of [
 		tui.start();
 		t.after(() => tui.stop({ preserveScreen: true }));
 		tui.renderNow();
-		assert.ok(getOsc8LinkAtColumn(tui.getScreenLines()[y]!, x), "click must hit a painted chip");
+		const row = tui.getScreenLines()[y]!;
+		if (painted !== undefined) assert.equal(stripTerminalSequences(row).trimEnd(), painted);
+		assert.ok(getOsc8LinkAtColumn(row, x), "click must hit a painted chip");
 		terminal.click(x, y);
 		assert.deepEqual(opened, []);
 		assert.equal(editor.getText(), input);
