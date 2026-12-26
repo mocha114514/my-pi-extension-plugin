@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import childProcess, { type ExecFileOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { TUI } from "@earendil-works/pi-tui";
-import type { GitChangeFile } from "../../../mpep/shared/git/changes.ts";
+import { type GitChangeFile, readGitChanges } from "../../../mpep/shared/git/changes.ts";
 import { readGitStatus, resolveGitRoot } from "../../../mpep/shared/git/status.ts";
 
 // Isolate Pi before loading the preview modules. Neither overlay is rendered.
@@ -131,6 +133,44 @@ function pendingGit(t: TestContext) {
 	});
 	return calls;
 }
+
+test("untracked counts span chunks without extending the binary probe or adding a phantom line", async t => {
+	const calls = pendingGit(t);
+	const { signal } = new AbortController();
+	const samples: [name: string, chunks: string[], additions: number | null][] = [
+		["empty", [], 0],
+		["short", ["x"], 1],
+		["terminated", ["a\r", "\n\n"], 2],
+		["partial", ["a\n", "ta", "il"], 2],
+		["binary", ["x".repeat(7999), "\0\n"], null],
+		["outside", ["x".repeat(8000), "\0\nend"], 2],
+		["forced", ["\0", "\n"], 1],
+	];
+	const files = new Map(samples.map(([name, chunks]) => [join(root, name), chunks]));
+	t.mock.method(fs.promises, "lstat", async () => ({ isFile: () => true, isSymbolicLink: () => false }));
+	t.mock.method(fs, "createReadStream", async function* (path: string, options: { signal: AbortSignal }) {
+		assert.equal(options.signal, signal);
+		for (const chunk of files.get(path)!) yield Buffer.from(chunk);
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+
+	const pending = readGitChanges(root, signal);
+	calls[0].reply(samples.map(([name]) => "? " + name + "\0").join(""));
+	calls[1].reply("a".repeat(40));
+	await setImmediate();
+	calls[2].reply(""); // No tracked changes in numstat.
+	calls[3].reply("forced\0diff\0set\0");
+	const changes = await pending;
+	for (const [name, , count] of samples) {
+		const entry = changes.find(change => change.path === name)!;
+		const expected = count === null ? ["binary", null, null] : ["text", count, 0];
+		assert.deepEqual([entry.kind, entry.additions, entry.deletions], expected, name);
+	}
+});
 
 test("footer commands share the preview bounds and never spawn for an already cancelled probe", async t => {
 	const calls = pendingGit(t);

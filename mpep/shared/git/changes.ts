@@ -146,7 +146,9 @@ async function countNewFile(path: string, forceText: boolean, signal?: AbortSign
 		const probe = bytes.subarray(0, Math.max(0, BINARY_PROBE_BYTES - probed));
 		if (!forceText && probe.includes(0)) return { additions: null, deletions: null };
 		probed += probe.length;
-		for (const byte of bytes) if (byte === 10) lines++;
+		for (let i = 0, length = bytes.length; i < length; i++) {
+			if (bytes[i] === 10) lines++;
+		}
 		if (bytes.length) last = bytes[bytes.length - 1];
 	}
 	return { additions: lines + (last !== -1 && last !== 10 ? 1 : 0), deletions: 0 };
