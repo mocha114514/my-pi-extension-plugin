@@ -19,6 +19,7 @@ async function setup(t: TestContext, tools?: "native" | "regular" | "fullscreen"
 	const { KeybindingsManager } = await import(new URL("./core/keybindings.js", agent).href);
 	const { Container, getKeybindings, setKeybindings, stripTerminalSequences, TuiMainScreen, visibleWidth } =
 		await import("@earendil-works/pi-tui");
+	const originalMainRender = TuiMainScreen.prototype.render;
 	const { fauxAssistantMessage: assistant } = await import("@earendil-works/pi-ai");
 	const { default: turnFold } = await import("../../mpep/turn-fold/index.ts");
 	const f = transcriptFixture();
@@ -37,6 +38,7 @@ async function setup(t: TestContext, tools?: "native" | "regular" | "fullscreen"
 		handlers.get("session_shutdown")?.({});
 		setKeybindings(keys);
 		assert.equal(Reflect.get(ToolExecutionComponent.prototype, "getRenderContext"), originalContext);
+		assert.equal(TuiMainScreen.prototype.render, originalMainRender);
 	});
 	if (tools !== "native") {
 		turnFold({
@@ -231,11 +233,11 @@ for (const mode of ["native", "regular", "fullscreen"] as const) {
 test("built-in read: remounting the same expanded tree does not transfer global detail into fullscreen", async t => {
 	const f = await setup(t, "fullscreen");
 	const { TuiMainScreen, stripTerminalSequences } = await import("@earendil-works/pi-tui");
-	f.persist(f.assistant(call("shared.txt"), { timestamp: 2, stopReason: "toolUse" }));
+	f.persist(f.assistant([thought("remounted-detail"), call("shared.txt")], { timestamp: 2, stopReason: "toolUse" }));
 	f.persist(result("SHARED_DETAIL"));
 	f.replay();
 	f.input("\x0f");
-	assert.doesNotMatch(f.screen(), /SHARED_DETAIL/);
+	assert.doesNotMatch(f.screen(), /SHARED_DETAIL|remounted-detail/);
 
 	// Pi retains both the tool instances and their UI proxy across renderer changes.
 	const main = new TuiMainScreen(f.terminal, false);
@@ -246,7 +248,9 @@ test("built-in read: remounting the same expanded tree does not transfer global 
 		main.invalidate();
 		main.start();
 		main.renderNow();
-		assert.match(main.captureRenderState().previousLines.map(stripTerminalSequences).join("\n"), /SHARED_DETAIL/);
+		const regular = main.captureRenderState().previousLines.map(stripTerminalSequences).join("\n");
+		assert.match(regular, /SHARED_DETAIL/);
+		assert.match(regular, /remounted-detail/);
 	} finally {
 		main.stop({ preserveScreen: true });
 		f.host.renderer = f.tui;
@@ -254,7 +258,7 @@ test("built-in read: remounting the same expanded tree does not transfer global 
 		f.tui.start();
 	}
 	assert.match(f.screen(), /shared\.txt/);
-	assert.doesNotMatch(f.screen(), /SHARED_DETAIL/);
+	assert.doesNotMatch(f.screen(), /SHARED_DETAIL|remounted-detail/);
 	f.click("shared.txt");
 	assert.match(f.screen(), /SHARED_DETAIL/);
 });
@@ -306,6 +310,77 @@ test("Ctrl+O/T update the attached streaming component synchronously without rep
 });
 
 const thought = (thinking: string) => ({ type: "thinking" as const, thinking });
+
+for (const mode of ["regular", "fullscreen"] as const) {
+	test(`completed thinking follows Ctrl+O and Ctrl+T only on the regular screen: ${mode}`, async t => {
+		const f = await setup(t, mode);
+		await f.run();
+		const message = f.assistant([thought("sample-detail"), text("sample-answer")], { timestamp: 2 });
+		await f.start(message);
+		await f.send("message_end", { message });
+		f.settle();
+
+		const rows = () => f.screen().match(/sample-detail|Thinking\.\.\.|sample-answer/g);
+		const closed = ["sample-answer"];
+		const placeholder = ["Thinking...", "sample-answer"];
+		const open = mode === "regular" ? ["sample-detail", "sample-answer"] : placeholder;
+		assert.deepEqual(rows(), closed);
+		f.input("\x0f");
+		assert.deepEqual(rows(), open);
+		f.input("\x14");
+		assert.deepEqual(rows(), placeholder);
+		f.replay();
+		assert.deepEqual(rows(), placeholder);
+		f.input("\x14");
+		assert.deepEqual(rows(), open);
+		f.replay();
+		assert.deepEqual(rows(), open);
+		if (mode === "fullscreen") {
+			f.click("Thinking...");
+			assert.deepEqual(rows(), ["sample-detail", "sample-answer"]);
+		}
+		f.input("\x0f");
+		assert.deepEqual(rows(), closed);
+	});
+}
+
+test("regular disclosure requires a known, visible source for each thought in a shared group", async t => {
+	const f = await setup(t, "regular");
+	const { AssistantMessageComponent } = await import("@earendil-works/pi-coding-agent");
+	f.persist(f.assistant([thought("sample-one"), call("sample.txt")], { timestamp: 2, stopReason: "toolUse" }));
+	f.persist(result("SAMPLE_RESULT"));
+	f.persist(f.assistant([
+		thought("sample-two"),
+		{ ...thought("redaction-placeholder"), redacted: true },
+		text("sample-answer"),
+	], { timestamp: 3 }));
+	f.input("\x0f");
+	f.replay();
+	const owners = f.chat.children.filter(child => child instanceof AssistantMessageComponent);
+	assert.equal(owners.length, 2);
+	const rows = () => f.screen().match(/sample-one|sample-two|redaction-placeholder|SAMPLE_RESULT|sample-answer/g);
+	const firstOnly = ["sample-one", "SAMPLE_RESULT", "sample-answer"];
+	assert.deepEqual(rows(), ["sample-one", "SAMPLE_RESULT", "sample-two", "sample-answer"]);
+	owners[1].setHideThinkingBlock(true);
+	assert.deepEqual(rows(), firstOnly);
+	Reflect.set(owners[1], "hideThinkingBlock", undefined);
+	assert.deepEqual(rows(), firstOnly);
+	owners[1].setHideThinkingBlock(false);
+	owners[0].setHideThinkingBlock(true);
+	assert.deepEqual(rows(), ["SAMPLE_RESULT", "sample-two", "sample-answer"]);
+
+	// Pi can mount the transcript in multiple passes. The second owner is not present yet.
+	f.chat.clear();
+	f.host.renderSessionEntries(f.entries.slice(0, -1));
+	assert.deepEqual(rows(), ["sample-one", "SAMPLE_RESULT"]);
+	const mode = f.tui.mode;
+	try {
+		Reflect.set(f.tui, "mode", "unknown");
+		assert.doesNotMatch(f.screen(), /sample-one|sample-two|redaction-placeholder/);
+	} finally {
+		Reflect.set(f.tui, "mode", mode);
+	}
+});
 
 for (const choice of ["default", "before first reply", "during reply", "collapse again"] as const) {
 	test(`new process matches Pi's expansion on settlement and replay: ${choice}`, async t => {

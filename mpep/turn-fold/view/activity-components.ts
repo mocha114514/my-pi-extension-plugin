@@ -11,10 +11,12 @@ import {
 import {
 	type Component,
 	Container,
+	isViewportTUI,
 	Markdown,
 	type MarkdownTheme,
 	Spacer,
 	Text,
+	TuiMainScreen,
 	type TuiMouseEvent,
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
@@ -41,6 +43,7 @@ import {
 import {
 	customClaims,
 	getMessageState,
+	liveState,
 	setAllGlobalExpanded,
 	toolCallTurnMap,
 	toolViews,
@@ -60,7 +63,21 @@ class FixedLines implements Component {
 
 // A group can span multiple assistant messages. Transform each thinking block with
 // the metadata and current streaming flag of its source, not the group's first host.
-const thinkingOwners = new WeakMap<ThinkingRecord, AssistantInternals>();
+const thinkingOwners = new WeakMap<ThinkingRecord, { owner: AssistantInternals; index: number }>();
+let paintingMainScreen: TuiMainScreen | undefined;
+
+function expandedThinkingOwner(activity: ThinkingRecord, host: AssistantInternals): AssistantInternals | undefined {
+	const source = thinkingOwners.get(activity);
+	// Fullscreen keeps its deliberate per-row disclosure, independent of Ctrl+O.
+	if (!paintingMainScreen) return activity.isExpanded ? source?.owner ?? host : undefined;
+
+	// Automatic disclosure cannot borrow the group's host or an earlier click.
+	if (paintingMainScreen.mode !== "regular" || isViewportTUI(paintingMainScreen)) return;
+	if (!liveState.globalExpanded || source?.owner.hideThinkingBlock !== false) return;
+	const block = source.owner.lastMessage?.content[source.index];
+	if (block?.type !== "thinking" || (block.redacted !== undefined && block.redacted !== false)) return;
+	if (block.thinking === activity.output) return source.owner;
+}
 
 interface ThinkingCache {
 	owner: AssistantInternals;
@@ -223,8 +240,9 @@ class ActivityGroupComponent extends Container {
 					this.addChild(activity.view);
 				} else {
 					this.addChild(new Spacer(1));
-					const content = activity.isExpanded
-						? thinkingMarkdown(activity, thinkingOwners.get(activity) ?? this.host, theme)
+					const owner = expandedThinkingOwner(activity, this.host);
+					const content = owner
+						? thinkingMarkdown(activity, owner, theme)
 						: new Text(theme.italic(theme.fg("thinkingText", t("activity.thinkingPending"))), 0, 0);
 					const region = createRenderedMouseRegion(content, (event, line) => {
 						if (event.button !== "left" || event.type !== "click") return;
@@ -236,7 +254,7 @@ class ActivityGroupComponent extends Container {
 						return disclosureHit();
 					});
 					// A placeholder is not the thought, even if its label happens to match.
-					this.addChild(identifyRows(region, activity.isExpanded ? activity : content));
+					this.addChild(identifyRows(region, owner ? activity : content));
 				}
 			}
 		}
@@ -319,6 +337,21 @@ export function installActivityComponents(): () => void {
 	const sliceCaches = new WeakMap<AssistantMessageComponent, AssistantSliceCache>();
 	const refreshes = new WeakMap<AssistantMessageComponent, () => void>();
 	const mountedTools = new WeakSet<ToolExecutionComponent>();
+
+	// Pi can remount the same assistant tree on a different screen without replay.
+	// Only the main screen's synchronous render pass may use global disclosure.
+	const disposeMainRender = wrapMethod<TuiMainScreen, [number], readonly string[]>(
+		TuiMainScreen.prototype, "render", function (next, width) {
+			const previous = paintingMainScreen;
+			paintingMainScreen = this;
+			try {
+				return next(width);
+			} finally {
+				paintingMainScreen = previous;
+			}
+		},
+	);
+
 	const setExpanded = function (this: AssistantMessageComponent, value: boolean): void {
 		setAllGlobalExpanded(value);
 	};
@@ -358,10 +391,10 @@ export function installActivityComponents(): () => void {
 		// Follow Pi's actual transition on the source message, not the group host.
 		// While hidden, an explicit click must survive later deltas and redraws.
 		const enteringHidden = cache?.state === state && !cache.hideThinkingBlock && internals.hideThinkingBlock;
-		for (const block of state.blocks.values()) {
+		for (const [index, block] of state.blocks) {
 			if (block === "text" || block.type !== "thinking") continue;
 			if (enteringHidden) block.isExpanded = false;
-			thinkingOwners.set(block, internals);
+			thinkingOwners.set(block, { owner: internals, index });
 		}
 		// Pi constructs Markdown with its output padding. A new message or a
 		// changed padding must not inherit the old slice's native Markdown slots.
@@ -548,6 +581,7 @@ export function installActivityComponents(): () => void {
 
 	return () => {
 		disposeExpansion?.();
+		disposeMainRender();
 		thinkingCache = new WeakMap();
 		if (assistantPrototype.updateContent === update) assistantPrototype.updateContent = originalUpdate;
 		if (assistantPrototype.invalidate === invalidateAssistant) assistantPrototype.invalidate = originalAssistantInvalidate;
