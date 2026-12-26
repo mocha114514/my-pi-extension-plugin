@@ -21,15 +21,40 @@ import { decodePathHref, isWebHref, PATH_HREF_PREFIX, resolvePrivatePathTarget }
 type PathTheme = Pick<Theme, "fg">;
 type ViewportInputResult = { consume?: boolean } | undefined;
 
+interface LayoutBox {
+	rect: { x: number; y: number };
+	clip: { x: number; y: number; width: number; height: number };
+	scrollView?: object;
+	children: readonly LayoutBox[];
+}
+
 interface TuiInternals {
 	handleViewportInput?: (data: string) => ViewportInputResult;
 	openUrl?: (url: string) => void;
 	isOverlayFocused?: () => boolean;
 	renderFrame?: () => void;
 	stopped?: boolean;
-	currentLayout?: { width: number; height: number; primaryScrollView?: object };
+	currentLayout?: { width: number; height: number; primaryScrollView?: object; root: LayoutBox };
+	renderedOverlayLayouts?: readonly { row: number; col: number; width: number; height: number }[];
 	selectionAnchor?: { scrollView?: object };
 	pressedUrl?: string;
+}
+
+interface DocumentCell {
+	view: object;
+	row: number;
+	col: number;
+	stale: boolean;
+}
+
+function scrollBoxAt(box: LayoutBox, view: object, x: number, y: number): LayoutBox | undefined {
+	const clip = box.clip;
+	if (x < clip.x || x >= clip.x + clip.width || y < clip.y || y >= clip.y + clip.height) return;
+	if (box.scrollView === view) return box;
+	for (const child of box.children) {
+		const found = scrollBoxAt(child, view, x, y);
+		if (found) return found;
+	}
 }
 
 interface Hover {
@@ -108,6 +133,25 @@ export function installPathLinkInteraction(options: {
 			return line ? getOsc8LinkAtColumn(line, x) : undefined;
 		};
 
+		// With any overlay mounted Pi anchors even uncovered text to screen
+		// coordinates. Recover the document cell from the committed composition,
+		// not the live overlay stack or a matching label/URL elsewhere on screen.
+		const documentCell = (x: number, y: number): DocumentCell | undefined => {
+			const frame = internals.currentLayout;
+			if (!frame?.primaryScrollView) return;
+			if (internals.renderedOverlayLayouts?.some(({ row, col, width, height }) =>
+				x >= col && x < col + width && y >= row && y < row + height)) return;
+			const box = scrollBoxAt(frame.root, frame.primaryScrollView, x, y);
+			if (!box) return;
+			return {
+				view: frame.primaryScrollView,
+				row: paintedTop + y - box.rect.y,
+				col: x - box.rect.x,
+				stale: tui.viewportTop !== paintedTop,
+			};
+		};
+		const presses = new WeakMap<object, DocumentCell>();
+
 		const stillHovered = (hit: Hover) => !internals.isOverlayFocused?.() &&
 			tui.viewportTop === paintedTop && hrefAt(hit.x, hit.y) === hit.href;
 
@@ -181,13 +225,30 @@ export function installPathLinkInteraction(options: {
 			if (hovering && !internals.isOverlayFocused?.()) updateHover(x, y);
 			else hidePreview();
 
+			const anchor = internals.selectionAnchor;
+			if (!release) {
+				const result = next(data);
+				// Only Pi can start a link gesture. A wheel or drag must not
+				// replace its original cell, even if the next row repeats the URL.
+				const pressed = internals.selectionAnchor;
+				if (pressed && pressed !== anchor && internals.pressedUrl) {
+					const cell = documentCell(x, y);
+					if (cell) presses.set(pressed, cell);
+				}
+				return result;
+			}
+
 			const href = internals.pressedUrl;
-			if (!release || !href || !(isWebHref(href) || href.startsWith(PATH_HREF_PREFIX))) return next(data);
-			// A wheel can update the primary scroll position before repaint.
-			// Only invalidate that viewport, never a fixed component beside it.
-			const view = internals.selectionAnchor?.scrollView;
+			if (!href || !(isWebHref(href) || href.startsWith(PATH_HREF_PREFIX))) return next(data);
+			// Keep Pi's scroll anchor guard. Screen anchors also need both painted
+			// endpoints: a repaint can hide that the press itself was already stale.
+			const view = anchor?.scrollView;
 			const scrolled = view && view === internals.currentLayout?.primaryScrollView && tui.viewportTop !== paintedTop;
-			if (!scrolled && hrefAt(x, y) === href) return next(data);
+			const down = anchor && presses.get(anchor);
+			const up = documentCell(x, y);
+			// Two non-document hits leave fixed and overlay links under Pi's control.
+			const sameCell = down?.view === up?.view && down?.row === up?.row && down?.col === up?.col;
+			if (!scrolled && !down?.stale && !up?.stale && sameCell && hrefAt(x, y) === href) return next(data);
 
 			// Pi alone decides whether to click, select or copy. Veto only an
 			// obsolete opener call during this synchronous mouse-up dispatch.

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import {
 	getOsc8LinkAtColumn,
+	HStack,
 	hyperlink,
 	resetCapabilitiesCache,
 	ScrollView,
@@ -9,6 +10,7 @@ import {
 	stripTerminalSequences,
 	Text,
 	TuiAltScreen,
+	VStack,
 } from "@earendil-works/pi-tui";
 import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
 import { MemoryTerminal, pathTheme } from "./terminal.ts";
@@ -52,7 +54,7 @@ function fixture(t: TestContext, text = slot(first)) {
 	const draw = () => { tui.renderNow(); return tui.getScreenLines(); };
 	const preview = () => stripTerminalSequences(draw().slice(1).join("\n"));
 	draw();
-	return { terminal, tui, body, interaction, mouse, opened, copied, draw, preview };
+	return { terminal, tui, body, view, interaction, mouse, opened, copied, draw, preview };
 }
 
 test("path-interaction: a pending hover cannot follow a replaced target with the same label", t => {
@@ -180,6 +182,106 @@ test("path-interaction: a held wheel gesture that Pi resolves as a selection sti
 	mouse(0, 1, 0, true);
 	assert.deepEqual(opened, []);
 	assert.deepEqual(copied, ["ame\nsa"]);
+});
+
+// The document starts at (8, 1). The header, sidebar and overlay deliberately
+// repeat its label AND href: only the painted owner distinguishes the cells.
+function documentFixture(t: TestContext, href: string, panel: boolean, next = second) {
+	const f = fixture(t, [slot(href) + "    " + slot(href), slot(next), "c", "d", "e", "f", "g"].join("\n"));
+	const { tui, view, draw, mouse } = f;
+	const columns = new HStack([
+		{ component: new Text(slot(href), 0, 0), basis: 8 },
+		{ component: view, basis: 0, grow: 1 },
+	]);
+	tui.setLayoutRoot(new VStack([
+		{ component: new Text("        " + slot(href), 0, 0), basis: 1 },
+		{ component: columns, basis: 0, grow: 1 },
+	]));
+	const focus = tui.getFocusedComponent();
+	if (panel) {
+		const overlay = tui.showOverlay(new Text(slot(href), 0, 0), {
+			row: 1, col: 16, width: 6, nonCapturing: true,
+		});
+		t.after(() => overlay.hide());
+	}
+	const screen = draw();
+	assert.equal(tui.hasOverlay(), panel);
+	assert.equal(tui.getFocusedComponent(), focus);
+	assert.equal(getOsc8LinkAtColumn(screen[1]!, 9), href);
+	const scroll = () => {
+		mouse(65, 9, 1);
+		assert.equal(tui.viewportTop, 1);
+		assert.equal(getOsc8LinkAtColumn(tui.getScreenLines()[1]!, 9), href);
+	};
+	return { ...f, scroll };
+}
+
+const localTarget = process.platform === "win32" ? "D:\\synthetic\\src\\preview.ts" : "/synthetic/src/preview.ts";
+for (const [kind, href, target, next, nextTarget] of [
+	["web", first, first, local, localTarget],
+	["private", local, localTarget, second, second],
+] as const) {
+	for (const panel of [false, true]) {
+		test(`path-interaction: stale ${kind} document click, panel=${panel}`, t => {
+			const { tui, terminal, mouse, scroll, draw, opened, copied } = documentFixture(t, href, panel, next);
+			scroll();
+			terminal.click(9, 1);
+			assert.deepEqual(opened, []);
+			assert.deepEqual(copied, []);
+			tui.resetTextSelection();
+			assert.equal(getOsc8LinkAtColumn(draw()[1]!, 9), next);
+			mouse(0, 9, 1);
+			draw();
+			mouse(0, 9, 1, true);
+			assert.deepEqual(opened, [nextTarget]);
+		});
+
+		test(`path-interaction: held ${kind} document link across scroll, panel=${panel}`, t => {
+			const { mouse, scroll, opened, copied } = documentFixture(t, href, panel);
+			mouse(0, 9, 1);
+			scroll();
+			mouse(0, 9, 1, true);
+			assert.deepEqual(opened, []);
+			// Without an overlay Pi selects across two logical document rows.
+			assert.deepEqual(copied, panel ? [] : ["ame    same\nsa"]);
+		});
+	}
+
+	test(`path-interaction: pending document scroll leaves fixed and overlay ${kind} links active`, t => {
+		const { terminal, mouse, scroll, opened, copied } = documentFixture(t, href, true);
+		mouse(0, 17, 1);
+		scroll();
+		mouse(0, 17, 1, true);
+		assert.deepEqual(opened, [target]);
+		terminal.click(1, 1);
+		terminal.click(9, 0);
+		terminal.click(17, 1);
+		assert.deepEqual(opened, [target, target, target, target]);
+		assert.deepEqual(copied, []);
+	});
+}
+
+for (const timing of ["before scroll", "before repaint"]) {
+	test(`path-interaction: same href on a new row cannot validate a screen-coordinate press ${timing}`, t => {
+		const { tui, terminal, mouse, scroll, draw, opened } = documentFixture(t, first, true, first);
+		if (timing === "before scroll") mouse(0, 9, 1);
+		scroll();
+		if (timing === "before repaint") mouse(0, 9, 1);
+		assert.equal(getOsc8LinkAtColumn(draw()[1]!, 9), first);
+		mouse(0, 9, 1, true);
+		assert.deepEqual(opened, []);
+		tui.resetTextSelection();
+		terminal.click(9, 1);
+		assert.deepEqual(opened, [first]);
+	});
+}
+
+test("path-interaction: a panel does not turn a stale document drag into a click or suppress its copy", t => {
+	const { terminal, scroll, copied, opened } = documentFixture(t, local, true);
+	scroll();
+	terminal.drag(8, 1, 10);
+	assert.deepEqual(copied, ["sam"]);
+	assert.deepEqual(opened, []);
 });
 
 test("path-interaction: no-op wheel, stable redraw, private click and native dragging stay independent", t => {
