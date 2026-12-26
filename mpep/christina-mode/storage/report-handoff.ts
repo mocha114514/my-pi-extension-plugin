@@ -8,7 +8,7 @@ import {
 	commitReportFile, decodeReport, markReportReleased, reportBytes, reportPin, statReportPath, syncReportDirectory, withReportFile,
 } from "./report-files.ts";
 import {
-	collectReport, inspectReportCandidate, mailboxFile, reportIdentity, reportSlotPin,
+	collectReport, inspectReportCandidate, mailboxFile, parkedAskSeal, reportIdentity, reportSlotPin,
 	type ReportCandidate, type ReportGrant, type ReportIdentity, type TerminalReport,
 } from "./report-mailbox.ts";
 import { pinReportTranscript } from "./report-source.ts";
@@ -86,6 +86,7 @@ export class ReportInbox {
 	private readonly receipts = new Map<string, ReportIdentity>();
 	private indexed = false;
 	private changed?: (reportId: string, removedEventId?: string) => void;
+	private stopPolling?: (reportId: string) => void;
 
 	constructor(private readonly roster: ChristinaRosterStore, private readonly owner: Owner) {
 		this.root = roster.archiveDirectory;
@@ -240,9 +241,42 @@ export class ReportInbox {
 
 	/** Only the roster owner can add or retire registrations. A single
 	 * discovery pass plus exact IDs suffices even after the worker dies. */
-	observe(changed: (reportId: string, removedEventId?: string) => void): () => void {
+	observe(
+		changed: (reportId: string, removedEventId?: string) => void,
+		stopPolling?: (reportId: string) => void,
+	): () => void {
 		this.changed = changed;
-		return () => { if (this.changed === changed) this.changed = undefined; };
+		this.stopPolling = stopPolling;
+		return () => {
+			if (this.changed !== changed) return;
+			this.changed = undefined;
+			this.stopPolling = undefined;
+		};
+	}
+
+	/** Keep neither the grant nor the response. Only the original live registration
+	 * and observer can recognize this attempt again after another task takes over. */
+	watchParkedAsk(identity: ReportIdentity): (() => void) | undefined {
+		const { reportId } = identity;
+		const live = this.settlements.get(reportId);
+		const stop = this.stopPolling;
+		if (!live || !stop) return;
+
+		const inspect = () => {
+			if (this.settlements.get(reportId) !== live || live.boundary || this.stopPolling !== stop) return;
+			const saved = this.load(reportId, identity);
+			if (saved?.record.state !== "waiting") return;
+			const { grant } = saved.record;
+			if (grant.slotPin !== live.slotPin || grant.filePin !== live.filePin) return;
+			const seal = parkedAskSeal(this.verify(grant), grant);
+			if (seal) return hash(JSON.stringify([saved.pin, saved.record, seal]));
+		};
+		const original = inspect();
+		if (!original) return;
+		return () => {
+			const current = inspect();
+			if (current === original) stop(reportId);
+		};
 	}
 
 	/** Cheap negative filter only. Never replay a large parked response on

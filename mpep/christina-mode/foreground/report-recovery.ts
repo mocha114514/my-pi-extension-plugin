@@ -22,6 +22,7 @@ export class ReportRecovery {
 	private readonly unobserve: () => void;
 	private timer?: ReturnType<typeof setTimeout>;
 	private discovered = false;
+	private readonly skippedBeforeDiscovery = new Set<string>();
 	private stopped = false;
 
 	constructor(
@@ -37,6 +38,11 @@ export class ReportRecovery {
 				this.delivery.forget(removed);
 			} else this.pending.add(reportId);
 			this.schedule();
+		}, reportId => {
+			// No receipt, cancellation or retirement: a fresh owner still discovers it.
+			this.pending.delete(reportId);
+			if (!this.discovered) this.skippedBeforeDiscovery.add(reportId);
+			else if (!this.pending.size) this.schedule();
 		});
 		this.schedule(0);
 	}
@@ -47,6 +53,7 @@ export class ReportRecovery {
 		this.unobserve();
 		this.delivery.dispose();
 		this.pending.clear();
+		this.skippedBeforeDiscovery.clear();
 		this.deferred.clear();
 	}
 
@@ -78,7 +85,10 @@ export class ReportRecovery {
 		try {
 			if (this.stopped || !this.scope.current()) return;
 			if (!this.discovered) {
-				for (const id of this.scope.inbox.registeredIds()) this.pending.add(id);
+				for (const id of this.scope.inbox.registeredIds()) {
+					if (!this.skippedBeforeDiscovery.has(id)) this.pending.add(id);
+				}
+				this.skippedBeforeDiscovery.clear();
 				this.discovered = true;
 			}
 			const count = Math.min(this.pending.size, MAX_PER_TICK);

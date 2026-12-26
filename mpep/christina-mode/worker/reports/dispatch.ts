@@ -49,6 +49,8 @@ export class ReportDispatch {
 		reportId: string;
 		settled: boolean;
 		witness?: ReportSettlement;
+		// false rules out this registration after an answer attempt or continuation.
+		parkedAsk?: false | (() => void);
 	};
 	#phase: "opening" | "proved" | "active" | "invalid" = "opening";
 	#task?: string;
@@ -167,6 +169,7 @@ export class ReportDispatch {
 				const origin = this.#origin!;
 				origin.witness?.dispose();
 				origin.reportId = identity.reportId;
+				origin.parkedAsk = undefined;
 				origin.witness = witness;
 				origin.settled = false;
 				this.#active = identity;
@@ -181,6 +184,43 @@ export class ReportDispatch {
 				return channel.write(JSON.stringify({ type: HANDOFF_COMMAND, frame }) + "\n");
 			},
 		});
+	}
+
+	/** Capture only the current registration (possibly R2), never just the
+	 * logical task's first report. The ordinary started ACK can clear #active. */
+	parkedAsk(reportId: string): void {
+		const origin = this.#origin;
+		const identity = this.#active;
+		if (!this.supportsHandoff || !origin?.witness || origin.witness.boundary || origin.settled ||
+			origin.parkedAsk !== undefined || origin.reportId !== reportId || this.#task !== reportId ||
+			identity?.reportId !== reportId || this.#starting || this.#pending.size) return;
+		origin.parkedAsk = false;
+		try {
+			if (this.current() && this.owner.current() && this.owner.attached?.() && origin.branch()) {
+				origin.parkedAsk = this.owner.inbox.watchParkedAsk(identity) ?? false;
+			}
+		} catch { /* Missing evidence only costs a continued poll. */ }
+	}
+
+	excludeParkedAsk(): void {
+		if (this.#origin) this.#origin.parkedAsk = false;
+	}
+
+	/** Called on an authenticated ordinary take, before pruning requests or
+	 * disposing the old witness. A gap or competing start is inconclusive. */
+	private displaceParkedAsk(receipt: Exclude<ReportReceipt, { kind: "branch" }>): void {
+		const old = this.#origin;
+		if (!old?.parkedAsk || !old.witness || old.witness.boundary || old.settled ||
+			this.#previous?.identity.reportId !== old.reportId) return;
+		if (receipt.turn !== this.#turn + 1 || this.#starting !== receipt.id || this.#pending.size !== 1 ||
+			receipt.drainedThrough !== Number(receipt.id.slice(4)) || receipt.taskId === old.value.taskId ||
+			receipt.reportId === old.reportId || receipt.reportId === old.value.firstReportId) return;
+
+		const next = this.#pending.get(receipt.id);
+		if (!next?.witness || next.witness.boundary) return;
+		try {
+			if (this.owner.attached?.() && next.branch?.() && old.branch()) old.parkedAsk();
+		} catch { /* An inconclusive mailbox must not invalidate the new take. */ }
 	}
 
 	private retireOrigin() {
@@ -338,6 +378,7 @@ export class ReportDispatch {
 					if (this.#handoff) {
 						if (!Number.isSafeInteger(receipt.turn) || !receipt.turn || receipt.turn < 1) throw new Error();
 						if (receipt.turn <= this.#turn) return this.forget(receipt.id);
+						this.displaceParkedAsk(receipt);
 						this.#turn = receipt.turn;
 						const drained = receipt.drainedThrough;
 						if (drained !== undefined && Number.isSafeInteger(drained)) {
@@ -386,6 +427,7 @@ export class ReportDispatch {
 		if (resume !== undefined && (!resume?.questionId || resume.reportId !== this.#task || streamingBehavior !== "steer")) {
 			throw new Error("The original report task is not active.");
 		}
+		if (resume) this.excludeParkedAsk();
 		const { workerId, sessionId, instanceId, storageKey, mainSessionId } = this.#hello;
 		const binding = { workerId, sessionId, instanceId };
 		const live = resume === undefined && this.#handoff ? this.owner.inbox.registerLive(binding) : undefined;

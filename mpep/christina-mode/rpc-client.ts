@@ -760,6 +760,14 @@ export class ChristinaRpcClient {
 		return this.reports || this.guardChannel?.offersReports ? this.reports?.task ?? null : undefined;
 	}
 
+	parkedAsk(reportId: string): void {
+		if (!this.hasUnconfirmedPrompt("instruction")) this.reports?.parkedAsk(reportId);
+	}
+
+	excludeParkedAsk(): void {
+		this.reports?.excludeParkedAsk();
+	}
+
 	collectReport(cursor: "settled" | "previous") {
 		return this.reports?.collect(cursor);
 	}

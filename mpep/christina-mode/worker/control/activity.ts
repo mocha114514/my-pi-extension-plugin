@@ -8,6 +8,7 @@ import type { WorkerCompletionOutput } from "../../storage/output-store.ts";
 import { readChildAsk, type AskBridge } from "../../../shared/ask.ts";
 import { WorkerQuestions, type DispatchAnswer } from "./ask.ts";
 import type { LiveReport } from "../reports/dispatch.ts";
+import { readReportSignal } from "../reports/emission.ts";
 import { completionNotice, reportedTask } from "./completion.ts";
 import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./tasks.ts";
 import { DirectApprovalLifetime, type DirectRetirement } from "../approvals/lifetime.ts";
@@ -555,6 +556,7 @@ export class WorkerActivity {
 			case "summarization_retry_scheduled":
 			case "summarization_retry_attempt_start":
 			case "summarization_retry_finished": {
+				if (event.type === "summarization_retry_scheduled") client.excludeParkedAsk?.();
 				// Advance `runGeneration` only on real run activity (not passive custom
 				// messages emitted via `message_end` while idle).
 				if (event.type === "turn_start") {
@@ -646,6 +648,7 @@ export class WorkerActivity {
 				break;
 			}
 			case "auto_retry_start": {
+				client.excludeParkedAsk?.();
 				this.touchHeartbeat();
 				this.retryAttempt = typeof event.attempt === "number" ? event.attempt : (this.retryAttempt ?? 0) + 1;
 				this.retryReason = typeof event.errorMessage === "string" ? event.errorMessage : undefined;
@@ -668,6 +671,7 @@ export class WorkerActivity {
 				break;
 			}
 			case "compaction_start": {
+				client.excludeParkedAsk?.();
 				this.compactionEnded = false;
 				this.clearCompactionTimer();
 				this.compactionRevision++;
@@ -732,7 +736,13 @@ export class WorkerActivity {
 				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
+				const canPark = this.sawAgentEnd && !this.receivedSettlement && !this.requested && !this.questionLoss &&
+					!this.abortRequested && event.aborted === false && this.retryAttempt === undefined;
 				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined);
+				if (canPark && this.receivedSettlement && this.status === "waiting_answer" && this.questions) {
+					const hint = readReportSignal(event.report);
+					if (hint?.state === "waiting") this.questions.observeParkedAsk(hint.reportId);
+				}
 				break;
 			}
 		}
@@ -842,6 +852,7 @@ export class WorkerActivity {
 	}
 
 	handleTaskBoundary(input: WorkerTaskBoundary): void {
+		if (input.kind === "compaction") this.port.currentClient()?.excludeParkedAsk?.();
 		if (this.receivedSettlement) return;
 		if (input.kind === "compaction") return this.handleCompactionBoundary(input);
 		const completedAt = Date.now();

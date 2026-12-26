@@ -307,6 +307,20 @@ function readConfirmation(slot: string, grant: ReportGrant, frame: CandidateFram
 	return { terminal, seal: tag };
 }
 
+/** Live Ask scheduling only. A recoverable candidate can have a torn decision;
+ * here we need the exact signed inline attempt with NO decision bytes at all. */
+export function parkedAskSeal(slot: string, grant: ReportGrant): string | undefined {
+	const file = validateGrant(slot, grant, grant.identity);
+	return withReportFile(file, grant.filePin, false, (fd, size) => {
+		if (!size) return;
+		const raw = decodeReport(reportBytes(fd, 0, size));
+		if (!raw.startsWith("C") || fs.fstatSync(fd).size !== size) return;
+		const { body, signature, confirmation } = candidateFrame(grant, raw);
+		if (!body || confirmation || body.reference !== undefined || typeof body.attempt !== "string" || !body.attempt) return;
+		if (responseEvidence(body.response).stopReason === "stop") return signature;
+	});
+}
+
 /** Even a torn confirmation cannot destroy the independently sealed response.
  * This reader supplies evidence only. collectReport verifies the entire suffix
  * before it can authorize any foreground side effect. */

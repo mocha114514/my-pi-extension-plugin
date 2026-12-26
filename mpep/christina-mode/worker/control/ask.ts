@@ -49,6 +49,13 @@ export class WorkerQuestions {
 
 	consumeStart(): void { this.starting = false; }
 
+	observeParkedAsk(reportId: string): void {
+		if (!this.waiting || this.starting || this.reportTask !== reportId) return;
+		try {
+			if (this.current()) this.owner.client.parkedAsk?.(reportId);
+		} catch { /* A retiring Ask provider cannot establish a wait. */ }
+	}
+
 	private current(): boolean {
 		const { client, bridge, lookup, sessionId } = this.owner;
 		return !this.closed && client.alive && !bridge.signal.aborted &&
@@ -119,6 +126,9 @@ export class WorkerQuestions {
 			const cancelWait = () => beforeWrite.abort(callSignal?.reason);
 			const detachCaller = () => callSignal?.removeEventListener("abort", cancelWait);
 			const signal = callSignal ? AbortSignal.any([bridge.signal, beforeWrite.signal]) : bridge.signal;
+			// Include the local mutation wait. Even a rejected caller can leave an
+			// outstanding wire command; never re-arm the optimization on timeout.
+			this.owner.client.excludeParkedAsk?.();
 			sending = true;
 			try {
 				callSignal?.addEventListener("abort", cancelWait, { once: true });
