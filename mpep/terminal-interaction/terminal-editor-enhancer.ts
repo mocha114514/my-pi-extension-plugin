@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	canKillSelectAll,
 	isTranscriptSelection,
+	screenGraphemes,
 	watchEditorDrag,
 	type EditorBox,
 	type NativeSelection,
@@ -99,7 +100,12 @@ interface EditorRange {
 	endLine: number;
 	endCol: number;
 	selectedText: string;
+	expandedMarker?: boolean;
 }
+
+// null means no draft range. An unverified marker expansion must instead
+// suppress cursor edits: treating it as empty could backspace a neighbor.
+type DraftSelection = EditorRange | null | undefined;
 
 /**
  * Editor-internal selection (logical buffer coordinates), currently only produced by Ctrl+A.
@@ -161,6 +167,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		// Kitty/modifyOtherKeys decoding retain Pi's precedence and behavior.
 		editor.insertCharacter = (text, skipUndoCoalescing) => {
 			const range = this.getActiveEditorRange();
+			if (range === undefined) return;
 			if (range) this.deleteSelectionRange(range, { notify: false });
 			insertCharacter(text, range ? true : skipUndoCoalescing);
 		};
@@ -181,11 +188,13 @@ export class StylizedDesignEditor extends CustomEditor {
 	}
 
 	private startClipboardPaste(source: ClipboardRequest["source"], start: () => void): void {
+		const range = this.getActiveEditorRange();
+		if (range === undefined) return;
 		const request: ClipboardRequest = {
 			source,
 			editor: this,
 			id: Symbol(),
-			selection: this.snapshotSelection(this.getActiveEditorRange()),
+			selection: this.snapshotSelection(range),
 		};
 		this.latestClipboardRequest = request.id;
 		// Pi starts its async read synchronously. The continuation inherits
@@ -355,7 +364,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	private getEditorSelectionRange(
 		selection = this.selectionTui.getSelectionBounds?.(),
 		painted?: VisibleRows,
-	): EditorRange | null {
+	): DraftSelection {
 		if (!selection) return null;
 		const box = painted?.box ?? this.editorBoxFor(selection);
 		if (!box) return null;
@@ -374,9 +383,18 @@ export class StylizedDesignEditor extends CustomEditor {
 		// Finish snapping in buffer space, after rejecting empty padding drags.
 		start.col = this.chipBoundary(layout, start.line, start.col, false);
 		end.col = this.chipBoundary(layout, end.line, end.col, true);
-		// Snap before slicing: deletion, marker cleanup and copying must agree.
-		start.col = this.markerBoundary(start.line, start.col, false);
-		end.col = this.markerBoundary(end.line, end.col, true);
+		// Snap once, in buffer space. A word can be clear while a different
+		// part of its live marker is obscured. Check the expanded span too.
+		const from = this.markerBoundary(start.line, start.col, false);
+		const to = this.markerBoundary(end.line, end.col, true);
+		const expandedMarker = from !== start.col || to !== end.col;
+		if (expandedMarker && !painted && !this.drag?.ownsMarker(
+			layout,
+			from !== start.col ? { line: start.line, col: from } : undefined,
+			to !== end.col ? { line: end.line, col: to } : undefined,
+		)) return undefined;
+		start.col = from;
+		end.col = to;
 		// A border drag must not expand a clipped fragment into an unseen
 		// path or paste. Compare the snapped buffer interval, not its label.
 		if (painted) {
@@ -393,6 +411,7 @@ export class StylizedDesignEditor extends CustomEditor {
 			endLine: end.line,
 			endCol: end.col,
 			selectedText: selected.join("\n"),
+			expandedMarker,
 		};
 	}
 
@@ -425,7 +444,9 @@ export class StylizedDesignEditor extends CustomEditor {
 		let cell = 0;
 		let offset = x < 0 ? 0 : row.text.length;
 		if (x >= 0) {
-			for (const { index, segment } of host.segment(row.text, "grapheme")) {
+			// Pi's editor segmenter treats a live paste as one unit. Using it
+			// here would map both ends of an interior word to the opening '['.
+			for (const { index, segment } of screenGraphemes.segment(row.text)) {
 				cell += visibleWidth(segment);
 				if (x < cell) {
 					offset = end && !boundary ? index + segment.length : index;
@@ -596,7 +617,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		};
 	}
 
-	private getActiveEditorRange(): EditorRange | null {
+	private getActiveEditorRange(): DraftSelection {
 		return this.getInternalSelectionRange() ?? this.getEditorSelectionRange();
 	}
 
@@ -726,6 +747,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		const range = this.getActiveEditorRange();
 		// Only a proven empty padding drag may fall back to a native cursor kill.
 		// A visible selection without a resolvable draft range is unsafe.
+		if (range === undefined) return;
 		if (!range) return this.selectionTui.hasActiveSelection?.() === false ? null : undefined;
 		const snapshot = this.snapshotSelection(range);
 		return {
@@ -800,7 +822,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		}
 	}
 
-	private dispatchNative(data: string): void {
+	private dispatchNative(data: string, marker?: EditorRange): void {
 		const internal = this.internalSelection;
 		const native = this.selectionTui.getSelectionBounds?.();
 		const inEditor = native && this.editorBoxFor(native);
@@ -810,11 +832,18 @@ export class StylizedDesignEditor extends CustomEditor {
 		const hasDraft = internal ? !native : inEditor && this.drag;
 		const toggle = hasDraft ? this.observeDisplayToggle(data) : undefined;
 		const restoreKill = internal || native ? this.observeSelectionKill(data, native) : undefined;
+		// A shortcut can return false after replacing the draft. Do not turn
+		// the original marker replacement into a plain insertion in its successor.
+		const pending = marker && this.snapshotSelection(marker);
+		const restoreInsert = pending && wrapMethod<Editor, [string, boolean?], void>(this, "insertCharacter", (next, ...args) => {
+			if (this.isCurrentSelection(pending)) next(...args);
+		});
 		try {
 			// Keep the selection through dispatch. The insertion hooks above consume
 			// it only when Pi actually inserts, not for commands or rejected input.
 			super.handleInput(data);
 		} finally {
+			restoreInsert?.();
 			restoreKill?.();
 			toggle?.restore();
 		}
@@ -833,16 +862,20 @@ export class StylizedDesignEditor extends CustomEditor {
 		}
 	}
 
-	private receiveBracketedPaste(data: string, range: EditorRange | null): void {
+	private receiveBracketedPaste(data: string, range: DraftSelection): void {
 		this.cancelExit();
 		this.version++;
 		// Only Pi's decoder sees the payload. Resolve the old selection before
 		// registering a paste ID that could also occur literally in the draft.
 		const previous = this.pasteReplacement;
+		// Even a blocked replacement must let Pi consume the packet terminator.
+		// Veto the commit before Pi records undo or allocates another paste ID.
+		const restore = range === undefined ? wrapMethod(this, "handlePaste", () => {}) : undefined;
 		this.pasteReplacement = range ? { range, previousCounter: this.insertionInternals.pasteCounter } : undefined;
 		try {
 			Editor.prototype.handleInput.call(this, data);
 		} finally {
+			restore?.();
 			this.pasteReplacement = previous;
 		}
 	}
@@ -892,18 +925,24 @@ export class StylizedDesignEditor extends CustomEditor {
 		const selection = this.getActiveEditorRange();
 		const cut = matches("app.message.copy") && !!selection;
 		const copy = matches("tui.input.copy") && !!selection;
-		const remove = !!selection && (matches("tui.editor.deleteCharBackward") || matches("tui.editor.deleteCharForward"));
+		// A blocked marker still owns the delete key; it must not reach Pi's cursor deletion.
+		const remove = selection !== null && (matches("tui.editor.deleteCharBackward") || matches("tui.editor.deleteCharForward"));
 		const left = matches("tui.editor.cursorLeft");
 		const collapse = !!this.internalSelection && (left || matches("tui.editor.cursorRight"));
 		const selectAll = matchesKey(data, "ctrl+a");
 		const cancel = interrupt && (confirming || !!this.internalSelection);
-		if (!clearing && !cut && !copy && !remove && !collapse && !selectAll && !cancel) return this.dispatchNative(data);
+		const marker = selection?.expandedMarker && this.onExtensionShortcut ? selection : undefined;
+		if (!clearing && !cut && !copy && !remove && !collapse && !selectAll && !cancel) {
+			return this.dispatchNative(data, marker);
+		}
 		// These actions are handled here instead of by CustomEditor. Keep its
 		// extension shortcut precedence, including for Ctrl+A and destructive keys.
+		const pending = marker && this.snapshotSelection(marker);
 		if (this.onExtensionShortcut?.(data)) {
 			this.version++;
 			return;
 		}
+		if (pending && !this.isCurrentSelection(pending)) return;
 		const exitAttempt = clearing && !selection && !tui.hasActiveSelection?.();
 		if (exitAttempt && clearRepeat) return;
 
@@ -919,11 +958,11 @@ export class StylizedDesignEditor extends CustomEditor {
 				tui.requestRender();
 			}
 		} else if (clearing || copy) {
-			void this.copySelection(selection);
+			void this.copySelection(selection ?? null);
 		} else if (cancel) {
 			if (confirming) tui.flash?.(t("editor.exitCancelled"), 1500);
 			else this.clearActiveSelection();
-		} else if (cut) {
+		} else if (cut && selection) {
 			void this.copySelection(selection, true);
 		} else if (selectAll) {
 			this.selectAllBuffer();
@@ -993,8 +1032,12 @@ export class StylizedDesignEditor extends CustomEditor {
 		this.drag = watchEditorDrag(
 			this.tui, this.insertionInternals, box,
 			root => this.findComponentBox(root, this),
-			(selection, rows) => this.getEditorSelectionRange(selection, rows) !== null,
-			selection => this.selectionText(this.getEditorSelectionRange(selection)),
+			(selection, rows) => !!this.getEditorSelectionRange(selection, rows),
+			(selection, markerOnly) => {
+				const range = this.getEditorSelectionRange(selection);
+				if (range === undefined || (markerOnly && !range?.expandedMarker)) return;
+				return this.selectionText(range);
+			},
 			() => { this.drag = undefined; },
 		);
 	}

@@ -963,6 +963,146 @@ for (const payload of ["文".repeat(1001), "行\n".repeat(10) + "末"]) {
 	});
 }
 
+function pasteWordFixture(t: TestContext, extra = "") {
+	const f = fixture(t, { "tui.editor.undo": "ctrl+z" }, 64);
+	const { editor, terminal, draw } = f;
+	const payload = "0123456789".repeat(100) + "!";
+	const marker = "[paste #1 1001 chars]";
+	editor.setText("abc");
+	terminal.input!(bracketed(payload));
+	terminal.input!("Q");
+	if (extra) terminal.input!(bracketed(extra));
+	const draft = "abc" + marker + "Q" + extra;
+	assert.equal(editor.getText(), draft);
+	assert.equal(editor.getExpandedText(), "abc" + payload + "Q" + extra);
+	const row = stripTerminalSequences(draw()[1]!);
+	const word = (text: string) => {
+		// Pi treats release at the word's first cell as a cursor click.
+		const start = row.lastIndexOf(text);
+		assert.ok(start > 0);
+		const x = start + Math.floor(text.length / 2);
+		terminal.click(x, 1);
+		draw();
+		terminal.click(x, 1);
+		assert.equal(highlightedText(draw()[1]!), text);
+	};
+	return { ...f, payload, marker, draft, row, word };
+}
+
+for (const gesture of ["double-click", "drag"]) {
+	for (const [name, key, expected] of [["Backspace", "\x7f", "abcQ"], ["type", "Z", "abcZQ"]] as const) {
+		test(`terminal-interaction: paste word ${gesture} and ${name} replace only the live marker`, t => {
+			const { editor, terminal, draw, tui, draft, payload, row, word } = pasteWordFixture(t);
+			const x = row.indexOf("paste");
+			if (gesture === "double-click") word("paste");
+			else terminal.drag(x, 1, x + 4);
+			assert.equal(highlightedText(draw()[1]!), "paste");
+			const { end } = Reflect.get(tui, "getSelectionBounds").call(tui);
+			assert.equal(end.col, x + (gesture === "double-click" ? 5 : 4));
+			assert.equal(!!end.boundary, gesture === "double-click");
+			editor.onExtensionShortcut = () => false;
+			terminal.input!(key);
+			assert.equal(editor.getText(), expected);
+			assert.equal(editor.getExpandedText(), expected);
+			assert.equal(tui.hasActiveSelection(), false);
+			terminal.input!("\x1a");
+			assert.equal(editor.getText(), draft);
+			assert.equal(editor.getExpandedText(), "abc" + payload + "Q");
+		});
+	}
+}
+
+for (const automatic of [false, true]) {
+	test(`terminal-interaction: paste word copy returns the full payload (automatic=${automatic})`, async t => {
+		const { tui, terminal, editor, draft, payload, word, copied } = pasteWordFixture(t);
+		tui.setCopyOnSelect(automatic);
+		word("1001");
+		if (!automatic) terminal.input!(ctrlC);
+		await tick();
+		assert.equal(copied.length, 1);
+		assert.equal(copied[0]!.length, payload.length);
+		assert.equal(copied[0], payload);
+		assert.equal(editor.getText(), draft);
+	});
+}
+
+for (const neighbor of ["abc", "QR", "paste"]) {
+	test(`terminal-interaction: paste word selection leaves an adjacent ${neighbor} independent`, t => {
+		const literal = "[paste #2 1001 chars]";
+		const { terminal, editor, marker, payload, draft, word } = pasteWordFixture(t, "R" + literal);
+		word(neighbor);
+		terminal.input!("Z");
+		const prefix = neighbor === "abc" ? "Z" : "abc";
+		const suffix = ("QR" + literal).replace(neighbor, "Z");
+		assert.equal(editor.getText(), prefix + marker + suffix);
+		assert.equal(editor.getExpandedText(), prefix + payload + suffix);
+		terminal.input!("\x1a");
+		assert.equal(editor.getText(), draft);
+	});
+}
+
+test("terminal-interaction: paste word in a literal marker with no live ID stays ordinary text", t => {
+	const { terminal, editor, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" });
+	const text = "abc[paste #1 1001 chars]Q";
+	editor.setText(text);
+	const x = stripTerminalSequences(draw()[1]!).indexOf("paste") + 2;
+	terminal.click(x, 1);
+	terminal.click(x, 1);
+	assert.equal(highlightedText(draw()[1]!), "paste");
+	terminal.input!("\x7f");
+	assert.equal(editor.getText(), "abc[ #1 1001 chars]Q");
+	terminal.input!("\x1a");
+	assert.equal(editor.getExpandedText(), text);
+});
+
+for (const overlay of ["beside", "on word", "on marker", "own word"]) {
+	test(`terminal-interaction: paste word respects a non-capturing overlay (${overlay})`, t => {
+		const { terminal, editor, tui, draw, row, word, draft } = pasteWordFixture(t);
+		const col = overlay === "beside" ? row.indexOf("Q") + 1
+			: overlay === "on marker" ? row.indexOf("1001") : row.indexOf("paste");
+		if (overlay !== "own word") word("paste");
+		const notice = tui.showOverlay(new Text("paste", 0, 0), { row: 1, col, width: 5, nonCapturing: true });
+		t.after(() => notice.hide());
+		draw();
+		if (overlay === "own word") word("paste");
+		assert.equal(tui.getFocusedComponent(), editor);
+		terminal.input!(overlay === "on marker" ? "Z" : "\x7f");
+		assert.equal(editor.getText(), overlay === "beside" ? "abcQ" : draft);
+	});
+}
+
+for (const [name, key] of [["Backspace", "\x7f"], ["typing", "Z"]] as const) {
+	test(`terminal-interaction: paste word ${name} cannot follow a shortcut into a different draft`, t => {
+		const { terminal, editor, word } = pasteWordFixture(t);
+		word("paste");
+		editor.onExtensionShortcut = () => {
+			editor.setText("a different draft");
+			return false;
+		};
+		terminal.input!(key);
+		assert.equal(editor.getText(), "a different draft");
+	});
+}
+
+test("terminal-interaction: an obscured paste word cannot commit a split paste or consume the next packet", t => {
+	const { terminal, editor, tui, draw, row, word, draft } = pasteWordFixture(t);
+	word("paste");
+	const notice = tui.showOverlay(new Text("!", 0, 0), {
+		row: 1, col: row.indexOf("chars"), width: 1, nonCapturing: true,
+	});
+	t.after(() => notice.hide());
+	draw();
+	terminal.input!("\x1b[200~hidden");
+	terminal.input!(" text\x1b[201~");
+	assert.equal(editor.getText(), draft);
+	notice.hide();
+	draw();
+	terminal.input!(bracketed("ok"));
+	assert.equal(editor.getText(), "abcokQ");
+	terminal.input!("\x1a");
+	assert.equal(editor.getText(), draft);
+});
+
 test("terminal-interaction: deleting the middle of a wrapped marker retires its payload and undo restores it", (t) => {
 	const { editor, terminal, draw } = fixture(t, { "tui.editor.undo": "ctrl+z" }, 14);
 	const payload = "x".repeat(1001);
