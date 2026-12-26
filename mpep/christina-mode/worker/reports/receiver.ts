@@ -41,6 +41,10 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		const instanceId = owner.instanceId();
 		let closed = false;
 		let lastRequest = 0;
+		// Several already queued follow-ups can run before the next RPC arrives.
+		// Remember only report IDs that actually lost unanswered cards, never
+		// grants, questions or reply text. A missing assignment alone proves nothing.
+		const expiredAskReports = new Set<string>();
 		let active: ReportAssignment | undefined;
 		let currentId: string | undefined;
 		let parked = false;
@@ -59,6 +63,11 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			catch { /* No receipt is not evidence of a withdrawal or delivery. */ }
 		}
 
+		function retireAssignment() {
+			if (active && holds.answers?.unanswered) expiredAskReports.add(active.identity.reportId);
+			active = undefined;
+		}
+
 		function take(message: object) {
 			const delivery = deliveries.get(message);
 			deliveries.delete(message);
@@ -67,6 +76,8 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				active = currentId = undefined;
 				return;
 			}
+			// A parked Ask can be replaced without another settlement verdict.
+			if (delivery.kind === "task") retireAssignment();
 			active = delivery.assignment;
 			parked = false;
 			currentId = active.identity.reportId;
@@ -99,7 +110,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 					const waiting = (holds.compaction() && outcome !== "aborted") ||
 						(outcome === "completed" && holds.answers?.unanswered);
 					parked = !!waiting && boundary === "settled";
-					if (!parked) active = undefined;
+					if (!parked) retireAssignment();
 					return waiting ? "waiting" : "terminal";
 				},
 				entry: owner.entry,
@@ -119,6 +130,20 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			const { key } = binding;
 			const { grant, resume, message, streamingBehavior } = openFrame(key, id, frame) as ReportInstruction;
 			if (typeof message !== "string" || (streamingBehavior !== "steer" && streamingBehavior !== "followUp")) throw new Error();
+
+			if (grant === undefined && streamingBehavior === "steer" && resume &&
+				typeof resume.questionId === "string" && resume.questionId.trim() && expiredAskReports.has(resume.reportId)) {
+				// Consume the authenticated sequence before re-entering the reader.
+				// Admission checks synchronously before calling Pi's original prompt.
+				// Let Pi emit its normal correlated failure, without passing the answer
+				// or any private fields to the reader. Never do this in a catch block:
+				// a failed forward may already have handed the request to Pi.
+				lastRequest = sequence;
+				const reject = () => { throw new Error("The original Christina worker question is no longer active."); };
+				return binding.target.admit({ mode: streamingBehavior, check: reject, attach: reject, unused() {} },
+					() => forward(JSON.stringify({ type: "prompt", id, message: "", streamingBehavior }) + "\n"));
+			}
+
 			const assignment = grant ? { grant, identity: reportIdentity(grant.identity) } : active;
 			if (!assignment || !matches(assignment.identity)) throw new Error();
 			const { identity } = assignment;
@@ -134,6 +159,10 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			// The sequence only rejects replay. Identity comes from the sealed
 			// request, its own callback and the exact object created by Pi.
 			lastRequest = sequence;
+			// The manager serializes instructions through their ACKs. Once another
+			// authorized instruction gets here, any earlier in-flight answer is
+			// covered by the sequence fence. Do not retain a session-long history.
+			expiredAskReports.clear();
 			const unused = () => { if (grant) notify({ kind: "unused", id, reportId }); };
 			binding.target.admit({
 				mode: streamingBehavior, unused,
@@ -186,6 +215,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			branch() {
 				if (!binding || closed) return;
 				active = currentId = undefined;
+				expiredAskReports.clear();
 				parked = false;
 				deliveries = new WeakMap();
 				const challenge = randomUUID();
