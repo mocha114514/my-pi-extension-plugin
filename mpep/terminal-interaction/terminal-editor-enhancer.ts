@@ -23,6 +23,7 @@ import {
 	Editor,
 	getKeybindings,
 	isKeyRelease,
+	isKeyRepeat,
 	matchesKey,
 	type TuiAltScreen,
 	type TuiMouseEvent,
@@ -851,7 +852,10 @@ export class StylizedDesignEditor extends CustomEditor {
 		const clearing = matches("app.clear");
 		const interrupt = matches("app.interrupt") || matchesKey(data, "escape");
 		const confirming = !!this.ctrlCPending;
-		this.cancelExit();
+		// Keep the original deadline while a held key repeats. Shortcuts and
+		// selection copy still take precedence over the exit guard below.
+		const clearRepeat = clearing && isKeyRepeat(data);
+		if (!clearRepeat) this.cancelExit();
 
 		// Delegate native actions directly so CustomEditor runs extension shortcuts
 		// exactly once. In particular a menu page binding wins over clipboard paste.
@@ -887,11 +891,12 @@ export class StylizedDesignEditor extends CustomEditor {
 			this.version++;
 			return;
 		}
+		const exitAttempt = clearing && !selection && !tui.hasActiveSelection?.();
+		if (exitAttempt && clearRepeat) return;
+
 		this.version++;
-		if (clearing || copy) {
-			if (selection || tui.hasActiveSelection?.()) {
-				void this.copySelection(selection);
-			} else if (confirming) {
+		if (exitAttempt) {
+			if (confirming) {
 				tui.flash?.(t("editor.exiting"));
 				const exit = this.onCtrlD ?? this.actionHandlers.get("app.exit");
 				exit?.();
@@ -900,6 +905,8 @@ export class StylizedDesignEditor extends CustomEditor {
 				tui.flash?.(t("editor.exitHint", { key: this.clearKeyLabel() }), 3000);
 				tui.requestRender();
 			}
+		} else if (clearing || copy) {
+			void this.copySelection(selection);
 		} else if (cancel) {
 			if (confirming) tui.flash?.(t("editor.exitCancelled"), 1500);
 			else this.clearActiveSelection();

@@ -921,6 +921,56 @@ test("terminal-interaction: extension shortcuts win, remapped clear confirms twi
 	assert.equal(editor.getText(), "keep");
 });
 
+for (const [binding, chord] of [["ctrl+c", "99;5"], ["alt+x", "120;3"]] as const) {
+	test(`terminal-interaction: ${binding} repeats cannot confirm or extend the exit window`, t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { editor, terminal } = fixture(t, { "app.clear": binding });
+		let exits = 0;
+		editor.onCtrlD = () => { exits++; };
+		editor.setText("keep");
+
+		// Send Kitty press, repeat and release through Pi's terminal input listener.
+		const press = `\x1b[${chord}:1u`;
+		const repeat = `\x1b[${chord}:2u`;
+		const release = `\x1b[${chord}:3u`;
+		terminal.input!(press);
+		t.mock.timers.tick(2999);
+		terminal.input!(repeat);
+		terminal.input!(release);
+		assert.equal(exits, 0, "holding the key is not a second press");
+
+		t.mock.timers.tick(1);
+		terminal.input!(press);
+		assert.equal(exits, 0, "the original deadline still applies");
+		terminal.input!(repeat);
+		terminal.input!(release);
+		terminal.input!(press);
+		assert.equal(exits, 1, "a repeat must not cancel the pending confirmation either");
+		assert.equal(editor.getText(), "keep");
+	});
+}
+
+test("terminal-interaction: a held copy cannot arm exit; Escape and editing repeats still work", async t => {
+	const { editor, terminal, copied } = fixture(t);
+	let exits = 0;
+	editor.onCtrlD = () => { exits++; };
+	editor.setText("draft");
+	terminal.input!(ctrlA);
+	terminal.input!("\x1b[99;5:1u");
+	await tick();
+	assert.deepEqual(copied, ["draft"]);
+
+	terminal.input!("\x1b[99;5:2u");
+	terminal.input!("\x1b[99;5:3u");
+	terminal.input!(ctrlC);
+	assert.equal(exits, 0, "the repeat after copying did not arm exit");
+	terminal.input!("\x1b");
+	terminal.input!(ctrlC);
+	assert.equal(exits, 0, "Escape cancelled the first real press");
+	terminal.input!("\x1b[127;1:2u"); // Backspace repeat
+	assert.equal(editor.getText(), "draf");
+});
+
 const ctrlO = "\x0f";
 const ctrlT = "\x14";
 
