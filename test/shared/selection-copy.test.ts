@@ -7,6 +7,7 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent" with { "res
 import {
 	CURSOR_MARKER,
 	encodeKitty,
+	Markdown,
 	stripTerminalSequences,
 	TuiAltScreen,
 	TuiMainScreen,
@@ -318,6 +319,88 @@ test("partial wraps: follow the selected occurrence and keep slices if a predece
 	const link = (target: string) => `\x1b]8;;https://example.org/${target}\x07link\x1b]8;;\x07`;
 	const links = markWrapLines([link("one"), "tail", link("two"), "tail"], `${link("one")} tail ${link("two")} tail`);
 	assert.deepEqual(copyTail(links), ["https://example.org/two tail"]);
+});
+
+for (const nested of [false, true]) {
+	test(`fullscreen: ${nested ? "bubble" : "plain"} table drags preserve empty cell lines without widening the selection`, async t => {
+		const { applyTablePatch, applyHtmlBreakPatch } = await import("../../mpep/markdown-enhancer/markdown-rendering-enhancer.ts");
+		t.after(applyTablePatch());
+		t.after(applyHtmlBreakPatch());
+		t.after(installSelectionCopy());
+		const plain = (value: string) => value;
+		const table = new Markdown("", 1, 0, {
+			heading: plain, link: plain, linkUrl: plain, code: plain, codeBlock: plain, codeBlockBorder: plain,
+			quote: plain, quoteBorder: plain, hr: plain, listBullet: plain, bold: plain, italic: plain,
+			underline: plain, strikethrough: plain,
+		});
+		const terminal = new RecordingTerminal(48, 18);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			copySelection: async value => { copied.push(value); return true; },
+		});
+		const bubble = new UserBubbleBox(1);
+		if (nested) bubble.addChild(table);
+		tui.addChild(nested ? bubble : table);
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+
+		async function drag(x: number, y: number, endX: number, endY: number) {
+			tui.resetTextSelection();
+			terminal.input!(`\x1b[<0;${x + 1};${y + 1}M`);
+			terminal.input!(`\x1b[<32;${endX + 1};${endY + 1}M`);
+			tui.renderNow();
+			terminal.input!(`\x1b[<0;${endX + 1};${endY + 1}m`);
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			return copied.pop();
+		}
+
+		const highlighted = (row: number) => {
+			const span = tui.getScreenLines()[row].match(/\x1b\[7m(.*?)\x1b\[27m/);
+			return span && stripTerminalSequences(span[1]);
+		};
+		for (const breaks of [1, 2, 3]) {
+			table.setText(`|A|B|\n|---|---|\n|AX${"<br>".repeat(breaks)}BZ|CC|`);
+			tui.renderNow();
+			const lines = tui.getScreenLines().map(stripTerminalSequences);
+			const top = lines.findIndex(line => line.includes("AX"));
+			const bottom = lines.findIndex(line => line.includes("BZ"));
+			assert.ok(top >= 0 && bottom === top + breaks);
+			const left = lines[top].indexOf("AX");
+			const right = lines[top].indexOf("CC");
+			assert.ok(right > left);
+			const cell = `AX${"\n".repeat(breaks)}BZ`;
+			assert.equal(await drag(left, top, right + 1, bottom), cell + "\tCC");
+			assert.equal(await drag(left, top, left + 1, bottom), cell);
+			assert.equal(highlighted(top), "AX");
+			if (breaks > 1) assert.equal(highlighted(top + 1), "  ");
+			assert.equal(await drag(right, top, right + 1, bottom), "CC");
+			// A partial row keeps its visual fields, including an empty field in each column.
+			assert.equal(await drag(left + 1, top, right + 1, bottom), `X\tCC\n${"\t\n".repeat(breaks - 1)}BZ\t`);
+			assert.equal(highlighted(top), lines[top].slice(left + 1, right + 2));
+			if (breaks > 1) {
+				assert.equal(await drag(left, top, right + 1, top + 1), "AX\tCC\n\t");
+				assert.equal(await drag(left, bottom - 1, right + 1, bottom), "\t\nBZ\t");
+			}
+		}
+	});
+}
+
+test("an unmarked blank is not a table fragment and ordinary paragraphs retain their indentation", () => {
+	const columns = () => ({ start: 0, end: 12 });
+	const selection = { start: { row: 0, col: 0 }, end: { row: 2, col: 11 } };
+	const prose = [...markWrapLines(["  first"], "  first"), "", ...markWrapLines(["  last"], "  last")];
+	assert.deepEqual(planSelection(prose, selection, columns)?.lines, ["  first", "", "  last"]);
+
+	const cells = [{ start: 0, end: 6 }];
+	const interrupted = [
+		markTableLine("  AX  ", 23, 0, cells, [["  AX\nmissing\n  BZ"]]),
+		"   ",
+		markTableLine("  BZ  ", 23, 0, cells),
+	];
+	const partial = planSelection(interrupted, selection, columns);
+	assert.deepEqual(partial?.lines, ["  AX", "  BZ"]);
+	assert.equal(partial?.highlight.has(1), false);
 });
 
 test("drag and copy clip the same table and code spans without needing source payloads for drag", () => {

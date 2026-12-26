@@ -346,9 +346,14 @@ function planTable(
 	const occurrences: RowRef[][] = [[]];
 	let current = occurrences[0]!;
 	for (const row of rows) {
-		if (isBlankLine(row.line)) continue;
 		const table = row.parsed.table;
-		if (!table || (tableId !== undefined && tableId !== table.id)) return null;
+		// Consecutive breaks can leave only padding in a marked visual row.
+		// It still counts toward logical row coverage, even without a bubble border.
+		if (!table) {
+			if (isBlankLine(row.line)) continue;
+			return null;
+		}
+		if (tableId !== undefined && tableId !== table.id) return null;
 		tableId = table.id;
 		// Pi can reuse an identical table's cached lines, including its ID. The
 		// logical payload occurs on its top rule only, so it starts a new occurrence.
