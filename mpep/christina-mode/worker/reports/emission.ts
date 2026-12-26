@@ -189,13 +189,17 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 		}
 	}
 
+	function settlementTiming(task: Task) {
+		const completedAt = Date.now();
+		const elapsedSeconds = Math.max(1, Math.round((completedAt - task.startedAt) / 1000));
+		return { boundary: "settled" as const, completedAt, elapsedSeconds };
+	}
+
 	// A tool-only stop needs no assistant final. If a steer produced a
 	// candidate while the reservation was live, append a decision to that
 	// exact attempt instead. Never overwrite it or reuse its waiting text.
 	function stopped(task: Task, kind: "failed" | "aborted") {
-		const completedAt = Date.now();
-		const elapsedSeconds = Math.max(1, Math.round((completedAt - task.startedAt) / 1000));
-		const timing = { boundary: "settled" as const, completedAt, elapsedSeconds };
+		const timing = settlementTiming(task);
 		if (task.waiting?.handle) {
 			const decision = task.waiting.providerFailure ? "failed" : kind === "failed" ? "compaction_failed" : kind;
 			task.waiting.handle.confirm(task.identity, { ...timing, kind: decision });
@@ -352,6 +356,39 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 
 	return {
 		continueTask,
+		// Only the actual truncated turn at Pi's no-retry boundary can park a
+		// supplement. Capture its handle, not the response or a later attempt.
+		reserveNative(assistant: object) {
+			const task = active;
+			const attempt = task?.attempt;
+			if (!task || task !== completed || newTurn || task.stop || !valid(task) ||
+				!attempt?.ended || attempt.retryScheduled || attempt.response.stopReason !== "length" ||
+				attempt.message !== assistant || Reflect.get(session, "_isEmittingAgentSettled") !== true ||
+				Reflect.get(session, "_agentRunAbortRequested") || Reflect.get(session, "isRetrying")) return;
+			const { handle } = attempt;
+			const parked = () => task.waiting?.handle === handle && valid(task);
+			return {
+				parked,
+				stop(kind: "length" | "aborted"): ReportSignal | undefined {
+					const { reportId } = task.identity;
+					try {
+						// An abort during extension settlement precedes the public
+						// boundary. Leave the original candidate for finish() then.
+						if (!task.waiting) {
+							if (kind === "aborted" && task.attempt?.handle === handle && valid(task)) task.stop = kind;
+							return;
+						}
+						const outcome = kind === "length" ? "completed" : "aborted";
+						if (parked() && port.verdict(task.identity, "settled", outcome) === "terminal" && valid(task)) {
+							handle.confirm(task.identity, { ...settlementTiming(task), kind });
+							return { reportId, state: "published" };
+						}
+					} catch { /* Missing proof must leave the candidate unconfirmed. */ }
+					finally { if (task === active && task.waiting?.handle === handle) active = undefined; }
+					return { reportId, state: "unconfirmed" };
+				},
+			};
+		},
 		// Keep the stop callback tied to the claim's original task. A stale
 		// cancellation must not settle another task or a new binding.
 		reserveStop() {

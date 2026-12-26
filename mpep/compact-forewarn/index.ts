@@ -10,6 +10,7 @@ import {
 	compactionRunner,
 	matchesCompaction,
 	publishCompaction,
+	reserveNativeSupplement,
 	type CompactionHandoff,
 	type CompactionRequest,
 	type CompactionSignal,
@@ -417,18 +418,24 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			startQueuedCompaction(ctx);
 			return;
 		}
+		let submit: ((text: string) => void) | undefined;
 		const notice = nativeContinuation.takeNoticeAtSettlement({
 			aborted: event.aborted,
 			idle: ctx.isIdle(),
 			hasPendingMessages: ctx.hasPendingMessages() && !deferredOnly?.(),
-		}, new Date().toISOString());
+		}, new Date().toISOString(), assistant => {
+			if (current || !held || nativeOutcome !== "completed" || !matchesCompaction(held, ctx)) return false;
+			submit = reserveNativeSupplement(held, assistant);
+			return !!submit;
+		});
 		if (nativeOutcome === "completed" && current) {
 			if (notice) resume(ctx, current, notice);
 			else cancel("continued");
 		} else if (notice) {
 			nativeOutcome = undefined;
 			release("resume", notice);
-			pi.sendUserMessage(notice, { deliverAs: "followUp" });
+			if (submit) submit(notice);
+			else pi.sendUserMessage(notice, { deliverAs: "followUp" });
 		} else if (nativeOutcome) cancel("continued");
 	});
 

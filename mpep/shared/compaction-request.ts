@@ -86,11 +86,29 @@ export function matchesCompaction(request: CompactionRequest | undefined, ctx: C
 // read-only indicator is aggregate; never use that boolean to route a notice.
 export const PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
 const PENDING_RUNNERS = Symbol.for("mpep.compact-forewarn.pending-runners.v1");
+type ReserveSupplement = (request: CompactionRequest, assistant: object) => ((text: string) => void) | undefined;
+const SUPPLEMENTS = Symbol.for("mpep.compact-forewarn.supplements.v1");
 const shared = globalThis as typeof globalThis & {
+	[SUPPLEMENTS]?: WeakMap<object, ReserveSupplement>;
 	[PENDING_SLOT]?: boolean;
 	[PENDING_RUNNERS]?: { byRunner: WeakMap<object, CompactionRequest>; count: number };
 };
 const pending = shared[PENDING_RUNNERS] ??= { byRunner: new WeakMap<object, CompactionRequest>(), count: 0 };
+
+/** Optional runner-local handoff, separate from both the explicit tool and
+ * its public observers. The original turn object never enters a bus event. */
+export function bindNativeSupplement(ctx: ExtensionContext, reserve: ReserveSupplement): () => void {
+	const runner = ctx.modelRegistry ?? ctx.sessionManager;
+	const bindings = shared[SUPPLEMENTS] ??= new WeakMap<object, ReserveSupplement>();
+	bindings.set(runner, reserve);
+	return () => {
+		if (bindings.get(runner) === reserve) bindings.delete(runner);
+	};
+}
+
+export function reserveNativeSupplement(request: CompactionRequest, assistant: object) {
+	if (request.owner) return shared[SUPPLEMENTS]?.get(request.owner.runner)?.(request, assistant);
+}
 
 export function publishCompaction(request: ReturnType<typeof compactionIdentity>): () => void {
 	const { runner } = request.owner;

@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	COMPACTION_REQUEST, compactionIdentity, matchesCompaction,
+	COMPACTION_REQUEST, bindNativeSupplement, compactionIdentity, matchesCompaction,
 	type CompactionClaim, type CompactionRequest, type CompactionSignal,
 } from "../../../shared/compaction-request.ts";
 import { bindReportEmission, readReportSignal, type ReportEmissionPort, type ReportSignal } from "../reports/emission.ts";
@@ -51,7 +51,12 @@ interface ReservedReport {
 	stop?: (phase: "aborted" | "failed") => ReportSignal | undefined;
 }
 
-function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding, reserve: () => ReservedReport) {
+type NativeReport = NonNullable<ReturnType<ReturnType<typeof bindReportEmission>["reserveNative"]>>;
+
+function bindRequests(
+	pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding, reserve: () => ReservedReport,
+	reserveNative: (assistant: object) => (NativeReport & { attach(message: object): void }) | undefined,
+) {
 	const owner = compactionIdentity(ctx);
 	let active: {
 		request: CompactionRequest;
@@ -71,6 +76,44 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding,
 			...(signal ? { report: signal } : {}),
 		});
 	};
+	// Only the publisher selecting a real supplement can offer its original
+	// turn here. The observer handoff has neither that turn nor a claim.
+	let native: ReturnType<Binding["supplement"]>;
+	const detachNative = bindNativeSupplement(ctx, (request, assistant) => {
+		const current = () => matchesCompaction(owner, ctx) && matchesCompaction(request, ctx);
+		if (active || native || !current()) return;
+		const report = reserveNative(assistant);
+		if (!report) return;
+		const announce = (requestId: number, phase: Phase, signal?: ReportSignal) => {
+			// Losing a UI hint cannot cancel a selected prompt or break a
+			// competing submission. Publication itself is independent of RPC.
+			try {
+				notify(ctx, {
+					kind: "compaction", sessionId: request.sessionId, requestId, phase,
+					...(signal ? { report: signal } : {}),
+				});
+			} catch { /* The original owner can still collect its mailbox. */ }
+		};
+		const hold = binding.supplement(() => current() && report.parked(), report.attach, result => {
+			if (!hold || native !== hold) return;
+			native = undefined;
+			if (!current()) return;
+			// "failed" ends the submission reservation, not the successful
+			// native compaction. Only the sealed report determines its outcome.
+			if (result === "aborted" || result === "failed") {
+				const signal = report.stop(result === "aborted" ? "aborted" : "length");
+				return announce(hold.requestId, result, signal);
+			}
+			// Only a superseding input fenced out our own start. On loss
+			// of evidence release the reservation without deciding the task.
+			if (result === "continued") report.stop("length");
+			announce(hold.requestId, result === "resume" ? "resume" : "continued");
+		});
+		if (!hold) return;
+		native = hold;
+		announce(hold.requestId, "accepted");
+		return hold.submit;
+	});
 	const detach = pi.events.on(COMPACTION_REQUEST, value => {
 		const signal = value as CompactionSignal;
 		const request = signal?.request;
@@ -80,7 +123,7 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding,
 		if (signal.kind === "cancelled") return finish(request, signal.reason);
 		if (!matchesCompaction(owner, ctx) || !matchesCompaction(request, ctx)) return;
 		if (signal.kind === "accepted") {
-			if (active || typeof signal.claim !== "function") return;
+			if (active || native || typeof signal.claim !== "function") return;
 			const hold = binding.hold();
 			if (!hold) return;
 			const claim = signal.claim(hold.onlyDeferred);
@@ -94,6 +137,7 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding,
 		}
 	});
 	const cancel = () => {
+		native?.dispose();
 		if (!active) return;
 		const { request, claim } = active;
 		claim.cancel();
@@ -102,15 +146,18 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding,
 	};
 	return {
 		// After take(), only this exact hold owns the asynchronous preflight.
-		get pending() { return !!active; },
+		get pending() { return !!active || !!native; },
+		supersede() { native?.supersede(); },
 		retains: (next: ExtensionContext) => !!active && matchesCompaction(owner, next),
 		cancel,
 		withdrawn(nonce: string) {
+			if (native) return native.withdrawn(nonce);
 			if (active?.hold.starting) active.hold.markWithdrawal(nonce);
 			else cancel();
 		},
 		dispose() {
 			detach();
+			detachNative();
 			binding.dispose();
 			cancel();
 		},
@@ -138,7 +185,11 @@ export function registerWorkerTaskBoundaries(
 		const binding = queue.configure(ctx) && pi.events && queue.bindCompactionQueue(ctx);
 		requests = binding ? bindRequests(pi, ctx, binding, () => ({
 			attach: receiver?.reserve(), stop: reports?.reserveStop(),
-		})) : undefined;
+		}), assistant => {
+			const attach = receiver?.reserve();
+			const report = attach && reports?.reserveNative(assistant);
+			if (report) return { ...report, attach };
+		}) : undefined;
 		// No negotiation means no interception. Never advertise on a partial
 		// queue binding or before the real RPC emitter is protected.
 		reports?.dispose();
@@ -188,7 +239,11 @@ export function registerWorkerTaskBoundaries(
 		requests?.withdrawn(nonce);
 		return removed;
 	});
-	pi.on("input", (_event, ctx) => { queue.configure(ctx); });
+	pi.on("input", (_event, ctx) => {
+		requests?.supersede();
+		queue.configure(ctx);
+	});
+	pi.on("agent_start", () => { requests?.supersede(); });
 	pi.on("before_agent_start", (_event, ctx) => { queue.configure(ctx); });
 	pi.on("message_start", (event, ctx) => {
 		if (event.message.role !== "user") return;

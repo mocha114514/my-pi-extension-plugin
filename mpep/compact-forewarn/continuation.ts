@@ -7,6 +7,7 @@ export function buildCompactionCompletedNotice(issuedAt: string): string {
 }
 
 interface LastTurn {
+	truncated?: WeakRef<object>;
 	stopReason: unknown;
 	requestedCompaction: boolean;
 }
@@ -58,7 +59,12 @@ export class NativeCompactionContinuation {
 		const requestedCompaction = Array.isArray(message.content) && message.content.some((block) =>
 			isRecord(block) && block.type === "toolCall" && block.name === requestToolName,
 		);
-		this.lastTurn = { stopReason: message.stopReason, requestedCompaction };
+		this.lastTurn = {
+			stopReason: message.stopReason,
+			requestedCompaction,
+			// The report owner already holds the exact attempt until settlement.
+			truncated: message.stopReason === "length" ? new WeakRef(message) : undefined,
+		};
 	}
 
 	observeCompaction(event: CompactionCompletion, requestQueued: boolean): boolean {
@@ -78,16 +84,20 @@ export class NativeCompactionContinuation {
 		return unfinished;
 	}
 
-	takeNoticeAtSettlement(event: Settlement, issuedAt: string): string | undefined {
+	takeNoticeAtSettlement(event: Settlement, issuedAt: string, claim?: (assistant: object) => boolean): string | undefined {
 		if (event.aborted || !event.idle || event.hasPendingMessages) {
 			this.cancel();
 			return undefined;
 		}
+		const truncated = this.lastTurn?.truncated?.deref();
 		this.lastTurn = undefined;
 		if (!this.pendingCompactionId) return undefined;
 
 		this.pendingCompactionId = undefined;
 		const text = buildCompactionCompletedNotice(issuedAt);
+		// A claimed submission carries its own cancellation and object identity.
+		// Never leave a text marker that could consume another extension's input.
+		if (truncated && claim?.(truncated)) return text;
 		// Nested settlements can schedule another guide before an older one
 		// is delivered. Keep each cancellation marker until its input arrives.
 		this.scheduledNotices.set(text, false);

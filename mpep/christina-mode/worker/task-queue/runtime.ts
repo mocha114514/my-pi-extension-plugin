@@ -235,6 +235,132 @@ function markResume(
 	return restorePrompt;
 }
 
+type SupplementResult = "resume" | "continued" | "aborted" | "failed" | "unknown";
+
+/** Pi has already gone idle. Unlike an explicit request, the supplement
+ * owns no queues or priority: fence only its own deferred prompt, including
+ * the second start-vs-queue check after asynchronous input and auth. */
+function reserveSupplement(
+	session: QueueSession, prompts: AsyncLocalStorage<PromptOptions | undefined>,
+	parked: () => boolean, attach: (message: object) => void, done: (result: SupplementResult) => void,
+) {
+	if (!session._isEmittingAgentSettled || !session.isIdle) return;
+	let closed = false;
+	let stage: "offered" | "queued" | "preflight" | "starting" | "started" = "offered";
+	const starting = () => stage === "starting" || stage === "started";
+	let aborted = false;
+	let rejection: { error: unknown } | undefined;
+	let withdrawal: string | undefined;
+	let restoreMark: (() => void) | undefined;
+	const guards: Array<() => void> = [];
+	function releaseGuards() {
+		for (const restore of guards.splice(0)) restore();
+	}
+	const owns = () => prompts.getStore() === options;
+	const options: PromptOptions = {
+		source: "extension", streamingBehavior: "followUp", expandPromptTemplates: false,
+		preflightResult(result) {
+			if (closed || !owns()) return;
+			if (result === "handled" && stage === "preflight") return finish("failed");
+			if (result !== "started" || stage !== "starting") return finish("unknown");
+			stage = "started";
+			rejection = undefined;
+			// No preflight guard may survive into the run or its nested FIFO.
+			releaseGuards();
+			restoreMark = markResume(session, withdrawal, owns, user => {
+				checkOwner();
+				attach(user);
+				finish("resume");
+			});
+		},
+	};
+	const restoreAbort = wrapMethod(session, "abort", next => {
+		if (starting()) aborted = true; // Pi now owns the run, including a possible aborted start.
+		else finish("aborted");
+		return next();
+	});
+	function finish(result: SupplementResult) {
+		if (closed) return;
+		closed = true;
+		restoreAbort();
+		done(result);
+	}
+
+	// A rebind can occur while before_agent_start is suspended. Reject our
+	// own preparation before Pi starts a model in the replacement session.
+	function checkOwner() {
+		if (!closed && parked()) return;
+		finish("unknown");
+		throw new Error("Expired worker continuation.");
+	}
+
+	async function preflight(key: string, invoke: () => Promise<unknown>) {
+		let result: unknown;
+		try { result = await invoke(); }
+		catch (error) {
+			rejection = { error };
+			throw error;
+		}
+		if (key === "_prepareRun") checkOwner();
+		return result;
+	}
+
+	async function submit(text: string) {
+		if (closed) return;
+		if (!parked() || !session.isIdle || session._isEmittingAgentSettled) return finish("unknown");
+		stage = "preflight";
+		const restoreStart = wrapMethod<QueueSession, Parameters<QueueSession["_startRun"]>, Promise<void>>(
+			session, "_startRun", (next, trigger, onStarted) => {
+				if (!owns() || trigger.messageType !== "user") {
+					if (!starting()) finish("continued");
+				} else {
+					if (closed || !parked()) return Promise.resolve();
+					stage = "starting";
+				}
+				return next(trigger, onStarted);
+			},
+		);
+		const restoreQueue = wrapMethod<QueueSession, Parameters<QueueSession["_queuePrompt"]>, Promise<void>>(
+			session, "_queuePrompt", (next, ...args) => {
+				if (args[2] !== options || !owns()) return next(...args);
+				finish("continued");
+				return Promise.resolve();
+			},
+		);
+		// A missing callback alone is not a rejection. Observe failures only
+		// inside Pi's pre-start steps, never from the subsequent run/finally.
+		guards.push(restoreStart, restoreQueue);
+		for (const key of ["_preparePrompt", "_validateModelAndAuth", "_prepareRun"]) {
+			guards.push(wrapMethod<QueueSession, unknown[], Promise<unknown>>(session, key, (next, ...args) => {
+				if (!owns() || closed) return next(...args);
+				return preflight(key, () => next(...args));
+			}));
+		}
+		try { await session.prompt(text, options); }
+		catch (error) {
+			if (rejection && rejection.error === error) finish(aborted ? "aborted" : "failed");
+		} finally {
+			restoreMark?.();
+			releaseGuards();
+			finish("unknown");
+		}
+	}
+	return {
+		requestId: ++ordering.sequence,
+		submit(text: string) {
+			if (closed || stage !== "offered") return;
+			stage = "queued";
+			session._deferredSettledActions.push(() => submit(text));
+		},
+		supersede() { if (!starting() && !owns()) finish("continued"); },
+		withdrawn(nonce: string) {
+			if (starting()) withdrawal = nonce;
+			else finish("aborted");
+		},
+		dispose() { finish("unknown"); },
+	};
+}
+
 /** An RPC preflight can start before the tool executes and finish after Pi has
  * gone idle. Carry its own options to the atomic start-vs-queue decision; an
  * input source, body or global "next prompt" flag cannot identify that call. */
@@ -256,6 +382,8 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 	const settled = bindSettledPrompts(session);
 	const prompts = new AsyncLocalStorage<PromptOptions | undefined>();
 	let admission: ReturnType<typeof reportAdmission>;
+	let restoreSettlement: (() => void) | undefined;
+	let settlement: { expire?: () => void } | undefined;
 	let held = false;
 	const restorePrompt = wrapMethod<QueueSession, Parameters<AgentSession["prompt"]>, Promise<void>>(
 		session, "prompt", (next, text, options) => {
@@ -314,6 +442,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		},
 	);
 	function dispose() {
+		restoreSettlement?.();
 		admission?.dispose();
 		settled?.dispose();
 		answers?.dispose();
@@ -406,10 +535,33 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 	}
 	return {
 		hold, dispose, answers,
+		supplement(parked: () => boolean, attach: (message: object) => void, done: (result: SupplementResult) => void) {
+			const batch = settlement;
+			if (!batch || batch.expire || held || answers?.unanswered) return;
+			const claim = reserveSupplement(session, prompts, parked, attach, result => {
+				batch.expire = undefined;
+				done(result);
+			});
+			batch.expire = claim?.dispose;
+			return claim;
+		},
 		reportAdmission() {
 			if (channel && !answers) return;
 			admission ??= agent && reportAdmission(session, agent, () => prompts.getStore());
-			return admission?.admit;
+			if (!admission) return;
+			// Pi skips the rest of this particular FIFO if an earlier action
+			// throws. A future prompt cannot decide that abandoned claim.
+			restoreSettlement ??= wrapMethod<QueueSession, [], Promise<void>>(session, "_emitAgentSettled", async next => {
+				const parent = settlement;
+				const batch: NonNullable<typeof settlement> = {};
+				settlement = batch;
+				try { await next(); }
+				finally {
+					settlement = parent;
+					batch.expire?.();
+				}
+			});
+			return admission.admit;
 		},
 	};
 }
