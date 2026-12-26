@@ -359,10 +359,24 @@ function findMathClose(line: string, delimiter: string, from: number): number {
 	return index;
 }
 
+// Let the existing lexer decide whether the whole spelling is a path, including
+// its quote and filename requirements. Only a complete [id] or (group) directory
+// between path components can turn a possible math opener into a separator.
+function directorySeparators(line: string): Set<number> {
+	const offsets = new Set<number>();
+	const directory = /(?<=\S)\\(?:\[[^\[\]()\\/]+\]|\([^\[\]()\\/]+\))(?=[\\/]\S)/g;
+	for (const token of scanText(line, "all", true)) {
+		if (token.kind !== "file") continue;
+		for (const match of token.text.matchAll(directory)) offsets.add(token.start + match.index);
+	}
+	return offsets;
+}
+
 /** Scan in source order so neither backticks inside math nor math inside code can steal a span. */
 function splitInline(line: string): InlineSegment[] {
 	const segments: InlineSegment[] = [];
 	const markers = new RegExp(INLINE_MARKER, "g");
+	let separators: Set<number> | undefined;
 	let cursor = 0;
 	for (let match = markers.exec(line); match; match = markers.exec(line)) {
 		const start = match.index;
@@ -379,6 +393,11 @@ function splitInline(line: string): InlineSegment[] {
 			if (!run) continue;
 			end = closing.lastIndex;
 		} else {
+			// Check before looking for a close: it may belong to a later formula.
+			if (IS_WINDOWS && opening.startsWith("\\") && start > cursor) {
+				separators ??= directorySeparators(line);
+				if (separators.has(start)) continue;
+			}
 			const closing = opening === "\\[" ? "\\]" : opening === "\\(" ? "\\)" : opening;
 			if (opening === "$" && /^\s/.test(line.slice(bodyStart))) continue;
 			const close = findMathClose(line, closing, bodyStart);

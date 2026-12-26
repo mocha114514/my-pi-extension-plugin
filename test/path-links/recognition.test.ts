@@ -11,6 +11,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
+import { installPathLinkInteraction } from "../../mpep/path-links/interaction.ts";
 import {
 	collapseLineVisual,
 	decodePathHref,
@@ -115,6 +116,92 @@ test("recognition: commands, arithmetic and dates are not file targets", () => {
 	assert.deepEqual(spans(`2026/12/25 ${source} --out=./dist/a.js`), [source]);
 	unchanged(windows ? "/tmp/项目/图.png" : "D:\\项目\\图.png");
 });
+
+for (const directory of ["[id]", "(group)"]) {
+	const root = windows ? "C:\\app" : "/app";
+	const route = (base: string, leaf: string) => [base, directory, leaf].join(windows ? "\\" : "/");
+	const file = route(root, "page.tsx");
+	const after = "src/after.ts";
+
+	test(`recognition: ${directory} keeps the existing file, prefix and quoting rules`, () => {
+		const relative = route("src", "page.tsx");
+		for (const path of [file, relative, `${relative}:12`, route(".", "README"), route("..", "README")]) {
+			assert.deepEqual(spans(path), [path]);
+		}
+		assert.deepEqual(spans(`"${file}" then ${relative}`), [file, relative]);
+		const picture = route(root + " files", "my image.png");
+		assert.deepEqual(spans(picture, "absolute-images"), [picture]);
+		for (const [left, right] of [['"', '"'], ["'", "'"], ["“", "”"]]) {
+			const line = `see ${left}${picture}${right} then ${after}`;
+			assert.deepEqual(spans(line), [picture, after]);
+			assert.deepEqual(spans(line, "absolute-images"), [picture]);
+		}
+		unchanged(route("word", "branch"));
+		unchanged(`"${route("word", "branch")}"`);
+		unchanged(`--out="${file}"`);
+	});
+
+	test(`recognition: ${directory} cannot consume a later formula or expose its contents`, () => {
+		const [open, close] = directory === "[id]" ? ["\\[", "\\]"] : ["\\(", "\\)"];
+		const pending = `${open}x + src/hidden.ts`;
+		const formula = pending + close;
+		unchanged(`math ${pending}`);
+		unchanged(`math ${formula}`);
+		unchanged(`math ${open}${file}${close}`);
+		unchanged(`math \\${directory}\\page.tsx ${after}`);
+		assert.deepEqual(spans(`${file} ${pending}`), [file]);
+		assert.deepEqual(spans(`${file} ${formula} then ${after}`), [file, after]);
+		assert.deepEqual(spans(`${formula} then ${file}`), [file]);
+	});
+
+	test(`recognition: ${directory} preserves escapes, explicit links, code and forward slashes`, () => {
+		unchanged(`word\\${directory} ${after}`);
+		for (const literal of [`word\\\\${directory}`, `[user](<${file}>)`]) {
+			assert.equal(transformPathMarkdown(`${literal} ${after}`), `${literal} ${transformPathMarkdown(after)}`);
+		}
+		const forward = `src/${directory}/page.tsx`;
+		assert.deepEqual(spans(`${forward} \`${file}\` ${after}`), [forward, file, after]);
+		const block = `\`\`\`ts\n${file}\n\`\`\``;
+		assert.equal(transformPathMarkdown(block), block);
+	});
+
+	test(`recognition: Pi activates the whole ${directory} file and an independent following path`, t => {
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		t.after(resetCapabilitiesCache);
+		t.after(installMarkdownLinkColor({ fullscreen: () => true }));
+		// Pi handles OSC 8 hit testing. Both activation routes terminate in memory.
+		const terminal = new MemoryTerminal(100, 4);
+		const opened: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			openUrl: href => opened.push(decodePathHref(href) ?? href),
+			copyOnSelect: false,
+			copySelection: async () => false,
+		});
+		const interaction = installPathLinkInteraction({
+			theme: pathTheme,
+			cwd: () => windows ? "D:/synthetic" : "/synthetic",
+			openPath: async path => { opened.push(path); },
+		});
+		t.after(() => {
+			interaction.dispose();
+			tui.stop({ preserveScreen: true });
+		});
+		tui.setLayoutRoot(new Markdown(`${file} then ${after}`, 0, 0, theme, undefined, {
+			transform: text => transformPathMarkdown(text),
+		}));
+		assert.ok(interaction.attach(tui));
+		tui.start();
+		tui.renderNow();
+		const row = tui.getScreenLines()[0]!;
+		const second = stripTerminalSequences(row).indexOf("after.ts");
+		assert.ok(second > 0);
+		terminal.click(0, 0);
+		terminal.click(second, 0);
+		assert.deepEqual(opened, [file, windows ? "D:\\synthetic\\src\\after.ts" : "/synthetic/src/after.ts"]);
+		assert.equal(decodePathHref(getOsc8LinkAtColumn(row, 0)), file);
+		assert.equal(decodePathHref(getOsc8LinkAtColumn(row, second)), after);
+	});
+}
 
 test("recognition: retain each location spelling and strip it only from the open target", (t) => {
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
