@@ -40,7 +40,9 @@ export class AskDelivery {
 	private readonly live = new Map<string, symbol>();
 	private readonly projected = new Set<string>();
 	private readonly awaitingStart = new Map<string, object>();
-	private readonly withdrawn = new Map<string, Pick<ChildAsk, "source" | "taskId">>();
+	private readonly withdrawn = new Map<string, {
+		source: string; taskId: string; ticket: object; started: boolean;
+	}>();
 	private probe?: ReturnType<typeof setTimeout>;
 	private handoff?: CompactionRequest;
 	private compacting = false;
@@ -98,7 +100,16 @@ export class AskDelivery {
 	/** A stale steer cannot be removed individually from Pi's FIFO. Redact
 	 * before Pi persists it on the wrong branch, and omit the empty marker. */
 	guardAnswer(message: Message) {
-		if (message.role !== "custom" || message.customType !== ANSWERS) return;
+		if (message.role !== "custom") return;
+		if (message.customType === CHILD_NOTICE) {
+			// Pi 1.11 preserves the FIFO details object through message_end,
+			// before appending the entry. Never redact a copy or an older delivery.
+			const id = childId(message);
+			if (!id || this.withdrawn.get(id)?.ticket !== message.details || !this.isWithdrawn(message)) return;
+			this.withdrawn.delete(id);
+			return { message: { ...message, customType: DISCARDED, content: [], details: undefined } };
+		}
+		if (message.customType !== ANSWERS) return;
 		const id = confirmationId(message.details);
 		if (!id) return;
 		this.syncLocal();
@@ -147,7 +158,9 @@ export class AskDelivery {
 		this.steers.delete(id);
 		// Pi cannot remove one steer from its FIFO. Only suppress a revoked
 		// notice that had been sent but had not yet reached message_start.
-		if (this.awaitingStart.delete(id) && cancelled) this.withdrawn.set(id, { source, taskId });
+		const ticket = this.awaitingStart.get(id);
+		this.awaitingStart.delete(id);
+		if (ticket && cancelled) this.withdrawn.set(id, { source, taskId, ticket, started: false });
 		if (!this.held.size) this.stopProbe();
 	}
 
@@ -256,16 +269,20 @@ export class AskDelivery {
 		if (message.role === "user") return this.steers.observeStart(message);
 		if (message.role !== "custom") return;
 		const id = childId(message);
-		if (id && this.awaitingStart.get(id) === message.details) this.awaitingStart.delete(id);
+		if (id) {
+			if (this.awaitingStart.get(id) === message.details) this.awaitingStart.delete(id);
+			const revoked = this.withdrawn.get(id);
+			if (revoked && revoked.ticket === message.details) revoked.started = true;
+		}
 		this.steers.observeStart(message, message.details);
 	}
 
 	private isWithdrawn(message: Message): boolean {
 		const id = childId(message);
 		const route = id && this.withdrawn.get(id);
-		if (!route || message.role !== "custom") return false;
-		// Context is cloned. Match the original routing tuple, never question
-		// text, a user message, or another plugin's custom details.
+		// Context is cloned. Only match its route while the revoked ticket
+		// is in progress, never while it is still queued behind other messages.
+		if (!route || !route.started || message.role !== "custom") return false;
 		const details = message.details as Partial<ChildAsk>;
 		return details.source === route.source && details.taskId === route.taskId;
 	}
