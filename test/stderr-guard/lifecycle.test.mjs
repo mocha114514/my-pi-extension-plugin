@@ -10,6 +10,7 @@ import { createJiti } from "jiti";
 process.env.PI_CODING_AGENT_DIR = join(import.meta.dirname, randomUUID());
 process.env.PI_OFFLINE = "1";
 const pi = await import("@earendil-works/pi-coding-agent");
+const ai = await import("@earendil-works/pi-ai");
 const { Agent } = await import("@earendil-works/pi-agent-core");
 const tuiLib = await import("@earendil-works/pi-tui");
 const { createInteractiveTuiReference } = await import(new URL(
@@ -20,7 +21,20 @@ const { createInteractiveTuiReference } = await import(new URL(
 // fake clock and writer. Never replace the host process's write method.
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const scripts = new Map();
-function fixture() {
+function fixture({ sdkCleanup = true } = {}) {
+	// Observe registrations without replacing Pi's real disposal broadcast.
+	// An empty module exercises the original passive paths on older hosts.
+	const cleanups = new Set();
+	const resources = sdkCleanup ? {
+		registerSessionResourceCleanup(callback) {
+			const unregister = ai.registerSessionResourceCleanup(callback);
+			cleanups.add(callback);
+			return () => {
+				cleanups.delete(callback);
+				unregister();
+			};
+		},
+	} : {};
 	const forwarded = [];
 	function original(...args) {
 		forwarded.push({ receiver: this, args });
@@ -43,6 +57,7 @@ function fixture() {
 	let enabled = true;
 	const modules = new Map([
 		["node:string_decoder", decoder],
+		["@earendil-works/pi-ai", resources],
 		["@earendil-works/pi-tui", tuiLib],
 		["@earendil-works/pi-coding-agent", { copyToClipboard: assert.fail }],
 		["../manager/preferences.ts", { isPluginEnabled: () => enabled }],
@@ -72,7 +87,7 @@ function fixture() {
 		});
 		return { path: "<synthetic>", handlers, commands, tools: new Map(), flags: new Map(), shortcuts: new Map() };
 	}
-	return { factory, stderr, original, forwarded, timers };
+	return { factory, stderr, original, forwarded, timers, cleanups };
 }
 
 // Exercise Pi's widget replacement and disposal without starting a terminal.
@@ -128,9 +143,9 @@ function makeSession(extension, { cwd, modelRuntime }, options = {}) {
 	});
 }
 
-async function start(t, extension, view = screen()) {
+async function start(t, extension, view = screen(), sessionManager) {
 	const services = { cwd: "/synthetic", modelRuntime: { settleCredentialWrites: async () => {} } };
-	const session = makeSession(extension, services);
+	const session = makeSession(extension, services, { sessionManager });
 	const host = new pi.AgentSessionRuntime(session, services, async options => ({
 		session: makeSession(extension, services, options), services, diagnostics: [],
 	}));
@@ -144,7 +159,7 @@ async function start(t, extension, view = screen()) {
 	const bind = (target, mode = "tui") => host.session.bindExtensions({ mode, uiContext: target.ui });
 	await bind(view);
 	return {
-		view, bind, close,
+		view, bind, close, host,
 		direct() { closed = true; host.session.dispose(); },
 		open: () => extension.commands.get("m-stderr").handler("", host.session.extensionRunner.createContext()),
 		next() {
@@ -385,8 +400,73 @@ test("rebind resets history and ignores delayed widget factories and disposal", 
 	assert.equal(next.modal(), undefined);
 });
 
+test("silent SDK disposal restores stderr synchronously without another write or UI event", async t => {
+	const { factory, stderr, original, cleanups, forwarded } = fixture();
+	const a = await start(t, factory());
+	assert.notEqual(stderr.write, original);
+	a.view.calls.length = 0;
+	a.direct();
+	assert.equal(stderr.write, original);
+	assert.equal(cleanups.size, 0);
+	assert.deepEqual(a.view.calls, []);
+	assert.deepEqual(forwarded, []);
+});
+
+test("CLI shutdown unregisters before invalidation and restores the preceding wrapper", async t => {
+	const { factory, stderr, original, cleanups } = fixture();
+	const earlier = function (...args) { return original.apply(this, args); };
+	stderr.write = earlier;
+	const a = await start(t, factory());
+	assert.notEqual(stderr.write, earlier);
+	assert.equal(cleanups.size, 1);
+	let checked = false;
+	a.host.setBeforeSessionInvalidate(() => {
+		assert.equal(stderr.write, earlier);
+		assert.equal(cleanups.size, 0);
+		checked = true;
+	});
+	await a.close();
+	assert.ok(checked);
+});
+
+test("disposing a namesake cannot release the live owner or its replacement binding", async t => {
+	const { factory, stderr, original, cleanups, timers } = fixture();
+	const extension = factory();
+	const id = randomUUID();
+	const create = () => start(t, extension, screen(), pi.SessionManager.inMemory("/synthetic", { id }));
+	const a = await create();
+	const b = await create();
+	const patch = stderr.write;
+	stderr.write("live\n");
+	const toast = b.view.toast();
+	assert.ok(toast);
+	a.direct();
+	assert.equal(stderr.write, patch);
+	assert.equal(b.view.toast(), toast);
+	assert.equal(cleanups.size, 1);
+
+	const next = screen();
+	await b.bind(next);
+	assert.equal(cleanups.size, 1);
+	const rebound = stderr.write;
+	b.view.clear();
+	for (const cleanup of cleanups) cleanup();
+	assert.equal(stderr.write, rebound);
+	assert.equal(timers.size, 0);
+	stderr.write("rebound\n");
+	assert.ok(next.toast());
+	// Pi broadcasts the manager's current ID, even if it changed after binding.
+	b.host.session.sessionManager.newSession({ id: randomUUID() });
+	next.calls.length = 0;
+	b.direct();
+	assert.equal(stderr.write, original);
+	assert.equal(cleanups.size, 0);
+	assert.equal(timers.size, 0);
+	assert.deepEqual(next.calls, []);
+});
+
 test("disabled loads leave live owners alone; direct dispose forwards the first write once", async t => {
-	const { factory, stderr, original, forwarded, timers } = fixture();
+	const { factory, stderr, original, forwarded, timers } = fixture({ sdkCleanup: false });
 	const a = await start(t, factory());
 	const disabled = await start(t, factory(false));
 	assert.equal(disabled.view.widget(), undefined);
@@ -394,6 +474,7 @@ test("disabled loads leave live owners alone; direct dispose forwards the first 
 	assert.equal(stderr.write("active\n"), true);
 	await a.open();
 	a.direct();
+	assert.notEqual(stderr.write, original);
 	a.view.calls.length = 0;
 	await start(t, factory(false));
 	let count = 0;
@@ -414,7 +495,7 @@ test("disabled loads leave live owners alone; direct dispose forwards the first 
 
 for (const trigger of ["timer", "click", "render"]) {
 	test(`direct disposal detected by ${trigger} without touching the stale UI`, async t => {
-		const { factory, stderr, original, timers } = fixture();
+		const { factory, stderr, original, timers } = fixture({ sdkCleanup: false });
 		const a = await start(t, factory());
 		stderr.write("fixture\n");
 		const toast = a.view.toast();
@@ -425,6 +506,7 @@ for (const trigger of ["timer", "click", "render"]) {
 		if (trigger === "render") await a.open();
 		const modal = a.view.modal();
 		a.direct();
+		assert.notEqual(stderr.write, original);
 		a.view.calls.length = 0;
 		if (trigger === "timer") timer.callback();
 		if (trigger === "click") toast.handleMouse(click);
@@ -460,12 +542,18 @@ test("takeover after direct disposal does not touch the old UI or let its widget
 });
 
 test("a retained wrapper preserves backpressure and never retries a throwing writer callback", async t => {
-	const { factory, stderr, forwarded } = fixture();
+	const { factory, stderr, forwarded, timers, cleanups } = fixture();
 	const a = await start(t, factory());
+	stderr.write("unread\n");
+	assert.equal(timers.size, 1);
 	const guarded = stderr.write;
 	const later = function (...args) { return guarded.apply(this, args); };
 	stderr.write = later;
+	a.view.calls.length = 0;
 	a.direct();
+	assert.equal(stderr.write, later);
+	assert.equal(timers.size, 0);
+	assert.equal(cleanups.size, 0);
 	assert.equal(stderr.write("\x07"), false);
 	assert.equal(stderr.write, later);
 	assert.equal(stderr.write("pass"), false);

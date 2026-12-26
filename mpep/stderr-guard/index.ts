@@ -1,6 +1,7 @@
 // Stderr Guard: Intercepts raw stderr writes to prevent TUI tearing,
 // displays top-right transient toast alerts, and provides a scrollable log modal.
 
+import * as ai from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
@@ -44,6 +45,7 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 
 		let uninstall: (() => void) | undefined;
+		let unregisterCleanup: (() => void) | undefined;
 		const owner: OverlayOwner = {
 			// A normal rebind can still hide its own handles; an invalid runner cannot.
 			isRunnerActive: () => runnerOf(ctx) === runner,
@@ -61,6 +63,7 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 			if (!binding.release) return;
 			binding.release = undefined;
 			binding.open = undefined;
+			unregisterCleanup?.();
 			uninstall?.();
 			owner.modal?.dispose();
 		};
@@ -75,6 +78,16 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 			const getTheme = () => ui.theme;
 			binding.open = () => showStderrModal(tui, buffer, getTheme, owner);
 			uninstall = installStderrInterceptor(() => tui, buffer, getTheme, undefined, owner);
+			// Direct SDK disposal skips session_shutdown. Pi invalidates the runner
+			// before broadcasting the manager's current ID, which live runners can share.
+			const manager = ctx.sessionManager;
+			unregisterCleanup = ai.registerSessionResourceCleanup?.(id => {
+				if (bindings.get(runner) !== binding) return;
+				if (id !== undefined && id !== manager.getSessionId()) return;
+				if (runnerOf(ctx) !== undefined) return;
+				bindings.delete(runner);
+				release();
+			});
 			reclaimStaleOverlays(tui, owner);
 			return { ...empty, dispose: release };
 		}, { placement: "belowEditor" });
