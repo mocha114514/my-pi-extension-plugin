@@ -74,24 +74,16 @@ function shortModel(model: string | undefined): string {
 }
 
 class SubagentOverlay implements Component {
-	private scrollOffset: number;
+	private scrollOffset = 0;
 
 	constructor(
-		private readonly tui: TUI,
 		private readonly ctx: ExtensionContext,
 		private readonly pool: InstancePool,
-		/** Content rows this instance may use: shrunk when the space above the
-		 * indicator is tight, so the panel never covers what it anchors to. */
-		private readonly viewportCap: number = MAX_VIEWPORT_ROWS,
-		/** Layout shifts can move the indicator under the panel; a click anywhere
-		 * on the panel is the always-available escape hatch (pi's mouse dispatcher
-		 * does not route clicks on overlay area to components underneath). */
+		private readonly viewportCap: number,
+		/** A layout shift can put the indicator under the panel, so clicking
+		 * anywhere on the panel must still close it. */
 		private readonly onClose: () => void,
-		initialScrollOffset = 0,
-		private readonly onScroll?: (offset: number) => void,
-	) {
-		this.scrollOffset = Math.max(0, initialScrollOffset);
-	}
+	) {}
 
 	invalidate(): void {}
 
@@ -104,7 +96,6 @@ class SubagentOverlay implements Component {
 		const maxOffset = Math.max(0, this.pool.list().length - this.viewportCap);
 		// wheelDelta is in logical lines; negative scrolls up.
 		this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset + event.wheelDelta));
-		this.onScroll?.(this.scrollOffset);
 		return { handled: true };
 	}
 
@@ -115,7 +106,6 @@ class SubagentOverlay implements Component {
 		const maxOffset = Math.max(0, items.length - this.viewportCap);
 		if (this.scrollOffset > maxOffset) {
 			this.scrollOffset = maxOffset;
-			this.onScroll?.(this.scrollOffset);
 		}
 
 		const title = ` ${t("subagent.overlayTitle")} (${items.length}) `;
@@ -221,65 +211,27 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 
 	let tui: TUI | undefined;
 	let overlayHandle: OverlayHandle | undefined;
-	let overlayAnchorRow: number | undefined;
-	let overlayScrollOffset = 0;
-
-	// Request a generous allocation so wide terminals actually get a wide
-	// panel; the component renders within whatever width it is given.
-	const overlayWidth = () => Math.max(1, Math.min((tui?.terminal.columns ?? 100) - 2, 120));
 
 	const closeOverlay = () => {
 		overlayHandle?.hide();
 		overlayHandle = undefined;
 	};
-	const openOverlay = (anchorRow?: number) => {
-		if (!tui || pool.list().length === 0) return;
-		overlayAnchorRow = anchorRow;
-		if (anchorRow !== undefined) {
-			// Upward expansion: bottom border sits directly above the indicator
-			// row, so the indicator reads as the panel's lower edge. The viewport
-			// shrinks to the space actually available above; if even one content
-			// row does not fit, fall back to the legacy downward anchor rather
-			// than covering the indicator (which is also the close button).
-			const cap = Math.min(MAX_VIEWPORT_ROWS, anchorRow - 2);
-			if (cap >= 1) {
-				const height = Math.min(pool.list().length, cap) + 2;
-				overlayHandle = tui.showOverlay(
-					new SubagentOverlay(tui, ctx, pool, cap, closeOverlay, overlayScrollOffset, (o) => {
-						overlayScrollOffset = o;
-					}),
-					{
-						row: Math.max(0, anchorRow - height),
-						col: 1,
-						width: overlayWidth(),
-						maxHeight: MAX_VIEWPORT_ROWS + 2,
-						nonCapturing: true,
-					},
-				);
-				return;
-			}
-		}
-		// No click coordinates or no room above: legacy anchor.
-		overlayHandle = tui.showOverlay(
-			new SubagentOverlay(tui, ctx, pool, undefined, closeOverlay, overlayScrollOffset, (o) => {
-				overlayScrollOffset = o;
-			}),
-			{
-				anchor: "bottom-left",
-				margin: 1,
-				width: overlayWidth(),
-				maxHeight: MAX_VIEWPORT_ROWS + 2,
-				nonCapturing: true,
-			},
-		);
-	};
 	const toggleOverlay = (anchorRow?: number) => {
-		if (overlayHandle) {
-			closeOverlay();
-		} else {
-			overlayScrollOffset = 0;
-			openOverlay(anchorRow);
-		}
+		if (overlayHandle) return closeOverlay();
+		if (!tui || pool.list().length === 0) return;
+
+		// Pin the bottom edge just above the indicator. Pi recomputes the top
+		// from the rendered height, so adding or removing rows needs no remount.
+		// Fall back to the terminal corner if even one framed row cannot fit.
+		const above = anchorRow !== undefined && anchorRow >= 3;
+		const cap = above ? Math.min(MAX_VIEWPORT_ROWS, anchorRow - 2) : MAX_VIEWPORT_ROWS;
+		overlayHandle = tui.showOverlay(new SubagentOverlay(ctx, pool, cap, closeOverlay), {
+			anchor: "bottom-left",
+			margin: above ? { left: 1, bottom: tui.terminal.rows - anchorRow } : 1,
+			width: Math.max(1, Math.min(tui.terminal.columns - 2, 120)),
+			maxHeight: cap + 2,
+			nonCapturing: true,
+		});
 	};
 
 	const indicatorSlot = setEditorStatusSlot(ctx.ui, "left", (tuiInstance) => {
@@ -287,16 +239,10 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 		return new SubagentIndicator(ctx, pool, toggleOverlay);
 	});
 
-	// Live refresh; auto-close the overlay when the last instance goes away.
-	// While open, re-anchor on pool changes so the bottom edge stays glued to
-	// the indicator even when the item count (and thus height) changes.
+	// Reopening even a non-capturing panel would paint it over newer dialogs
+	// without moving keyboard focus. Keep the original layer and scroll state.
 	const refresh = () => {
-		if (pool.list().length === 0) {
-			closeOverlay();
-		} else if (overlayHandle && overlayAnchorRow !== undefined) {
-			closeOverlay();
-			openOverlay(overlayAnchorRow);
-		}
+		if (pool.list().length === 0) closeOverlay();
 		tui?.requestRender();
 	};
 	const unsubscribe = pool.onChange(refresh);

@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import {
+	stripTerminalSequences, TuiAltScreen, visibleWidth,
+	type Component, type OverlayOptions, type Terminal, type TUI, type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
 import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
 import {
 	aggregateUsage, extractFinalText, renderSubagentResult, terminalStopError, terminalStopReason,
@@ -109,7 +112,7 @@ test("indicator and overlay display pool transitions ahead of committed status",
 	let overlay: Component | undefined;
 	let renders = 0;
 	const tui = {
-		terminal: { columns: 30 },
+		terminal: { columns: 30, rows: 24 },
 		requestRender: () => { renders++; },
 		showOverlay: (component: Component, options: { width: number }) => {
 			assert.ok(options.width <= 30, "do not ask for a panel wider than the terminal");
@@ -153,6 +156,98 @@ test("indicator and overlay display pool transitions ahead of committed status",
 		poolChange?.();
 		assert.deepEqual(indicator?.render(80), []);
 		assert.equal(overlay, undefined);
+	} finally {
+		widget.dispose();
+	}
+});
+
+// Drive Pi's real layout and compositing without starting a terminal or an input loop.
+class OverlayScreen extends TuiAltScreen {
+	statusPanel?: Component;
+
+	override requestRender(): void {}
+
+	override showOverlay(component: Component, options?: OverlayOptions) {
+		if (options?.nonCapturing) this.statusPanel = component;
+		return super.showOverlay(component, options);
+	}
+
+	frame(): string[] {
+		const { columns, rows } = this.terminal;
+		return this.compositeOverlays([], columns, rows).map(line => stripTerminalSequences(line));
+	}
+}
+
+test("pool refresh preserves dialog visibility, panel anchoring and scroll position", () => {
+	const terminal: Partial<Terminal> = { columns: 80, rows: 24, hideCursor() {}, write() {} };
+	const tui = new OverlayScreen(terminal as Terminal);
+	const originalFocus = tui.getFocusedComponent();
+	let indicator!: Component;
+	const ctx = {
+		mode: "tui", hasUI: true, ui: {
+			theme,
+			setWidget(_key: string, create?: (host: TUI) => Component) {
+				if (create) indicator = create(tui);
+			},
+		},
+	} as unknown as ExtensionContext;
+	const items = Array.from({ length: 10 }, (_, index) => ({
+		meta: { id: `worker-${index}`, status: "running" },
+	}) as Instance);
+	let count = 1;
+	let changed!: () => void;
+	const pool = {
+		list: () => items.slice(0, count),
+		listTransition: () => undefined,
+		onChange(listener: () => void) {
+			changed = listener;
+			return () => {};
+		},
+	} as unknown as InstancePool;
+	const click: TuiMouseEvent = {
+		type: "click", button: "left", x: 2, y: 0, screenX: 2, screenY: 18,
+		width: 80, height: 1, shift: false, alt: false, ctrl: false,
+	};
+	const widget = installSubagentWidget(ctx, pool);
+	try {
+		indicator.render(80);
+		assert.ok(indicator.handleMouse?.(click)?.handled);
+		assert.match(tui.frame()[16], /worker-0.*running/);
+		assert.equal(tui.getFocusedComponent(), originalFocus);
+
+		// A non-capturing overlay can mask both choices without taking keyboard focus.
+		const dialog = tui.showOverlay({
+			render: () => ["CHOICE-A", "CHOICE-B"],
+			invalidate() {},
+		}, { row: 15, col: 1, width: 78 });
+		const checkDialog = () => {
+			const frame = tui.frame();
+			assert.ok(dialog.isFocused());
+			assert.match(frame[15], /CHOICE-A/);
+			assert.match(frame[16], /CHOICE-B/);
+		};
+		checkDialog();
+		items[0].meta.status = "kept";
+		changed();
+		checkDialog();
+		count = items.length;
+		changed();
+		checkDialog();
+		dialog.hide();
+		assert.equal(tui.getFocusedComponent(), originalFocus);
+
+		assert.match(tui.frame()[9], /worker-0.*kept/);
+		tui.statusPanel?.handleMouse?.({ ...click, type: "wheel", wheelDelta: 2 });
+		widget.refresh();
+		assert.match(tui.frame()[16], /worker-9/);
+		count = 2;
+		changed();
+		const smaller = tui.frame();
+		assert.match(smaller[15], /worker-0.*kept/);
+		assert.match(smaller[16], /worker-1/);
+		assert.equal(smaller[18].trim(), "");
+		indicator.handleMouse?.(click);
+		assert.equal(tui.hasOverlay(), false);
 	} finally {
 		widget.dispose();
 	}
