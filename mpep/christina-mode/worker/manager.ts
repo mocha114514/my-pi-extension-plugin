@@ -536,7 +536,10 @@ export class ChristinaWorkerManager {
 			}
 			// Startup is already committed. A caller losing interest after spawn
 			// must not leave a half-negotiated client usable as a legacy one.
-			if (owner) await client.negotiateReports(owner, this.generationAbort.signal);
+			if (owner) {
+				await client.negotiateReports(owner, this.generationAbort.signal,
+					taking => this.allowReportHandoff(client, taking));
+			}
 			this.startingClient = undefined;
 			await this.refreshStateFromRpc(client);
 			if (this.disposed || expectedGen !== this.generation || this.client !== client) {
@@ -881,11 +884,24 @@ export class ChristinaWorkerManager {
 		}
 	}
 
-	private locallyIdle(): boolean {
+	/** The mutation queue reserves synchronously. Sample it at each step,
+	 * never hold its head while waiting for a pipe receipt. A custom take
+	 * follows agent_start, so only that step may see the new running turn. */
+	private allowReportHandoff(client: ChristinaRpcClient, taking: boolean): boolean {
+		this.assertAcceptingWork();
+		this.assertDispatchAllowed();
+		if (!this.backgroundRpcAllowed(client) || this.activity.checkingCompactionQueue ||
+			this.activity.compactionQueueWarning || this.activity.sawAgentEnd || this.interruption.phase) return false;
+		const started = taking && this.status === "running";
+		return (started || !this.navigationBusy()) && this.locallyIdle(started);
+	}
+
+	private locallyIdle(allowStartedTurn = false): boolean {
 		return !this.navigation && !(this.interruption?.phase && this.client?.alive) &&
 			!this.startupPromise && !this.activeShutdownPromise && !this.retiringClient &&
 			!this.mutations.size && !this.activeRequests && !this.prompt.inflight && !this.compaction.pending &&
-			!this.activity.settlementPending && !this.activity.activeTools.size && this.activity.runStartedAt === undefined && !this.hasPendingApprovals &&
+			!this.activity.settlementPending && !this.activity.activeTools.size &&
+			(allowStartedTurn || this.activity.runStartedAt === undefined) && !this.hasPendingApprovals &&
 			!this.activity.hasPendingAnswers && !this.client?.hasOutstandingRemoteCommands();
 	}
 

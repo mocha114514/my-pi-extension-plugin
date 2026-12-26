@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { ReportInbox } from "../../storage/report-handoff.ts";
+import type { ReportInbox, ReportSettlement } from "../../storage/report-handoff.ts";
 import type { ReportIdentity, TerminalReport } from "../../storage/report-mailbox.ts";
+import { ContinuationDesk, type HandoffChannel } from "./continuation.ts";
 import {
+	HANDOFF_COMMAND, HANDOFF_NOTICE, REPORT_HANDOFF, REPORT_UUID, type HandoffRequest,
 	openFrame, protect, reportBindingKey, reportOrigin, REPORT_ORIGIN, REPORT_PROBE, REPORT_PROMPT,
 	type ReportAnswer, type ReportHello, type ReportOrigin, type ReportOwner, type ReportReady, type ReportReceipt,
 } from "./protocol.ts";
-
-const TASK_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 /** Only a fresh, committed claim may advance live activity. Notification
  * remains deferred until the existing task handoff or idle confirmation. */
@@ -34,9 +34,18 @@ export interface ReportDispatchOwner extends ReportOwner {
 export class ReportDispatch {
 	readonly #hello: ReportHello;
 	#key: Buffer;
-	readonly #pending = new Map<string, { identity: ReportIdentity; branch?: () => boolean }>();
+	readonly #pending = new Map<string, { identity: ReportIdentity; branch?: () => boolean; witness?: ReportSettlement }>();
 	#origins = false;
-	#origin?: { value: ReportOrigin; branch: () => boolean; settled: boolean };
+	#handoff = false;
+	#turn = 0;
+	#desk?: ContinuationDesk;
+	#origin?: {
+		value: ReportOrigin;
+		branch: () => boolean;
+		reportId: string;
+		settled: boolean;
+		witness?: ReportSettlement;
+	};
 	#phase: "opening" | "proved" | "active" | "invalid" = "opening";
 	#task?: string;
 	#starting?: string;
@@ -48,18 +57,20 @@ export class ReportDispatch {
 		instanceId: string,
 		launch: Buffer,
 		private readonly current: () => boolean,
+		private readonly channel?: HandoffChannel,
 	) {
 		const { workerId, mainSessionId, sessionId, storageKey } = owner;
 		this.#hello = { workerId, mainSessionId, sessionId, storageKey, instanceId, challenge: randomUUID(), archive: owner.archive };
 		if (owner.archive && owner.captureOriginBranch && owner.attached && owner.receiveReport) {
 			this.#hello.origin = REPORT_ORIGIN;
+			if (channel && typeof owner.inbox.registerLive === "function") this.#hello.handoff = REPORT_HANDOFF;
 		}
 		this.#key = reportBindingKey(launch, this.#hello);
 	}
 
 	private check(dispatch = false) {
 		if (this.#phase === "invalid" || !this.current() || !this.owner.current()) {
-			this.#phase = "invalid";
+			this.invalidate();
 			throw new Error("Worker report binding changed.");
 		}
 		if (dispatch && this.owner.attached?.() === false) throw new Error("Worker report foreground is detached.");
@@ -86,6 +97,60 @@ export class ReportDispatch {
 
 	get supportsOrigins(): boolean { return this.#phase === "active" && this.#origins; }
 
+	get supportsHandoff(): boolean { return this.supportsOrigins && this.#handoff; }
+
+	private openDesk() {
+		const channel = this.channel!;
+		return new ContinuationDesk({
+			inbox: this.owner.inbox,
+			eligible: (batch, taking, accepted) => {
+				const origin = this.#origin;
+				if (!origin || this.#pending.size || this.#starting) return false;
+				try { if (!channel.ready(taking)) return false; }
+				catch { return false; }
+				const state = this.matchOrigin(batch.origin);
+				return accepted !== undefined
+					? state === "active" && origin.reportId === accepted && this.#task === accepted && !origin.witness?.boundary
+					: state === "settled" && origin.reportId === batch.previous && origin.witness?.boundary === "settled";
+			},
+			accept: (identity, witness) => {
+				// The task survives. Its old settlement does not. Only a real
+				// continuation take can replace the active report cursor.
+				const origin = this.#origin!;
+				origin.witness?.dispose();
+				origin.reportId = identity.reportId;
+				origin.witness = witness;
+				origin.settled = false;
+				this.#active = identity;
+				this.#task = identity.reportId;
+			},
+			send: reply => {
+				let frame: string;
+				try { frame = protect(this.#key, "handoff:down", reply); }
+				catch { return "unwritten"; }
+				return channel.write(JSON.stringify({ type: HANDOFF_COMMAND, frame }) + "\n");
+			},
+		});
+	}
+
+	private retireOrigin() {
+		this.#desk?.dispose();
+		this.#desk = undefined;
+		this.#origin?.witness?.dispose();
+		this.#origin = undefined;
+	}
+
+	private forget(id: string) {
+		this.#pending.get(id)?.witness?.dispose();
+		this.#pending.delete(id);
+		if (id === this.#starting) this.#starting = undefined;
+	}
+
+	private retireBinding() {
+		this.retireOrigin();
+		for (const id of this.#pending.keys()) this.forget(id);
+	}
+
 	/** Match both independently held selectors. The ordinary task cursor can
 	 * disappear at started(B); only taken(B) displaces the logical origin.
 	 * A detached foreground retains its evidence but cannot use it. */
@@ -99,12 +164,20 @@ export class ReportDispatch {
 			value.sessionId !== expected.sessionId) return;
 		try {
 			this.check();
-			if (!this.owner.attached?.() || !origin.branch()) return;
-			return origin.settled ? "settled" : "active";
+			if (!this.owner.attached?.()) return;
+			if (!origin.branch()) {
+				if (this.#handoff) this.retireOrigin();
+				return;
+			}
+			const settled = this.#handoff ? origin.witness?.boundary === "settled" : origin.settled;
+			return settled ? "settled" : "active";
 		} catch { return; }
 	}
 
-	invalidate() { this.#phase = "invalid"; this.#origin = undefined; }
+	invalidate() {
+		this.#phase = "invalid";
+		this.retireBinding();
+	}
 
 	/** A new ordinary preflight is negative evidence only: the old task
 	 * can no longer update the next run, even if that run's take is lost.
@@ -112,7 +185,7 @@ export class ReportDispatch {
 	 * Neither this ACK nor a missing take can cancel the durable ticket. */
 	started(id: string): void {
 		if (this.#phase !== "active" || !this.#pending.has(id)) return;
-		if (this.#starting) this.#pending.delete(this.#starting);
+		if (this.#starting && !this.#handoff) this.forget(this.#starting);
 		this.#starting = id;
 		if (this.#active) this.#previous = { identity: this.#active, boundary: "settled" };
 		this.#active = undefined;
@@ -137,7 +210,7 @@ export class ReportDispatch {
 					const { reportId } = target.identity;
 					// Closing R1 does not depend on retaining a usable branch proof.
 					if (this.#task === reportId) this.#task = undefined;
-					if (this.#origin?.value.firstReportId === reportId) this.#origin.settled = true;
+					if (this.#origin?.reportId === reportId) this.#origin.settled = true;
 				}
 				this.#previous = undefined;
 				if (cursor === "settled") this.#active = undefined;
@@ -158,11 +231,27 @@ export class ReportDispatch {
 			if (this.#phase !== "opening" || proof.ready !== true || proof.archive !== this.#hello.archive) throw new Error();
 			if (proof.origin !== undefined && (proof.origin !== REPORT_ORIGIN || !this.#hello.origin)) throw new Error();
 			this.#origins = proof.origin === REPORT_ORIGIN;
+			if (proof.handoff !== undefined && (!this.#origins || !this.#hello.handoff || proof.handoff !== REPORT_HANDOFF)) {
+				throw new Error();
+			}
+			this.#handoff = proof.handoff === REPORT_HANDOFF;
 			this.#phase = "proved";
-		} catch { this.#phase = "invalid"; }
+		} catch { this.invalidate(); }
 	}
 
 	receive(encoded: string) {
+		if (encoded.startsWith(HANDOFF_NOTICE)) {
+			// Late controls (including from a retired branch) are never ordinary
+			// receipts. They cannot invalidate the unrelated prompt reader.
+			try {
+				this.check();
+				if (this.supportsHandoff && this.#desk) {
+					const frame = openFrame(this.#key, "handoff:up", encoded.slice(HANDOFF_NOTICE.length));
+					this.#desk.receive(frame as HandoffRequest);
+				}
+			} catch { /* No fallback, cancellation or replay on unknown delivery. */ }
+			return;
+		}
 		try {
 			this.check();
 			const receipt = openFrame(this.#key, "receipt", encoded) as ReportReceipt;
@@ -172,35 +261,58 @@ export class ReportDispatch {
 				// of a prompt sealed before navigation. Unknown tickets stay on disk.
 				if (!receipt.challenge) throw new Error();
 				this.#key = reportBindingKey(this.#key, { ...this.#hello, challenge: receipt.challenge });
-				this.#origin = undefined;
+				this.retireBinding();
 				this.#task = undefined;
 				this.#starting = undefined;
 				this.#active = undefined;
 				this.#previous = undefined;
-				this.#pending.clear();
 				return;
 			}
 			const pending = this.#pending.get(receipt.id);
 			if (!pending) return; // Duplicate or already retired; never reopen a ticket.
-			const { identity, branch } = pending;
+			const { identity, branch, witness } = pending;
 			if (identity.reportId !== receipt.reportId) throw new Error();
 			if (receipt.kind === "taken") {
 				if (this.#origins) {
 					const { taskId } = receipt;
-					if (typeof taskId !== "string" || !TASK_ID.test(taskId) || taskId === identity.reportId) throw new Error();
-					this.#origin = branch ? { value: reportOrigin(identity, taskId), branch, settled: false } : undefined;
+					if (typeof taskId !== "string" || !REPORT_UUID.test(taskId) || taskId === identity.reportId) throw new Error();
+					if (this.#handoff) {
+						if (!Number.isSafeInteger(receipt.turn) || !receipt.turn || receipt.turn < 1) throw new Error();
+						if (receipt.turn <= this.#turn) return this.forget(receipt.id);
+						this.#turn = receipt.turn;
+						const drained = receipt.drainedThrough;
+						if (drained !== undefined && Number.isSafeInteger(drained)) {
+							// A lost take/withdrawal must not fence every later task.
+							// The worker explicitly attests an empty reservation set;
+							// never infer a take or a settlement from this watermark.
+							for (const id of this.#pending.keys()) {
+								if (id !== receipt.id && Number(id.slice(4)) <= drained) this.forget(id);
+							}
+						}
+					}
+					this.retireOrigin();
+					if (branch) {
+						this.#origin = { value: reportOrigin(identity, taskId), branch, reportId: identity.reportId, witness, settled: false };
+						if (this.#handoff) this.#desk = this.openDesk();
+						pending.witness = undefined; // Ownership moved to the exact take.
+					}
 				} else if (receipt.taskId !== undefined) throw new Error();
 				// A missing take for a previously started run must not move the
 				// cursor backwards if that old frame appears after this one.
-				if (this.#starting && this.#starting !== receipt.id) this.#pending.delete(this.#starting);
-				this.#starting = undefined;
-				if (this.#active) this.#previous = { identity: this.#active, boundary: "followUp" };
-				this.#active = identity;
-				this.#task = identity.reportId;
+				if (this.#starting && this.#starting !== receipt.id && !this.#handoff) this.forget(this.#starting);
+				if (this.#starting && this.#starting !== receipt.id) {
+					// A delayed take can prove origin without attaching an older
+					// report to the new run already fenced by started(B).
+					this.#previous = { identity, boundary: "settled" };
+				} else {
+					if (this.#active) this.#previous = { identity: this.#active, boundary: "followUp" };
+					this.#active = identity;
+					this.#task = identity.reportId;
+				}
 			} else if (receipt.kind === "unused" || receipt.kind === "withdrawn") this.owner.inbox.cancelUndispatched(identity);
 			else throw new Error();
-			this.#pending.delete(receipt.id);
-		} catch { this.#phase = "invalid"; }
+			this.forget(receipt.id);
+		} catch { this.invalidate(); }
 	}
 
 	/** Called only after the ordinary RPC guards, with the real request ID.
@@ -215,10 +327,13 @@ export class ReportDispatch {
 			throw new Error("The original report task is not active.");
 		}
 		const { workerId, sessionId, instanceId, storageKey, mainSessionId } = this.#hello;
-		const grant = resume === undefined ? this.owner.inbox.register({ workerId, sessionId, instanceId }) : undefined;
+		const binding = { workerId, sessionId, instanceId };
+		const live = resume === undefined && this.#handoff ? this.owner.inbox.registerLive(binding) : undefined;
+		const grant = resume !== undefined ? undefined : this.#handoff ? live!.grant : this.owner.inbox.register(binding);
 		const cancel = () => {
+			live?.witness.dispose();
+			this.forget(id);
 			if (grant) this.owner.inbox.cancelUndispatched(grant.identity);
-			this.#pending.delete(id);
 		};
 		try {
 			this.check(true);
@@ -233,7 +348,8 @@ export class ReportDispatch {
 					try { branch = this.owner.captureOriginBranch?.(); }
 					catch { /* Missing branch evidence cannot grant a continuation or break R1. */ }
 				}
-				this.#pending.set(id, { identity: grant.identity, branch });
+				this.#desk?.pause();
+				this.#pending.set(id, { identity: grant.identity, branch, witness: live?.witness });
 			}
 			return { line: JSON.stringify({ type: REPORT_PROMPT, id, frame }) + "\n", cancel };
 		} catch {

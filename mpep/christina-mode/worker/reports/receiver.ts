@@ -7,7 +7,9 @@ import { mailboxFile, reportIdentity, reportSlotPin, type ReportIdentity } from 
 import type { bindAskHandoff } from "../task-queue/ask-handoff.ts";
 import type { Admit } from "./admission.ts";
 import type { ReportAssignment, ReportEmissionPort } from "./emission.ts";
+import { WorkerContinuations } from "./continuation.ts";
 import {
+	HANDOFF_COMMAND, HANDOFF_NOTICE, REPORT_HANDOFF, type HandoffReply,
 	openFrame, protect, reportBindingKey, reportOrigin, REPORT_NOTICE, REPORT_ORIGIN, REPORT_PROBE, REPORT_PROMPT,
 	type ReportHello, type ReportInstruction, type ReportOrigin, type ReportReady, type ReportReceipt,
 } from "./protocol.ts";
@@ -59,7 +61,10 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		let currentId: string | undefined;
 		let sealing: ReportIdentity | undefined;
 		let sources: SourceReader | undefined;
-		let origin: { value: ReportOrigin; branch: () => boolean } | undefined;
+		let origin: { value: ReportOrigin; branch: () => boolean; reportId: string } | undefined;
+		let handoff: WorkerContinuations | undefined;
+		let turn = 0;
+		const ordinary = new Set<string>();
 		const children = new WeakMap<object, ReportOrigin>();
 		let parked = false;
 		let binding: { hello: ReportHello; key: Buffer; target: Activation } | undefined;
@@ -75,9 +80,49 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		// first await. Never infer its parent from the task at completion.
 		function remember(token: object) {
 			if (!origin || !active || parked || !current() || !origin.branch() ||
-				active.identity.reportId !== origin.value.firstReportId) return false;
+				active.identity.reportId !== origin.reportId) return false;
 			children.set(token, origin.value);
 			return true;
+		}
+
+		function readOrigin(guard: object) {
+			try {
+				if (!sources || !origin || !current() || !origin.branch()) return;
+				const child = sources.read(guard);
+				if (!child || children.get(child.token) !== origin.value) return;
+				return Object.freeze({ origin: origin.value, child, active: !!active });
+			} catch { return; }
+		}
+
+		function createHandoff() {
+			return new WorkerContinuations({
+				read: readOrigin,
+				previous: () => origin?.reportId,
+				ready: taking => current() && !active && !parked && !sealing && !ordinary.size &&
+					!holds.compaction() && !holds.answers?.unanswered && !ctx.hasPendingMessages() && (taking || ctx.isIdle()),
+				inspect(grant) {
+					const identity = reportIdentity(grant.identity);
+					if (!matches(identity) || grant.version !== 1 || typeof grant.key !== "string" || !/^[a-f0-9]{64}$/.test(grant.key) ||
+						grant.slotPin !== reportSlotPin(owner.slot, identity)) throw new Error("Invalid continuation binding.");
+					withReportFile(mailboxFile(owner.slot, identity), grant.filePin, false, (_fd, size) => {
+						if (size) throw new Error("Continuation mailbox already used.");
+					});
+					return { identity, grant };
+				},
+				accept(assignment) {
+					holds.answers?.beginReport();
+					active = assignment;
+					currentId = assignment.identity.reportId;
+					origin!.reportId = currentId;
+				},
+				send(frame) {
+					try {
+						if (!binding || !current()) return;
+						const sealed = protect(binding.key, "handoff:up", frame);
+						ctx.ui.notify(REPORT_NOTICE + HANDOFF_NOTICE + sealed, "info");
+					} catch { /* Never infer a negative acknowledgment from a pipe failure. */ }
+				},
+			});
 		}
 
 		function notify(receipt: ReportReceipt) {
@@ -96,11 +141,16 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			deliveries.delete(message);
 			if (!delivery || !valid() || (delivery.kind !== "task" && delivery.assignment !== active) ||
 				(delivery.kind === "answer" && !holds.answers?.answered(delivery.questionId))) {
+				handoff?.retire();
 				active = currentId = sealing = origin = undefined;
 				return;
 			}
 			// A parked Ask can be replaced without another settlement verdict.
-			if (delivery.kind === "task") retireAssignment();
+			if (delivery.kind === "task") {
+				ordinary.delete(delivery.id);
+				handoff?.retire(true);
+				retireAssignment();
+			}
 			active = delivery.assignment;
 			parked = false;
 			currentId = active.identity.reportId;
@@ -109,9 +159,13 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				sealing = undefined;
 				const taskId = sources ? randomUUID() : undefined;
 				origin = sources && taskId ? {
-					value: reportOrigin(active.identity, taskId), branch: sources.pin(),
+					value: reportOrigin(active.identity, taskId), branch: sources.pin(), reportId: currentId,
 				} : undefined;
-				notify({ kind: "taken", id: delivery.id, reportId: active.identity.reportId, taskId });
+				notify({
+					kind: "taken", id: delivery.id, reportId: currentId, taskId,
+					turn: handoff ? ++turn : undefined,
+					drainedThrough: handoff && !ordinary.size ? lastRequest : undefined,
+				});
 			}
 			return active;
 		}
@@ -121,6 +175,7 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			const hello = openFrame(launch, "open", encoded) as ReportHello;
 			if (hello.sessionId !== sessionId || hello.instanceId !== instanceId || !hello.challenge ||
 				hello.archive !== owner.archive || (hello.origin !== undefined && hello.origin !== REPORT_ORIGIN)) throw new Error();
+			if (hello.handoff !== undefined && (hello.handoff !== REPORT_HANDOFF || hello.origin !== REPORT_ORIGIN)) throw new Error();
 			// Prove the intended slot against local physical storage before
 			// offering anything. The foreground never supplies a directory.
 			reportSlotPin(owner.slot, reportIdentity({ ...hello, reportId: hello.challenge }));
@@ -171,6 +226,10 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			if (hello.origin === REPORT_ORIGIN && owner.archive) {
 				sources = target.observeSources?.(remember);
 				if (sources) proof.origin = REPORT_ORIGIN;
+				if (sources && hello.handoff === REPORT_HANDOFF) {
+					handoff = createHandoff();
+					proof.handoff = REPORT_HANDOFF;
+				}
 			}
 			return protect(key, "ready:" + id, proof);
 		}
@@ -216,7 +275,13 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			// authorized instruction gets here, any earlier in-flight answer is
 			// covered by the sequence fence. Do not retain a session-long history.
 			expiredAskReports.clear();
-			const unused = () => { if (grant) notify({ kind: "unused", id, reportId }); };
+			// A queued instruction fences preparation, not ownership. Release
+			// only its own reservation on a proven withdrawal, unused or take.
+			if (handoff && grant) ordinary.add(id);
+			const unused = () => {
+				ordinary.delete(id);
+				if (grant) notify({ kind: "unused", id, reportId });
+			};
 			binding.target.admit({
 				mode: streamingBehavior, unused,
 				check() {
@@ -254,6 +319,14 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				forward(JSON.stringify({ type: "get_state", id }) + "\n");
 				return true;
 			}
+			if (command.type === HANDOFF_COMMAND) {
+				try {
+					if (handoff && binding && current()) {
+						handoff.receive(openFrame(binding.key, "handoff:down", command.frame) as HandoffReply);
+					}
+				} catch { /* Never forward controls or expose their contents to Pi. */ }
+				return true;
+			}
 			if (command.type === REPORT_PROMPT) {
 				try { if (typeof command.id === "string") dispatch(command.id, command.frame, forward); }
 				catch { /* Never echo the envelope or manufacture a prompt ACK. */ }
@@ -267,22 +340,22 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		return {
 			/** Retired means no live assignment here. Only a successful claim
 			 * at the original foreground can independently prove settlement. */
-			readOrigin(guard: object) {
-				try {
-					if (!sources || !origin || !current() || !origin.branch()) return;
-					const child = sources.read(guard);
-					if (!child || children.get(child.token) !== origin.value) return;
-					return Object.freeze({ origin: origin.value, child, active: !!active });
-				} catch { return; }
+			readOrigin,
+			get supportsHandoff() { return !!handoff && !closed; },
+			requestContinuation(guards: readonly object[]) {
+				try { return handoff?.request(guards); }
+				catch { return; }
 			},
 			retains(next: ExtensionContext) {
 				try { return !!sources && current() && sources.current(next); }
 				catch { return false; }
 			},
-			unidentified() { origin = undefined; },
+			unidentified() { handoff?.retire(); origin = undefined; },
 			branch() {
 				if (!binding || closed) return;
 				active = currentId = sealing = origin = undefined;
+				handoff?.retire();
+				ordinary.clear();
 				expiredAskReports.clear();
 				parked = false;
 				deliveries = new WeakMap();
@@ -313,11 +386,14 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 				const delivery = deliveries.get(message);
 				deliveries.delete(message);
 				if (delivery?.kind === "task" && current()) {
+					ordinary.delete(delivery.id);
 					notify({ kind: "withdrawn", id: delivery.id, reportId: delivery.assignment.identity.reportId });
 				}
 			},
 			dispose() {
 				closed = true;
+				handoff?.retire();
+				ordinary.clear();
 				active = binding = currentId = sealing = origin = undefined;
 				detach();
 				sources?.dispose();

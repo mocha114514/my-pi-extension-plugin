@@ -54,6 +54,25 @@ function ticket({ version, identity, slotPin, filePin }: ReportGrant): Ticket {
 	return { version, identity, slotPin, filePin };
 }
 
+type Outcome = { id: string; filePin: string; slotPin: string; boundary?: TerminalReport["boundary"] };
+
+/** A pending observation has no grant, writer or result. The dispatch owns
+ * its lifetime. A committed boundary can outlive ordinary receipt cleanup. */
+function observeSettlement(pending: Map<string, Outcome>, { identity, filePin, slotPin }: Ticket) {
+	const { reportId } = identity;
+	const outcome: Outcome = { id: eventId(identity), filePin, slotPin };
+	pending.set(reportId, outcome);
+	return Object.freeze({
+		get boundary() { return outcome.boundary; },
+		dispose() {
+			if (pending.get(reportId) === outcome) pending.delete(reportId);
+			outcome.boundary = undefined;
+		},
+	});
+}
+
+export type ReportSettlement = ReturnType<typeof observeSettlement>;
+
 /** Foreground only. All state is inside the original roster archive, including
  * for --no-session. A new lease can reopen it, but cannot adopt a different
  * physical slot, a new ephemeral key or another foreground's registration. */
@@ -63,6 +82,7 @@ export class ReportInbox {
 	private readonly outputs: ChristinaOutputStore;
 	private readonly unread: ChristinaUnreadEvents;
 	private readonly reservations = new Map<string, bigint>();
+	private readonly settlements = new Map<string, Outcome>();
 	private readonly receipts = new Map<string, ReportIdentity>();
 	private indexed = false;
 	private changed?: (reportId: string, removedEventId?: string) => void;
@@ -197,6 +217,13 @@ export class ReportInbox {
 		return grant;
 	}
 
+	/** Never attach to a recovered ticket. A live observation starts before
+	 * the original registration can leave this foreground. */
+	registerLive(binding: Binding) {
+		const grant = this.register(binding);
+		return { grant, witness: observeSettlement(this.settlements, ticket(grant)) };
+	}
+
 	/** Discover only owner registrations, never arbitrary files from a worker.
 	 * Load each separately so a bad record cannot hide other deliveries. */
 	registeredIds(): string[] {
@@ -309,6 +336,7 @@ export class ReportInbox {
 				return;
 			}
 			const { terminal, seal } = result;
+			const { boundary } = terminal;
 			// A delayed settlement cannot claim an in-segment handoff as the
 			// current run. Recovery has no live cursor and accepts either seal.
 			if (expectedBoundary && terminal.boundary !== expectedBoundary) return;
@@ -339,6 +367,13 @@ export class ReportInbox {
 			this.unread.persist([{ id, workerId, message, createdAt: terminal.completedAt }]);
 			this.save({ state: "received", grant: ticket(grant) }, saved);
 			this.receipts.set(id, grant.identity);
+			// Both durable commits succeeded. Neither formatting nor reading an
+			// existing receipt can manufacture evidence of the sealed boundary.
+			const outcome = this.settlements.get(identity.reportId);
+			if (outcome && outcome.id === id && outcome.slotPin === grant.slotPin && outcome.filePin === grant.filePin) {
+				outcome.boundary = boundary;
+				this.settlements.delete(identity.reportId);
+			}
 		}
 		// The reader can see the complete seal while the producer is still
 		// syncing and verifying its descriptor. Receipt is not delivery: leave

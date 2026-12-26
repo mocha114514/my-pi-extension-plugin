@@ -19,7 +19,7 @@ import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
 import { ReportDispatch, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
-import { reportLaunchKey, REPORT_ENV, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
+import { HANDOFF_COMMAND, reportLaunchKey, REPORT_ENV, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
 import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
 import { waitWithSignal } from "./worker/control/queue.ts";
 import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
@@ -420,6 +420,7 @@ export class ChristinaRpcClient {
 	}
 
 	private adoptProcess(containment: ChristinaProcessContainment): void {
+		this.reports?.invalidate();
 		this.reports = undefined;
 		this.proc = containment.proc;
 		this.containment = containment;
@@ -515,6 +516,7 @@ export class ChristinaRpcClient {
 		if (exited && this.isProcessConfirmedDead()) this.remoteCommands.clear();
 		if (!this.alive) return;
 		this.alive = false;
+		this.reports?.invalidate();
 		this.buffer = "";
 		this.uiRequestHandler = undefined;
 		this.seenUIRequests.clear();
@@ -705,7 +707,11 @@ export class ChristinaRpcClient {
 
 	/** Opt-in only. The fleet must supply a live, lease-backed original owner.
 	 * Losing any proof after this point must never select the legacy writer. */
-	async negotiateReports(owner: ReportDispatchOwner, signal?: AbortSignal): Promise<boolean> {
+	async negotiateReports(
+		owner: ReportDispatchOwner,
+		signal?: AbortSignal,
+		allowHandoff?: (taking: boolean) => boolean,
+	): Promise<boolean> {
 		const { proc, guardChannel: guard, treeChannel: tree } = this;
 		const binding = this.abortQueue.binding;
 		if (this.reports) throw new Error("Worker report negotiation already attempted.");
@@ -717,13 +723,28 @@ export class ChristinaRpcClient {
 			return false;
 		}
 		const admission = guard.admission;
+		const { instanceId } = tree.pages;
 		const current = () => this.alive && !this.hasExited() && this.proc === proc && tree.proc === proc &&
 			this.treeChannel === tree && this.guardChannel === guard && guard.ready && guard.admission === admission &&
 			(admission === "registered" || (admission === "disabled" && !this.approvalRequired)) &&
-			this.abortQueue.binding === binding && binding.sessionId === owner.sessionId && tree.pages?.sessionId === owner.sessionId;
+			this.abortQueue.binding === binding && binding.sessionId === owner.sessionId &&
+			tree.pages?.sessionId === owner.sessionId && tree.pages.instanceId === instanceId;
 		if (!current() || this.hasOutstandingRemoteCommands()) throw new Error("Worker report binding is not ready.");
 		const launch = reportLaunchKey(guard.token);
-		const dispatch = this.reports = new ReportDispatch(owner, tree.pages.instanceId, launch, current);
+		const input = proc?.stdin;
+		const writable = () => !!input?.writable && proc?.stdin === input && current() && !signal?.aborted;
+		const dispatch = this.reports = new ReportDispatch(owner, instanceId, launch, current, allowHandoff && {
+			ready: taking => writable() && !this.hasOutstandingRemoteCommands() && allowHandoff(taking),
+			write: line => {
+				if (!input || !writable()) return "unwritten";
+				// Not an RPC command: never reserve an ordinary prompt waiter.
+				// Backpressure, callback errors and even a synchronous throw may
+				// follow a partial write. Only a protected peer receipt can advance it.
+				try { input.write(line, () => {}); }
+				catch { /* The issued registration stays fenced. */ }
+				return "attempted";
+			},
+		});
 		const supported = await dispatch.negotiate(launch, command => this.sendWithTimeout({ ...command }, 5_000, signal));
 		if (!supported && owner.archive) {
 			dispatch.invalidate();
@@ -763,6 +784,7 @@ export class ChristinaRpcClient {
 		}
 		const id = `req-${++this.nextId}`;
 		const type = typeof command.type === "string" && command.type ? command.type : "unknown";
+		if (type === HANDOFF_COMMAND) return Promise.reject(new Error("Reserved worker report control."));
 		return new Promise((resolve, reject) => {
 			const instruction = command.streamingBehavior === "steer" || command.streamingBehavior === "followUp";
 			if (this.guardChannel?.offersReports && !this.reports &&
