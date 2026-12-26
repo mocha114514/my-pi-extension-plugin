@@ -1,3 +1,4 @@
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	truncateToWidth,
@@ -120,6 +121,8 @@ export function registerStatusline(
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		// A rebind can move this runner to a different UI without disposing the old footer.
+		active?.dispose();
 		invalidateStats();
 		const ui = ctx.ui;
 		ui.setFooter((tui, _theme, footerData) => {
@@ -180,7 +183,7 @@ export function registerStatusline(
 				() => ({
 					invalidate() {},
 					render(width: number): string[] {
-						if (width <= 0) return [""];
+						if (disposed || width <= 0) return [""];
 
 						const text = formatModelStatus(
 							ctx.model,
@@ -229,6 +232,7 @@ export function registerStatusline(
 			const dispose = () => {
 				if (disposed) return;
 				disposed = true;
+				unregister();
 				clearInterval(checkTimer);
 				clearTimeout(markerTimer);
 				closePreview?.();
@@ -237,12 +241,26 @@ export function registerStatusline(
 				unsubBranch();
 				modelSlot.dispose();
 			};
+			// Direct SDK disposal skips session_shutdown. Pi 1.11 invalidates the
+			// owning runner before broadcasting to all sessions with the same ID.
+			const manager = ctx.sessionManager;
+			const unregister = registerSessionResourceCleanup(id => {
+				if (id !== undefined && id !== manager.getSessionId()) return;
+				try {
+					void ctx.modelRegistry;
+					return;
+				} catch (error) {
+					if (!(error instanceof Error) || !error.message.startsWith("This extension ctx is stale after session replacement or reload.")) throw error;
+				}
+				dispose();
+			});
 			active = { tracker, dispose };
 			tracker.start();
 			return {
 				dispose,
 				invalidate() {},
 				render(width: number): string[] {
+					if (disposed) return [];
 					// ── 1. Aggregate cumulative tokens and cost from the whole session ──
 					const { input, output, cacheRead, cacheWrite, cost, latestCacheHitRate } =
 						sessionUsage.read(ctx.sessionManager);

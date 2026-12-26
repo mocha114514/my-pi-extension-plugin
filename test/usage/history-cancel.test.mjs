@@ -34,6 +34,11 @@ before(async () => {
 export const getAgentDir = () => resolve("synthetic-agent");
 export const getCacheDir = getAgentDir;
 export const currentOwner = async () => ({});
+export function registerSessionResourceCleanup(cleanup) {
+	const subscriptions = fixture.subscriptions;
+	subscriptions.add(cleanup);
+	return () => subscriptions.delete(cleanup);
+}
 export const isPluginEnabled = () => true;
 export const t = key => key;
 export const errorCode = error => error.code;
@@ -89,7 +94,7 @@ beforeEach(() => {
 		},
 		list: async dir => [{ path: dir ? active : archive }],
 		entered: Promise.withResolvers(), syncClosed: Promise.withResolvers(),
-		reads: [], closed: [], events: [], writes: [],
+		subscriptions: new Set(), reads: [], closed: [], events: [], writes: [],
 	};
 });
 
@@ -124,7 +129,11 @@ async function launch() {
 		registerCommand: (name, command) => { if (name === "m-usg") report = command.handler; },
 	});
 	const ctx = {
-		sessionManager: fixture.session, mode: "tui", hasUI: true, modelRegistry: { getAll: () => [] },
+		sessionManager: fixture.session, mode: "tui", hasUI: true,
+		get modelRegistry() {
+			if (fixture.registryError) throw fixture.registryError;
+			return { getAll: () => [] };
+		},
 		ui: {
 			notify: unexpected,
 			async custom(factory, options) {
@@ -211,6 +220,92 @@ test("shutdown during ledger work still awaits commit and release, then skips hi
 	await closing;
 	assert.deepEqual(fixture.events, ["flush", "commit", "unlock", "close"]);
 	assert.equal(calls.mock.callCount(), 0);
+});
+
+test("direct disposal drains the final retry and releases the ledger before closing the recorder", async t => {
+	const end = Promise.withResolvers();
+	fixture.commit = end.promise;
+	const list = t.mock.method(fixture, "list");
+	await launch();
+	await fixture.entered.promise;
+	const broadcast = () => {
+		for (const handler of fixture.subscriptions) handler("fixture");
+	};
+
+	// The same ID can belong to another live runner. Unrelated errors are not disposal.
+	broadcast();
+	fixture.registryError = new Error("unrelated failure");
+	assert.throws(broadcast, /unrelated failure/);
+	assert.equal(fixture.subscriptions.size, 1);
+	fixture.retry = true;
+	fixture.session.getEntries = () => [{
+		...entry("pending", 18), type: "message",
+		message: { role: "assistant", provider: "p", model: "m", usage: { input: 18 } },
+	}];
+	fixture.registryError = new Error("This extension ctx is stale after session replacement or reload.");
+	broadcast();
+	assert.equal(fixture.subscriptions.size, 0);
+	await fixture.syncClosed.promise;
+	assert.deepEqual(fixture.writes, [18, 18]);
+	assert.deepEqual(fixture.events, ["flush"]);
+	end.resolve();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(fixture.events, ["flush", "commit", "unlock", "close"]);
+	assert.equal(list.mock.callCount(), 0);
+});
+
+test("a disposed in-memory runner stops polling without retiring its live namesake", async t => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	function install() {
+		const events = {};
+		const entries = [];
+		let stale = false;
+		const manager = {
+			...fixture.session,
+			getSessionFile: () => undefined,
+			getEntries: () => entries.slice(),
+			getLeafEntry: () => entries.at(-1),
+		};
+		const ctx = new Proxy({ sessionManager: manager, ui: { notify: unexpected } }, {
+			get(target, key) {
+				if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
+				return target[key];
+			},
+		});
+		usageExtension({
+			on: (name, callback) => { events[name] = callback; },
+			registerCommand() {},
+		});
+		return {
+			entries,
+			bind: () => events.session_start({ reason: "startup" }, ctx),
+			shutdown: () => events.session_shutdown({ reason: "quit" }, ctx),
+			dispose() {
+				stale = true;
+				for (const handler of fixture.subscriptions) handler(manager.getSessionId());
+			},
+		};
+	}
+
+	const a = install();
+	const b = install();
+	await a.bind();
+	await b.bind();
+	await b.bind();
+	a.entries.push(entry("last", 19));
+	a.dispose();
+	b.entries.push(entry("live", 31));
+	t.mock.timers.tick(1000);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(fixture.writes, [19, 31]);
+	assert.deepEqual(fixture.events, ["close"]);
+	assert.equal(fixture.subscriptions.size, 1);
+	await b.shutdown();
+	b.dispose();
+	t.mock.timers.tick(2000);
+	assert.equal(fixture.subscriptions.size, 0);
+	assert.deepEqual(fixture.events, ["close", "close"]);
+	assert.deepEqual(fixture.writes, [19, 31]);
 });
 
 test("mid-file abort closes handles and publishes neither a partial file nor a partial cache", async () => {

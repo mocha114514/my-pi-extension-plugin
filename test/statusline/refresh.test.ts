@@ -98,6 +98,36 @@ async function setup(t: TestContext) {
 	};
 }
 
+test("direct disposal retires the rebound footer, not a live runner with the same ID", async t => {
+	const f = await setup(t);
+	const { cleanupSessionResources } = await import("@earendil-works/pi-ai");
+	f.emit("session_start");
+	await f.settle();
+	f.paint();
+	cleanupSessionResources("offline");
+	f.click();
+	f.click(2);
+	await setImmediate();
+	assert.deepEqual(f.opened, ["/fixture"]);
+
+	const stale = () => { throw new Error("This extension ctx is stale after session replacement or reload."); };
+	Object.defineProperties(f.ctx, {
+		modelRegistry: { get: stale },
+		sessionManager: { get: stale },
+		cwd: { get: stale },
+	});
+	cleanupSessionResources("offline");
+	assert.equal(f.hide.mock.callCount(), 1);
+	const probes = f.readStatus.mock.callCount();
+	const renders = f.updates.mock.callCount();
+	f.branchChanged();
+	t.mock.timers.tick(11_000);
+	await f.settle();
+	assert.equal(f.readStatus.mock.callCount(), probes);
+	assert.equal(f.updates.mock.callCount(), renders);
+	assert.equal(f.paint(), "");
+});
+
 test("a double click waits behind background work and opens the newly resolved repository once", async t => {
 	const f = await setup(t);
 	const { parseGitStatus } = await import("../../mpep/shared/git/status.ts");

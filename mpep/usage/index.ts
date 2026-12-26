@@ -1,3 +1,4 @@
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { t } from "../shared/i18n/index.ts";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getCacheDir } from "../shared/paths.ts";
@@ -62,8 +63,37 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	let sampling: ReturnType<typeof setInterval> | undefined;
 	let sampledWrites = Promise.resolve();
 
-	const start = (ctx: ExtensionContext) => {
+	type Manager = ExtensionContext["sessionManager"];
+	let unregister: (() => void) | undefined;
+
+	// A runner may start work before its UI is bound. Keep one subscription
+	// per instance, not one per event context or per bindExtensions call.
+	function attach(ctx: ExtensionContext): Manager {
+		const manager = ctx.sessionManager;
 		activeContext = ctx;
+		unregister ??= registerSessionResourceCleanup(id => {
+			if (id !== undefined && id !== manager.getSessionId()) return;
+			// Pi 1.11 invalidates only the disposing runner before broadcasting.
+			// This getter checks liveness without reading credentials or models.
+			try {
+				void ctx.modelRegistry;
+				return;
+			} catch (error) {
+				if (!(error instanceof Error) || !error.message.startsWith("This extension ctx is stale after session replacement or reload.")) throw error;
+			}
+			activeContext = undefined;
+			// Direct AgentSession.dispose() is synchronous; the final drain is not.
+			void retire(manager, false).catch(error => console.error(error));
+		});
+		return manager;
+	}
+
+	function notify(message: string, level: "warning" | "error") {
+		if (activeContext) activeContext.ui.notify(message, level);
+		else console.error(message); // No live UI after direct disposal.
+	}
+
+	const start = () => {
 		starting ??= (async () => {
 			// Only a quarantined writer can leave a recorder without a startup
 			// promise. Retire its listener before publishing a fresh source.
@@ -73,19 +103,19 @@ export default function usageExtension(pi: ExtensionAPI): void {
 				recorder = undefined;
 			}
 			recorder = await startUsageRecorder(root, await currentOwner(), sync, () => {
-				ctx.ui.notify(t("usage.receiverFailed"), "warning");
+				notify(t("usage.receiverFailed"), "warning");
 			});
 		})().catch(error => { starting = undefined; throw error; });
 		return starting;
 	};
 
 	const sampleEntries = (
-		ctx: ExtensionContext,
+		manager: Manager,
 		boundary?: TurnEndEvent | "retire" | "report",
 	): Promise<void> => {
 		if (stopped) return sampledWrites;
 		const append = async (row: UsageRow) => {
-			await start(ctx);
+			await start();
 			if (!recorder) throw new Error("Usage recorder did not start");
 			try {
 				await recorder.append(row);
@@ -95,43 +125,45 @@ export default function usageExtension(pi: ExtensionAPI): void {
 			}
 		};
 		const write = typeof boundary === "object"
-			? samples.recordTurn(ctx.sessionManager, append, boundary)
-			: samples.record(ctx.sessionManager, append, boundary === "retire");
+			? samples.recordTurn(manager, append, boundary)
+			: samples.record(manager, append, boundary === "retire");
 		// A report must fail instead of authorizing edits against a partial ledger.
 		if (boundary === "report") {
-			const manager = ctx.sessionManager;
 			return write.then(() => samples.assertComplete(manager));
 		}
 		sampledWrites = write.catch((error) => {
-			ctx.ui.notify(t("usage.recordFailed", { error: String(error) }), "error");
+			notify(t("usage.recordFailed", { error: String(error) }), "error");
 		});
 		return sampledWrites;
 	};
 
 	pi.on("session_start", async (event, ctx) => {
 		// Snapshot before asynchronous startup so entries already in a resumed file are not billed again.
-		samples.observe(ctx.sessionManager, event.reason === "fork");
+		const manager = attach(ctx);
+		samples.observe(manager, event.reason === "fork");
 		try {
-			await start(ctx);
+			await start();
+			await sampleEntries(manager);
+			// Startup can finish after a direct disposal or a concurrent UI rebind.
+			if (stopped) return;
 			clearInterval(sampling);
-			await sampleEntries(ctx);
-			if (!ctx.sessionManager.getSessionFile()) {
+			if (!manager.getSessionFile()) {
 				// Standalone usage, such as cache warming, may be appended while the session is idle.
 				sampling = setInterval(() => {
-					if (!stopped && samples.shouldPoll(ctx.sessionManager)) void sampleEntries(ctx);
+					if (!stopped && samples.shouldPoll(manager)) void sampleEntries(manager);
 				}, 1000);
 				sampling.unref();
 			}
 		} catch (error) {
-			ctx.ui.notify(t("usage.initFailed", { error: String(error) }), "error");
+			notify(t("usage.initFailed", { error: String(error) }), "error");
 		}
 	});
 
 	// Only turn_end supplies the persisted IDs. Other boundaries reconcile the whole log.
-	pi.on("turn_end", (event, ctx) => sampleEntries(ctx, event));
-	pi.on("agent_settled", (_event, ctx) => sampleEntries(ctx));
-	pi.on("session_compact", (_event, ctx) => sampleEntries(ctx));
-	pi.on("session_tree", (_event, ctx) => sampleEntries(ctx));
+	pi.on("turn_end", (event, ctx) => sampleEntries(attach(ctx), event));
+	pi.on("agent_settled", (_event, ctx) => sampleEntries(attach(ctx)));
+	pi.on("session_compact", (_event, ctx) => sampleEntries(attach(ctx)));
+	pi.on("session_tree", (_event, ctx) => sampleEntries(attach(ctx)));
 
 	// Only session_before_fork knows the selected entry. Shutdown confirms the
 	// fork and identifies its unique destination, even before the first flush.
@@ -140,21 +172,32 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		forkEntryId = entryId;
 	});
 
-	pi.on("session_shutdown", async (event, ctx) => {
+	async function retire(manager: Manager, reload: boolean): Promise<void> {
+		if (stopped) return;
+		unregister?.();
 		clearInterval(sampling);
-		if (event.reason === "fork" && event.targetSessionFile && forkEntryId) {
-			samples.handoffFork(ctx.sessionManager, forkEntryId, event.targetSessionFile);
-		}
-		const finalWrite = sampleEntries(ctx, event.reason === "reload" ? undefined : "retire");
+		// Capture the final snapshot synchronously, before the manager can be reused.
+		const finalWrite = sampleEntries(manager, reload ? undefined : "retire");
 		stopped = true;
 		ui.dispose();
 		historyLifetime.abort();
 		await starting?.catch(() => {});
 		await finalWrite;
 		await ui.settled();
-		await sync.close();
-		await job?.promise;
-		await recorder?.close();
+		try {
+			await sync.close();
+		} finally {
+			await job?.promise;
+			await recorder?.close();
+		}
+	}
+
+	pi.on("session_shutdown", (event, ctx) => {
+		const manager = ctx.sessionManager;
+		if (event.reason === "fork" && event.targetSessionFile && forkEntryId) {
+			samples.handoffFork(manager, forkEntryId, event.targetSessionFile);
+		}
+		return retire(manager, event.reason === "reload");
 	});
 
 	pi.registerCommand("m-usg", {
@@ -173,13 +216,14 @@ export default function usageExtension(pi: ExtensionAPI): void {
 				}
 				const days = parseDays(args);
 				if (!job || job.complete) {
+					const manager = attach(ctx);
 					job = new UsageJob(
 						new UsageLedger(root),
-						start(ctx).then(async () => {
-							await sampleEntries(ctx, "report");
+						start().then(async () => {
+							await sampleEntries(manager, "report");
 							await recorder?.flush();
 						}),
-						(timeZone) => history.collect(ctx.sessionManager, timeZone, historyLifetime.signal),
+						(timeZone) => history.collect(manager, timeZone, historyLifetime.signal),
 					);
 					ui.watch(job, ctx);
 				}
