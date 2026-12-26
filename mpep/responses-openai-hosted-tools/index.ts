@@ -30,6 +30,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     let videoWarningShown = false;
     let sessionId: string | undefined;
     let generation = 0;
+    let sameSession: ((next: ExtensionContext) => boolean) | undefined;
     const collectors = new Map<string, CitationCollector>();
     const images = new ImageGenerationCollector();
     const imageFeedback = new ImageFeedback();
@@ -52,6 +53,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const reset = () => {
         videoTools.resetSession();
         generation++;
+        sameSession = undefined;
         rules = inactiveRules;
         sessionId = undefined;
         clearSessionResults();
@@ -72,14 +74,24 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         JSON.stringify([provider, model]);
 
     onResponsesSession(pi, async ctx => {
+        // Pi 1.11 binds the new UI before repeating session_start. Context.ui is
+        // a live getter; keep the active route, its request and unpublished results.
+        if (sameSession?.(ctx)) return;
         reset();
         const startupGeneration = generation;
+        const { sessionManager: manager, modelRegistry: registry } = ctx;
+        const id = manager.getSessionId();
+        const file = manager.getSessionFile();
+        const header = manager.getHeader();
+        const matches = (next: ExtensionContext) => next.modelRegistry === registry &&
+            next.sessionManager === manager && manager.getHeader() === header &&
+            manager.getSessionId() === id && manager.getSessionFile() === file;
         try {
             const loaded = await loadHostedToolsRules(join(getAgentDir(), "models.json"));
             // A newer startup or shutdown can supersede the asynchronous read.
-            if (startupGeneration !== generation) return;
+            if (startupGeneration !== generation || !matches(ctx)) return;
             rules = loaded;
-            sessionId = ctx.sessionManager.getSessionId();
+            sessionId = id;
         } catch (error) {
             if (startupGeneration !== generation) return;
             ctx.ui.notify(t("responsesHostedTools.configFailed", {
@@ -89,7 +101,10 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         }
         // Publish the loaded rules before routing. A missing route or bridge cannot
         // turn a configured native video model into a generic video fallback.
-        videoTools.bindSession(ctx.modelRegistry);
+        videoTools.bindSession(registry);
+        // An in-place reset can reuse both the ID and file. Only reuse a
+        // successfully initialized binding with a concrete session header.
+        if (header) sameSession = matches;
     }, () => {
         reset();
         video?.dispose();

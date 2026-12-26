@@ -105,8 +105,7 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
     const imagesBlocked = () => pi.getSettings().images?.blockImages === true;
     let run: Run | undefined;
     let retry: Retry | undefined;
-    let sessionId: string | undefined;
-    let manager: ExtensionContext["sessionManager"] | undefined;
+    let session: { id: string; matches: (next: ExtensionContext) => boolean } | undefined;
 
     function endRun(): void {
         const previous = run;
@@ -131,21 +130,38 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
     }
 
     function owns(current: Run, ctx: ExtensionContext): boolean {
-        return run === current && manager === ctx.sessionManager && current.sessionId === manager.getSessionId() &&
+        return run === current && session?.matches(ctx) === true &&
             !current.controller.signal.aborted && !current.owner?.aborted;
+    }
+
+    function bindSession(ctx: ExtensionContext): void {
+        // The registry identifies the runner, not the shared model runtime.
+        // A new log can reuse the same manager, session ID and file.
+        if (session?.matches(ctx)) {
+            if (run) run.ctx = ctx;
+            return;
+        }
+        reset();
+        const { sessionManager: manager, modelRegistry } = ctx;
+        const id = manager.getSessionId();
+        const file = manager.getSessionFile();
+        const header = manager.getHeader();
+        session = header ? {
+            id,
+            matches: next => next.modelRegistry === modelRegistry && next.sessionManager === manager &&
+                manager.getHeader() === header && manager.getSessionId() === id && manager.getSessionFile() === file,
+        } : undefined;
     }
 
     function startRun(ctx: ExtensionContext): void {
         endRun();
-        const id = ctx.sessionManager.getSessionId();
-        if (sessionId !== id || manager !== ctx.sessionManager) reset();
-        manager = ctx.sessionManager;
-        sessionId = id;
+        bindSession(ctx);
+        if (!session) return;
         const owner = ctx.signal;
         if (owner?.aborted) return reset();
         const cancel = () => reset();
         run = {
-            ctx, sessionId: id, owner,
+            ctx, sessionId: session.id, owner,
             controller: new AbortController(),
             waitingForRoute: false,
             detach: () => owner?.removeEventListener("abort", cancel),
@@ -157,15 +173,10 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
     // and the tool_call guard, including parent IDs for nested calls.
     registerAttachment(pi, dependencies, ctx => run && owns(run, ctx) ? run.request : undefined);
 
-    pi.on("session_start", (_event, ctx) => {
-        reset();
-        manager = ctx.sessionManager;
-        sessionId = manager.getSessionId();
-    });
+    pi.on("session_start", (_event, ctx) => bindSession(ctx));
     function closeSession(): void {
         reset();
-        manager = undefined;
-        sessionId = undefined;
+        session = undefined;
     }
     pi.on("session_shutdown", closeSession);
     pi.on("session_tree", reset);
@@ -208,8 +219,8 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
         if (retry || run?.pending) {
             reset();
             ctx.abort();
-        } else if (manager === ctx.sessionManager) {
-            registry.prune(manager);
+        } else if (session?.matches(ctx)) {
+            registry.prune(ctx.sessionManager);
         }
     });
 
