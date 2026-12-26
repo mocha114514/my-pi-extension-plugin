@@ -1,6 +1,10 @@
+import type { UserMessage } from "@earendil-works/pi-ai";
 import {
 	AssistantMessageComponent,
+	type ParsedSkillBlock,
+	parseSkillBlock,
 	type SessionEntry,
+	SkillInvocationMessageComponent,
 	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, ScrollView, TUI } from "@earendil-works/pi-tui";
@@ -64,13 +68,31 @@ export function selectViewportTurn(
 	return nearestTurn(index.anchors, center);
 }
 
+// Confirm the exact ID match against the replayed block. A stale component
+// can describe a different invocation even when the skill name is unchanged.
+function matchesPureSkill(message: UserMessage, block: ParsedSkillBlock): boolean {
+	const content = message.content ?? [];
+	const text = typeof content === "string"
+		? content
+		: content.filter(part => part.type === "text").map(part => part.text).join("");
+	const skill = parseSkillBlock(text);
+	return !!skill && !skill.userMessage && skill.name === block.name &&
+		skill.location === block.location && skill.content === block.content;
+}
+
 function indexTurns(
 	leaves: readonly RenderedLeaf[],
 	entries: readonly SessionEntry[],
 	turns: readonly CookedTurn[],
 ): TurnAnchor[] {
 	const records = entries.filter((entry) => entry.type === "message");
-	const positions = new Map(records.map((entry, index) => [entry.message, index]));
+	const positions = new Map<AssistantMessage, number>();
+	const userPositions = new Map<string, number | undefined>();
+	for (const [index, { id, message }] of records.entries()) {
+		if (message.role === "assistant") positions.set(message, index);
+		// An ambiguous history ID cannot identify a painted skill.
+		if (message.role === "user") userPositions.set(id, userPositions.has(id) ? undefined : index);
+	}
 	const users = new Map(turns.flatMap((turn) => turn.start.type === "message" ? [[turn.start.message, turn] as const] : []));
 	const assistants = new Map(turns.filter((turn) => turn.assistant).map((turn) => [turn.assistant!.message, turn]));
 	const anchors: TurnAnchor[] = [];
@@ -90,6 +112,20 @@ function indexTurns(
 			before = position;
 			const candidate = assistants.get(message);
 			if (timingForTurn(candidate) !== undefined) turn = candidate;
+		} else if (component instanceof SkillInvocationMessageComponent) {
+			// Pi gives replayed skills the source entry ID. Paired skills already
+			// have a separate user anchor; never infer a missing ID from the name.
+			const block = Reflect.get(component, "skillBlock") as ParsedSkillBlock | undefined;
+			const id = Reflect.get(component, "messageId");
+			if (!block || block.userMessage || typeof id !== "string" || !id) continue;
+			const position = userPositions.get(id);
+			if (position === undefined || position >= before) continue;
+			const { message } = records[position];
+			if (message.role !== "user" || !matchesPureSkill(message, block)) continue;
+			turn = users.get(message);
+			if (!turn) continue;
+			before = position;
+			bottom = Math.max(top, bottom - 1);
 		} else if (component instanceof UserMessageComponent) {
 			const text = Reflect.get(component, "text");
 			if (typeof text !== "string") return [];

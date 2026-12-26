@@ -71,6 +71,86 @@ for (const embedded of [false, true]) {
 	});
 }
 
+for (const variant of ["pure", "paired", "missing ID", "stale record"] as const) {
+	test(`timer matches expanded skill history by entry identity (${variant})`, async t => {
+		const {
+			getAgentDir, getMarkdownTheme, InteractiveMode, SessionManager, SettingsManager,
+			SkillInvocationMessageComponent, UserMessageComponent,
+		} = await import("@earendil-works/pi-coding-agent");
+		const { readRenderedChildLayout } = await import("../../mpep/shared/rendered-child-layout.ts");
+		const f = transcriptFixture();
+		t.after(() => f.tui.stop());
+		f.terminal.rows = 22;
+		const skill = (body: string) => `<skill name="demo" location="synthetic">\n${body}\n</skill>`;
+		const [first, , second] = f.entries;
+		assert.ok(first.type === "message" && first.message.role === "user");
+		assert.ok(second.type === "message" && second.message.role === "user");
+		first.message.content = skill("first invocation");
+		const body = Array.from({ length: 32 }, (_, i) => `second invocation ${i}`).join("\n\n");
+		const suffix = variant === "paired" ? "\n\nextra request" : "";
+		second.message.content = [{ type: "text", text: skill(body) + suffix }];
+
+		// Let Pi parse the messages and assign the actual history IDs to painted components.
+		const cwd = getAgentDir();
+		const header = SessionManager.inMemory(cwd).getHeader()!;
+		const manager = SessionManager.inMemory(cwd, undefined, [header, ...f.entries]);
+		const mode = InteractiveMode.prototype;
+		f.chat.clear();
+		Reflect.get(mode, "renderSessionEntries").call({
+			ui: f.tui, renderer: f.tui, chatContainer: f.chat, pendingTools: new Map(), outputPad: 1,
+			settingsManager: SettingsManager.inMemory({ notices: { cacheMisses: false } }),
+			getMarkdownThemeWithSettings: getMarkdownTheme, getMarkdownTransformers: () => [],
+			getUserMessageText: Reflect.get(mode, "getUserMessageText"),
+			addMessageToChat: Reflect.get(mode, "addMessageToChat"),
+			renderSessionItems: Reflect.get(mode, "renderSessionItems"),
+		}, manager.buildContextEntries());
+		const skills = f.chat.children.filter(child => child instanceof SkillInvocationMessageComponent);
+		assert.equal(skills.length, 2);
+		const target = skills[1];
+		assert.equal(Reflect.get(target, "messageId"), second.id);
+		if (variant === "missing ID") Reflect.set(target, "messageId", undefined);
+		if (variant === "stale record") second.message.content = skill("different invocation");
+
+		const ctx = { ui: { theme }, sessionManager: manager } as unknown as ExtensionContext;
+		const widget = createCookedWidget(f.tui, ctx, () => false);
+		t.after(() => widget.dispose());
+		f.widgetsAbove.addChild(widget);
+		const paint = async () => {
+			f.tui.renderNow();
+			await Promise.resolve();
+			f.tui.renderNow(); // Paint the label measured after the first frame.
+			await Promise.resolve();
+		};
+		const label = () => f.screen().join("\n").match(/cooked for (\d+s)/)?.[1];
+		await paint();
+		assert.equal(label(), "23s");
+		f.tui.scrollToTop();
+		await paint();
+		assert.equal(label(), "7s");
+
+		target.setExpanded(true);
+		await paint();
+		const layout = Reflect.get(f.document, "childLines");
+		const leaves = readRenderedChildLayout(f.document, layout.width, layout.height)!;
+		const block = leaves.find(leaf => leaf.component === target)!;
+		assert.ok(block.height > f.transcript.viewportHeight);
+		f.transcript.scrollTo(block.row, { disableFollow: true });
+		await paint();
+		assert.equal(f.transcript.scrollTop, block.row, "the skill fills the viewport without end clamping");
+		assert.match(f.screen().join("\n"), /second invocation 0/);
+		// Paired skills use the separate user anchor. Unverified IDs must not
+		// displace the nearest existing anchor, even with the same skill name.
+		assert.equal(label(), variant === "pure" ? "23s" : "7s");
+		if (variant === "paired") {
+			const prompt = leaves.find(leaf => leaf.component instanceof UserMessageComponent)!;
+			f.transcript.scrollTo(prompt.row, { disableFollow: true });
+			await paint();
+			assert.match(f.screen().join("\n"), /extra request/);
+			assert.equal(label(), "23s");
+		}
+	});
+}
+
 test("timer and rail detach independently in either order", async () => {
 	for (const railFirst of [true, false]) {
 		const f = transcriptFixture();
