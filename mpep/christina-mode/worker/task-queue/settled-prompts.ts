@@ -61,13 +61,15 @@ export function bindSettledPrompts(session: SettlingSession) {
 		restoreSettlement();
 	}
 
-	function defer(text: string, options: PromptOptions | undefined): Promise<void> | undefined {
+	function defer(text: string, options: PromptOptions | undefined, authorized = false): Promise<void> | undefined {
+		// A sealed external request can also resolve to an extension command.
+		// Preserve its real preflight even when the native prompt returns early.
 		if (!session._isEmittingAgentSettled || options?.source !== "rpc" || !options.preflightResult ||
-			text.startsWith("/") || retired) return;
+			(!authorized && text.startsWith("/")) || retired) return;
 		const batch = batches.get(session);
 		// A hook awaiting a prompt must be allowed to return before Pi can
 		// drain the queue. It is not a separate inbound RPC handler.
-		if (!batch || insideSettlement.getStore() === batch) return;
+		if (!batch || (!authorized && insideSettlement.getStore() === batch)) return;
 
 		const call = Promise.withResolvers<void>();
 		const ticket = generation;

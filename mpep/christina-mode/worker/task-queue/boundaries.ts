@@ -4,6 +4,7 @@ import {
 	type CompactionClaim, type CompactionRequest, type CompactionSignal,
 } from "../../../shared/compaction-request.ts";
 import { bindReportEmission, readReportSignal, type ReportEmissionPort, type ReportSignal } from "../reports/emission.ts";
+import type { WorkerReportReceiver } from "../reports/receiver.ts";
 import { registerQueueWithdrawal } from "./withdrawal.ts";
 import { installWorkerTaskQueue } from "./runtime.ts";
 
@@ -103,14 +104,17 @@ function bindRequests(pi: ExtensionAPI, ctx: ExtensionContext, binding: Binding)
  * in the worker, before their identity disappears at the JSON transport. */
 export function registerWorkerTaskBoundaries(
 	pi: ExtensionAPI,
-	reportPort?: (ctx: ExtensionContext) => ReportEmissionPort | undefined,
+	reportPort?: ((ctx: ExtensionContext) => ReportEmissionPort | undefined) | WorkerReportReceiver,
 ): void {
-	const queue = installWorkerTaskQueue(typeof reportPort === "function");
+	const queue = installWorkerTaskQueue(!!reportPort);
+	let receiver: ReturnType<WorkerReportReceiver["bind"]> | undefined;
 	let reports: ReturnType<typeof bindReportEmission> | undefined;
 	let requests: ReturnType<typeof bindRequests> | undefined;
 	pi.on("session_start", (_event, ctx) => {
 		// Rebinding the UI does not replace a live reservation. Pi resolves
 		// ctx.ui lazily; the separate withdrawal listener still renews its token.
+		receiver?.dispose();
+		receiver = undefined;
 		if (requests?.retains(ctx)) return;
 		requests?.dispose();
 		const binding = queue.configure(ctx) && pi.events && queue.bindCompactionQueue(ctx);
@@ -119,22 +123,37 @@ export function registerWorkerTaskBoundaries(
 		// queue binding or before the real RPC emitter is protected.
 		reports?.dispose();
 		reports = undefined;
-		const target = binding && typeof reportPort === "function" && ctx.isIdle() && queue.reportSession(ctx);
-		const port = target && reportPort?.(ctx);
-		if (target && port) {
-			reports = bindReportEmission(target, port);
-			port.ready();
+		if (!binding || !reportPort) return;
+		if (typeof reportPort !== "function") {
+			receiver = reportPort.bind(ctx, port => {
+				const target = queue.reportSession(ctx);
+				if (!target || reports) return;
+				const admit = binding.reportAdmission();
+				if (!admit) return;
+				reports = bindReportEmission(target, port);
+				port.ready();
+				return { admit, current: () => queue.reportSession(ctx)?.transport === target.transport };
+			});
+		} else {
+			const target = ctx.isIdle() && queue.reportSession(ctx);
+			const port = target && reportPort(ctx);
+			if (target && port) {
+				reports = bindReportEmission(target, port);
+				port.ready();
+			}
 		}
 	});
 	pi.on("session_tree", () => requests?.cancel());
 	pi.on("session_shutdown", () => {
+		receiver?.dispose();
+		receiver = undefined;
 		reports?.dispose();
 		reports = undefined;
 		requests?.dispose();
 		requests = undefined;
 	});
 	registerQueueWithdrawal(pi, (ctx, nonce) => {
-		const removed = queue.withdraw(ctx);
+		const removed = queue.withdraw(ctx, receiver?.withdrawn);
 		requests?.withdrawn(nonce);
 		return removed;
 	});

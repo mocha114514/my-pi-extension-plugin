@@ -32,6 +32,7 @@ export class WorkerQuestions {
 	private readonly seen = new Set<string>();
 	private readonly pending = new Map<string, () => void>();
 	private readonly binding: ChristinaRpcClient["abortQueue"]["binding"];
+	private readonly reportTask: ChristinaRpcClient["reportTask"];
 	private closed = false;
 	// Pi emits the started ACK before agent_start, possibly in the same read.
 	// Keep the old task's cursor through this gap even for its final answer.
@@ -39,6 +40,7 @@ export class WorkerQuestions {
 
 	constructor(private readonly owner: QuestionOwner) {
 		this.binding = owner.client.abortQueue?.binding;
+		this.reportTask = owner.client.reportTask;
 	}
 
 	get waiting(): boolean { return this.pending.size > 0; }
@@ -50,6 +52,7 @@ export class WorkerQuestions {
 	private current(): boolean {
 		const { client, bridge, lookup, sessionId } = this.owner;
 		return !this.closed && client.alive && !bridge.signal.aborted &&
+			this.reportTask !== null && client.reportTask === this.reportTask &&
 			client.abortQueue?.binding === this.binding && (!this.binding || this.binding.sessionId === sessionId) &&
 			lookup() === bridge;
 	}
@@ -88,7 +91,7 @@ export class WorkerQuestions {
 		};
 		const data = await client.prompt(
 			prompt.message, prompt.streamingBehavior, signal, PROMPT_ACK_TIMEOUT_MS,
-			undefined, data => accept(data, true), data => accept(data),
+			undefined, data => accept(data, true), data => accept(data), this.reportTask ?? undefined,
 		);
 		return accept(data);
 	}

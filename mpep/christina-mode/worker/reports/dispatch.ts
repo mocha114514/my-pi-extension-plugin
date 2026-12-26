@@ -1,0 +1,116 @@
+import { randomUUID } from "node:crypto";
+import type { ReportInbox } from "../../storage/report-handoff.ts";
+import type { ReportIdentity } from "../../storage/report-mailbox.ts";
+import {
+	openFrame, protect, reportBindingKey, REPORT_PROMPT,
+	type ReportHello, type ReportOwner, type ReportReceipt,
+} from "./protocol.ts";
+
+export interface ReportDispatchOwner extends ReportOwner {
+	inbox: ReportInbox;
+	/** Lease, manager generation, client and original worker session. */
+	current(): boolean;
+}
+
+/** One launch and one binding only. The remote command fence may go away
+ * before a queued object is taken. Retain just the identity, never a second
+ * prompt copy or a per-task secret in the remote command table. */
+export class ReportDispatch {
+	readonly #hello: ReportHello;
+	readonly #key: Buffer;
+	readonly #pending = new Map<string, ReportIdentity>();
+	#phase: "opening" | "proved" | "active" | "invalid" = "opening";
+	#task?: string;
+
+	constructor(
+		private readonly owner: ReportDispatchOwner,
+		instanceId: string,
+		launch: Buffer,
+		private readonly current: () => boolean,
+	) {
+		const { workerId, mainSessionId, sessionId, storageKey } = owner;
+		this.#hello = { workerId, mainSessionId, sessionId, storageKey, instanceId, challenge: randomUUID() };
+		this.#key = reportBindingKey(launch, this.#hello);
+	}
+
+	private check() {
+		if (this.#phase === "invalid" || !this.current() || !this.owner.current()) {
+			this.#phase = "invalid";
+			throw new Error("Worker report binding changed.");
+		}
+	}
+
+	async negotiate(launch: Buffer, send: (command: object) => Promise<unknown>): Promise<boolean> {
+		this.check();
+		const state = await send({ type: "get_state", mpepReportV1: protect(launch, "open", this.#hello) });
+		this.check();
+		if ((state as { sessionId?: unknown })?.sessionId !== this.#hello.sessionId) throw new Error("Worker report session changed.");
+		// Pi replies after processing the complete get_state line. A legacy
+		// reader ignores the optional field; no prompt or grant was sent.
+		if (this.#phase === "opening") return false;
+		if (this.#phase !== "proved") throw new Error("Unverified report negotiation.");
+		this.#phase = "active";
+		return true;
+	}
+
+	get task(): string | undefined { return this.#phase === "active" ? this.#task : undefined; }
+
+	invalidate() { this.#phase = "invalid"; }
+
+	/** An upgraded probe carries its proof in that very get_state response.
+	 * Losing a preceding notice cannot turn a protected worker into a legacy one. */
+	prove(id: string, encoded: unknown) {
+		try {
+			const proof = openFrame(this.#key, "ready:" + id, encoded) as { ready: boolean };
+			if (this.#phase !== "opening" || proof.ready !== true) throw new Error();
+			this.#phase = "proved";
+		} catch { this.#phase = "invalid"; }
+	}
+
+	receive(encoded: string) {
+		try {
+			this.check();
+			const receipt = openFrame(this.#key, "receipt", encoded) as ReportReceipt;
+			if (this.#phase !== "active") throw new Error();
+			const identity = this.#pending.get(receipt.id);
+			if (!identity) return; // Duplicate or already retired; never reopen a ticket.
+			if (identity.reportId !== receipt.reportId) throw new Error();
+			if (receipt.kind === "taken") this.#task = identity.reportId;
+			else if (receipt.kind === "unused" || receipt.kind === "withdrawn") this.owner.inbox.cancelUndispatched(identity);
+			else throw new Error();
+			this.#pending.delete(receipt.id);
+		} catch { this.#phase = "invalid"; }
+	}
+
+	/** Called only after the ordinary RPC guards, with the real request ID.
+	 * A steer may start when it reaches Pi. Reserve provisionally and release
+	 * only on proof that it actually joined another run as a steering object. */
+	prepare(id: string, command: Record<string, unknown>, resume?: string) {
+		this.check();
+		const { message, streamingBehavior } = command;
+		if (this.#phase !== "active" || typeof message !== "string" ||
+			(streamingBehavior !== "steer" && streamingBehavior !== "followUp")) throw new Error("Report dispatch is not ready.");
+		if (resume !== undefined && (!resume || resume !== this.#task || streamingBehavior !== "steer")) {
+			throw new Error("The original report task is not active.");
+		}
+		const { workerId, sessionId, instanceId, storageKey, mainSessionId } = this.#hello;
+		const grant = resume === undefined ? this.owner.inbox.register({ workerId, sessionId, instanceId }) : undefined;
+		const cancel = () => {
+			if (grant) this.owner.inbox.cancelUndispatched(grant.identity);
+			this.#pending.delete(id);
+		};
+		try {
+			this.check();
+			if (grant && (grant.identity.storageKey !== storageKey || grant.identity.mainSessionId !== mainSessionId ||
+				grant.identity.sessionId !== sessionId || grant.identity.workerId !== workerId || grant.identity.instanceId !== instanceId)) {
+				throw new Error("Wrong foreground report owner.");
+			}
+			const frame = protect(this.#key, id, { message, streamingBehavior, grant, resume });
+			if (grant) this.#pending.set(id, grant.identity);
+			return { line: JSON.stringify({ type: REPORT_PROMPT, id, frame }) + "\n", cancel };
+		} catch {
+			cancel();
+			throw new Error("Report dispatch could not be prepared.");
+		}
+	}
+}

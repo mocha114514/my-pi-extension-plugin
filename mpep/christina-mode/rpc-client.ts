@@ -18,6 +18,8 @@ import { RadiusReceiver } from "../subagent/radius.ts";
 import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
+import { ReportDispatch, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
+import { reportLaunchKey, REPORT_NOTICE, REPORT_PROMPT } from "./worker/reports/protocol.ts";
 import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
 import { waitWithSignal } from "./worker/control/queue.ts";
 import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
@@ -148,6 +150,7 @@ export class ChristinaRpcClient {
 	private guardChannel?: WorkerGuardChannel;
 	private approvalRequired = false;
 	private treeChannel?: BoundTreeChannel;
+	private reports?: ReportDispatch;
 	private treeOffer?: { proc: ChildProcess | null; pending?: string };
 	private exitListeners = new Set<(code: number | null) => void>();
 	private processExitListeners = new Set<() => void>();
@@ -416,6 +419,7 @@ export class ChristinaRpcClient {
 	}
 
 	private adoptProcess(containment: ChristinaProcessContainment): void {
+		this.reports = undefined;
 		this.proc = containment.proc;
 		this.containment = containment;
 		this.buffer = "";
@@ -552,6 +556,12 @@ export class ChristinaRpcClient {
 		const message = parsed as Record<string, unknown>;
 
 		if (message.type === "response") {
+			if (this.reports && message.command === "get_state" && typeof message.id === "string" && message.id.startsWith(REPORT_NOTICE)) {
+				const [request, proof, extra] = message.id.slice(REPORT_NOTICE.length).split(":");
+				if (extra !== undefined || this.remoteCommands.get(request)?.command !== "get_state") return;
+				this.reports.prove(request, proof);
+				message.id = request;
+			}
 			if (typeof message.id !== "string" || typeof message.success !== "boolean") return;
 			const id = message.id;
 			const entry = this.pending.get(id);
@@ -584,9 +594,14 @@ export class ChristinaRpcClient {
 
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (message.method === "notify" && typeof message.message === "string") {
+				if (message.message.startsWith(REPORT_NOTICE)) {
+					this.reports?.receive(message.message.slice(REPORT_NOTICE.length));
+					return;
+				}
 				if (this.radius?.receive(message.message, this.guardChannel?.ready ? this.onRadiusPayg : undefined)) return;
 				if (message.message.startsWith(GUARD_NOTICE)) {
 					this.guardChannel?.receive(message.message);
+					if (!this.guardChannel?.ready) this.reports?.invalidate();
 					return;
 				}
 				// An existing session_start witness also invalidates outstanding
@@ -686,6 +701,30 @@ export class ChristinaRpcClient {
 		return this.remoteCommands.size > 0 && !this.remoteWriterDrained();
 	}
 
+	/** Opt-in only. The fleet must supply a live, lease-backed original owner.
+	 * Losing any proof after this point must never select the legacy writer. */
+	async negotiateReports(owner: ReportDispatchOwner, signal?: AbortSignal): Promise<boolean> {
+		const { proc, guardChannel: guard, treeChannel: tree } = this;
+		const binding = this.abortQueue.binding;
+		if (this.reports) throw new Error("Worker report negotiation already attempted.");
+		if (!tree?.pages || !guard || !binding) return false;
+		const admission = guard.admission;
+		const current = () => this.alive && !this.hasExited() && this.proc === proc && tree.proc === proc &&
+			this.treeChannel === tree && this.guardChannel === guard && guard.ready && guard.admission === admission &&
+			(admission === "registered" || (admission === "disabled" && !this.approvalRequired)) &&
+			this.abortQueue.binding === binding && binding.sessionId === owner.sessionId && tree.pages?.sessionId === owner.sessionId;
+		if (!current() || this.hasOutstandingRemoteCommands()) throw new Error("Worker report binding is not ready.");
+		const launch = reportLaunchKey(guard.token);
+		const dispatch = this.reports = new ReportDispatch(owner, tree.pages.instanceId, launch, current);
+		const supported = await dispatch.negotiate(launch, command => this.sendWithTimeout({ ...command }, 5_000, signal));
+		if (!supported && this.reports === dispatch) this.reports = undefined;
+		return supported;
+	}
+
+	/** Capture at Ask registration. Null means a protected binding has no
+	 * witnessed task; only undefined denotes an ordinary legacy client. */
+	get reportTask(): string | null | undefined { return this.reports ? this.reports.task ?? null : undefined; }
+
 	send(
 		command: Record<string, unknown>,
 		timeoutMs?: number,
@@ -693,6 +732,7 @@ export class ChristinaRpcClient {
 		onLatePromptRejection?: LatePromptRejection,
 		onLatePromptSuccess?: LatePromptSuccess,
 		onPromptAcknowledged?: (data: unknown) => void,
+		resumeReport?: string,
 	): Promise<unknown> {
 		const stdin = this.proc?.stdin;
 		if (!stdin?.writable || !this.alive || this.hasExited()) return Promise.reject(new Error("Worker RPC process is not running"));
@@ -706,8 +746,17 @@ export class ChristinaRpcClient {
 		const id = `req-${++this.nextId}`;
 		const type = typeof command.type === "string" && command.type ? command.type : "unknown";
 		return new Promise((resolve, reject) => {
-			const line = `${JSON.stringify({ ...command, id })}\n`;
+			const instruction = command.streamingBehavior === "steer" || command.streamingBehavior === "followUp";
+			if ((type === "steer" || type === "follow_up" || type === REPORT_PROMPT) && this.reports) {
+				throw new Error("Use the authorized worker prompt route.");
+			}
+			if (resumeReport !== undefined && (!this.reports || type !== "prompt" || !instruction)) {
+				throw new Error("The original report binding is unavailable.");
+			}
+			const dispatch = type === "prompt" && instruction ? this.reports?.prepare(id, command, resumeReport) : undefined;
+			const line = dispatch?.line ?? `${JSON.stringify({ ...command, id })}\n`;
 			if (signal?.aborted) {
+				dispatch?.cancel();
 				reject(new Error("Operation aborted."));
 				return;
 			}
@@ -739,7 +788,7 @@ export class ChristinaRpcClient {
 			});
 			this.remoteCommands.set(id, {
 				command: type,
-				instruction: command.streamingBehavior === "steer" || command.streamingBehavior === "followUp",
+				instruction,
 				onLatePromptRejection, onLatePromptSuccess, onPromptAcknowledged,
 			});
 			this.syncStdoutRef();
@@ -751,6 +800,9 @@ export class ChristinaRpcClient {
 					}
 				});
 			} catch (error) {
+				// Once we entered a protected writer even a synchronous throw
+				// may follow a partial write. Retain the original remote fence.
+				if (dispatch) return finish(() => reject(new RpcDeliveryUnknownError("The report prompt write failed.")));
 				this.remoteCommands.delete(id);
 				finish(() => reject(error instanceof Error ? error : new Error(String(error))));
 			}
@@ -769,10 +821,11 @@ export class ChristinaRpcClient {
 		onLateRejection?: LatePromptRejection,
 		onLateSuccess?: LatePromptSuccess,
 		onAcknowledged?: (data: unknown) => void,
+		resumeReport?: string,
 	): Promise<unknown> {
 		const cmd: Record<string, unknown> = { type: "prompt", message };
 		if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;
-		return this.send(cmd, timeoutMs, signal, onLateRejection, onLateSuccess, onAcknowledged);
+		return this.send(cmd, timeoutMs, signal, onLateRejection, onLateSuccess, onAcknowledged, resumeReport);
 	}
 
 	steer(message: string, signal?: AbortSignal): Promise<unknown> {

@@ -7,6 +7,7 @@ import { bindAskHandoff } from "./ask-handoff.ts";
 import { bindSettledPrompts } from "./settled-prompts.ts";
 import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
 import { inspectPiRuntime } from "../launch/pi-runtime.ts";
+import { reportAdmission } from "../reports/admission.ts";
 import type { ReportFrame, ReportTransport } from "../reports/emission.ts";
 
 type Delivery = "steer" | "followUp";
@@ -143,12 +144,12 @@ function probeSession(ctx: ExtensionContext): Probe {
 /** Read the actual user objects, not Pi's text mirrors: equal texts in the two
  * queues can be removed from the wrong mirror at message_start. A message that
  * has already drained into the loop is not evidence of a withdrawal. */
-function withdrawQueue(session: LiveSession): WithdrawnInstruction[] | undefined {
+function withdrawQueue(session: LiveSession, withdrawn?: (message: object) => void): WithdrawnInstruction[] | undefined {
 	const agent = session.agent as QueueAgent | undefined;
 	const steering = agent?.steeringQueue;
 	const followUp = agent?.followUpQueue;
 	if (!steering || !followUp || !Array.isArray(steering.messages) || !Array.isArray(followUp.messages)) return;
-	const removed: Array<WithdrawnInstruction & { position: number }> = [];
+	const removed: Array<WithdrawnInstruction & { position: number; message: object }> = [];
 	const preserved: Array<{ queue: PendingQueue; before: unknown[]; other: object[] }> = [];
 	for (const [queue, mode] of [[steering, "steer"], [followUp, "followUp"]] as const) {
 		const other: object[] = [];
@@ -163,7 +164,7 @@ function withdrawQueue(session: LiveSession): WithdrawnInstruction[] | undefined
 			if (position === undefined || shared.deliveries.get(value) !== mode || !Array.isArray(message.content)) return;
 			const [part] = message.content;
 			if (part?.type !== "text" || typeof part.text !== "string") return;
-			removed.push({ mode, text: part.text, position });
+			removed.push({ mode, text: part.text, position, message: value });
 		}
 		preserved.push({ queue, before: queue.messages, other });
 	}
@@ -183,6 +184,12 @@ function withdrawQueue(session: LiveSession): WithdrawnInstruction[] | undefined
 		}
 	}
 	if (preserved.some(({ queue, before }) => queue.messages === before)) return;
+	if (withdrawn) {
+		// A synchronous queue_update listener may have reinserted the same
+		// object. Only absence from both actual queues proves its removal.
+		const retained = new Set(preserved.flatMap(({ queue }) => queue.messages));
+		for (const { message } of removed) if (!retained.has(message)) withdrawn(message);
+	}
 	return removed
 		.sort((a, b) => a.position - b.position)
 		.map(({ mode, text }) => ({ mode, text }));
@@ -243,6 +250,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		: undefined;
 	const settled = bindSettledPrompts(session);
 	const prompts = new AsyncLocalStorage<PromptOptions | undefined>();
+	let admission: ReturnType<typeof reportAdmission>;
 	let held = false;
 	const restorePrompt = wrapMethod<QueueSession, Parameters<AgentSession["prompt"]>, Promise<void>>(
 		session, "prompt", (next, text, options) => {
@@ -250,13 +258,15 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 			// the idle gap. Slash commands such as queue withdrawal must run now.
 			const queueOnly = held && !session.isStreaming && options?.source === "rpc" && !text.startsWith("/")
 				? options.streamingBehavior : undefined;
-			const submit = () => queueOnly && options
+			const authorized = admission?.owns(options) ? admission : undefined;
+			const invoke = () => queueOnly && options
 				? session[queueOnly](text, options.images, { source: "rpc" }).then(result => options.preflightResult?.(result))
 				: next(text, options);
+			const submit = queueOnly && authorized ? () => authorized.reserve(invoke) : invoke;
 			// Reserved compaction submissions already have a queue and receipt.
 			// Re-enter this wrapper for the actual deferred preflight, including
 			// the Ask owner check, rather than retaining a stale queue decision.
-			const deferred = !queueOnly && settled?.defer(text, options);
+			const deferred = !queueOnly && settled?.defer(text, options, !!authorized);
 			if (deferred) return deferred;
 			const checkDeferred = settled?.checkFor(options);
 			const answer = answers?.guardFor(text, options);
@@ -299,6 +309,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		},
 	);
 	function dispose() {
+		admission?.dispose();
 		settled?.dispose();
 		answers?.dispose();
 		restorePrompt();
@@ -388,7 +399,13 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 			},
 		};
 	}
-	return { hold, dispose };
+	return {
+		hold, dispose,
+		reportAdmission() {
+			admission ??= agent && reportAdmission(session, agent, () => prompts.getStore());
+			return admission?.admit;
+		},
+	};
 }
 
 export function installWorkerTaskQueue(observeReports = false) {
@@ -416,9 +433,9 @@ export function installWorkerTaskQueue(observeReports = false) {
 			const { agent } = probeSession(ctx);
 			return !!agent && configureAgent(agent);
 		},
-		withdraw(ctx: ExtensionContext): WithdrawnInstruction[] | undefined {
+		withdraw(ctx: ExtensionContext, withdrawn?: (message: object) => void): WithdrawnInstruction[] | undefined {
 			const { session } = probeSession(ctx);
-			return session && withdrawQueue(session);
+			return session && withdrawQueue(session, withdrawn);
 		},
 		delivery(message: object): Delivery | undefined {
 			return shared.deliveries.get(message);
