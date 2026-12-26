@@ -1,5 +1,5 @@
 import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
-import type { ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionProjection, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { expectResponsesAttempt, type ResponsesReceipt } from "../../shared/responses-observation.ts";
 import { authIdentity, cacheHint, cacheProof, type CacheHint, type CacheProof } from "./cache.ts";
 import { identify, matchesSnapshotModel, verifyCreate, type MainEffort, type SnapshotModel } from "./evidence.ts";
@@ -96,7 +96,7 @@ interface Candidate extends Reply {
     messages?: Message[];
     delegated?: { receipt: Readonly<ResponsesReceipt>; expected: string };
     transport?: Snapshot["transport"];
-    final?: { entry: string; digest: string };
+    final?: { entry: string; digest: string; message: WeakRef<AssistantMessage> };
 }
 
 function freeze<T>(value: T): T {
@@ -117,6 +117,34 @@ function current(candidate: Candidate, scope: SnapshotScope): boolean {
         matchesSnapshotModel(candidate.model, model);
 }
 
+/** Only a committed reply can have a metadata tail. Pi keeps the raw entries
+ * in its projection even when they contribute no messages. Walk the actual
+ * parent chain; a search for the last visible message would skip edits, model
+ * changes and arbitrary extension state as well. */
+function replyPosition(candidate: Candidate, projection: SessionProjection) {
+    const { entries, model } = projection;
+    let index = entries.length - 1;
+    let entry = candidate.owner.getLeafEntry();
+    requireEvidence(entry && entry.id === candidate.owner.getLeafId());
+    const { final } = candidate;
+    if (!final || entry.id === final.entry) return { entry, index };
+
+    requireEvidence(model?.provider === candidate.model.provider && model.modelId === candidate.model.id);
+    while (entry.id !== final.entry) {
+        const row = entries[index];
+        requireEvidence(row?.sourceEntry === entry && row.messages.length === 0);
+        requireEvidence(entry.type === "session_info" || entry.type === "thinking_level_change");
+        const parent = entries[index - 1]?.sourceEntry;
+        requireEvidence(parent && entry.parentId === parent.id);
+        entry = parent;
+        index--;
+    }
+    // The projection must lead back to the very message Pi committed, not a
+    // replacement with a matching response ID. Do not retain its private data.
+    requireEvidence(entry.type === "message" && entry.message === final.message.deref());
+    return { entry, index };
+}
+
 function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
     const { manager } = scope;
     let projection = manager.buildSessionProjection();
@@ -125,14 +153,14 @@ function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
     if (manager.getLeafId() !== candidate.leaf) {
         // Only this attempt's direct child can extend its input. Results,
         // edits, further user messages and new attempts all need a new ticket.
-        const leaf = manager.getLeafEntry();
-        const last = projection.entries.at(-1);
-        requireEvidence(leaf?.type === "message" && leaf.parentId === candidate.leaf && last?.sourceEntry.id === leaf.id);
-        const reply = leaf.message;
+        const { entry, index } = replyPosition(candidate, projection);
+        const last = projection.entries[index];
+        requireEvidence(entry.type === "message" && entry.parentId === candidate.leaf && last?.sourceEntry.id === entry.id);
+        const reply = entry.message;
         requireEvidence(reply.role === "assistant" && sameReply(candidate, candidate.model, reply));
         requireEvidence(last.messages.length === 1 && last.messages[0] === projection.messages.at(-1) && last.messages[0] === reply);
         if (candidate.final) {
-            requireEvidence(candidate.final.entry === leaf.id);
+            requireEvidence(candidate.final.entry === entry.id);
             const checked = finalReply(candidate, candidate.model, reply);
             requireEvidence(checked.digest === candidate.final.digest);
             final = checked.message;
@@ -141,7 +169,7 @@ function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
             requireEvidence(reply.content.some(block => block.type === "toolCall"));
             issuer = reply;
         }
-        projection = { ...projection, messages: projection.messages.slice(0, -1), entries: projection.entries.slice(0, -1) };
+        projection = { ...projection, messages: projection.messages.slice(0, -1), entries: projection.entries.slice(0, index) };
     } else {
         requireEvidence(!candidate.final);
     }
@@ -285,7 +313,7 @@ export class ResponsesSnapshots {
             requireEvidence(leaf?.type === "message" && leaf.id === event.messageEntryId && leaf.parentId === candidate.leaf);
             requireEvidence(leaf.message === event.message);
             const { digest } = finalReply(candidate, candidate.model, event.message);
-            candidate.final = { entry: leaf.id, digest };
+            candidate.final = { entry: leaf.id, digest, message: new WeakRef(event.message) };
         });
     }
 
