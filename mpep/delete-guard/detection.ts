@@ -10,6 +10,7 @@ export interface DeletionIntent {
 
 /** Newer Pi hosts expose the namespace but may omit the registration label from ToolInfo. */
 interface ToolMetadata {
+	sourceInfo?: { source: string };
 	label?: string;
 	description?: string;
 	namespace?: { name: string; aliases?: readonly string[] };
@@ -49,6 +50,21 @@ const knownMcpNames = [...new Set([
 function record(value: unknown): Input | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? value as Input : undefined;
+}
+
+/** Pi 1.11's built-in shells use ctx.cwd. Extensions can replace either tool by name. */
+export function isBuiltinShell(name: string, source?: string): boolean {
+	return (name === "bash" || name === "powershell") && (source === "builtin" || source === undefined);
+}
+
+/** Use only declared directory keys when a tool or batch item supplies a property schema. */
+export function argumentDirectory(fields: Input | undefined, fallback: string, properties?: Input): string {
+	for (const key of ["cwd", "workdir", "working_directory"]) {
+		if (properties && !Object.hasOwn(properties, key)) continue;
+		const value = fields?.[key];
+		if (typeof value === "string" && value.trim()) return value;
+	}
+	return fallback;
 }
 
 function words(name: string): string {
@@ -124,6 +140,7 @@ function toolIdentity(toolName: string, aliases: readonly string[], info?: ToolM
 		shell,
 		dialect: dialects.size === 1 ? dialects.values().next().value : undefined,
 		describedFields,
+		properties: schema,
 	};
 }
 
@@ -162,18 +179,16 @@ function requestText(input: unknown): string {
 export function detectDeletion(
 	toolName: string,
 	input: unknown,
-	cwd: string,
+	sessionDir: string,
 	toolAliases: readonly string[] = [],
 	metadata?: ToolMetadata,
 ): DeletionIntent | undefined {
 	const fields = record(input);
-	for (const key of ["cwd", "workdir", "working_directory"]) {
-		if (typeof fields?.[key] === "string") {
-			cwd = fields[key];
-			break;
-		}
-	}
-	const { filesystem, shell, dialect, describedFields } = toolIdentity(toolName, toolAliases, metadata);
+	const { filesystem, shell, dialect, describedFields, properties } = toolIdentity(toolName, toolAliases, metadata);
+	// Resolve once for both human and supervised review. Keep the original arguments intact.
+	const cwd = isBuiltinShell(toolName, metadata?.sourceInfo?.source)
+		? sessionDir
+		: argumentDirectory(fields, sessionDir, properties);
 	if (filesystem) {
 		return { toolName, cwd, command: requestText(input), reasons: [`Filesystem deletion tool: ${filesystem}`] };
 	}

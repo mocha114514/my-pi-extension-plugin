@@ -210,8 +210,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			// A non-deleting tool can own nested deletion requests. Record its
 			// validated input before the detector skips it, never the cloned prompt.
 			const branch = child ? undefined : guard?.human?.claim(event, ctx.signal);
-			const sessionDir = ctx.cwd;
-			const { intent, info } = detectToolDeletion(pi, event.toolName, event.input, sessionDir);
+			const { intent, info } = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
 			if (!intent) {
 				if (managed && guard) observed.add(event);
 				return;
@@ -259,7 +258,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 				const ui = ctx.ui;
 				const decision = await askHuman(ui, {
 					title: t("deleteGuard.title"),
-					...describeRequest(request, sessionDir, info),
+					...describeRequest(request, info),
 					labels: {
 						deny: t("deleteGuard.deny"),
 						approve: t("deleteGuard.approve"),

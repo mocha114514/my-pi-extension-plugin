@@ -106,6 +106,44 @@ test("human review uses Pi's execution directory, not extraneous shell arguments
 	assert.ok(blank.title.includes(cwdLine(sessionDir)));
 });
 
+test("managed requests report the effective directory without rewriting the supplied arguments", async () => {
+	const { decodeDeleteRequest } = await import("../../mpep/shared/delete-approval.ts");
+
+	async function check(
+		name: string,
+		input: Record<string, unknown>,
+		expected: string,
+		source = "builtin",
+		parameters?: Record<string, unknown>,
+	) {
+		const original = structuredClone(input);
+		const { title } = await inspect(name, input, undefined, source, parameters);
+		const request = decodeDeleteRequest(title);
+		assert.ok(request);
+		assert.equal(request.cwd, expected, name);
+		assert.deepEqual(request.arguments, original);
+		assert.deepEqual(input, original);
+	}
+
+	// Capture the outgoing select title only. No supervisor or tool executor is connected.
+	process.env.MPEP_DELETE_GUARD_CHILD = "1";
+	try {
+		for (const name of ["bash", "powershell"]) {
+			await check(name, operation, sessionDir);
+			for (const key of ["cwd", "workdir", "working_directory"]) {
+				await check(name, { ...operation, [key]: "/fixture/metadata" }, sessionDir);
+			}
+		}
+		await check("bash", { ...operation, workdir: "/fixture/custom" }, "/fixture/custom", "sdk");
+		await check("run_shell", { ...operation, cwd: "  " }, sessionDir, "sdk");
+		await check("run_shell", {
+			...operation, cwd: "/fixture/metadata", workdir: "/fixture/base",
+		}, "/fixture/base", "sdk", { properties: { workdir: { type: "string" } } });
+	} finally {
+		delete process.env.MPEP_DELETE_GUARD_CHILD;
+	}
+});
+
 test("a declared tool directory takes precedence over incidental metadata in each scope", async () => {
 	const input = {
 		cwd: "/fixture/metadata", workdir: "/fixture/base",

@@ -1,5 +1,6 @@
 import type { DeleteApprovalRequest } from "../shared/delete-approval.ts";
 import { t } from "../shared/i18n/index.ts";
+import { argumentDirectory, isBuiltinShell } from "./detection.ts";
 import type { DeleteApprovalPrompt } from "./panel.ts";
 
 type Fields = Record<string, unknown>;
@@ -16,31 +17,13 @@ function record(value: unknown): Fields | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : undefined;
 }
 
-function directory(fields: Fields, fallback: string, properties?: Fields): string {
-	// Prefer the actual tool's declared keys. With no property schema, retain
-	// the conventional names used by the detector, without losing the raw input.
-	for (const key of ["cwd", "workdir", "working_directory"]) {
-		if (properties && !Object.hasOwn(properties, key)) continue;
-		const value = fields[key];
-		if (typeof value === "string" && value.trim()) return value;
-	}
-	return fallback;
-}
-
 /** Presentation only: never rewrite the tool input or the supervisor's wire request. */
 export function describeRequest(
 	request: DeleteApprovalRequest,
-	sessionDir: string,
 	tool?: { sourceInfo?: { source: string }; parameters?: unknown },
 ): Pick<DeleteApprovalPrompt, "body" | "operationLines"> {
-	const input = request.arguments;
-	const source = tool?.sourceInfo?.source;
-	const properties = record(record(tool?.parameters)?.properties);
-	// Pi 1.11's built-in shells take ctx.cwd, not optional fields left by
-	// argument validation. An extension can replace a shell under the same name.
-	const native = (request.toolName === "bash" || request.toolName === "powershell") &&
-		(source === "builtin" || source === undefined);
-	const cwd = native ? sessionDir : directory(input, sessionDir, properties);
+	const { arguments: input, cwd } = request;
+	const native = isBuiltinShell(request.toolName, tool?.sourceInfo?.source);
 	const lines: string[] = [];
 	const operationLines = new Set<number>();
 	const add = (text: string, operation = false) => {
@@ -65,11 +48,12 @@ export function describeRequest(
 			}
 		};
 		addCommands(input);
+		const properties = record(record(tool?.parameters)?.properties);
 		const itemSchema = record(record(properties?.commands)?.items);
 		const itemProperties = record(itemSchema?.properties);
 		for (const [index, item] of input.commands.entries()) {
 			const fields = record(item) ?? {};
-			const path = directory(fields, cwd, itemProperties);
+			const path = argumentDirectory(fields, cwd, itemProperties);
 			add(`[${index + 1}] ${t("deleteGuard.cwd", { path })}`);
 			if (typeof item === "string") add(item, true);
 			else addCommands(fields);
