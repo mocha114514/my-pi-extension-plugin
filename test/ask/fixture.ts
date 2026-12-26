@@ -30,7 +30,7 @@ export function setup(
 	const controller = new AbortController();
 	const ctx = {
 		get signal() { return idle ? undefined : controller.signal; },
-		mode, hasUI: true, isIdle: () => idle, sessionManager: manager,
+		mode, hasUI: true, isIdle: () => idle, sessionManager: manager, modelRegistry: {},
 	} as unknown as ExtensionToolContext;
 	type Handler = (event: object, context: ExtensionToolContext) => unknown;
 	const handlers = new Map<string, Handler>();

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export interface AskCard {
 	questionId: string;
@@ -87,21 +87,66 @@ export interface AskBridge {
 	register(request: ChildAsk): (() => void) | undefined;
 }
 
-// Pi dispatches this lookup synchronously within one runtime. The bridge itself
-// never crosses RPC, and separately loaded copies need no shared module state.
-const LOOKUP = "mpep:ask:lookup:v1";
+// v1 had no caller identity. Never probe or answer it, even during a mixed reload.
+const LOOKUP = "mpep:ask:lookup:v2";
 type AskRuntime = Pick<ExtensionAPI, "events" | "getActiveTools">;
+type AskContext = Pick<ExtensionContext, "modelRegistry" | "sessionManager">;
+
+export interface AskOwner {
+	readonly runner: object;
+	readonly manager: ExtensionContext["sessionManager"];
+	readonly sessionId: string;
+	readonly header: object;
+}
+
+/** Pi 1.11 gives each runner a stable registry facade, even when two runners
+ * share a model runtime, session manager and event bus. UI rebinding keeps it. */
+export function askOwner(ctx: AskContext | undefined): AskOwner | undefined {
+	try {
+		const runner = ctx?.modelRegistry;
+		const manager = ctx?.sessionManager;
+		if (!runner || typeof runner !== "object" || !manager) return;
+		const sessionId = manager.getSessionId();
+		const header = manager.getHeader();
+		if (!sessionId || !header || header.id !== sessionId) return;
+		return { runner, manager, sessionId, header };
+	} catch {
+		// Pi invalidates context getters on direct SDK disposal.
+		return;
+	}
+}
+
+export function sameAskOwner(a: AskOwner, b: AskOwner | undefined): boolean {
+	return !!b && a.runner === b.runner && a.manager === b.manager &&
+		a.sessionId === b.sessionId && a.header === b.header;
+}
+
+interface Lookup {
+	owner: AskOwner;
+	matches: AskBridge[];
+}
 
 /** Ask publishes only for a live, enabled session. Dispose before replacing its pending registry. */
-export function provideAskBridge(pi: AskRuntime, register: AskBridge["register"]): () => void {
+export function provideAskBridge(pi: AskRuntime, register: AskBridge["register"], ctx: AskContext): () => void {
+	const owner = askOwner(ctx);
+	if (!owner) return () => {};
 	const lifetime = new AbortController();
-	const available = () => !lifetime.signal.aborted && pi.getActiveTools().includes("ask_reply");
+	const available = () => {
+		if (lifetime.signal.aborted) return false;
+		if (!sameAskOwner(owner, askOwner(ctx))) {
+			lifetime.abort();
+			return false;
+		}
+		return pi.getActiveTools().includes("ask_reply");
+	};
 	const bridge: AskBridge = {
 		signal: lifetime.signal,
 		register: request => available() ? register(request) : undefined,
 	};
-	const off = pi.events.on(LOOKUP, accept => {
-		if (typeof accept === "function" && available()) accept(bridge);
+	const off = pi.events.on(LOOKUP, queries => {
+		if (!(queries instanceof WeakMap)) return;
+		const query: Lookup | undefined = queries.get(owner.runner);
+		if (query && sameAskOwner(owner, query.owner) && available()) query.matches.push(bridge);
 	});
 	return () => {
 		off();
@@ -109,9 +154,19 @@ export function provideAskBridge(pi: AskRuntime, register: AskBridge["register"]
 	};
 }
 
-/** Probe at launch and again on receipt. No provider or inactive ask_reply means no usable parent. */
-export function getAskBridge(pi: Pick<ExtensionAPI, "events">): AskBridge | undefined {
-	let current: AskBridge | undefined;
-	pi.events.emit(LOOKUP, (bridge: AskBridge) => { current = bridge; });
-	return current;
+/** One synchronous exchange, not a global registry. A runner must already have
+ * the key to see the query. Separately loaded copies need no shared module state. */
+export function getAskBridge(pi: Pick<ExtensionAPI, "events">, ctx: AskContext | undefined): AskBridge | undefined {
+	const owner = askOwner(ctx);
+	if (!owner) return;
+	const query: Lookup = { owner, matches: [] };
+	try {
+		pi.events.emit(LOOKUP, new WeakMap([[owner.runner, query]]));
+	} catch {
+		return; // The caller's extension API may already be retired.
+	}
+	// Neither a missing provider nor an ambiguous installation authorizes a fallback.
+	if (query.matches.length !== 1 || !sameAskOwner(owner, askOwner(ctx))) return;
+	const [bridge] = query.matches;
+	return bridge.signal.aborted ? undefined : bridge;
 }

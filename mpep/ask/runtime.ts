@@ -1,6 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { askResultDetails, createAskCard, provideAskBridge, readAskChannel } from "../shared/ask.ts";
+import {
+	askOwner, askResultDetails, createAskCard, getAskBridge, provideAskBridge, readAskChannel,
+	sameAskOwner, type AskOwner,
+} from "../shared/ask.ts";
 import { COMPACTION_HANDOFF, matchesCompaction, type CompactionHandoff } from "../shared/compaction-request.ts";
 import { reportAttention } from "../shared/human-attention.ts";
 import { AskInbox } from "./core.ts";
@@ -12,9 +15,7 @@ import type { installAskWidget } from "./widget.ts";
 // restore a card, but cannot manufacture a new attention request.
 type Attention = { callId: string; signal?: AbortSignal } | { token: object };
 
-interface Binding {
-	manager: ExtensionContext["sessionManager"];
-	sessionId: string;
+interface Binding extends AskOwner {
 	inbox: AskInbox;
 	attention: Map<string, Attention>;
 	unpublish: () => void;
@@ -49,7 +50,7 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 	let handoffContext: ExtensionContext | undefined;
 
 	function matches(session: Binding, ctx: ExtensionContext): boolean {
-		return session.manager === ctx.sessionManager && session.sessionId === ctx.sessionManager.getSessionId();
+		return sameAskOwner(session, askOwner(ctx));
 	}
 
 	function requireSession(ctx: ExtensionContext): Binding {
@@ -68,22 +69,23 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 	}
 
 	function start(ctx: ExtensionContext, navigated = false): void {
-		if (!current || !matches(current, ctx)) {
+		const owner = askOwner(ctx);
+		if (!owner) return retire();
+		if (!current || !sameAskOwner(current, owner)) {
 			retire();
-			const manager = ctx.sessionManager;
-			const sessionId = manager.getSessionId();
+			const { manager, sessionId, header } = owner;
 			const history = new AskHistory(pi, manager);
 			const delivery: AskDelivery = new AskDelivery(pi, ctx, () =>
-				current?.inbox.delivery === delivery && manager.getSessionId() === sessionId,
+				current?.inbox.delivery === delivery && manager.getSessionId() === sessionId && manager.getHeader() === header,
 				history,
 			);
 			const inbox = new AskInbox(delivery, history);
 			// Serving children does not require an upward channel of our own.
 			const unpublish = provideAskBridge(pi, request => {
-				if (current?.inbox !== inbox || manager.getSessionId() !== sessionId) return;
+				if (current?.inbox !== inbox) return;
 				return inbox.register(request);
-			});
-			current = { manager, sessionId, inbox, unpublish, attention: new Map() };
+			}, ctx);
+			current = { ...owner, inbox, unpublish, attention: new Map() };
 		}
 
 		handoffContext = ctx;
@@ -165,6 +167,8 @@ export function installAsk(pi: ExtensionAPI, mount: typeof installAskWidget, env
 		async execute(_callId, params, signal, _update, ctx) {
 			const session = requireSession(ctx);
 			signal?.throwIfAborted();
+			// A retained tool definition must not bypass a disabled or retired binding.
+			if (!getAskBridge(pi, ctx)) throw new Error("Ask is not active for this session.");
 			const details = await session.inbox.reply(params.questionId, params.answer, signal);
 			return {
 				content: [{ type: "text", text: `Answer accepted by ${details.source} (${details.receipt}): ${details.questionId}` }],

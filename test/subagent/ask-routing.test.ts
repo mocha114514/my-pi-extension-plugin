@@ -293,7 +293,7 @@ test("natural idle parks without probes or sealing; each answer wakes only its o
 /** Exercise the real ask_reply tool and inbox against the fake child wire. */
 async function parentQuestion(t: TestContext) {
 	const parent = setupAsk(t, "rpc");
-	const bridge = getAskBridge(parent.pi);
+	const bridge = getAskBridge(parent.pi, parent.ctx);
 	assert.ok(bridge);
 	const run = fixture(t, false, bridge);
 	const card = createAskCard("Which path?");

@@ -84,7 +84,7 @@ async function sdk(t: TestContext, id?: string) {
 		const call = (definition: ToolDefinition, args: object) => definition.execute(
 			"fixture", args, undefined, undefined, session.extensionRunner.createToolContext("fixture", undefined),
 		);
-		const bridge = () => getAskBridge(api);
+		const bridge = () => getAskBridge(api, session.extensionRunner.createContext());
 		const widgets = await bind();
 		const reload = () => inFixture(cwd, () => session.reload());
 		return { cwd, manager, bridge, tool, call, widgets, bind, shutdown, reload, errors };

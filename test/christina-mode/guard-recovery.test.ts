@@ -42,7 +42,7 @@ function fixture(t: TestContext, initiallyEnabled = true) {
 	const askChannel = createAskChannel();
 	const rpc = new ChristinaRpcClient(cwd, [], askChildEnv(askChannel));
 	const parent = setupAsk(t);
-	const bridge = getAskBridge(parent.pi);
+	const bridge = getAskBridge(parent.pi, parent.ctx);
 	assert.ok(bridge);
 	worker["hooks"].askBridge = () => bridge;
 	const instructions: string[] = [];

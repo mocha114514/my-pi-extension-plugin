@@ -70,7 +70,7 @@ async function host(
 		uiContext: mount ? {} as ExtensionUIContext : undefined,
 		onError: error => errors.push(error.error),
 	});
-	const bridge = getAskBridge(api);
+	const bridge = getAskBridge(api, session.extensionRunner.createContext());
 	assert.ok(bridge);
 	const settled = Promise.withResolvers<void>();
 	const starts: boolean[] = [];

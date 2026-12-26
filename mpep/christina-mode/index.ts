@@ -791,7 +791,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				refresh: (manager: ChristinaWorkerManager) => refreshFleetWorker(
 					manager, config, sampleForegroundLaunch(liveContext(), pi).catalog, liveContext().isProjectTrusted(), verifyApiKeyForProvider,
 				),
-				askBridge: () => activeInSession && ownsContext(liveContext()) && pi.events ? getAskBridge(pi) : undefined,
+				askBridge: () => {
+					const context = liveContext();
+					return activeInSession && ownsContext(context) && pi.events ? getAskBridge(pi, context) : undefined;
+				},
 				radiusPayg: () => notifyRadiusPayg(liveContext()),
 				wake: sendWakeup,
 				holdsWake: (id: string) => heldNotices.some(notice => current?.reportEventId(notice) === id),

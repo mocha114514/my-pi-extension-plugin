@@ -55,14 +55,14 @@ test("Ask: return immediately, append during answering and send exactly once at 
 });
 
 test("Ask: UI rebind preserves live work; retirement invalidates callbacks, partial answers and routes", async t => {
-	const { pi, ask, reply, start, shutdown, dispose, notices, views } = setup(t);
-	const original = getAskBridge(pi)!;
+	const { pi, ctx, ask, reply, start, shutdown, dispose, notices, views } = setup(t);
+	const original = getAskBridge(pi, ctx)!;
 	await ask("Old A?");
 	await ask("Old B?");
 	const [a, b] = views[0].read();
 	views[0].confirm(a.questionId, "old answer");
 	start();
-	assert.equal(getAskBridge(pi), original);
+	assert.equal(getAskBridge(pi, ctx), original);
 	assert.ok(views[0].disposed);
 	views[0].confirm(b.questionId, "stale view");
 	assert.deepEqual(views[1].read(), [b]);
@@ -71,11 +71,11 @@ test("Ask: UI rebind preserves live work; retirement invalidates callbacks, part
 	assert.ok(original.register(request));
 	shutdown();
 	assert.ok(original.signal.aborted && views[1].disposed);
-	assert.equal(getAskBridge(pi), undefined);
+	assert.equal(getAskBridge(pi, ctx), undefined);
 	assert.equal(original.register(request), undefined);
 	await assert.rejects(ask("Too late?"), /not active/);
 	start("second");
-	assert.notEqual(getAskBridge(pi), original);
+	assert.notEqual(getAskBridge(pi, ctx), original);
 	views[1].confirm(b.questionId, "retired view");
 	await assert.rejects(reply(request.card.questionId, "wrong session"), /No pending/);
 	await ask("New?");
@@ -84,7 +84,7 @@ test("Ask: UI rebind preserves live work; retirement invalidates callbacks, part
 	assert.ok(!String(notices[1].content).includes("old answer"));
 	dispose();
 	start();
-	assert.equal(getAskBridge(pi), undefined);
+	assert.equal(getAskBridge(pi, ctx), undefined);
 	assert.ok(views[2].disposed);
 });
 
@@ -94,7 +94,7 @@ test("Ask: only explicit RPC can go upward; serving a child needs no upward chan
 		await assert.rejects(runtime.ask("Anyone?"), /direct-parent RPC channel/);
 		assert.equal(runtime.views.length, 0);
 		assert.equal(runtime.notices.length, 0);
-		if (mode === "rpc") assert.ok(getAskBridge(runtime.pi));
+		if (mode === "rpc") assert.ok(getAskBridge(runtime.pi, runtime.ctx));
 	}
 	const { ask, call, views } = setup(t);
 	await assert.rejects(ask("   "), /non-empty/);
@@ -108,7 +108,7 @@ test("Ask: independent upward and downward routes, no automatic forwarding or ch
 	const middle = setup(t, "rpc", channel);
 	const leafReplies: string[] = [];
 	const leaf = child(async answer => { leafReplies.push(answer); return "queued"; });
-	const bridge = getAskBridge(middle.pi)!;
+	const bridge = getAskBridge(middle.pi, middle.ctx)!;
 	assert.ok(bridge.register(leaf));
 	assert.equal(middle.views.length, 0);
 	assert.equal(middle.notices.length, 1);
@@ -119,7 +119,7 @@ test("Ask: independent upward and downward routes, no automatic forwarding or ch
 	const card = readChildAsk(event, channel);
 	assert.ok(card);
 	const answers: string[] = [];
-	assert.ok(getAskBridge(owner.pi)!.register({
+	assert.ok(getAskBridge(owner.pi, owner.ctx)!.register({
 		card, source: "Subagent beta", taskId: "task-b",
 		async deliver(answer) { answers.push(answer); return "started"; },
 	}));
@@ -137,8 +137,8 @@ test("Ask: independent upward and downward routes, no automatic forwarding or ch
 });
 
 test("Ask: one in-flight delivery per ID, retry only while live, never reopen accepted or cancelled IDs", async t => {
-	const { pi, reply, tools, notices } = setup(t);
-	const bridge = getAskBridge(pi)!;
+	const { pi, ctx, reply, tools, notices } = setup(t);
+	const bridge = getAskBridge(pi, ctx)!;
 	const schema = tools.get("ask_reply")!.parameters;
 	assert.ok("properties" in schema && schema.properties && typeof schema.properties === "object");
 	assert.deepEqual(Object.keys(schema.properties), ["questionId", "answer"]);
@@ -220,9 +220,9 @@ test("Ask: real FIFO head protects hidden notices; normal delivery and idle send
 });
 
 test("Ask: only live child questions survive dequeue, retries and same-session UI rebinding", async t => {
-	const { pi, emit, context, notices, setIdle, reply, start, shutdown } = setup(t);
+	const { pi, ctx, emit, context, notices, setIdle, reply, start, shutdown } = setup(t);
 	setIdle(false);
-	const bridge = getAskBridge(pi)!;
+	const bridge = getAskBridge(pi, ctx)!;
 	const cancel = bridge.register(child(async () => "queued"))!;
 	const answered = child(async () => "started");
 	const live = child(async () => "queued");
@@ -244,7 +244,7 @@ test("Ask: only live child questions survive dequeue, retries and same-session U
 test("Ask: a queued compaction holds a whole answer batch and only live questions until resume", async t => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const { pi, ctx, ask, views: [view], notices, emit, setIdle } = setup(t);
-	const bridge = getAskBridge(pi)!;
+	const bridge = getAskBridge(pi, ctx)!;
 	const request = { sessionManager: ctx.sessionManager, sessionId: ctx.sessionManager.getSessionId() };
 	setIdle(false);
 	pi.events.emit(COMPACTION_HANDOFF, { kind: "hold", request });
@@ -352,9 +352,9 @@ test("Ask: recover only the omitted answer batch before another request in the s
 });
 
 test("Ask: a withdrawn FIFO notice is hidden by route, not by text or by ID alone", t => {
-	const { pi, notices, emit, setIdle } = setup(t);
+	const { pi, ctx, notices, emit, setIdle } = setup(t);
 	setIdle(false);
-	const bridge = getAskBridge(pi)!;
+	const bridge = getAskBridge(pi, ctx)!;
 	const revoke = bridge.register(child(async () => "queued"))!;
 	const delivered = bridge.register(child(async () => "started"))!;
 	const [first, second] = notices.map(n => ({ ...n, role: "custom", timestamp: 1 }));

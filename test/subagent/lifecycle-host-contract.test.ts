@@ -327,7 +327,7 @@ for (const route of ["initial", "ask_reply"] as const) {
 			const parent = await memoryPi(t, root, [extension, pi => {
 				// Keep Ask's real inbox, but don't start a parent turn to display a notification.
 				installAsk({ ...pi, sendMessage() {} }, noUi, {});
-				bridge = () => getAskBridge(pi);
+				bridge = () => getAskBridge(pi, parent.session.extensionRunner.createContext());
 			}]);
 			const { pool, insert, instances } = opened();
 			simulateStorage(t, pool);

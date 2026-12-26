@@ -141,10 +141,7 @@ export default function (pi: ExtensionAPI): void {
 
 	// Always use this runtime's own Ask provider, including inside a Christina worker.
 	// Deletion approval has a distinct foreground relay and is never an Ask route.
-	const askBridge = () => {
-		const bridge = pi.events && getAskBridge(pi);
-		return bridge && !bridge.signal.aborted ? bridge : undefined;
-	};
+	const askBridge = () => !closed && ctx && pi.events ? getAskBridge(pi, ctx) : undefined;
 	const runInBackground = createRunDispatcher({
 		askBridge,
 		activePool: () => closed ? undefined : pool,
