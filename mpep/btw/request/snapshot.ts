@@ -5,7 +5,7 @@ import { authIdentity, cacheHint, cacheProof, type CacheHint, type CacheProof } 
 import { identify, matchesSnapshotModel, verifyCreate, type SnapshotModel } from "./evidence.ts";
 import { inspectBranch, type SnapshotScope } from "./origin.ts";
 import { finalReply, matchesOutput, observeReply, sameReply, type Reply } from "./reply.ts";
-import { copyData, fingerprint, project, publicTail, requireEvidence, type Transcript } from "./transcript.ts";
+import { copyData, fingerprint, omittedReply, project, publicTail, requireEvidence, type Transcript } from "./transcript.ts";
 
 export { matchesSnapshotModel } from "./evidence.ts";
 export type { SnapshotScope } from "./origin.ts";
@@ -226,8 +226,12 @@ export class ResponsesSnapshots {
             requireEvidence(sent.signal === candidate.signal && matchesSnapshotModel(candidate.model, sent.model));
             requireEvidence(sent.method === "POST");
             requireEvidence(sent.url === sent.model.baseUrl.replace(/\/$/, "") + "/responses");
-            const actual = project(sent.context.messages, sent.model);
-            requireEvidence(fingerprint(actual) === candidate.physical);
+            const physical = project(sent.context.messages, sent.model);
+            requireEvidence(fingerprint(physical) === candidate.physical);
+            // Keep failed slots aligned through the branch, hook and physical
+            // context checks. Only the exact replay verified against the POST
+            // below can supply snapshot messages, never the failed records.
+            const actual = { ...physical, messages: physical.messages.filter(message => !omittedReply(message)) };
             verifyCreate(sent.model, actual, sent.body, {
                 beforeTools: candidate.beforeTools, decorated: sent.decorated, hosted: candidate.hosted, native: candidate.native,
             });

@@ -78,13 +78,21 @@ function validateText(block: { type: string; text?: string; textSignature?: stri
     requireEvidence(parsed.phase === undefined || parsed.phase === "commentary" || parsed.phase === "final_answer");
 }
 
+/** Pi's Responses encoder drops exactly these assistant turns. A tool
+ * result with isError, a pending reply or a length limit is not a gap. */
+export function omittedReply(message: Transcript[number]): boolean {
+    if (Object.getOwnPropertyDescriptor(message, "role")?.value !== "assistant") return false;
+    const reason = Object.getOwnPropertyDescriptor(message, "stopReason")?.value;
+    return reason === "aborted" || reason === "error";
+}
+
 // Pi synthesizes "No result provided" for orphaned calls. Validate real pairs
 // before encoding instead of treating that placeholder (or its text) as proof.
-function validate(messages: Message[]): void {
+function validate(messages: Message[], lastUser: number): void {
     const pending = new Map<string, string>();
     const used = new Set<string>();
     let conversation = false;
-    for (const message of messages) {
+    for (const [index, message] of messages.entries()) {
         requireEvidence(Number.isFinite(message.timestamp));
         if (message.role === "toolResult") {
             requireEvidence(pending.has(message.toolCallId) && pending.get(message.toolCallId) === message.toolName);
@@ -93,7 +101,13 @@ function validate(messages: Message[]): void {
             for (const block of message.content) validateText(block, false);
             continue;
         }
+        // Check the boundary before skipping a failed reply. A result on the
+        // other side must never complete an earlier, unfinished tool call.
         requireEvidence(!pending.size);
+        if (omittedReply(message)) {
+            requireEvidence(index < lastUser && Array.isArray(message.content) && !message.content.length);
+            continue;
+        }
         if (message.role === "system") {
             for (const tool of message.toolsAdded ?? []) {
                 keysOnly(tool, ["name", "description", "parameters", "constrainedSampling"]);
@@ -171,6 +185,12 @@ export function project(source: Transcript, model: Pick<Model<Api>, "api" | "pro
             // In particular, never rehydrate a provider item from its signature.
             const blocks = field.value;
             requireEvidence(Array.isArray(blocks));
+            if (omittedReply(message)) {
+                // Preserve the slot, reason and model for provenance comparisons,
+                // without inspecting even one partial block or reasoning signature.
+                item.content = [];
+                continue;
+            }
             const visible: unknown[] = [];
             for (let index = 0; index < blocks.length; index++) {
                 const block = Object.getOwnPropertyDescriptor(blocks, index)?.value;
@@ -196,10 +216,16 @@ export function project(source: Transcript, model: Pick<Model<Api>, "api" | "pro
         }
         if (role === "compactionSummary" || role === "branchSummary") requireEvidence(typeof item.summary === "string");
         return item;
-    });
-    const messages = convertToLlm(data as Transcript);
+    }) as Transcript;
+    // Only a later, nonempty user turn can make a failure historical. Check
+    // before conversion: Pi also renders summaries and custom entries as users.
+    const lastUser = data.findLastIndex(message => message.role === "user" && (
+        typeof message.content === "string" ? message.content.trim() :
+            message.content.some(block => block.type === "text" && block.text.trim())
+    ));
+    const messages = convertToLlm(data);
     requireEvidence(messages.length === source.length);
-    validate(messages);
+    validate(messages, lastUser);
     return { messages, reasoning };
 }
 

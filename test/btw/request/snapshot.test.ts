@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
-import type { Message, Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ModelRegistry, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 
 const dir = join(process.cwd(), "vb-test", `btw-snapshot-${randomUUID()}`);
@@ -75,7 +75,7 @@ async function encode(messages: Message[]) {
     return { context, body, model, responseId: reply.responseId! };
 }
 
-async function fixture(seed?: (manager: SessionManager) => void) {
+async function fixture(seed?: (manager: SessionManager, assistant: AssistantMessage) => void) {
     const { ResponsesSnapshots } = await load();
     const { SessionManager, convertToLlm } = await import("@earendil-works/pi-coding-agent");
     const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
@@ -98,7 +98,7 @@ async function fixture(seed?: (manager: SessionManager) => void) {
     };
     const root = manager.appendMessage(system());
     const question = manager.appendMessage(user("first"));
-    if (seed) seed(manager);
+    if (seed) seed(manager, assistant);
     else {
         manager.appendMessage(assistant);
         manager.appendMessage(result());
@@ -145,6 +145,79 @@ test("BTW: re-encoding the frozen Pi transcript preserves the entire input and o
     f.manager.appendCompaction("next", null, 200);
     assert.deepEqual(f.open(), unavailable);
     assert.equal(JSON.stringify(snapshot), frozen);
+});
+
+for (const stopReason of ["aborted", "error"] as const) {
+    test(`BTW: a later user request matches Pi's omission of an entire ${stopReason} reply`, async () => {
+        const f = await fixture((manager, assistant) => {
+            manager.appendMessage({
+                ...assistant, stopReason, errorMessage: "PRIVATE_FAILURE",
+                content: [
+                    { type: "thinking", thinking: "PRIVATE_THOUGHT", thinkingSignature: "not replayable" },
+                    { type: "text", text: "PRIVATE_PARTIAL" },
+                    { ...call, arguments: { token: "PRIVATE_DRAFT" } },
+                ],
+            });
+        });
+        const wire = JSON.parse(f.sent.body);
+        assert.doesNotMatch(f.sent.body, /PRIVATE_|call_a|No result provided/);
+        assert.deepEqual(f.open(), unavailable);
+        assert.ok(f.confirm());
+        const opened = f.open();
+        assert.ok(opened.ok);
+        assert.deepEqual(opened.snapshot.messages.map(m => m.role), ["system", "user", "user"]);
+        assert.doesNotMatch(JSON.stringify(opened.snapshot), /PRIVATE_|resp_old|call_a|not replayable/);
+        const replay = await encode(structuredClone([...opened.snapshot.messages]));
+        assert.deepEqual(JSON.parse(replay.body).input, wire.input);
+        assert.match(JSON.stringify(f.manager.getBranch()), /PRIVATE_PARTIAL/);
+
+        // The branch, hook and physical context must agree even on the omitted slot.
+        const shortened = f.raw.filter(message => message.role !== "assistant");
+        assert.equal(f.source.begin(f.scope, shortened), undefined);
+        const ticket = f.source.begin(f.scope, f.raw)!;
+        const context = structuredClone(f.sent.context);
+        context.messages = context.messages.filter(message => message.role !== "assistant");
+        assert.equal(f.source.observePost(ticket, { ...f.sent, context }), false);
+
+        // Neither an extra output nor a missing user is Pi's omission.
+        for (const input of [
+            [...wire.input, { role: "assistant", content: "PRIVATE_PARTIAL" }], wire.input.slice(0, -1),
+        ]) {
+            const attempt = f.source.begin(f.scope, f.raw)!;
+            const body = JSON.stringify({ ...wire, input });
+            assert.equal(f.source.observePost(attempt, { ...f.sent, body }), false);
+        }
+    });
+}
+
+test("BTW: a failed slot needs a real later user and cannot bridge a tool call and its result", async () => {
+    const { assistant } = await fixture();
+    const failed = { ...assistant, stopReason: "aborted" as const };
+    const plugin = await fixture(() => {});
+    plugin.manager.appendMessage(failed);
+    plugin.manager.appendCustomMessageEntry("hint", "Converted to a user, but not a new request", false);
+    assert.equal(plugin.source.begin(plugin.scope, plugin.manager.buildSessionProjection().messages), undefined);
+
+    const next = user("new request");
+    const tails: Message[][] = [
+        [failed], [failed, user("")], [failed, result(), next], [assistant, failed, result(), next],
+        [failed, next, assistant], [{ ...failed, model: "another" }, next],
+        [{ ...failed, stopReason: "pending" }, next], [{ ...failed, stopReason: "length" }, next],
+    ];
+    for (const tail of tails) {
+        const f = await fixture(() => {});
+        for (const message of tail) f.manager.appendMessage(message);
+        assert.equal(f.source.begin(f.scope, f.manager.buildSessionProjection().messages), undefined);
+    }
+});
+
+test("BTW: an unconfirmed failure or tool issuer at the leaf is never a completed reply", async () => {
+    for (const stopReason of ["aborted", "error", "toolUse"] as const) {
+        const f = await fixture();
+        assert.ok(f.confirm());
+        f.manager.appendMessage({ ...f.assistant, stopReason, responseId: f.sent.responseId });
+        assert.deepEqual(f.open(), unavailable);
+    }
 });
 
 test("BTW: native compaction and context edits are authoritative; no raw entry resurrection", async () => {
