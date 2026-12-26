@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { convertToLlm, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+	collectEntriesForBranchSummary,
+	convertToLlm,
+	prepareBranchEntries,
+	serializeConversation,
+	type ExtensionToolContext,
+	type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import list from "../../mpep/list/index.ts";
 import { LIST_SNAPSHOT_ENTRY, LIST_SNAPSHOT_MESSAGE } from "../../mpep/list/compaction.ts";
 import { completeItem, createList, updateItem } from "../../mpep/list/model.ts";
@@ -123,6 +130,62 @@ for (const scenario of ["ahead, saved only", "ahead, delivered", "older", "equal
 		}
 	});
 }
+
+test("list: tree summaries drop fork-incompatible snapshots only from the collected range", async t => {
+	const { h, call } = withTools(t);
+	const { manager } = h;
+	const plan = createList("A", "Plan", "Inherited goal", [{ id: "1", title: "Work" }]);
+	const origin = manager.appendCustomEntry(LIST_STATE_ENTRY, plan);
+	h.emit("session_start");
+
+	function snapshot() {
+		manager.appendCompaction("cut", null, 700);
+		h.emit("session_compact");
+		h.flush();
+		return manager.getLeafId()!;
+	}
+
+	// Rewind after each write. The parent sees the session-wide updates, but
+	// the fork inherits only A v1 and the three delivered snapshot messages.
+	const valid = snapshot();
+	await call("list_write", { action: "complete", itemId: "1" });
+	manager.branch(valid);
+	h.emit("session_tree");
+	const ahead = snapshot();
+	await call("list_write", {
+		action: "create", title: "Sibling", goal: "Sibling goal", items: [{ id: "2", title: "Next" }],
+	});
+	manager.branch(ahead);
+	h.emit("session_tree");
+	const sibling = snapshot();
+	const other = manager.appendCustomMessageEntry("other", "Unrelated note", false);
+
+	// Before the fork both revisions of the now-archived A are legitimate.
+	const parent = collectEntriesForBranchSummary(manager, other, origin).entries;
+	const before = parent.slice();
+	h.emit("session_before_tree", { preparation: { entriesToSummarize: parent, userWantsSummary: true } });
+	assert.deepEqual(parent, before);
+
+	manager.createBranchedSession(other);
+	h.emit("session_start", { reason: "fork" });
+
+	const archive = structuredClone(manager.getEntries());
+	const { entries } = collectEntriesForBranchSummary(manager, other, origin);
+	const original = entries.slice();
+	const preparation = { entriesToSummarize: entries, userWantsSummary: false };
+	h.emit("session_before_tree", { preparation });
+	assert.deepEqual(entries, original);
+
+	// Pi keeps using the collected array, not a replacement on preparation.
+	preparation.userWantsSummary = true;
+	h.emit("session_before_tree", { preparation });
+	assert.deepEqual(entries, original.filter(entry => entry.id !== ahead && entry.id !== sibling));
+	const input = serializeConversation(convertToLlm(prepareBranchEntries(entries).messages));
+	assert.match(input, /Inherited goal/);
+	assert.match(input, /Unrelated note/);
+	assert.doesNotMatch(input, /Sibling goal|revision: 2/);
+	assert.deepEqual(manager.getEntries(), archive);
+});
 
 test("list: a foreign message cannot acknowledge a matching snapshot or suppress its retry", t => {
 	const h = harness(t, list);

@@ -1,7 +1,7 @@
 import type { ContextEvent, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { formatList } from "./format.ts";
 import { parseListState, type ListState } from "./model.ts";
-import { LIST_STATE_ENTRY } from "./store.ts";
+import { LIST_STATE_ENTRY, type ListStore } from "./store.ts";
 
 export const LIST_SNAPSHOT_ENTRY = "mpep.list.compaction-snapshot.v1";
 export const LIST_SNAPSHOT_MESSAGE = "mpep-list-compaction-snapshot";
@@ -69,6 +69,40 @@ function matchesSnapshot(details: unknown, record: SnapshotRecord): boolean {
 		details.listId === record.list.id && details.revision === record.list.revision;
 }
 
+function fitsChecklist(state: ListState | undefined, listId: string, revision: number): boolean {
+	return state?.id === listId && revision <= state.revision;
+}
+
+/** A tree summary can span several cuts and archived lists. Unlike live context,
+ * it must keep older snapshots that belong to a checklist in this session. */
+export function filterBranchSnapshots(entries: SessionEntry[], store: ListStore): void {
+	const lists = new Map<string, ListState>();
+	try {
+		for (let number = 1; number <= store.count; number++) {
+			const state = store.read(number);
+			if (state) lists.set(state.id, state);
+		}
+	} catch {
+		// A failed restore is not evidence that a checklist is missing.
+		return;
+	}
+
+	// Pi 1.11 retains the collected array. Remove only temporary slots, never
+	// edit the underlying session entries or replace the array on preparation.
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "custom_message" || entry.customType !== LIST_SNAPSHOT_MESSAGE || entry.display !== false) continue;
+		const { details } = entry;
+		if (
+			!isRecord(details) || typeof details.compactionId !== "string" || !details.compactionId ||
+			typeof details.listId !== "string" || !details.listId ||
+			typeof details.revision !== "number" || !Number.isSafeInteger(details.revision) || details.revision < 1
+		) continue;
+
+		if (!fitsChecklist(lists.get(details.listId), details.listId, details.revision)) entries.splice(i, 1);
+	}
+}
+
 /** One durable full-text message per successful compaction, without starting a turn. */
 export class ListCompaction {
 	private snapshot: SnapshotRecord | undefined;
@@ -115,7 +149,7 @@ export class ListCompaction {
 			// A fork can inherit a sibling's snapshot without the corresponding
 			// list revision. Older snapshots are valid point-in-time records.
 			const record = parseSnapshot(saved.data);
-			if (record.list.id !== state.id || record.list.revision > state.revision) return;
+			if (!fitsChecklist(state, record.list.id, record.list.revision)) return;
 			this.snapshot = record;
 		} else {
 			if (!newId) return;

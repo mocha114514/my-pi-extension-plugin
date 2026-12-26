@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { CompactionCursor } from "../shared/compaction-request.ts";
 import { t } from "../shared/i18n/index.ts";
-import { ListCompaction } from "./compaction.ts";
+import { filterBranchSnapshots, ListCompaction } from "./compaction.ts";
 import { LIST_STATE_ENTRY, ListStore } from "./store.ts";
 import { registerListTools } from "./tools.ts";
 import { installListWidget, type ListWidget } from "./widget.ts";
@@ -89,6 +89,11 @@ export default function listExtension(pi: ExtensionAPI): void {
 		if (phase === "retired") return;
 		phase = "active";
 		bind(ctx, event.reason === "reload");
+	});
+	pi.on("session_before_tree", ({ preparation }, ctx) => {
+		if (phase !== "active" || !preparation.userWantsSummary) return;
+		const store = boundStore(ctx);
+		if (store) filterBranchSnapshots(preparation.entriesToSummarize, store);
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		if (phase !== "active") return;
