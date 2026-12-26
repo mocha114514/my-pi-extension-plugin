@@ -55,6 +55,7 @@ export class ReportDelivery {
 	private session?: AgentSession;
 	private passive?: Set<string>;
 	private failed?: Map<string, DeliveryProof>;
+	private retries?: Map<string, { delayMs: number; notBefore: number }>;
 	readonly dispose: () => void;
 
 	constructor(private readonly manager: Manager, private readonly scope: ReportScope) {
@@ -93,18 +94,22 @@ export class ReportDelivery {
 	 * the existing recovery loop; neither a failed check nor a queue is an ACK. */
 	admit(workerId: string, id: string, passive: boolean): "active" | "passive" | undefined {
 		if (passive) (this.passive ??= new Set()).add(id);
-		if (this.passive?.has(id)) return "passive";
+		const passiveOnly = this.passive?.has(id);
+		const retry = this.retries?.get(id);
+		if (retry && performance.now() < retry.notBefore) return;
+		const plan = this.failed?.get(id);
+		if (passiveOnly && !plan) return "passive";
 		// Do not enter the hidden settled-action list. Pi splices it out
 		// before awaiting earlier actions, so even inspecting its length at
 		// the next idle poll could not prove that our action was discarded.
-		if (this.session?.["_isEmittingAgentSettled"]) return;
+		if (!passiveOnly && this.session?.["_isEmittingAgentSettled"]) return;
 		try {
 			if (!this.scope.current() || !this.scope.attached()) return;
 			// If only the final pointer write failed, retry that exact plan
 			// off-run. Its digest cannot match the reduced entry. Only the
 			// real append below can supply a matching ID and content.
-			this.scope.inbox.prepareDelivery(workerId, id, this.failed?.get(id));
-			return "active";
+			this.scope.inbox.prepareDelivery(workerId, id, plan);
+			return passiveOnly ? "passive" : "active";
 		} catch { return; }
 	}
 
@@ -141,6 +146,24 @@ export class ReportDelivery {
 		this.queued.delete(id);
 		this.passive?.delete(id);
 		this.failed?.delete(id);
+		this.retries?.delete(id);
+	}
+
+	/** Only failures while journaling a new Pi entry advance this clock.
+	 * An old plan becoming writable proves neither delivery nor recovery. */
+	private pointerFailed(id: string, proof: DeliveryProof, error: unknown) {
+		const previous = this.retries?.get(id);
+		// Keep the first retry on the normal poll. Subsequent failures
+		// space out this receipt only, without adding another timer.
+		const delayMs = previous ? Math.min(60_000, previous.delayMs * 2 || 1_000) : 0;
+		(this.retries ??= new Map()).set(id, { delayMs, notBefore: performance.now() + delayMs });
+
+		// A passive append normally needs no preflight. Recheck a reported
+		// I/O failure immediately on retry, or an unclassified failure if
+		// it recurs. Preserve the direct retry for a one-off validation error.
+		if (!this.passive?.has(id) || previous || (error as NodeJS.ErrnoException)?.code) {
+			(this.failed ??= new Map()).set(id, proof);
+		}
 	}
 
 	/** A custom steer can survive an abort without appearing in the user
@@ -189,16 +212,16 @@ export class ReportDelivery {
 				if (!receipt) return true;
 				const { workerId, id } = receipt;
 				if (this.queued.get(id) !== ticket) return false;
+				try { if (!this.scope.current()) return false; }
+				catch { return false; }
 				const proof = { entryId: entry.id, digest: digest(id, entry) };
-				try {
-					if (!this.scope.current()) return false;
-					this.scope.inbox.prepareDelivery(workerId, id, proof);
-					plans.set(receipt, proof);
-					return true;
-				} catch {
-					(this.failed ??= new Map()).set(id, proof);
+				try { this.scope.inbox.prepareDelivery(workerId, id, proof); }
+				catch (error) {
+					this.pointerFailed(id, proof, error);
 					return false;
 				}
+				plans.set(receipt, proof);
+				return true;
 			});
 			if (ready.length === notices.length) break;
 			const content = formatWakeupBatchJson(ready, batch.issuedAt);

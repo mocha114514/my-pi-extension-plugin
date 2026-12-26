@@ -17,7 +17,10 @@ function memoryArchive(t: TestContext, root: string) {
 	const paths = new Map<string, Node>();
 	const descriptors = new Map<number, Node>();
 	let sequence = 0;
-	const fault = { id: "", proofOnly: false, remaining: 0, failures: 0 };
+	const fault = {
+		id: "", proofOnly: false, remaining: 0, failures: 0,
+		matches: (_entryId: string) => true,
+	};
 	const inside = (path: unknown): path is string => typeof path === "string" &&
 		(path === root || path.startsWith(root + sep));
 	const missing = () => Object.assign(new Error("Missing virtual file"), { code: "ENOENT" });
@@ -86,9 +89,10 @@ function memoryArchive(t: TestContext, root: string) {
 		const next = lookup(from);
 		// Fail only replacement of this already-received registration. Even
 		// the failing stage remains available to normal atomic-write recovery.
-		if (fault.remaining && basename(to) === `.report-${fault.id}.json` &&
+		if (basename(to) === `.report-${fault.id}.json` &&
 			paths.get(to)?.bytes.includes('"state":"received"') && next.bytes.includes('"state":"received"') &&
-			(!fault.proofOnly || next.bytes.includes('"delivery":'))) {
+			(!fault.proofOnly || (next.bytes.includes('"delivery":') &&
+				fault.matches(JSON.parse(next.bytes.toString("utf8", 65)).delivery.entryId))) && fault.remaining) {
 			fault.remaining--;
 			fault.failures++;
 			throw Object.assign(new Error("Virtual receipt busy"), { code: "EBUSY" });
@@ -219,8 +223,24 @@ async function foreground(t: TestContext) {
 		// There is deliberately no terminal frame or foreground receive call.
 		return grant.identity.reportId;
 	}
-	const wait = (ready: () => boolean) => t.waitFor(() => assert.ok(ready(), errors.join("\n")), { timeout: 5000 });
+	const wait = (ready: () => boolean) => t.waitFor(() => assert.ok(ready(), errors.join("\n")), { timeout: 8000 });
 	const drained = () => wait(() => session.isIdle && !inbox.registeredIds().length);
+	function failFresh(id: string, remaining: number) {
+		const attempts: number[] = [];
+		const rechecks: string[] = [];
+		Object.assign(memory.fault, { id, proofOnly: true, remaining, failures: 0 });
+		memory.fault.matches = entryId => {
+			// The same plan can be saved once Pi has indexed the reduced
+			// batch. Only an as-yet unindexed entry hits this fault.
+			if (manager.getEntry(entryId)) {
+				rechecks.push(entryId);
+				return false;
+			}
+			attempts.push(performance.now());
+			return true;
+		};
+		return { attempts, rechecks };
+	}
 	const reports = () => manager.getEntries().flatMap(entry => entry.type === "custom_message" &&
 		entry.customType === "mpep-christina-notice" ? (JSON.parse(String(entry.content)) as ChristinaWakeupBatchEnvelope).events : [])
 		.filter(event => event.eventType === "worker_finished");
@@ -235,7 +255,7 @@ async function foreground(t: TestContext) {
 	}
 	return {
 		manager, session, fleet, inbox, gates, requests, publish, reads, wait, drained, reports, counts,
-		fault: memory.fault, passive: () => publishCompaction(compactionIdentity(shared.owner!.context!)),
+		fault: memory.fault, failFresh, passive: () => publishCompaction(compactionIdentity(shared.owner!.context!)),
 		async close() {
 			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 			session.dispose();
@@ -246,7 +266,7 @@ async function foreground(t: TestContext) {
 	};
 }
 
-test("foreground report notices / real Pi, memory archive", { timeout: 30000 }, async t => {
+test("foreground report notices / real Pi, memory archive", { timeout: 40000 }, async t => {
 	const f = await foreground(t);
 	const { session, fleet, inbox, requests, fault } = f;
 	const once = { calls: 1, batches: [1], reports: 1 };
@@ -373,16 +393,55 @@ test("foreground report notices / real Pi, memory archive", { timeout: 30000 }, 
 			assert.deepEqual(result(), once);
 		});
 
-		await t.test("a passive retry remains passive after compaction and hot reload", async () => {
+		await t.test("fresh pointer failures back off despite successful old-plan checks", async t => {
+			const unread = fleet.listUnread("w1").length;
+			const id = f.publish();
+			const { attempts, rechecks } = f.failFresh(id, 3);
+			await f.drained();
+			const gaps = attempts.slice(1).map((time, i) => Math.round(time - attempts[i]));
+			t.diagnostic(`Fresh pointer gaps (ms): ${gaps.join(", ")}`);
+			assert.deepEqual(result(), { calls: 4, batches: [0, 0, 0, 1], reports: 1 });
+			assert.equal(fleet.listUnread("w1").length, unread + 1);
+			assert.equal(f.reports().filter(event => event.outputId?.endsWith(id)).length, 1);
+			assert.equal(new Set(rechecks).size, 3);
+			assert.ok(gaps[1] >= 1000 && gaps[2] >= 2000, `Unexpected gaps: ${gaps}`);
+		});
+
+		await t.test("a cooling receipt does not delay a healthy peer or survive consumption", async () => {
+			const blocked = f.publish();
+			const { attempts } = f.failFresh(blocked, Infinity);
+			await f.wait(() => fault.failures === 2 && session.isIdle);
+			const target = inbox.recoveryTarget(blocked);
+			assert.ok(target && target.state === "received");
+			const healthy = f.publish();
+			try {
+				await f.wait(() => !inbox.identity(healthy) && session.isIdle);
+				assert.ok(f.reports().some(event => event.outputId?.endsWith(healthy)));
+			} finally {
+				fleet.consumeUnread("w1", [target.id]);
+				fault.matches = () => true;
+			}
+			await f.drained();
+			assert.deepEqual(result(), { calls: 3, batches: [0, 0, 1], reports: 1 });
+			assert.equal(attempts.length, 2);
+			assert.ok(!fleet.listUnread("w1").some(event => event.id === target.id));
+		});
+
+		await t.test("passive retries check the failed plan across compaction and hot reload", async () => {
+			const start = f.manager.getEntries().length;
 			const release = f.passive();
 			const id = f.publish();
-			Object.assign(fault, { id, proofOnly: true, remaining: 1, failures: 0 });
+			Object.assign(fault, { id, proofOnly: true, remaining: 3, failures: 0 });
 			try { await f.wait(() => fault.failures === 1); }
 			finally { release(); }
 			await session.reload();
 			await f.drained();
+			const sizes = f.manager.getEntries().slice(start).flatMap(entry => entry.type === "custom_message" &&
+				entry.customType === "mpep-christina-notice" ? [JSON.parse(String(entry.content)).events.length] : []);
+			assert.equal(fault.failures, 3);
 			assert.equal(f.reports().filter(event => event.outputId?.endsWith(id)).length, 1);
 			assert.deepEqual(result(), { calls: 0, batches: [], reports: 0 });
+			assert.deepEqual(sizes, [0, 1]);
 		});
 	} finally { await f.close(); }
 });
