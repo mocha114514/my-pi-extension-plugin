@@ -7,7 +7,7 @@ import { t } from "../shared/i18n/index.ts";
 import { StderrLogBuffer } from "./buffer.ts";
 import { installStderrInterceptor } from "./interceptor.ts";
 import { showStderrModal } from "./modal.ts";
-import type { OverlayOwner } from "./overlay.ts";
+import { type OverlayOwner, reclaimStaleOverlays } from "./overlay.ts";
 
 const BRIDGE_WIDGET_KEY = "mpep.stderr-guard.tui-bridge";
 
@@ -75,6 +75,7 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 			const getTheme = () => ui.theme;
 			binding.open = () => showStderrModal(tui, buffer, getTheme, owner);
 			uninstall = installStderrInterceptor(() => tui, buffer, getTheme, undefined, owner);
+			reclaimStaleOverlays(tui, owner);
 			return { ...empty, dispose: release };
 		}, { placement: "belowEditor" });
 		pending = false;

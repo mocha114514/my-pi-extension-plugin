@@ -14,10 +14,43 @@ export interface OverlayOwner {
 // Direct users of the overlay helpers have no Pi runner to invalidate.
 export const standalone: OverlayOwner = { ensureCurrent: () => true, isRunnerActive: () => true };
 
+// Pi reloads extensions without a module cache. Share only the handles we mounted,
+// keyed weakly by the actual renderer, not its switchable InteractiveMode proxy.
+type MountedHandles = Map<OverlayHandle, OverlayOwner>;
+const slot = Symbol.for("mpep.stderr-guard.overlay-handles");
+const registry = globalThis as typeof globalThis & { [slot]?: WeakMap<object, MountedHandles> };
+const byRenderer = registry[slot] ??= new WeakMap<object, MountedHandles>();
+
+function hideHandle(handle: OverlayHandle): void {
+	try {
+		// Pi retargets the focus chain and restores focus only if this entry held it.
+		handle.hide();
+	} catch {
+		// The host may already be tearing down the overlay stack.
+	}
+}
+
+/** Only a new, live bridge can retire abandoned handles on its own renderer. */
+export function reclaimStaleOverlays(tui: TUI, current: OverlayOwner): void {
+	if (!current.ensureCurrent()) return;
+	const renderer = tui.valueOf();
+	const handles = byRenderer.get(renderer);
+	if (!handles) return;
+	for (const [handle, previous] of [...handles]) {
+		if (previous.isRunnerActive()) continue;
+		// Separate widget hosts may never have disposed the old bridge. Finish its
+		// local teardown before hiding, without consulting the invalid UI.
+		previous.ensureCurrent();
+		if (!current.ensureCurrent() || tui.valueOf() !== renderer) return;
+		if (handles.delete(handle)) hideHandle(handle);
+	}
+}
+
 export abstract class StderrOverlay implements Component {
 	protected readonly tui: TUI;
 	private readonly owner: OverlayOwner;
 	private handle?: OverlayHandle;
+	private mounts?: MountedHandles;
 	private disposed = false;
 
 	constructor(tui: TUI, owner: OverlayOwner = standalone) {
@@ -35,6 +68,11 @@ export abstract class StderrOverlay implements Component {
 
 	mount(options: OverlayOptions): void {
 		try {
+			if (this.owner !== standalone) {
+				const renderer = this.tui.valueOf();
+				this.mounts = byRenderer.get(renderer) ?? new Map();
+				byRenderer.set(renderer, this.mounts);
+			}
 			this.setHandle(this.tui.showOverlay(this, options));
 		} catch {
 			// A failed mount must not leave a subscription or an occupied slot.
@@ -43,6 +81,7 @@ export abstract class StderrOverlay implements Component {
 	}
 
 	setHandle(handle: OverlayHandle): void {
+		this.mounts?.set(handle, this.owner);
 		// showOverlay can synchronously render or close the component.
 		if (this.active) this.handle = handle;
 		else this.hide(handle);
@@ -58,13 +97,10 @@ export abstract class StderrOverlay implements Component {
 	}
 
 	private hide(handle: OverlayHandle): void {
-		// Pi's hide already requests a render. Never call it on an invalid runner.
+		// Leave an invalid runner's handle for a live bridge on this renderer.
 		if (!this.owner.isRunnerActive()) return;
-		try {
-			handle.hide();
-		} catch {
-			// The host may already be tearing down the overlay stack.
-		}
+		this.mounts?.delete(handle);
+		hideHandle(handle);
 	}
 
 	dispose(): void {

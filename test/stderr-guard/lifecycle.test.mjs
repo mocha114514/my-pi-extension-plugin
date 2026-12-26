@@ -12,6 +12,9 @@ process.env.PI_OFFLINE = "1";
 const pi = await import("@earendil-works/pi-coding-agent");
 const { Agent } = await import("@earendil-works/pi-agent-core");
 const tuiLib = await import("@earendil-works/pi-tui");
+const { createInteractiveTuiReference } = await import(new URL(
+	"./modes/interactive/tui-renderer.js", import.meta.resolve("@earendil-works/pi-coding-agent"),
+).href);
 
 // Cache only compiled code. Each test gets its own global patch slot, modules,
 // fake clock and writer. Never replace the host process's write method.
@@ -73,10 +76,10 @@ function fixture() {
 }
 
 // Exercise Pi's widget replacement and disposal without starting a terminal.
-function screen() {
+function screen(reference) {
 	const calls = [];
 	const visible = new Map();
-	const tui = {
+	const tui = reference ?? {
 		get terminal() { calls.push("terminal"); return { rows: 18, columns: 80 }; },
 		get ownsTerminal() { calls.push("ownsTerminal"); return true; },
 		stopped: false,
@@ -103,14 +106,13 @@ function screen() {
 	};
 }
 
-async function start(t, extension, view = screen()) {
-	const cwd = "/synthetic";
+function makeSession(extension, { cwd, modelRuntime }, options = {}) {
 	const runtime = pi.createExtensionRuntime();
-	const modelRuntime = { settleCredentialWrites: async () => {} };
-	const session = new pi.AgentSession({
+	return new pi.AgentSession({
 		cwd,
 		agent: new Agent({ initialState: { model: undefined, tools: [] } }),
-		sessionManager: pi.SessionManager.inMemory(cwd),
+		sessionManager: options.sessionManager ?? pi.SessionManager.inMemory(cwd),
+		sessionStartEvent: options.sessionStartEvent,
 		settingsManager: pi.SettingsManager.inMemory(),
 		modelRuntime,
 		baseToolsOverride: {},
@@ -124,7 +126,14 @@ async function start(t, extension, view = screen()) {
 			getPrompts: () => ({ prompts: [] }),
 		},
 	});
-	const host = new pi.AgentSessionRuntime(session, { cwd, modelRuntime }, assert.fail);
+}
+
+async function start(t, extension, view = screen()) {
+	const services = { cwd: "/synthetic", modelRuntime: { settleCredentialWrites: async () => {} } };
+	const session = makeSession(extension, services);
+	const host = new pi.AgentSessionRuntime(session, services, async options => ({
+		session: makeSession(extension, services, options), services, diagnostics: [],
+	}));
 	let closed = false;
 	const close = async () => {
 		if (closed) return;
@@ -132,14 +141,136 @@ async function start(t, extension, view = screen()) {
 		await host.dispose();
 	};
 	t.after(close);
-	const bind = (target, mode = "tui") => session.bindExtensions({ mode, uiContext: target.ui });
+	const bind = (target, mode = "tui") => host.session.bindExtensions({ mode, uiContext: target.ui });
 	await bind(view);
 	return {
 		view, bind, close,
-		direct() { closed = true; session.dispose(); },
-		open: () => extension.commands.get("m-stderr").handler("", session.extensionRunner.createContext()),
+		direct() { closed = true; host.session.dispose(); },
+		open: () => extension.commands.get("m-stderr").handler("", host.session.extensionRunner.createContext()),
+		next() {
+			host.setBeforeSessionInvalidate(view.clear);
+			host.setRebindSession(() => bind(view));
+			return host.newSession();
+		},
 	};
 }
+
+// Drive Pi's actual overlay compositor and keyboard dispatch without starting a terminal.
+function renderer(fullscreen) {
+	const terminal = { columns: 84, rows: 18, hideCursor() {}, showCursor() {}, write: assert.fail };
+	const tui = fullscreen
+		? new tuiLib.TuiAltScreen(terminal, false, undefined, { copyOnSelect: false })
+		: new tuiLib.TuiMainScreen(terminal, false);
+	tui.requestRender = () => {};
+	tui.requestImmediateRender = () => {};
+	const keys = [];
+	const editor = { render: () => ["draft"], invalidate() {}, handleInput: key => keys.push(key) };
+	tui.addChild(editor);
+	tui.setFocus(editor);
+	function paint() {
+		const { columns, rows } = terminal;
+		tui.compositeOverlays(Array(rows).fill(" ".repeat(columns)), columns, rows);
+		return tui.renderedOverlayLayouts.map(layout => layout.height);
+	}
+	return { tui, editor, keys, paint };
+}
+
+for (const fullscreen of [false, true]) {
+	const mode = fullscreen ? "fullscreen" : "regular";
+	for (const path of ["new", "direct"]) {
+		test(`${mode}: ${path} replacement restores input and leaves no zero-height log overlay`, async t => {
+			const { factory, stderr, original } = fixture();
+			const { tui, editor, keys, paint } = renderer(fullscreen);
+			const view = screen(tui);
+			let active = await start(t, factory(), view);
+			await active.open();
+			assert.deepEqual(paint(), [14]);
+			assert.equal(tui.isOverlayFocused(), true);
+			tui.handleTerminalInput("m");
+			assert.deepEqual(keys, []);
+
+			if (path === "direct") {
+				active.direct();
+				active = await start(t, factory(), view);
+			} else {
+				assert.equal((await active.next()).cancelled, false);
+			}
+			const heights = paint();
+			tui.handleTerminalInput("z");
+			assert.deepEqual({ heights, depth: tui.overlayStack.length, keys }, { heights: [], depth: 0, keys: ["z"] });
+			assert.equal(tui.getFocusedComponent(), editor);
+
+			await active.open();
+			assert.deepEqual(paint(), [14]);
+			tui.handleTerminalInput("q");
+			tui.handleTerminalInput("y");
+			assert.deepEqual(keys, ["z", "y"]);
+			assert.equal(tui.overlayStack.length, 0);
+			await active.open();
+			await active.close();
+			assert.equal(tui.overlayStack.length, 0);
+			assert.equal(tui.getFocusedComponent(), editor);
+			assert.equal(stderr.write, original);
+		});
+	}
+
+	test(`${mode}: fresh bridges on one renderer preserve other live modals and their focus chain`, async t => {
+		const { factory, stderr } = fixture();
+		const { tui, editor, keys, paint } = renderer(fullscreen);
+		// Separate widget maps and Pi proxies, but one real overlay stack.
+		const attach = () => start(t, factory(), screen(createInteractiveTuiReference(() => tui)));
+		const a = await attach();
+		await a.open();
+		const b = await attach();
+		await b.open();
+		assert.deepEqual(paint(), [14, 14]);
+		const later = tui.getFocusedComponent();
+		const foreignKeys = [];
+		const foreign = tui.showOverlay({
+			render: () => ["other"], invalidate() {}, handleInput: key => foreignKeys.push(key),
+		});
+		a.direct();
+		const c = await attach();
+		const patch = stderr.write;
+		a.view.clear();
+		assert.equal(stderr.write, patch);
+		assert.deepEqual(paint(), [14, 1]);
+		assert.equal(tui.overlayStack.length, 2);
+		tui.handleTerminalInput("z");
+		assert.deepEqual(foreignKeys, ["z"]);
+		foreign.hide();
+		assert.equal(tui.getFocusedComponent(), later);
+		tui.handleTerminalInput("q");
+		assert.equal(tui.getFocusedComponent(), editor);
+		tui.handleTerminalInput("y");
+		assert.deepEqual(keys, ["y"]);
+		await c.close();
+	});
+}
+
+test("a shared Pi reference is not proof of renderer identity", async t => {
+	const { factory } = fixture();
+	const first = renderer(false);
+	const second = renderer(true);
+	let current = first.tui;
+	const view = screen(createInteractiveTuiReference(() => current));
+	const a = await start(t, factory(), view);
+	await a.open();
+	const old = first.tui.getFocusedComponent();
+	a.direct();
+	assert.deepEqual(first.paint(), [0]); // The stale component has already detached locally.
+	current = second.tui;
+	const b = await start(t, factory(), view);
+	await b.open();
+	assert.deepEqual(second.paint(), [14]);
+	assert.equal(first.tui.overlayStack.length, 1);
+	assert.equal(first.tui.getFocusedComponent(), old);
+	await b.close();
+	const c = await start(t, factory(), screen(first.tui));
+	assert.equal(first.tui.overlayStack.length, 0);
+	assert.equal(first.tui.getFocusedComponent(), first.editor);
+	await c.close();
+});
 
 const click = { type: "click", button: "left", x: 1, y: 0 };
 const content = view => view.modal().render(80).join("\n");
