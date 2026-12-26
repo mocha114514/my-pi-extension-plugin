@@ -72,6 +72,10 @@ function conversation() {
 }
 
 function viewer(...timeline) {
+	return createViewer(timeline);
+}
+
+function createViewer(timeline, libraries = {}) {
 	const archive = block();
 	archive.classList.contains = name => name === "archive";
 	archive["data-fold"] = "1";
@@ -87,7 +91,8 @@ function viewer(...timeline) {
 	const transcript = group("transcript", ...timeline, archive);
 	const findFolds = transcript.querySelectorAll;
 	transcript.querySelectorAll = selector => {
-		if (selector === "pre") return [pre];
+		if (selector === "[data-md]") return descendants(transcript).filter(node => node.dataset);
+		if (selector === "pre") return [pre, ...descendants(transcript).filter(node => node.tag === "pre")];
 		return selector === "[data-fold]" ? findFolds(selector) : [];
 	};
 	const actions = ["expand", "collapse"].map(action => ({ ...control(), "data-act": action }));
@@ -101,6 +106,7 @@ function viewer(...timeline) {
 		createDocumentFragment: () => ({ fragment: [], appendChild(node) { this.fragment.push(node); } }),
 		createTreeWalker(root) {
 			assert.notEqual(root, archive, "the archive is never searched");
+			root.walks = (root.walks ?? 0) + 1;
 			const nodes = [root, ...descendants(root)].flatMap(node => node.nodes);
 			let i = 0;
 			return { nextNode() { return this.currentNode = nodes[i++]; } };
@@ -108,7 +114,9 @@ function viewer(...timeline) {
 	};
 	const navigator = {};
 	runInNewContext(script, {
-		document, navigator, window: { MPEP: { matches: "{count} blocks" } }, NodeFilter: { SHOW_TEXT: 4 },
+		document, navigator, ...libraries,
+		window: { MPEP: { matches: "{count} blocks" }, ...libraries },
+		NodeFilter: { SHOW_TEXT: 4 },
 		clearTimeout() {},
 		setTimeout(callback, delay) { if (delay === 120) callback(); },
 	});
@@ -280,4 +288,197 @@ test("archive copy reads on demand and reports success only after a successful w
 	page.navigator.clipboard.writeText = async () => { throw new Error("denied"); };
 	await copy();
 	assert.equal(page.button.textContent, "copy");
+});
+
+// Use Pi's Markdown parser. Model only the viewer's fenced-code HTML and the
+// token spans produced by the highlighter spy, never a browser or clipboard.
+const markedScript = readFileSync(new URL(
+	"./core/export-html/vendor/marked.min.js",
+	import.meta.resolve("@earendil-works/pi-coding-agent"),
+), "utf8");
+
+function decode(value) {
+	return value.replaceAll("&lt;", "<").replaceAll("&gt;", ">")
+		.replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&amp;", "&");
+}
+
+function fence(source, lang = "js") {
+	const code = group("hljs");
+	const pre = group("pre", code);
+	const md = group("md", pre);
+	md.dataset = {};
+	Object.assign(pre, {
+		tag: "pre",
+		firstChild: code,
+		querySelector: () => null,
+		appendChild(button) { code.nextSibling = button; },
+	});
+	code.removeAttribute = name => { delete code[name]; };
+	code.querySelector = selector => selector === "mark" && md.marks().length > 0;
+	md.querySelectorAll = selector => selector === "code[data-lang]" && code.hasAttribute("data-lang") ? [code] : [];
+	md.marks = () => code.children.flatMap(child => child.nodes.filter(node => node.tag === "mark").map(node => node.textContent));
+	md.copy = () => code.nextSibling.click({ stopPropagation() {} });
+	md.code = code;
+	Object.defineProperties(code, {
+		textContent: { get: () => code.children.map(child => child.textContent).join("") },
+		innerHTML: { set(html) {
+			code.children = html.split(/<\/?span[^>]*>/).filter(Boolean).map(part => {
+				const child = block(decode(part));
+				child.parentElement = code;
+				return child;
+			});
+		} },
+	});
+	Object.defineProperties(md, {
+		textContent: { get: () => "~~~" + lang + "\n" + source + "\n~~~" },
+		innerHTML: { set(html) {
+			const match = html.match(/^<pre><code class="hljs"(?: data-lang="([^"]*)")?>([\s\S]*)<\/code><\/pre>\s*$/);
+			assert.ok(match, html);
+			if (match[1] !== undefined) code["data-lang"] = decode(match[1]);
+			code.innerHTML = match[2];
+		} },
+	});
+	return md;
+}
+
+function codeViewer(...timeline) {
+	const calls = [];
+	function highlight(source, lang) {
+		calls.push([lang, source]);
+		if (source === "fail") throw new Error("unsupported input");
+		const html = source.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+		return { value: html.replace(/^const/, '<span class="hljs-keyword">const</span>') };
+	}
+	const page = createViewer(timeline, {
+		marked: runInNewContext(markedScript + "\n;marked"),
+		hljs: {
+			getLanguage: lang => lang === "js",
+			highlight: (source, options) => highlight(source, options.language),
+			highlightAuto: source => highlight(source, "auto"),
+		},
+	});
+	return { ...page, calls };
+}
+
+test("visible tail highlights immediately; the body and nested folds wait for their own first display", async () => {
+	const original = "const x = '<a> &amp; \"b\"';\n\treturn x;  ";
+	const outer = fence(original);
+	const inner = fence("nested", "unknown");
+	const nested = fold("nested", inner);
+	const root = fold("run", outer, nested);
+	const tail = group("tail", fence("answer"), fence("automatic", ""));
+	tail.parentElement = root;
+	root.children.push(tail);
+	const page = codeViewer(root);
+	assert.deepEqual(page.calls, [["js", "answer"], ["auto", "automatic"]]);
+	const copied = [];
+	page.navigator.clipboard = { writeText: async value => copied.push(value) };
+	await outer.copy();
+	page.click(root);
+	assert.deepEqual(page.calls.slice(2), [["js", original]]);
+	page.click(nested);
+	page.click(root);
+	page.click(root);
+	page.key("c");
+	page.all(true);
+	assert.deepEqual(page.calls.slice(3), [["auto", "nested"]]);
+	await outer.copy();
+	assert.deepEqual(copied, [original, original]);
+});
+
+test("search reveals code across token boundaries, preserves copy and respects manual closure", async () => {
+	const source = "const answer = 42;";
+	const md = fence(source);
+	const inner = fold("details", md);
+	const root = fold("run", inner, fence("sibling"));
+	const page = codeViewer(root);
+	assert.equal(page.search("run"), "1 blocks");
+	assert.deepEqual(page.calls, []);
+	assert.equal(page.search("details"), "1 blocks");
+	assert.deepEqual(page.calls, [["js", "sibling"]]);
+	assert.equal(page.search("const answer"), "1 blocks");
+	assert.deepEqual(md.marks(), ["const", " answer"]);
+	let copied;
+	page.navigator.clipboard = { writeText: async value => { copied = value; } };
+	await md.copy();
+	assert.equal(copied, source);
+	page.click(inner);
+	assert.equal(page.search("answer"), "1 blocks");
+	assert.equal(inner["data-open"], "0");
+	page.search("");
+	assert.deepEqual(md.marks(), []);
+	assert.equal(md.code.textContent, source);
+	assert.deepEqual(page.calls.slice(1), [["js", source]]);
+});
+
+test("first manual reveal while a query owns marks keeps the page-wide budget and other blocks", () => {
+	const many = block("const x".repeat(510));
+	const md = fence("const x");
+	const root = fold("run", md);
+	const other = fold("other", block("const x"));
+	const unrelated = block("unrelated");
+	const page = codeViewer(many, root, other, unrelated);
+	page.search("run");
+	page.all(false);
+	assert.equal(page.search("const x"), "3 blocks");
+	assert.deepEqual(page.calls, []);
+	assert.equal(root["data-open"], "0");
+	assert.deepEqual(md.marks(), ["const x"]);
+	const walks = unrelated.walks;
+	page.click(root);
+	assert.equal(unrelated.walks, walks, "manual reveal does not rescan unrelated blocks");
+	assert.deepEqual(page.calls, [["js", "const x"]]);
+	assert.deepEqual(md.marks(), ["const", " x"]);
+	assert.equal(other["data-open"], "0");
+	assert.equal(descendants(other).flatMap(n => n.nodes).filter(n => n.tag === "mark").length, 0);
+	assert.equal(many.nodes.filter(node => node.tag === "mark").length, 510);
+	page.search("");
+	assert.equal(md.code.textContent, "const x");
+});
+
+test("expand-all does not highlight filtered or terminal-hidden blocks until they are shown", () => {
+	const hidden = fold("private", fence("secret"));
+	hidden["data-hidden-message"] = "";
+	hidden.hidden = true;
+	const failed = fence("fail");
+	const filtered = fold("filtered", failed);
+	const page = codeViewer(hidden, filtered, block("public"));
+	page.search("public");
+	page.key("e");
+	assert.deepEqual(page.calls, []);
+	page.search("");
+	assert.deepEqual(page.calls, [["js", "fail"]]);
+	page.toggle();
+	page.toggle();
+	page.toggle();
+	page.all(false);
+	page.all(true);
+	assert.deepEqual(page.calls, [["js", "fail"], ["js", "secret"]]);
+	assert.equal(failed.code.textContent, "fail");
+});
+
+test("missing highlighter leaves escaped Markdown code searchable and copyable", async () => {
+	const source = "<script> &amp; 'text'";
+	const md = fence(source, "");
+	const root = fold("run", md);
+	const page = createViewer([root], { marked: runInNewContext(markedScript + "\n;marked") });
+	assert.equal(md.code.textContent, source);
+	assert.equal(md.code.hasAttribute("data-lang"), false);
+	assert.equal(page.search("<script>"), "1 blocks");
+	assert.deepEqual(md.marks(), ["<script>"]);
+	let copied;
+	page.navigator.clipboard = { writeText: async value => { copied = value; } };
+	await md.copy();
+	assert.equal(copied, source);
+});
+
+test("a first search hit beyond 512 marks still opens and highlights the matching code only", () => {
+	const md = fence("const hit");
+	const root = fold("run", fold("inner", md), fold("other", fence("unrelated")));
+	const page = codeViewer(block("hit".repeat(512)), root);
+	assert.deepEqual(page.calls, []);
+	assert.equal(page.search("hit"), "2 blocks");
+	assert.deepEqual(page.calls, [["js", "const hit"]]);
+	assert.deepEqual(md.marks(), []);
+	assert.equal(md.code.textContent, "const hit");
 });

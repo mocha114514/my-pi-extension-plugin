@@ -33,6 +33,63 @@
 		return value;
 	}
 
+	// Marked renders synchronously. Only the language travels with deferred code;
+	// the escaped DOM text is already the source for both search and copy.
+	var deferHighlight = false;
+	var pendingCode = new WeakMap();
+
+	function highlight(code, lang) {
+		try {
+			return lang && hljs.getLanguage(lang)
+				? hljs.highlight(code, { language: lang }).value
+				: hljs.highlightAuto(code).value;
+		} catch (error) {
+			return escapeHtml(code);
+		}
+	}
+
+	// Only a fold's direct body is hidden. Its heading and final answer may
+	// still be visible, even inside a transcript containing nested folds.
+	function hiddenBy(element) {
+		for (var node = element.parentElement; node && node !== transcript; node = node.parentElement) {
+			if (node.hidden) return node;
+			if (!node.classList.contains('body')) continue;
+			var fold = node.parentElement;
+			if (fold.hasAttribute('data-fold') && fold.getAttribute('data-open') === '0') return fold;
+		}
+		return null;
+	}
+
+	function enqueueCode(owner, code) {
+		if (!pendingCode.has(owner)) pendingCode.set(owner, []);
+		pendingCode.get(owner).push(code);
+	}
+
+	// Drain only newly exposed owners. An outer fold or a filtered block may
+	// still hide the code; in that case it takes over the pending work.
+	function highlightRevealed(owners, markStart) {
+		var remark = false;
+		owners.forEach(function (owner) {
+			var codes = pendingCode.get(owner);
+			if (!codes) return;
+			pendingCode.delete(owner);
+			codes.forEach(function (code) {
+				var blocker = hiddenBy(code);
+				if (blocker) return enqueueCode(blocker, code);
+				// A token boundary can split one search mark into several. Restore
+				// plain text first and let search allocate its original budget again.
+				if (!remark && marks.length > markStart && code.querySelector('mark')) {
+					clearMarks(markStart);
+					remark = true;
+				}
+				var lang = code.getAttribute('data-lang');
+				code.removeAttribute('data-lang');
+				code.innerHTML = highlight(code.textContent, lang);
+			});
+		});
+		return remark;
+	}
+
 	function setupMarkdown() {
 		if (!window.marked) return;
 		marked.use({
@@ -65,16 +122,10 @@
 				code: function (token) {
 					var code = token.text || '';
 					var lang = token.lang || '';
-					var body = escapeHtml(code);
-					if (window.hljs) {
-						try {
-							body = lang && hljs.getLanguage(lang)
-								? hljs.highlight(code, { language: lang }).value
-								: hljs.highlightAuto(code).value;
-						} catch (error) {
-							body = escapeHtml(code);
-						}
+					if (deferHighlight) {
+						return '<pre><code class="hljs" data-lang="' + escapeHtml(lang) + '">' + escapeHtml(code) + '</code></pre>';
 					}
+					var body = window.hljs ? highlight(code, lang) : escapeHtml(code);
 					return '<pre><code class="hljs">' + body + '</code></pre>';
 				}
 			}
@@ -85,10 +136,16 @@
 		transcript.querySelectorAll('[data-md]').forEach(function (node) {
 			if (node.dataset.rendered === '1') return;
 			var source = node.textContent || '';
+			var owner = window.marked && window.hljs && hiddenBy(node);
+			deferHighlight = !!owner;
 			try {
 				node.innerHTML = window.marked ? marked.parse(source) : escapeHtml(source).replace(/\n/g, '<br>');
 			} catch (error) {
 				node.textContent = source;
+			}
+			deferHighlight = false;
+			if (owner) {
+				node.querySelectorAll('code[data-lang]').forEach(function (code) { enqueueCode(owner, code); });
 			}
 			node.dataset.rendered = '1';
 		});
@@ -135,18 +192,26 @@
 	}
 
 	// ── disclosures ──────────────────────────────────────────────────────────
-	function setByUser(fold, open) {
-		// Even an explicit expand-all on an already open fold takes ownership.
-		// Respect that choice through query edits until the search is cleared.
-		autoOpened.delete(fold);
-		if (searchInput.value) manualFolds.add(fold);
-		fold.setAttribute('data-open', open ? '1' : '0');
+	function setByUser(folds, open) {
+		folds.forEach(function (fold) {
+			// Even an explicit expand-all on an already open fold takes ownership.
+			// Respect that choice through query edits until the search is cleared.
+			autoOpened.delete(fold);
+			if (searchInput.value) manualFolds.add(fold);
+			fold.setAttribute('data-open', open ? '1' : '0');
+		});
+		if (open && highlightRevealed(folds, 0)) {
+			// Token spans can only split an existing match into more marks. No
+			// previously unmarked block can gain budget. Don't rerun filtering,
+			// reopen folds or read a new query that is still being debounced.
+			markedBlocks.forEach(function (block) {
+				if (marks.length < maxMarks) searchBlock(block, appliedPattern);
+			});
+		}
 	}
 
 	function setAll(open) {
-		transcript.querySelectorAll('[data-fold]').forEach(function (fold) {
-			setByUser(fold, open);
-		});
+		setByUser(transcript.querySelectorAll('[data-fold]'), open);
 	}
 
 	document.addEventListener('click', function (event) {
@@ -154,7 +219,7 @@
 		if (!head) return;
 		var fold = head.parentElement;
 		if (!fold || !fold.hasAttribute('data-fold')) return;
-		setByUser(fold, fold.getAttribute('data-open') !== '1');
+		setByUser([fold], fold.getAttribute('data-open') !== '1');
 	});
 
 	document.querySelectorAll('.bar button[data-act]').forEach(function (button) {
@@ -167,20 +232,21 @@
 	// This is a page-wide DOM budget, not a limit on the number of matching blocks.
 	var maxMarks = 512;
 	var marks = [];
+	var markedBlocks = [];
+	var appliedPattern;
 
-	function clearMarks() {
+	function clearMarks(start) {
 		var parents = new Set();
-		marks.forEach(function (mark) {
+		marks.splice(start).forEach(function (mark) {
 			var parent = mark.parentNode;
 			if (!parent) return;
 			parent.replaceChild(document.createTextNode(mark.textContent), mark);
 			parents.add(parent);
 		});
-		marks = [];
 		parents.forEach(function (parent) { parent.normalize(); });
 	}
 
-	function searchBlock(root, pattern) {
+	function searchBlock(root, pattern, opened) {
 		// Match the original text across inline formatting, excluding UI controls.
 		// Regex indices refer to the source, even when lowercasing would change its length.
 		var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -203,7 +269,7 @@
 			var target = nodes[i];
 			var value = target.nodeValue;
 			var end = offset + value.length;
-			if (match.index < end) revealMatch(target, root);
+			if (opened && match.index < end) revealMatch(target, root, opened);
 			if (match.index < end && marks.length < maxMarks) {
 				var fragment = document.createDocumentFragment();
 				var cursor = 0;
@@ -232,7 +298,7 @@
 		return true;
 	}
 
-	function revealMatch(target, root) {
+	function revealMatch(target, root, opened) {
 		// Only a direct .body is hidden by its fold. The fold's own heading
 		// and the final answer are visible without opening that fold.
 		for (var node = target.parentElement; node && node !== root; node = node.parentElement) {
@@ -241,13 +307,16 @@
 			if (!fold.hasAttribute('data-fold') || fold.getAttribute('data-open') !== '0' || manualFolds.has(fold)) continue;
 			fold.setAttribute('data-open', '1');
 			autoOpened.add(fold);
+			if (pendingCode.has(fold)) opened.push(fold);
 		}
 	}
 
 	function applySearch() {
 		var query = (searchInput.value || '').trim();
 		var pattern = query ? new RegExp(query.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu') : null;
-		clearMarks();
+		appliedPattern = pattern;
+		markedBlocks = [];
+		clearMarks(0);
 		autoOpened.forEach(function (fold) { fold.setAttribute('data-open', '0'); });
 		autoOpened.clear();
 		if (!query) manualFolds.clear();
@@ -257,8 +326,17 @@
 			// Never inspect, hide, auto-open or count the raw archive during search.
 			if (block.classList.contains('archive')) return;
 			var excluded = !showHiddenMessages && block.hasAttribute('data-hidden-message');
-			var found = !excluded && (!pattern || searchBlock(block, pattern));
+			var opened = [];
+			var markStart = marks.length;
+			var found = !excluded && (!pattern || searchBlock(block, pattern, opened));
+			if (found && block.hidden) opened.push(block);
 			block.hidden = !found;
+			// Finish walking the original text nodes before replacing any of them.
+			// Only this block's new marks can need remapping during search.
+			if (opened.length && highlightRevealed(opened, markStart)) {
+				searchBlock(block, pattern);
+			}
+			if (marks.length > markStart) markedBlocks.push(block);
 			if (found && query) hits += 1;
 		});
 		matchesLabel.textContent = !query ? '' : hits
