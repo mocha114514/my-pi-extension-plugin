@@ -85,8 +85,8 @@ export interface WsRequestContext {
 
 export interface ResponsesWsPoolOptions {
 	/**
-	 * Optional idle eviction budget for explicitly configured callers.
-	 * Omit to retain healthy sockets until maxConnectionAgeMs instead.
+	 * Continuous time without a lease, including background recovery.
+	 * Capped by maxConnectionAgeMs, which is also the default.
 	 * `0` expires on the next timer turn. The timer is unref'd.
 	 */
 	idleTimeoutMs?: number;
@@ -160,7 +160,11 @@ interface PoolEntry {
 	interruption?: AbortController;
 	cancelRecovery?: () => void;
 	iterator?: AsyncIterableIterator<ResponsesStreamMessage>;
-	idleTimer?: ReturnType<typeof setTimeout>;
+	idleWindow?: {
+		deadline: number;
+		fireAt: number;
+		timer: ReturnType<typeof setTimeout>;
+	};
 	onError: (error: unknown) => void;
 	onClose: () => void;
 	onReconnected: () => void;
@@ -174,7 +178,7 @@ interface ConnectWaiter {
 }
 
 export class ResponsesWsPool {
-	private readonly idleTimeoutMs: number | undefined;
+	private readonly maxIdleMs: number;
 	private readonly maxConnectionAgeMs: number;
 	private readonly now: () => number;
 	private readonly heartbeatOptions: Partial<HeartbeatOptions>;
@@ -185,9 +189,12 @@ export class ResponsesWsPool {
 	private disposed = false;
 
 	constructor(options: ResponsesWsPoolOptions = {}) {
-		this.idleTimeoutMs = nonNegative(options.idleTimeoutMs);
 		this.maxConnectionAgeMs = nonNegative(options.maxConnectionAgeMs)
 			?? DEFAULT_MAX_CONNECTION_AGE_MS;
+		this.maxIdleMs = Math.min(
+			nonNegative(options.idleTimeoutMs) ?? this.maxConnectionAgeMs,
+			this.maxConnectionAgeMs,
+		);
 		this.now = options.now ?? Date.now;
 		this.heartbeatOptions = { ...options.heartbeat };
 		this.reconnectOptions = { ...DEFAULT_RECONNECT_OPTIONS, ...options.reconnect };
@@ -436,11 +443,13 @@ export class ResponsesWsPool {
 		if (entry.state === "closed" || entry.permanentlyClosed) return;
 		entry.failed = true;
 		entry.recovering = true;
-		this.clearIdleTimer(entry);
 		this.removeFromIdle(entry);
 		entry.heartbeat?.stop();
 		entry.heartbeat = undefined;
-		if (entry.state === "idle") entry.state = "recovering";
+		if (entry.state === "idle") {
+			entry.state = "recovering";
+			this.scheduleIdleExpiry(entry);
+		}
 		// Fail the original lease, never resume its stream on a new socket.
 		entry.interruption?.abort();
 	}
@@ -561,6 +570,7 @@ export class ResponsesWsPool {
 	}
 
 	private beginLease(entry: PoolEntry, signal?: AbortSignal): WsLease {
+		this.clearIdleWindow(entry);
 		entry.cancelRecovery?.();
 		entry.generation += 1;
 		const generation = entry.generation;
@@ -645,6 +655,7 @@ export class ResponsesWsPool {
 			&& !entry.permanentlyClosed && entry.sessionId) {
 			if (entry.recovering) {
 				entry.state = "recovering";
+				this.scheduleIdleExpiry(entry);
 				this.watchRecoveryCancellation(entry, signal);
 				return;
 			}
@@ -663,7 +674,10 @@ export class ResponsesWsPool {
 
 	private canReuse(entry: PoolEntry): boolean {
 		if (this.disposed || entry.failed || entry.poisoned || entry.recovering || !entry.sessionId) return false;
-		if (this.age(entry) >= this.maxConnectionAgeMs) return false;
+		const now = this.now();
+		if (Math.max(0, now - entry.openedAt) >= this.maxConnectionAgeMs) return false;
+		// A queued timer may be late. Explicit zero still allows same-turn reuse.
+		if (entry.idleWindow && this.maxIdleMs > 0 && now >= entry.idleWindow.deadline) return false;
 		return platformSocket(entry.socket)?.readyState === READY_STATE_OPEN;
 	}
 
@@ -677,7 +691,6 @@ export class ResponsesWsPool {
 			if (!entry) {
 				break;
 			}
-			this.clearIdleTimer(entry);
 			if (bucket.length === 0) {
 				this.idle.delete(key);
 			}
@@ -700,32 +713,33 @@ export class ResponsesWsPool {
 		bucket.push(entry);
 		this.idle.set(entry.key, bucket);
 
-		// Idle time alone does not retire a connection by default. Keep the
-		// age deadline; an active lease has no such timer and finishes first.
-		const remainingLife = Math.max(0, this.maxConnectionAgeMs - this.age(entry));
-		const delay = this.idleTimeoutMs === undefined
-			? remainingLife
-			: Math.min(this.idleTimeoutMs, remainingLife);
-		entry.idleTimer = setTimeout(() => {
-			entry.idleTimer = undefined;
-			if (entry.state === "idle") {
-				this.destroy(entry);
-			}
-		}, delay);
-		// A parked connection must not pin a finished CLI process.
-		entry.idleTimer.unref?.();
+		this.scheduleIdleExpiry(entry);
 	}
 
-	private age(entry: PoolEntry): number {
-		return Math.max(0, this.now() - entry.openedAt);
+	/** One continuous idle window includes SDK backoff and handshakes. The
+	 * current physical socket can expire sooner, but its replacement must
+	 * neither inherit that socket's age nor restart the entry's idle clock. */
+	private scheduleIdleExpiry(entry: PoolEntry): void {
+		const now = this.now();
+		const deadline = entry.idleWindow?.deadline ?? now + this.maxIdleMs;
+		const fireAt = entry.state === "idle"
+			? Math.min(deadline, entry.openedAt + this.maxConnectionAgeMs)
+			: deadline;
+		if (entry.idleWindow?.fireAt === fireAt) return;
+		if (entry.idleWindow) clearTimeout(entry.idleWindow.timer);
+
+		const timer = setTimeout(() => {
+			if (entry.idleWindow?.timer !== timer) return;
+			if (entry.state === "idle" || entry.state === "recovering") this.destroy(entry);
+		}, Math.max(0, fireAt - now));
+		entry.idleWindow = { deadline, fireAt, timer };
+		timer.unref?.();
 	}
 
-	private clearIdleTimer(entry: PoolEntry): void {
-		if (!entry.idleTimer) {
-			return;
-		}
-		clearTimeout(entry.idleTimer);
-		entry.idleTimer = undefined;
+	private clearIdleWindow(entry: PoolEntry): void {
+		if (!entry.idleWindow) return;
+		clearTimeout(entry.idleWindow.timer);
+		entry.idleWindow = undefined;
 	}
 
 	private closeIterator(entry: PoolEntry): void {
@@ -748,7 +762,7 @@ export class ResponsesWsPool {
 		entry.detachPhysical?.();
 		entry.detachPhysical = undefined;
 		this.entries.delete(entry);
-		this.clearIdleTimer(entry);
+		this.clearIdleWindow(entry);
 		this.removeFromIdle(entry);
 		entry.interruption?.abort();
 		entry.interruption = undefined;
