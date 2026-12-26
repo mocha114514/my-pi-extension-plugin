@@ -13,9 +13,10 @@ import {
 } from "./registry.ts";
 import {
     alignmentError,
+    capturePiEffort,
     clientPayload,
+    effortSources,
     guardVideoPayload,
-    piEffortMode,
     planContinuation,
     prepareVideoRequest,
     VideoStream,
@@ -90,6 +91,7 @@ interface Run {
     detach: () => void;
     request?: Request;
     pending?: Pending;
+    effortSources?: SentRequest["offSources"];
     route?: HostedToolsModel;
     waitingForRoute: boolean;
 }
@@ -99,7 +101,11 @@ interface Run {
  * transport, tool permissions, message persistence and all ordinary tool calls.
  * Only a real agent request may spend a staged video continuation.
  */
-export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDependencies): HostedVideoBridge {
+export function createVideoReadBridge(
+    pi: ExtensionAPI,
+    dependencies: VideoDependencies,
+    hasVideoModels: () => boolean = () => true,
+): HostedVideoBridge {
     const { media, enabled } = dependencies;
     const registry = new VideoRegistry();
     const imagesBlocked = () => pi.getSettings().images?.blockImages === true;
@@ -234,7 +240,12 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
     });
 
     pi.on("context_with_system", ({ messages }) => {
-        if (run && (retry || run.pending)) run.waitingForRoute = true;
+        if (run) {
+            if (retry || run.pending) run.waitingForRoute = true;
+            // The physical route and the first attachment are not known yet.
+            // Only a rule set without any video model can skip this snapshot.
+            run.effortSources = hasVideoModels() ? effortSources(messages) : undefined;
+        }
         // Pi needs non-assistant context at its continuation boundary.
         // Remove just our empty marker from the request copy for every API,
         // including later requests after a reload or a physical route change.
@@ -321,7 +332,9 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
                 current.waitingForRoute = false;
                 // A hook can edit the payload in place. Its edits alone cannot
                 // establish that Pi switched the effort protocol.
-                const mode = piEffortMode(requested, payload);
+                const previous = current.pending;
+                const confirmEffort = capturePiEffort(previous, requested, options, payload, current.effortSources);
+                current.effortSources = undefined;
                 const replacement = await onPayload(payload, requested);
                 const finalized = replacement === undefined ? payload : replacement;
                 signal.throwIfAborted();
@@ -361,11 +374,13 @@ export function createVideoReadBridge(pi: ExtensionAPI, dependencies: VideoDepen
                         prepared = retry;
                         retry = undefined;
                     } else {
-                        const effortMode = mode && mode === piEffortMode(requested, finalized) ? mode : undefined;
-                        const reader = current.pending?.hasVideoCalls ? checkedReader(media, check) : media;
+                        if (current.pending !== previous) throw alignmentError();
+                        const { pending, effortMode, offSources } = confirmEffort(finalized);
+                        const reader = pending?.hasVideoCalls ? checkedReader(media, check) : media;
                         prepared = await prepareVideoRequest(
-                            finalized, current.pending, sources, reader, signal, effortMode, imagesBlocked,
+                            finalized, pending, sources, reader, signal, effortMode, imagesBlocked,
                         );
+                        if (effortMode === "off") prepared.sent.offSources = offSources;
                     }
                     signal.throwIfAborted();
                     check();

@@ -217,7 +217,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
             media: createMediaReader(getCacheDir()),
             enabled: (model: HostedToolsModel | undefined) => rules.forModel(model).video_read,
             videoTools,
-        });
+        }, () => rules.hasVideoModels);
     } catch {
         // A video initialization failure must not block search or image generation.
         // Notify only on a real request for a model configured to use video.

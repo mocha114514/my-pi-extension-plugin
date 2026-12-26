@@ -14,6 +14,7 @@ export interface HostedToolFlags {
 
 export interface HostedToolsRules {
     readonly providers: ReadonlySet<string>;
+    readonly hasVideoModels: boolean;
     forModel(model: HostedToolsModel | undefined): HostedToolFlags;
 }
 
@@ -32,6 +33,7 @@ const reader = createModelRulesReader<HostedToolsRules>("model hosted tool rules
 
     return Object.freeze({
         providers,
+        hasVideoModels: video.providers.size > 0,
         // Resolve the physical model, never a virtual route, display name, or ID prefix.
         forModel(model: HostedToolsModel | undefined): HostedToolFlags {
             if (model?.api !== "openai-responses") return disabled;

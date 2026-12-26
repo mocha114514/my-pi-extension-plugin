@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type { TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { getSupportedThinkingLevels, type Api, type Model, type StreamOptions } from "@earendil-works/pi-ai";
+import type { ContextWithSystemEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { MediaReader } from "../../shared/media/types.ts";
 import { bindReplaySpan, issueReplaySpans } from "../../shared/tool-audio.ts";
 import { executeVideoCall, type AuthorizedVideos } from "./executor.ts";
@@ -221,8 +221,10 @@ type ClientCall = VideoCall | OrdinaryCall;
 export interface SentRequest {
     /** Pi's projection, before the video bridge added any raw items. */
     baseline: VideoPayload;
-    /** Only recorded when Pi and the finalized request agree on the effort protocol. */
+    /** A mismatched off boundary cannot serve as evidence for another request. */
     effortMode?: EffortMode;
+    /** Historical anchors captured before Pi omitted their effort controls. */
+    offSources?: EffortSources;
     /** The actual stateless wire input, including this run's earlier media. */
     input: Item[];
     ids: Set<string>;
@@ -309,7 +311,7 @@ function effortUpdate(item: Item | undefined): boolean {
         isDeepStrictEqual(item, { type: "configuration_update", reasoning: { effort } });
 }
 
-type EffortMode = "updates" | "off";
+type EffortMode = "updates" | "off" | "unverified";
 
 /** Pi 1.11 uses a fixed medium baseline with updates. Turning thinking off
  * switches to a single top-level effort and omits even historical updates. */
@@ -324,6 +326,150 @@ export function piEffortMode(model: Model<Api>, payload: unknown): EffortMode | 
     if (model.provider !== "github-copilot" && model.thinkingLevelMap?.off !== null &&
         isDeepStrictEqual(payload.reasoning, { effort: model.thinkingLevelMap?.off ?? "none" }) &&
         !payload.input.some(item => item?.type === "configuration_update")) return "off";
+}
+
+/** Keep only the assistant boundaries and provider levels that Pi hides while
+ * thinking is off. Neither a later context hook nor the new request's level
+ * can attest to the level of an earlier answer. */
+export function effortSources(messages: ContextWithSystemEvent["messages"]) {
+    const sources = [];
+    for (const message of messages) {
+        if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") continue;
+        const { api, provider, model, providerThinkingLevel, thinkingLevel } = message;
+        const blocks: string[] = [];
+        for (const block of message.content ?? []) {
+            if (block.type === "text") blocks.push("message");
+            else if (block.type === "toolCall") blocks.push("call");
+            else if (block.thinkingSignature) blocks.push("reasoning");
+        }
+        if (blocks.length) sources.push({ api, provider, model, providerThinkingLevel, thinkingLevel, blocks });
+    }
+    return sources;
+}
+
+type EffortSources = ReturnType<typeof effortSources>;
+
+function supportedEfforts(model: Model<Api>) {
+    const values = new Map<string, string>();
+    for (const level of getSupportedThinkingLevels(model)) {
+        if (level === "off") continue;
+        const value = model.thinkingLevelMap?.[level] ?? level;
+        if (["minimal", "low", "medium", "high", "xhigh", "max"].includes(value)) values.set(level, value);
+    }
+    return values;
+}
+
+/** Pi serializes each visible block separately, with one update before the
+ * first block of a same-model assistant. Foreign reasoning is not serialized.
+ * Abort on an ambiguous mapping rather than searching the raw video span. */
+function restoreHistory(previous: Pending, model: Model<Api>) {
+    const { baseline, input, offSources } = previous;
+    if (!offSources) throw alignmentError();
+    const slots = new Map<number, string>();
+    let end = 0;
+    const supported = supportedEfforts(model);
+    const legal = new Set(supported.values());
+    let cursor = 0;
+    for (const source of offSources) {
+        const same = source.api === model.api && source.provider === model.provider && source.model === model.id;
+        const level = same ? source.providerThinkingLevel : undefined;
+        if (level !== undefined && (!legal.has(level) || (source.thinkingLevel !== undefined &&
+            supported.get(source.thinkingLevel) !== level))) throw alignmentError();
+        let first = true;
+        for (const kind of source.blocks) {
+            if (kind === "reasoning" && !same) continue;
+            while (cursor < baseline.input.length && !assistantItem(baseline.input[cursor])) cursor++;
+            const item = baseline.input[cursor];
+            if (!item || assistantItem(item) !== kind) throw alignmentError();
+            if (first && level !== undefined) {
+                slots.set(cursor, level);
+                end = cursor + 1;
+            }
+            first = false;
+            cursor++;
+        }
+    }
+    if (baseline.input.slice(cursor).some(assistantItem)) throw alignmentError();
+    if (!slots.size) return previous;
+
+    // Only insert into the prefix shared by Pi and the actual wire. In
+    // particular, never rebuild raw calls, references or signed audio spans.
+    if (!isDeepStrictEqual(baseline.input.slice(0, end), input.slice(0, end))) throw alignmentError();
+    const prefix: Item[] = [];
+    for (let i = 0; i < end; i++) {
+        const effort = slots.get(i);
+        if (effort !== undefined) prefix.push({ type: "configuration_update", reasoning: { effort } });
+        prefix.push(input[i]);
+    }
+    return {
+        ...previous,
+        baseline: { ...baseline, input: [...prefix, ...baseline.input.slice(end)] },
+        input: [...prefix, ...input.slice(end)],
+    };
+}
+
+function assistantItem(item: Item) {
+    if (item.type === "message" && item.role === "assistant") return "message";
+    if (item.type === "function_call" || item.type === "custom_tool_call") return "call";
+    if (item.type === "reasoning") return "reasoning";
+}
+
+/** Sampling fields are applied last by the adapter, before onPayload. An
+ * override of the timeline or its baseline is not native effort evidence. */
+function nativeLevel(model: Model<Api>, options: StreamOptions) {
+    const simple = "reasoning" in options ? options.reasoning : undefined;
+    const direct = "reasoningEffort" in options ? options.reasoningEffort : undefined;
+    if (simple !== undefined && direct !== undefined) return;
+    const level = simple !== undefined ? simple : direct !== undefined ? direct : "off";
+    const supported = getSupportedThinkingLevels(model).find(value => value === level);
+    if (!supported) return;
+    for (const params of [model.samplingParams, model.samplingParamsByThinkingLevel?.[supported], options.samplingParams]) {
+        if (params && ("input" in params || "reasoning" in params)) return;
+    }
+    return supported;
+}
+
+/** Capture the adapter's side of the hook boundary. A hook may change the
+ * payload in place, including on the request that first attaches a video.
+ * Never let such a change seed a later, apparently matching timeline. */
+export function capturePiEffort(
+    previous: Pending | undefined, model: Model<Api>, options: StreamOptions,
+    payload: unknown, sources: EffortSources | undefined,
+) {
+    const before = piEffortMode(model, payload);
+    const restoring = previous?.effortMode === "off" && before !== "off";
+    const level = restoring || before === "off" ? nativeLevel(model, options) : undefined;
+    const effort = restoring && level ? supportedEfforts(model).get(level) : undefined;
+    const matchesModel = record(payload) && payload.model === model.id;
+    const offSources = before === "off" && level === "off" && matchesModel ? sources : undefined;
+
+    // Only snapshot the rare reverse transition. Never use this comparison
+    // copy as wire input: raw video and audio anchors must retain identity.
+    const baseline = { effort: "medium", summary: "auto" };
+    const native = restoring && before === "updates" && effort && matchesModel && Array.isArray(payload.input) &&
+        isDeepStrictEqual(payload.reasoning, baseline) &&
+        isDeepStrictEqual(payload.input.at(-1), { type: "configuration_update", reasoning: { effort } })
+        ? structuredClone(payload.input) : undefined;
+
+    return (finalized: VideoPayload): {
+        pending?: Pending; effortMode?: EffortMode; offSources?: EffortSources;
+    } => {
+        const after = piEffortMode(model, finalized);
+        if (previous?.effortMode === "unverified") throw alignmentError();
+        if (restoring) {
+            if (!native || after !== "updates" || finalized.model !== model.id ||
+                !isDeepStrictEqual(finalized.reasoning, baseline) || !isDeepStrictEqual(finalized.input, native)) {
+                throw alignmentError();
+            }
+            // align() still verifies the complete prefix, visible output and results.
+            return { pending: restoreHistory(previous, model), effortMode: after };
+        }
+        if ((before === "off" || after === "off") && (before !== after || finalized.model !== model.id)) {
+            if (previous) throw alignmentError();
+            return { effortMode: "unverified" };
+        }
+        return { pending: previous, effortMode: before === after ? before : undefined, offSources };
+    };
 }
 
 function validateTail(tail: Item[], calls: ClientCall[]): void {
