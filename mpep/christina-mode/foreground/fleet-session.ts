@@ -314,7 +314,10 @@ export class FleetSession {
 	private withStoredOutput(id: string, payload: ChristinaWorkerEventPayload, completion?: WorkerCompletionOutput): ChristinaWorkerEventPayload {
 		if (payload.eventType === "worker_finished" && payload.hasTextOutput && completion) {
 			try {
-				return linkOutput(id, payload, this.outputStorage().persist(id, completion));
+				// A legacy replacement must not surrender the latest position
+				// to a delayed report from a formerly negotiated instance.
+				const floor = this.reportScope?.inbox.reservedThrough(id);
+				return linkOutput(id, payload, this.outputStorage().persist(id, completion, floor));
 			} catch (error) {
 				const detail = `Failed to save christina worker ${id} output: ${error instanceof Error ? error.message : String(error)}`;
 				try {
@@ -488,7 +491,20 @@ export class FleetSession {
 	}
 
 	consumeUnread(id: string, ids: readonly string[]): void {
-		this.completeUnread(id).consume(id, ids);
+		const committed = this.completeUnread(id).consume(id, ids);
+		// A retained reader may predate the return of committed IDs. The
+		// durable snapshot, never the caller's selection, is the fallback.
+		for (const eventId of committed ?? []) this.acknowledgeReport(id, eventId);
+	}
+
+	/** Also used for proven delivery. A cleanup failure cannot undo a
+	 * committed consume or authorize deletion in a successor's archive. */
+	acknowledgeReport(workerId: string, eventId: string): void {
+		const scope = this.reportScope;
+		if (!scope || this.retired || !eventId.startsWith("handoff-")) return;
+		try {
+			if (scope.current()) scope.inbox.acknowledgeEvent(workerId, eventId);
+		} catch { /* The original receipt remains available for recovery. */ }
 	}
 
 	detach(): void {

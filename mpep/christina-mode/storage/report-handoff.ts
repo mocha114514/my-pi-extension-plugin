@@ -26,9 +26,9 @@ export type FormatReport = (terminal: TerminalReport, output?: WorkerOutputSumma
 
 type Ticket = Omit<ReportGrant, "key" | "transcript">;
 type Registration =
-	| { state: "waiting"; grant: ReportGrant }
+	| { state: "waiting"; grant: ReportGrant; outputId?: string }
 	| { state: "receiving"; grant: ReportGrant; seal: string; outputId?: string }
-	| { state: "received" | "cancelled"; grant: Ticket };
+	| { state: "received" | "acknowledged" | "cancelled"; grant: Ticket };
 
 type RecordFile = { file: string; pin: string; record: Registration };
 
@@ -54,6 +54,9 @@ export class ReportInbox {
 	private readonly rootPin: string;
 	private readonly outputs: ChristinaOutputStore;
 	private readonly unread: ChristinaUnreadEvents;
+	private readonly reservations = new Map<string, bigint>();
+	private readonly receipts = new Map<string, ReportIdentity>();
+	private indexed = false;
 
 	constructor(private readonly roster: ChristinaRosterStore, private readonly owner: Owner) {
 		this.root = roster.archiveDirectory;
@@ -110,11 +113,48 @@ export class ReportInbox {
 		});
 		const actual = reportIdentity(record.grant.identity);
 		if (actual.reportId !== reportId || (expected && JSON.stringify(actual) !== JSON.stringify(reportIdentity(expected))) ||
-			!["waiting", "receiving", "received", "cancelled"].includes(record.state)) {
+			!["waiting", "receiving", "received", "acknowledged", "cancelled"].includes(record.state)) {
 			throw new Error("Report does not match its registration.");
 		}
 		this.verify(record.grant);
+		if ((record.state === "waiting" || record.state === "receiving") && record.outputId !== undefined) {
+			this.reserve(actual, record.outputId);
+		}
+		if (record.state === "received" || record.state === "acknowledged") {
+			this.receipts.set(eventId(actual), actual);
+		}
 		return { file, record, pin };
+	}
+
+	private reserve(identity: ReportIdentity, outputId: string): void {
+		if (typeof outputId !== "string" || !/^[0-9a-f]{16}-/.test(outputId) || outputId.slice(17) !== identity.reportId) {
+			throw new Error("Invalid report destination.");
+		}
+		const sequence = BigInt("0x" + outputId.slice(0, 16));
+		const { workerId } = identity;
+		if (sequence > (this.reservations.get(workerId) ?? 0n)) this.reservations.set(workerId, sequence);
+	}
+
+	/** Rebuild from the original roster's private registrations only, once
+	 * per owner. No mailbox bodies, transcripts or unrelated slots are read. */
+	private ensureIndex(): void {
+		this.assertOwner();
+		if (this.indexed) return;
+		for (const id of this.registeredIds()) {
+			try { this.load(id); }
+			catch (error) {
+				// Invalid or foreign records cannot be claimed. An I/O failure
+				// is different: never cache a partial ordering across a retry.
+				if ((error as NodeJS.ErrnoException)?.code) throw error;
+			}
+		}
+		this.assertOwner();
+		this.indexed = true;
+	}
+
+	reservedThrough(workerId: string): bigint {
+		this.ensureIndex();
+		return this.reservations.get(workerId) ?? 0n;
 	}
 
 	/** Commit the registration before handing the grant to this one task. */
@@ -123,6 +163,10 @@ export class ReportInbox {
 		const slot = this.slot(identity);
 		if (!this.roster.ids().includes(identity.workerId)) throw new Error("Unallocated report slot.");
 		const slotPin = reportSlotPin(slot, identity);
+		// Reserve before dispatch, not at collection. A late old instance
+		// cannot take a newer output's position, even with identical clocks.
+		const floor = this.reservedThrough(identity.workerId);
+		const outputId = this.outputs.planReport(identity.workerId, identity.reportId, floor);
 		const transcript = appendOnlySessionFile && pinReportTranscript(slot, identity.sessionId, appendOnlySessionFile);
 		const file = mailboxFile(slot, identity);
 		const fd = fs.openSync(file, "wx", 0o600);
@@ -138,7 +182,8 @@ export class ReportInbox {
 			version: 1, identity, filePin, slotPin, key: randomBytes(32).toString("hex"),
 			...(transcript ? { transcript } : {}),
 		};
-		this.save({ state: "waiting", grant });
+		this.save({ state: "waiting", grant, outputId });
+		this.reserve(identity, outputId);
 		return grant;
 	}
 
@@ -188,7 +233,7 @@ export class ReportInbox {
 		let saved = this.load(identity.reportId, identity);
 		if (!saved) return;
 		const { record } = saved;
-		if (record.state === "cancelled") {
+		if (record.state === "cancelled" || record.state === "acknowledged") {
 			this.acknowledge(identity);
 			return;
 		}
@@ -206,9 +251,12 @@ export class ReportInbox {
 			// current run. Recovery has no live cursor and accepts either seal.
 			if (expectedBoundary && terminal.boundary !== expectedBoundary) return;
 			const text = "text" in terminal && terminal.text.trim() ? terminal.text : undefined;
-			const outputId = record.state === "receiving" ? record.outputId
-				: text ? this.outputs.planReport(workerId, identity.reportId) : undefined;
+			// Unsequenced v1 tickets predate managed activation. Preserve their
+			// original recovery path; never re-plan a claim already in progress.
+			let outputId = record.outputId;
 			if (record.state === "waiting") {
+				if (!text) outputId = undefined;
+				else outputId ??= this.outputs.planReport(workerId, identity.reportId, this.reservedThrough(workerId));
 				saved = this.save({ state: "receiving", grant, seal, outputId }, saved);
 			} else if (record.seal !== seal || !!text !== !!outputId || (outputId && !outputId.endsWith(`-${identity.reportId}`))) {
 				throw new Error("Conflicting report claim.");
@@ -228,9 +276,12 @@ export class ReportInbox {
 			const message = serializeChristinaJson(attachWorkerId(workerId, notice, this.roster.nameOf(workerId)));
 			this.unread.persist([{ id, workerId, message, createdAt: terminal.completedAt }]);
 			this.save({ state: "received", grant: ticket(grant) }, saved);
+			this.receipts.set(id, grant.identity);
 		}
-		this.removeMailbox(record.grant);
-		const unread = this.unread.list(workerId).find(event => event.id === id);
+		// The reader can see the complete seal while the producer is still
+		// syncing and verifying its descriptor. Receipt is not delivery: leave
+		// the pinned copy in place until confirmed notification or consumption.
+		const unread = this.unread.readHandoff(workerId, id);
 		if (!unread) this.acknowledge(identity); // Already consumed; never enqueue it again.
 		return unread;
 	}
@@ -250,16 +301,32 @@ export class ReportInbox {
 		this.acknowledge(identity);
 	}
 
+	/** The existing handoff ID, not message text, identifies the receipt.
+	 * Legacy notices and cross-worker acknowledgments are unrelated. */
+	acknowledgeEvent(workerId: string, id: string): void {
+		if (!id.startsWith("handoff-")) return;
+		if (!this.receipts.has(id)) this.ensureIndex();
+		const identity = this.receipts.get(id);
+		if (identity?.workerId === workerId) this.acknowledge(identity);
+	}
+
 	/** Called after confirmed notification or consumption, never after merely
 	 * attempting to send. The durable output and unread record are independent. */
 	acknowledge(identity: ReportIdentity): void {
-		const saved = this.load(identity.reportId, identity);
+		let saved = this.load(identity.reportId, identity);
 		if (!saved) return;
-		if (saved.record.state !== "received" && saved.record.state !== "cancelled") throw new Error("Unreceived report.");
+		if (saved.record.state === "received") {
+			// A crash on either side of unlink must retry cleanup only, not
+			// reissue an already delivered notice that is still unread.
+			saved = this.save({ state: "acknowledged", grant: saved.record.grant }, saved);
+		} else if (saved.record.state !== "acknowledged" && saved.record.state !== "cancelled") {
+			throw new Error("Unreceived report.");
+		}
 		this.removeMailbox(saved.record.grant);
 		this.verify(saved.record.grant);
 		if (reportPin(statReportPath(saved.file)) !== saved.pin) throw new Error("Report receipt replaced.");
 		fs.unlinkSync(saved.file);
+		this.receipts.delete(eventId(identity));
 		syncReportDirectory(this.root);
 	}
 }

@@ -114,13 +114,15 @@ test("lost pipe and both ends gone: reopen using registrations only, with no not
 	assert.equal(cold.outputs.getOutput("w1", notice.outputId)?.text, text);
 	assert.equal(event.message.includes(grant.key), false);
 	assert.ok(event.message.length < 1024);
-	assert.equal(fs.existsSync(temp), false);
-	assert.throws(() => publishReport(f.slot, grant, id, finished(text)));
+	assert.ok(fs.existsSync(temp));
+	assert.throws(() => publishReport(f.slot, grant, id, finished("conflicting")));
 
 	// A lost notification can be retried from the same unread, not a new event.
 	const next = f.reopen();
 	assert.deepEqual(next.inbox.receive(id, unexpected), event);
 	next.inbox.acknowledge(id);
+	assert.equal(fs.existsSync(temp), false);
+	assert.throws(() => publishReport(f.slot, grant, id, finished(text)));
 	assert.deepEqual(next.inbox.registeredIds(), []);
 	assert.equal(next.inbox.receive(id, unexpected), undefined);
 	assert.deepEqual(next.unread.list("w1"), [event]);
@@ -198,8 +200,42 @@ test("same text, same clock and same session: follow-up, retry and stale instanc
 	const events = [c, a, b].map(grant => f.inbox.receive(grant.identity, format)!);
 	assert.equal(new Set(events.map(e => e.id)).size, 3);
 	assert.equal(new Set(events.map(e => JSON.parse(e.message).outputId)).size, 3);
+	assert.equal(f.outputs.getLatestOutput("w1")?.outputId, JSON.parse(events[0].message).outputId);
 	assert.deepEqual(f.inbox.receive(a.identity, unexpected), events[1]);
 	assert.deepEqual(f.unread.list("w2"), []);
+});
+
+test("a late original instance keeps its own ID after reopen, even across acknowledgment and clock reversal", t => {
+	const f = fixture(t);
+	const old = f.inbox.register(f.binding);
+	const cold = f.reopen();
+	const next = cold.inbox.register({ ...f.binding, instanceId: randomUUID() });
+	const text = "same 🧪".repeat(30_000);
+	publishReport(f.slot, next, next.identity, { ...finished(text), completedAt: 1 });
+	const latest = JSON.parse(cold.inbox.receive(next.identity, format)!.message).outputId;
+	cold.inbox.acknowledge(next.identity);
+	publishReport(f.slot, old, old.identity, { ...finished(text), completedAt: 10_000 });
+	const reopened = f.reopen();
+	const prior = JSON.parse(reopened.inbox.receive(old.identity, format)!.message).outputId;
+	assert.notEqual(prior, latest);
+	assert.equal(reopened.outputs.getLatestOutput("w1")?.outputId, latest);
+	assert.equal(reopened.outputs.getOutput("w1", prior)?.text, text);
+	assert.equal(reopened.outputs.getOutput("w1", latest)?.text, text);
+	assert.equal(reopened.unread.list("w1").length, 2);
+});
+
+test("a legacy replacement respects outstanding reservations and cannot be displaced by late recovery", t => {
+	const f = fixture(t);
+	const a = f.inbox.register(f.binding);
+	const b = f.inbox.register(f.binding);
+	assert.equal(fs.existsSync(join(f.slot, "outputs")), false);
+	const cold = f.reopen();
+	const latest = cold.outputs.persist("w1", { text: "legacy replacement", completedAt: 10 }, cold.inbox.reservedThrough("w1"));
+	for (const grant of [b, a]) {
+		publishReport(f.slot, grant, grant.identity, finished("late"));
+		assert.ok(cold.inbox.receive(grant.identity, format));
+	}
+	assert.deepEqual(cold.outputs.getLatestOutput("w1"), latest);
 });
 
 test("a torn, tampered, linked or transplanted mailbox never becomes an output", t => {
@@ -289,11 +325,12 @@ for (const phase of ["claim", "output", "journal", "unread", "received"] as cons
 			assert.deepEqual(fs.readdirSync(join(f.slot, "outputs")), [`${outputId}.jsonl`]);
 			assert.equal(cold.outputs.getOutput("w1", outputId)?.text, "recover exactly once");
 			assert.deepEqual(cold.unread.list("w1"), [event]);
-			assert.equal(fs.existsSync(mailboxFile(f.slot, id)), false);
+			assert.ok(fs.existsSync(mailboxFile(f.slot, id)));
 			cold.unread.consume("w1", [event.id]);
 			const last = f.reopen();
 			assert.equal(last.inbox.receive(id, unexpected), undefined);
 			assert.deepEqual(last.inbox.registeredIds(), []);
+			assert.equal(fs.existsSync(mailboxFile(f.slot, id)), false);
 			assert.deepEqual(last.unread.list("w1"), []);
 		});
 	}
@@ -361,6 +398,55 @@ test("a stale registration, mismatched notice or foreign ephemeral owner cannot 
 	assert.equal(active.inbox.receive(id, unexpected), undefined);
 });
 
+test("a missing unread snapshot is not a consume; confirmation is bound to the original worker and handoff ID", t => {
+	const f = fixture(t);
+	const first = f.inbox.register(f.binding);
+	const second = f.inbox.register(f.binding);
+	const publish = (grant: typeof first) => {
+		publishReport(f.slot, grant, grant.identity, finished("same"));
+		return f.inbox.receive(grant.identity, format)!;
+	};
+	const a = publish(first);
+	const b = publish(second);
+	const path = join(f.root, "christina-unread-events.json");
+	const cold = f.reopen();
+	fs.renameSync(path, path + ".offline");
+	try { assert.throws(() => cold.inbox.receive(first.identity, unexpected), /snapshot/); }
+	finally { fs.renameSync(path + ".offline", path); }
+	cold.inbox.acknowledgeEvent("w2", a.id);
+	cold.inbox.acknowledgeEvent("w1", "handoff-" + "0".repeat(64));
+	assert.deepEqual(cold.inbox.receive(first.identity, unexpected), a);
+	assert.ok(fs.existsSync(mailboxFile(f.slot, first.identity)));
+	const next = f.reopen();
+	for (let i = 0; i < 2; i++) next.inbox.acknowledgeEvent("w1", a.id);
+	assert.equal(next.inbox.identity(first.identity.reportId), undefined);
+	assert.equal(fs.existsSync(mailboxFile(f.slot, first.identity)), false);
+	assert.ok(fs.existsSync(mailboxFile(f.slot, second.identity)));
+	assert.deepEqual(next.inbox.receive(second.identity, unexpected), b);
+	assert.deepEqual(next.unread.list("w1"), [a, b]);
+	assert.equal(fs.readdirSync(join(f.slot, "outputs")).length, 2);
+});
+
+test("a replacement at the mailbox name cannot be deleted even after a confirmed notification", t => {
+	const f = fixture(t);
+	const grant = f.inbox.register(f.binding);
+	const id = grant.identity;
+	const file = mailboxFile(f.slot, id);
+	publishReport(f.slot, grant, id, finished("one"));
+	const event = f.inbox.receive(id, format)!;
+	fs.renameSync(file, file + ".original");
+	fs.writeFileSync(file, "replacement", { flag: "wx" });
+	assert.throws(() => f.inbox.acknowledgeEvent("w1", event.id), /replaced/);
+	const cold = f.reopen();
+	assert.throws(() => cold.inbox.receive(id, unexpected), /replaced/);
+	assert.equal(fs.readFileSync(file, "utf8"), "replacement");
+	fs.unlinkSync(file);
+	fs.renameSync(file + ".original", file);
+	assert.equal(cold.inbox.receive(id, unexpected), undefined);
+	assert.deepEqual(cold.inbox.registeredIds(), []);
+	assert.deepEqual(cold.unread.list("w1"), [event]);
+});
+
 for (const after of [false, true]) {
 	test(`crash ${after ? "after" : "before"} temporary body removal retries cleanup without rewriting history`, t => {
 		const f = fixture(t);
@@ -370,6 +456,7 @@ for (const after of [false, true]) {
 		const sibling = f.inbox.register(f.binding);
 		publishReport(f.slot, grant, id, finished("previous"));
 		publishReport(f.slot, sibling, sibling.identity, finished("next"));
+		const event = f.inbox.receive(id, format)!;
 		const unlink = fs.unlinkSync;
 		const mock = t.mock.method(fs, "unlinkSync", (file: fs.PathLike) => {
 			if (file !== target) return unlink(file);
@@ -377,7 +464,7 @@ for (const after of [false, true]) {
 			throw new Error("cleanup interrupted");
 		});
 		syncBuiltinESMExports();
-		try { assert.throws(() => f.inbox.receive(id, format), /cleanup interrupted/); }
+		try { assert.throws(() => f.inbox.acknowledgeEvent("w1", event.id), /cleanup interrupted/); }
 		finally {
 			mock.mock.restore();
 			syncBuiltinESMExports();
@@ -385,7 +472,8 @@ for (const after of [false, true]) {
 		const saved = f.unread.list("w1");
 		assert.equal(saved.length, 1);
 		const cold = f.reopen();
-		assert.deepEqual(cold.inbox.receive(id, unexpected), saved[0]);
+		assert.equal(cold.inbox.receive(id, unexpected), undefined, "already delivered; retry cleanup only");
+		assert.equal(cold.inbox.identity(id.reportId), undefined);
 		assert.deepEqual(cold.unread.list("w1"), saved);
 		assert.equal(fs.existsSync(target), false);
 		assert.ok(fs.existsSync(mailboxFile(f.slot, sibling.identity)));

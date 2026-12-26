@@ -286,7 +286,7 @@ async function firstClaim(f: Fixture) {
 	});
 	assert.equal(notice.totalLength, "answer-1".length);
 	assert.deepEqual(fs.readdirSync(join(f.slot, "outputs")), [notice.outputId + ".jsonl"]);
-	assert.equal(fs.existsSync(mailboxFile(f.slot, identity)), false);
+	assert.ok(fs.existsSync(mailboxFile(f.slot, identity)), "an unread publication is not delivery");
 	const settled = f.outputs.find(line => JSON.parse(line).type === "agent_settled")!;
 	f.client["handleData"](settled);
 	await f.worker["confirmSettled"](f.client, 0);
@@ -300,6 +300,9 @@ async function firstClaim(f: Fixture) {
 	assert.deepEqual(f.fleet.listUnread("w1"), events);
 	assert.equal(f.wakes.length, 1);
 	f.fleet.consumeUnread("w1", [event.id]);
+	assert.equal(fs.existsSync(mailboxFile(f.slot, identity)), false);
+	assert.equal(f.inbox.identity(identity.reportId), undefined);
+	assert.equal(f.fleet.getOutput("w1", notice.outputId)?.text, "answer-1");
 	f.client["handleData"](settled);
 	assert.equal(wakeupReview(f.fleet).live(f.wakes[0]), false);
 	assert.deepEqual(f.fleet.listUnread("w1"), []);
@@ -329,7 +332,7 @@ async function rebind(f: Fixture) {
 	f.fleet.detach();
 	suspendForeground(f.owner);
 	await assert.rejects(f.worker.sendInstruction("detached", "prompt"), /detached/);
-	assert.equal(f.inbox.registeredIds().length, 1);
+	assert.equal(f.inbox.registeredIds().length, 0);
 	assert.equal(claimForeground({ ...f.ctx }, Symbol(), true), f.owner);
 	assert.equal(adoptRetainedFleet(f.fleet), f.fleet);
 	f.fleet.bind({ ...f.binding });
@@ -340,7 +343,7 @@ async function rebind(f: Fixture) {
 	assert.equal(f.wakes.length, 2);
 	assert.equal(f.fleet.noticeEventId(f.wakes[1]), f.fleet.listUnread("w1")[0].id);
 	assert.equal(f.fleet.roster.getWorker("w1"), f.worker);
-	assert.equal(f.inbox.registeredIds().length, 2);
+	assert.equal(f.inbox.registeredIds().length, 1);
 	assert.equal(f.start.mock.callCount(), 1);
 }
 

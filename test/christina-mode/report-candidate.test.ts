@@ -84,6 +84,34 @@ for (const response of [
 	});
 }
 
+test("a foreground reading the complete suffix during producer sync cannot unlink the file out from under it", t => {
+	const f = fixture(t);
+	const { id, grant, file } = f.register();
+	const text = "concurrent 🧪".repeat(20_000);
+	const handle = stageReportCandidate(f.slot, grant, id, { stopReason: "stop", text });
+	const cold = f.reopen();
+	const sync = fs.fsyncSync;
+	let event: ReturnType<ReportInbox["receive"]>;
+	let armed = true;
+	const cut = t.mock.method(fs, "fsyncSync", (fd: number) => {
+		if (armed) {
+			armed = false;
+			event = cold.inbox.receive(id, format);
+		}
+		sync(fd);
+	});
+	syncBuiltinESMExports();
+	try { handle.confirm(id, decision); }
+	finally { cut.mock.restore(); syncBuiltinESMExports(); }
+	assert.ok(event);
+	assert.deepEqual(cold.inbox.receive(id, unexpected), event);
+	assert.ok(fs.existsSync(file));
+	cold.inbox.acknowledge(id);
+	assert.equal(fs.existsSync(file), false);
+	assert.equal(cold.outputs.getOutput("w1", JSON.parse(event.message).outputId)?.text, text);
+	assert.deepEqual(cold.unread.list("w1"), [event]);
+});
+
 test("a separate, replayable verdict reuses one inline body and the existing receipt/cleanup path", t => {
 	const f = fixture(t);
 	const { id, grant, file } = f.register();
@@ -113,10 +141,11 @@ test("a separate, replayable verdict reuses one inline body and the existing rec
 	const cold = f.reopen();
 	const event = cold.inbox.receive(id, format)!;
 	assert.equal(cold.outputs.getOutput("w1", JSON.parse(event.message).outputId)?.text, text);
-	assert.equal(fs.existsSync(file), false);
+	assert.ok(fs.existsSync(file));
 	assert.deepEqual(cold.inbox.receive(id, unexpected), event);
 	assert.deepEqual(cold.unread.list("w1"), [event]);
 	cold.inbox.acknowledge(id);
+	assert.equal(fs.existsSync(file), false);
 	assert.deepEqual(cold.inbox.registeredIds(), []);
 });
 

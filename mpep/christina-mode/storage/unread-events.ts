@@ -310,18 +310,35 @@ export class ChristinaUnreadEvents {
 		return this.readEvents(UNREAD_FILE, this.archive()).filter((event) => event.workerId === workerId);
 	}
 
+	/** An import receipt alone proves publication, not consumption. Only a
+	 * readable, still-present snapshot omitting a previously published ID
+	 * can attest to the committed removal after a restart. */
+	readHandoff(workerId: string, id: string): ChristinaUnreadEvent | undefined {
+		assertWorkerId(workerId);
+		const archive = this.writableArchive();
+		const file = path.join(this.archivePath, UNREAD_FILE);
+		const before = statIfPresent(file);
+		if (!before) throw new Error("Missing christina unread snapshot.");
+		const event = this.readEvents(UNREAD_FILE, archive).find(entry => entry.id === id);
+		const after = statIfPresent(file);
+		if (!after || !sameEntry(before, after) || (event ? event.workerId !== workerId : !this.readReceipts(archive).has(id))) {
+			throw new Error("Cannot verify christina unread handoff.");
+		}
+		return event;
+	}
+
 	listUnreadPage(workerId: string, options: ChristinaUnreadPageOptions = {}): ChristinaUnreadPage {
 		return paginate(this.list(workerId), workerId, options);
 	}
 
-	consume(workerId: string, ids: readonly string[]): void {
+	consume(workerId: string, ids: readonly string[]): string[] {
 		assertWorkerId(workerId);
-		if (ids.length === 0) return;
+		if (ids.length === 0) return [];
 		const archive = this.writableArchive();
 		const events = this.readEvents(UNREAD_FILE, archive);
 		const selected = new Set(ids);
 		const acknowledged = events.filter(event => event.workerId === workerId && selected.has(event.id));
-		if (!acknowledged.length) return;
+		if (!acknowledged.length) return [];
 		const pending = new Set(this.readJournal(archive).events.map(event => event.id));
 		const receipts = this.readReceipts(archive);
 		const size = receipts.size;
@@ -333,6 +350,7 @@ export class ChristinaUnreadEvents {
 		if (receipts.size !== size) this.commit(RECEIPT_FILE, archive, [...receipts]);
 		// Receipts only fence re-enqueue; a failed consume still leaves its event visible.
 		this.commit(UNREAD_FILE, archive, events.filter(event => event.workerId !== workerId || !selected.has(event.id)));
+		return acknowledged.map(event => event.id);
 	}
 
 	private archive(): fs.BigIntStats | undefined {

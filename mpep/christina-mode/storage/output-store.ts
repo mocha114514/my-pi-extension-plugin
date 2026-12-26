@@ -108,25 +108,27 @@ export class ChristinaOutputStore {
 		return { header, bodyStart: newline + 1 };
 	}
 
-	private nextId(dir: string, suffix?: string): string {
-		const latest = this.latestId(dir);
+	private nextId(dir: string | undefined, suffix?: string, reservedThrough = 0n): string {
+		const latest = dir && this.latestId(dir);
 		// This order survives reopen, ties in completedAt, and system clock changes.
-		const sequence = latest ? BigInt(`0x${latest.slice(0, 16)}`) + 1n : 1n;
+		const published = latest ? BigInt(`0x${latest.slice(0, 16)}`) : 0n;
+		const sequence = (reservedThrough > published ? reservedThrough : published) + 1n;
 		const outputId = `${sequence.toString(16).padStart(16, "0")}-${suffix ?? randomUUID()}`;
 		if (!OUTPUT_ID.test(outputId)) throw new Error("Christina output sequence exhausted.");
 		return outputId;
 	}
 
-	/** The lease holder journals this exact destination before publishing. The
-	 * sequence is for display order only; recovery never selects the latest file. */
-	planReport(workerId: string, reportId: string): string {
-		const archive = this.open(workerId, true);
-		if (!archive) throw new Error("Missing christina output storage.");
-		return this.nextId(archive.dir, reportId);
+	/** Reserve display order in the existing ticket, without creating a
+	 * directory or publishing an output for an unconfirmed task. */
+	planReport(workerId: string, reportId: string, reservedThrough = 0n): string {
+		const archive = this.open(workerId);
+		const id = this.nextId(archive?.dir, reportId, reservedThrough);
+		archive?.verify();
+		return id;
 	}
 
-	persist(workerId: string, completion: WorkerCompletionOutput): WorkerOutputSummary {
-		return this.save(workerId, completion);
+	persist(workerId: string, completion: WorkerCompletionOutput, reservedThrough = 0n): WorkerOutputSummary {
+		return this.save(workerId, completion, undefined, reservedThrough);
 	}
 
 	persistReport(workerId: string, completion: WorkerCompletionOutput, outputId: string, assertOwner: () => void): WorkerOutputSummary {
@@ -139,12 +141,13 @@ export class ChristinaOutputStore {
 		workerId: string,
 		completion: WorkerCompletionOutput,
 		reservation?: { outputId: string; assertOwner(): void },
+		reservedThrough = 0n,
 	): WorkerOutputSummary {
 		validateCompletion(completion);
 		const archive = this.open(workerId, true);
 		if (!archive) throw new Error("Could not open christina output storage.");
 		const { dir, verify } = archive;
-		const outputId = reservation?.outputId ?? this.nextId(dir);
+		const outputId = reservation?.outputId ?? this.nextId(dir, undefined, reservedThrough);
 		const { text, completedAt, sessionId, modelTruncated } = completion;
 		const summary: WorkerOutputSummary = {
 			outputId, completedAt, totalLength: text.length,
