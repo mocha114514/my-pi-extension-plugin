@@ -22,7 +22,12 @@ import { installHostedToolsRouting, type HostedVideoBridge } from "./request-rou
 import { installVideoTools } from "./video-tools.ts";
 
 export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionAPI): Promise<void> {
-    if (!isPluginEnabled("responses-openai-hosted-tools")) return onResponsesSession(pi);
+    if (!isPluginEnabled("responses-openai-hosted-tools")) {
+        onResponsesSession(pi);
+        // Disabling collection must not turn stored UI annotations into model input.
+        installDisplayProjection(pi);
+        return;
+    }
 
     const inactiveRules = emptyHostedToolsRules();
     let rules: HostedToolsRules = inactiveRules;
