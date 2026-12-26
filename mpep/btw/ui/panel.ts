@@ -6,13 +6,21 @@ import type { BtwCapture } from "../core/contracts.ts";
 import { BtwSession, type BtwRefresh, type BtwState } from "../core/session.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import { Composer } from "./composer.ts";
-import { plainText, Transcript, type BtwDisplay, type BtwLabel } from "./transcript.ts";
+import { plainText, Transcript, type BtwDisplay, type BtwLabel as DisplayLabel } from "./transcript.ts";
 import { BtwViewport } from "./viewport.ts";
 
-export type { BtwLabel } from "./transcript.ts";
+type CopyResult = "copied" | "copyFailed";
+type Feedback = "refreshFailed" | CopyResult;
+export type BtwLabel = DisplayLabel | Feedback;
+
+interface CopyOperation {
+	result?: CopyResult;
+	timer?: ReturnType<typeof setTimeout>;
+}
 
 export interface BtwPanelOptions extends BtwDisplay {
 	readonly tui: TUI;
+	readonly label: (key: BtwLabel) => string;
 	readonly capture: BtwCapture;
 	readonly copy: (text: string) => boolean | Promise<boolean>;
 	readonly copyOnSelect?: boolean;
@@ -38,8 +46,9 @@ export class BtwPanel implements Component, Focusable {
 	private retired = false;
 	private decision?: Decision;
 	private paintedDecision?: Decision;
-	private refreshing?: object;
-	private copying?: object;
+	private refreshing?: { visible: boolean };
+	private refreshFailed = false;
+	private copying?: CopyOperation;
 	private hits: Hit[] = [];
 	private pressed?: Hit;
 	private dragging = false;
@@ -92,10 +101,18 @@ export class BtwPanel implements Component, Focusable {
 		changed?.();
 	}
 
+	private clearCopy(): void {
+		clearTimeout(this.copying?.timer);
+		this.copying = undefined;
+	}
+
 	private hide(): void {
 		this.clearGesture();
 		this.tab = undefined;
-		this.copying = undefined;
+		this.clearCopy();
+		this.refreshFailed = false;
+		// Hiding ends this visit's feedback, not the controller's capture or consent flow.
+		if (this.refreshing) this.refreshing.visible = false;
 		this.paintedDecision = undefined;
 		this.viewport.clear();
 		this.overlay?.hide();
@@ -105,7 +122,8 @@ export class BtwPanel implements Component, Focusable {
 	private clearView(): void {
 		this.clearGesture();
 		this.tab = undefined;
-		this.copying = undefined;
+		this.clearCopy();
+		this.refreshFailed = false;
 		this.refreshing = undefined;
 		this.composer = undefined;
 		this.viewport = new BtwViewport();
@@ -154,13 +172,18 @@ export class BtwPanel implements Component, Focusable {
 
 	async refresh(): Promise<BtwRefresh> {
 		if (!this.state.open) return "stale";
-		const operation = this.refreshing = {};
+		this.clearCopy();
+		this.refreshFailed = false;
+		const operation = this.refreshing = { visible: true };
 		this.options.tui.requestRender();
 		const outcome = await this.chat.refresh(this.options.capture, this.ask);
 		if (this.refreshing !== operation) return "stale";
 		this.refreshing = undefined;
 		if (outcome === "updated") this.clearView();
-		if (outcome === "unavailable" && this.state.open) this.options.notify(this.options.label("unavailable"));
+		// Without an old snapshot the body already shows the unavailable hint.
+		if (outcome === "unavailable" && operation.visible && this.state.background === "ready") {
+			this.refreshFailed = true;
+		}
 		this.options.tui.requestRender();
 		return outcome;
 	}
@@ -170,11 +193,21 @@ export class BtwPanel implements Component, Focusable {
 		const answer = this.state.generating ?? this.state.turns.at(-1);
 		const text = selected || (!selectionOnly && answer ? plainText(answer.answer) : "");
 		if (!text) return;
-		const operation = this.copying = {};
+		this.clearCopy();
+		const operation: CopyOperation = {};
+		this.copying = operation;
 		let copied = false;
 		try { copied = await this.options.copy(text); }
 		catch { /* Do not expose clipboard errors or content in a notification. */ }
-		if (this.copying === operation) this.options.notify(this.options.label(copied ? "copied" : "copyFailed"));
+		if (this.copying !== operation) return;
+		operation.result = copied ? "copied" : "copyFailed";
+		operation.timer = setTimeout(() => {
+			if (this.copying !== operation) return;
+			this.copying = undefined;
+			this.options.tui.requestRender();
+		}, 2000);
+		operation.timer.unref?.();
+		this.options.tui.requestRender();
 	}
 
 	private activate(action: Action): void {
@@ -308,6 +341,18 @@ export class BtwPanel implements Component, Focusable {
 		return line;
 	}
 
+	/** Reuse the frame rows to keep the viewport and button hit boxes fixed.
+	 * A transient clipboard result must never cover a retained-context warning. */
+	private edge(width: number, feedback?: Feedback): string {
+		if (!feedback) return box.line(width);
+		const text = this.options.label(feedback);
+		const caption = visibleWidth(text) + 2 <= width ? ` ${text} ` : truncateToWidth(text, width);
+		const spare = width - visibleWidth(caption);
+		const left = Math.floor(spare / 2);
+		const color = feedback === "copied" ? "success" : "warning";
+		return box.line(left) + this.options.theme.fg(color, caption) + box.line(spare - left);
+	}
+
 	render(width: number): string[] {
 		if (!this.state.open) return [];
 		if (!this.fits() || width < 30) { this.tooSmall(); return []; }
@@ -332,15 +377,17 @@ export class BtwPanel implements Component, Focusable {
 		const hint = ready ? "empty" : this.state.background === "loading" ? "loading" : "unavailable";
 		const body = this.viewport.render(rows.length ? rows : wrapTextWithAnsi(theme.fg("muted", label(hint)), this.width),
 			this.width, this.bodyHeight);
-		const progress = this.refreshing && !this.decision ? label("loading") : this.state.generating ? label("generating") : "";
+		const progress = this.refreshing?.visible && !this.decision
+			? label("loading")
+			: this.state.generating ? label("generating") : "";
 		const status = [this.viewport.position, progress].filter(Boolean).join(" · ");
 		return [
-			frame(box.top(box.line(width - 2))),
+			frame(box.top(this.edge(width - 2, this.refreshFailed ? "refreshFailed" : undefined))),
 			line(this.toolbar(1, theme.bold(label("title")), this.decision ? ["close"] : ["refresh", "close"])),
 			...body.map(line),
 			...editor.map(line),
 			line(this.toolbar(height - 2, theme.fg("muted", status), this.decision ? ["cancel", "confirm"] : ["copy", "send"])),
-			frame(box.bottom(box.line(width - 2))),
+			frame(box.bottom(this.edge(width - 2, this.copying?.result))),
 		];
 	}
 }

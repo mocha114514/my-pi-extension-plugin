@@ -103,11 +103,13 @@ test("BTW3: no replacement, declined confirmation and a completed stream never d
 	const old = h.calls[0];
 	h.availability(false);
 	h.click("refresh");
-	assert.doesNotMatch(await h.settle(), /confirmRefresh/);
-	assert.deepEqual(h.notices, ["unavailable"]);
+	const failed = await h.settle();
+	assert.match(failed, /refreshFailed/);
+	assert.doesNotMatch(failed, /confirmRefresh/);
+	assert.deepEqual(h.notices, []);
 	h.availability(true);
 	h.click("refresh");
-	await h.settle();
+	assert.doesNotMatch(await h.settle(), /refreshFailed/);
 	old.request.onDelta("part");
 	h.input("\x1b");
 	await h.settle();
@@ -123,6 +125,27 @@ test("BTW3: no replacement, declined confirmation and a completed stream never d
 	assert.doesNotMatch(done, /confirmRefresh/);
 	assert.deepEqual(h.released, [3, 4]);
 	assert.equal(h.panel.state.draft, "draft");
+});
+
+test("BTW3: a delayed refresh failure belongs to the visit that requested it", async t => {
+	const pending = Promise.withResolvers<undefined>();
+	let initial = true;
+	const h = await fixture(t, {
+		capture() {
+			if (!initial) return pending.promise;
+			initial = false;
+			return { respond: async () => ({ kind: "failed" }), release() {} };
+		},
+	});
+	h.input(..."draft");
+	h.click("refresh");
+	h.click("close");
+	await h.panel.toggle();
+	pending.resolve(undefined);
+	const reopened = await h.settle();
+	assert.match(reopened, /draft/);
+	assert.doesNotMatch(reopened, /refreshFailed|loading/);
+	assert.deepEqual(h.notices, []);
 });
 
 test("BTW3: a key for an obsolete confirmation must not submit the newly exposed draft", async t => {
@@ -149,6 +172,11 @@ test("BTW3: unavailable background blocks Send, explicit refresh can recover wit
 		capture: () => available ? { respond: async () => ({ kind: "done", text: "ready" }), release() {} } : undefined,
 	});
 	assert.match(await h.settle(), /unavailable/);
+	h.click("refresh");
+	const failed = await h.settle();
+	assert.match(failed, /unavailable/);
+	assert.doesNotMatch(failed, /refreshFailed/);
+	assert.deepEqual(h.notices, []);
 	h.input("a", "\r");
 	assert.equal(h.panel.state.draft, "");
 	available = true;

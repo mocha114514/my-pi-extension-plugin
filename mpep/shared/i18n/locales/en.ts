@@ -152,6 +152,7 @@ export const en = {
   "btw.panel.refresh": "Refresh",
   "btw.panel.copy": "Copy",
   "btw.panel.loading": "Loading context…",
+  "btw.panel.refreshFailed": "Refresh failed: context kept",
   "btw.panel.unavailable": "No reliable context available. Try refreshing later.",
   "btw.panel.generating": "Responding…",
   "btw.panel.empty": "Ask a side question here.",

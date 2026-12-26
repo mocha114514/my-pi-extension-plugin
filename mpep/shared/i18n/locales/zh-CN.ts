@@ -153,6 +153,7 @@ export const zhCN = {
   "btw.panel.refresh": "刷新",
   "btw.panel.copy": "复制",
   "btw.panel.loading": "正在获取背景…",
+  "btw.panel.refreshFailed": "刷新失败，仍使用原背景",
   "btw.panel.unavailable": "暂无可靠背景，请稍后刷新。",
   "btw.panel.generating": "正在回答…",
   "btw.panel.empty": "在这里单独提问。",

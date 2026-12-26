@@ -69,11 +69,53 @@ test("BTW3: a local copy sink receives the drag once, errors never leak, and lin
 	h.terminal.click(link.x, link.y);
 	h.input(`\x1b[<2;${link.x + 1};${link.y + 1}M`, `\x1b[<2;${link.x + 1};${link.y + 1}m`);
 	h.terminal.drag(link.x, link.y, link.x + 9);
-	await h.settle();
+	const failed = await h.settle();
 	assert.deepEqual(copied, ["link-label"]);
-	assert.deepEqual(h.notices, ["copyFailed"]);
+	assert.match(failed, /copyFailed/);
+	assert.doesNotMatch(failed, /clipboard-private/);
+	assert.deepEqual(h.notices, []);
 	assert.equal(h.calls.length, 1);
 	assert.equal(h.tui.getFocusedComponent(), h.panel);
+});
+
+test("BTW3: copy feedback expires locally and late completions cannot cross operations or visits", async t => {
+	const pending: PromiseWithResolvers<boolean>[] = [];
+	const h = await fixture(t, {
+		copy() {
+			const sink = Promise.withResolvers<boolean>();
+			pending.push(sink);
+			return sink.promise;
+		},
+	});
+	h.input("q", "\r");
+	h.calls[0].request.onDelta("visible answer");
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	h.click("copy");
+	h.click("copy");
+	pending[1].resolve(true);
+	assert.match(await h.settle(), /copied/);
+	pending[0].resolve(false);
+	assert.match(await h.settle(), /copied/);
+	t.mock.timers.tick(3000);
+	assert.doesNotMatch(await h.settle(), /copied|copyFailed/);
+
+	h.click("copy");
+	h.availability(false);
+	h.click("refresh");
+	assert.match(await h.settle(), /refreshFailed/);
+	pending[2].resolve(true);
+	const failed = await h.settle();
+	assert.match(failed, /refreshFailed/);
+	assert.doesNotMatch(failed, /copied/);
+
+	h.click("copy");
+	h.click("close");
+	await h.panel.toggle();
+	pending[3].resolve(false);
+	const reopened = await h.settle();
+	assert.match(reopened, /visible answer/);
+	assert.doesNotMatch(reopened, /refreshFailed|copied|copyFailed/);
+	assert.deepEqual(h.notices, []);
 });
 
 for (const copyOnSelect of [false, true]) {

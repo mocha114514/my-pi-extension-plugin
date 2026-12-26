@@ -163,6 +163,38 @@ test("BTW host: J03 real painted targets yield to the exit warning, Ask and List
 	assert.equal(visibleWidth(top()), 52);
 });
 
+for (const [locale, refresh, warning, copy, copied] of [
+	["en", "Refresh", "Refresh failed: context kept", "Copy", "Copied."],
+	["zh-CN", "刷新", "刷新失败，仍使用原背景", "复制", "已复制。"],
+]) {
+	test(`BTW host: local feedback fits the narrow panel without moving its controls (${locale})`, async t => {
+		const h = fixture(t, false, locale);
+		h.button("btw");
+		await h.settle();
+		h.input("q", "\r", "d");
+		h.calls[0].request.onDelta("streaming");
+		h.host.bind(h.ctx, { ...h.services, capture: () => undefined });
+		await h.resize(32, 24);
+		const before = h.lines();
+		const button = h.point(`[ ${copy} ]`);
+		h.click(`[ ${refresh} ]`);
+		assert.ok((await h.settle()).includes(warning));
+		h.terminal.click(button.x, button.y);
+		assert.ok((await h.settle()).includes(copied));
+		assert.deepEqual(h.copies, ["streaming"]);
+		const after = h.lines();
+		assert.ok(after.every(row => visibleWidth(row) <= 32));
+		const top = before.findIndex(row => row.includes("╭"));
+		const bottom = before.findLastIndex(row => row.includes("╰"));
+		assert.ok(top >= 0 && bottom > top);
+		assert.ok(after[top].includes(warning) && after[bottom].includes(copied));
+		assert.deepEqual(after.slice(top + 1, bottom), before.slice(top + 1, bottom));
+		assert.equal(h.host.state.draft, "d");
+		assert.equal(h.calls[0].request.signal.aborted, false);
+		assert.deepEqual(h.notices, []);
+	});
+}
+
 test("BTW host: tiny resize yields focus and keeps the stream; growing the terminal never reopens BTW", async t => {
 	const h = fixture(t);
 	h.button("btw");
