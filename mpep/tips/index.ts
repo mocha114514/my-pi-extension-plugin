@@ -267,9 +267,12 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	};
 
 	/** Persist immediately, then coalesce edits until Pi prepares the next request. */
-	const stageCommit = (next: TipsState, reason: string) => {
+	const stageCommit = (ctx: ExtensionContext, next: TipsState, reason: string) => {
 		commitState(next);
-		pendingReason = reason;
+		// When clearing tips, check the previous notice before a cut can hide it.
+		// As in takePending, a queued notice takes precedence over the log.
+		const needed = next.tips.length > 0 || needsReminder(ctx, bridge ? [bridge] : undefined);
+		pendingReason = needed ? reason : null;
 	};
 
 	const checkMilestones = (ctx: ExtensionContext) => {
@@ -376,15 +379,15 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 				},
 				add: content => {
 					requireCurrent();
-					stageCommit(addTip(state, content), "The user added a session tip through /m-tips");
+					stageCommit(ctx, addTip(state, content), "The user added a session tip through /m-tips");
 				},
 				update: (id, content) => {
 					requireCurrent();
-					stageCommit(updateTip(state, id, content), "The user edited a session tip through /m-tips");
+					stageCommit(ctx, updateTip(state, id, content), "The user edited a session tip through /m-tips");
 				},
 				remove: id => {
 					requireCurrent();
-					stageCommit(removeTip(state, id), "The user removed a session tip through /m-tips");
+					stageCommit(ctx, removeTip(state, id), "The user removed a session tip through /m-tips");
 				},
 			});
 		},
@@ -415,7 +418,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		if (selectedModel === currentModel) return;
 		const next = resolveTemplates(ctx, selectedModel);
 		if (next !== state) {
-			stageCommit(next, "The model changed; tips templates were automatically re-matched");
+			stageCommit(ctx, next, "The model changed; tips templates were automatically re-matched");
 		}
 		currentModel = selectedModel;
 	});
@@ -476,8 +479,9 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		// The new cycle's reminder supersedes any outstanding old milestone.
 		milestonePending = false;
 		firedMilestones.clear();
+		// A committed cut can hide the reminder that prompted a pending withdrawal.
+		const withdraw = state.tips.length === 0 && (pendingReason !== null || needsReminder(ctx));
 		pendingReason = null;
-		const withdraw = state.tips.length === 0 && needsReminder(ctx);
 		bridge = injectReminder("This is the post-compaction reminder: the context was just compacted", withdraw);
 	};
 	pi.on("session_compact", (_event, ctx) => {
