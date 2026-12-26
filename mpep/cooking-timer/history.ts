@@ -25,14 +25,25 @@ function replyOutcome(message: AssistantMessage): ReplyOutcome | undefined {
 	}
 }
 
-// Pi does not persist triggerTurn. Only exclude types our producers use solely
-// for context. Forewarnings, worker notices and Ask deliveries can also steer
-// or wake a run, even when hidden, so they remain possible starts.
+// Only these types are exclusively context. Other hidden deliveries can wake a run.
 const PASSIVE_CONTEXT_TYPES = new Set([
 	"tips-reminder",
 	"mpep-list-compaction-snapshot",
 	"mpep-christina-remind",
 ]);
+
+function isPassiveContext(entry: CustomMessageEntry): boolean {
+	if (entry.display !== false) return false;
+	if (PASSIVE_CONTEXT_TYPES.has(entry.customType)) return true;
+
+	// Only a tagged v1 forewarning proves passive delivery. Steers and old
+	// records remain possible starts, even with identical text and timestamps.
+	const details = entry.details;
+	return entry.customType === "compact-forewarn-reminder" && !!details && typeof details === "object" &&
+		"forewarnVersion" in details && details.forewarnVersion === 1 &&
+		"compactionId" in details && (details.compactionId === null || typeof details.compactionId === "string") &&
+		"triggerTurn" in details && details.triggerTurn === false;
+}
 
 /** Derive rounds from the active branch, without storing another history or duration cache. */
 export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
@@ -41,7 +52,7 @@ export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 	let pendingCustom: CustomMessageEntry | undefined;
 	for (const entry of entries) {
 		if (entry.type === "custom_message") {
-			if (entry.display === false && PASSIVE_CONTEXT_TYPES.has(entry.customType)) continue;
+			if (isPassiveContext(entry)) continue;
 			// After a completed reply, hold the next custom message as a possible
 			// start until an assistant reply confirms it. Before the initial reply
 			// or between tool calls and replies, keep it in the existing round.

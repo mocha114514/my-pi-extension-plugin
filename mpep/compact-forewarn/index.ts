@@ -460,9 +460,12 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		// A sub-token fallback leaves an empty interval, not an early warning.
 		if (!(usage.tokens > warningThreshold && usage.tokens <= autoThreshold)) return;
 
+		const details = warnings.details();
 		const notice = {
 			customType: WARNING_TYPE,
-			details: warnings.details(),
+			// Pi journals details but not the delivery options. Keep the original
+			// steer ticket intact; only a final-text warning is passive at issuance.
+			details: steer ? details : { ...details, triggerTurn: false },
 			content: buildReminder(effectiveMargin, new Date().toISOString()),
 			display: false,
 		};

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import type { ExtensionAPI, ExtensionUIContext, SessionEntry } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 
 const hidden = (customType: string) => ({ customType, display: false, content: "fixture" });
 
-test("cooking history: passive context must not charge idle time to the next custom wake", async t => {
+async function offlineRuntime(t: TestContext) {
 	const previous = process.env;
 	const cwd = join(process.cwd(), "vb-test", "cooking-timer", randomUUID());
 	process.env = { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: cwd, HOME: cwd, USERPROFILE: cwd };
@@ -13,8 +15,6 @@ test("cooking history: passive context must not charge idle time to the next cus
 	const network = t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected network request"));
 	const sdk = await import("@earendil-works/pi-coding-agent");
 	const ai = await import("@earendil-works/pi-ai");
-	const { assistant } = await import("../shared/compaction-fixture.ts");
-	const { collectTurns, timingForTurn } = await import("../../mpep/cooking-timer/history.ts");
 	const modelRuntime = await sdk.ModelRuntime.create({
 		credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
 		modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
@@ -23,8 +23,15 @@ test("cooking history: passive context must not charge idle time to the next cus
 		await modelRuntime.dispose();
 		assert.equal(network.mock.callCount(), 0);
 	});
+	await modelRuntime.setRuntimeApiKey("openai", "synthetic-stream-only");
+	return { sdk, ai, cwd, modelRuntime };
+}
+
+test("cooking history: passive context must not charge idle time to the next custom wake", async t => {
+	const { sdk, ai, cwd, modelRuntime } = await offlineRuntime(t);
+	const { assistant } = await import("../shared/compaction-fixture.ts");
+	const { collectTurns, timingForTurn } = await import("../../mpep/cooking-timer/history.ts");
 	const model = modelRuntime.getModels("openai")[0];
-	await modelRuntime.setRuntimeApiKey(model.provider, "synthetic-stream-only");
 	const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false } });
 	const sessionManager = sdk.SessionManager.inMemory(cwd);
 	const { session } = await sdk.createAgentSession({
@@ -62,6 +69,117 @@ test("cooking history: passive context must not charge idle time to the next cus
 	assert.deepEqual(turns.slice(1).map(({ start }) => start.type === "custom_message" && start.customType),
 		cases.map(([, wake]) => wake));
 });
+
+for (const delivery of ["passive", "steer"] as const) {
+	test(`cooking history: delayed Ask wake after a real ${delivery} forewarning`, async t => {
+		const { sdk, ai, cwd, modelRuntime } = await offlineRuntime(t);
+		const { assistant } = await import("../shared/compaction-fixture.ts");
+		const { installAsk } = await import("../../mpep/ask/runtime.ts");
+		const { default: forewarn } = await import("../../mpep/compact-forewarn/index.ts");
+		const { WARNING_TYPE } = await import("../../mpep/compact-forewarn/warnings.ts");
+		const { collectTurns, timingForTurn } = await import("../../mpep/cooking-timer/history.ts");
+		const { resolve } = await import("import-meta-resolve");
+		const root = pathToFileURL(join(process.cwd(), "package.json")).href;
+		const entry = resolve("@earendil-works/pi-coding-agent", root);
+		const { loadExtensionFromFactory } = await import(new URL("./core/extensions/loader.js", entry).href);
+
+		// Pi owns the tool call, delivery queue and journal. Only the Ask view and model are synthetic.
+		let read!: () => readonly { questionId: string }[];
+		let confirm!: (id: string, answer: string) => void;
+		const starts: string[] = [];
+		let steers = 0;
+		const ask = (pi: ExtensionAPI) => {
+			installAsk(pi, (_ctx, pending, answer) => {
+				read = pending;
+				confirm = answer;
+				return { changed() {}, dispose() {} };
+			}, {});
+			pi.on("before_agent_start", event => {
+				starts.push(event.messageType === "user" ? "user" : event.message.customType);
+			});
+			pi.on("message_start", ({ message }) => {
+				if (message.role === "custom" && message.customType === WARNING_TYPE) steers++;
+			});
+		};
+		const manager = sdk.SessionManager.inMemory(cwd);
+		const settingsManager = sdk.SettingsManager.inMemory({
+			compaction: { enabled: true, reserveTokens: 4096, keepRecentTokens: 1 }, retry: { enabled: false },
+		});
+		const loader = new sdk.DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager });
+		const loaded = loader.getExtensions();
+		const bus = sdk.createEventBus();
+		for (const factory of [ask, forewarn]) {
+			loaded.extensions.push(await loadExtensionFromFactory(factory, cwd, bus, loaded.runtime, factory.name));
+		}
+		const { session } = await sdk.createAgentSession({
+			cwd, agentDir: cwd, settingsManager, sessionManager: manager, modelRuntime, resourceLoader: loader,
+			model: modelRuntime.getModels("openai").find(model => model.id === "gpt-4o"), noTools: "builtin",
+		});
+		const errors: string[] = [];
+		t.after(async () => {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+			assert.deepEqual(errors, []);
+		});
+		await session.bindExtensions({ mode: "tui", uiContext: {} as ExtensionUIContext, onError: e => errors.push(e.error) });
+		t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
+		let step = 0;
+		session.agent.streamFunction = model => {
+			const stream = ai.createAssistantMessageEventStream();
+			const reason = ++step === 1 ? "toolUse" : "stop";
+			const message = { ...assistant(reason), api: model.api, provider: model.provider, model: model.id, timestamp: Date.now() };
+			// Cross the threshold either on the tool step or on the final reply, never both.
+			const high = step === (delivery === "steer" ? 1 : 2);
+			message.usage.totalTokens = high ? model.contextWindow - 24_000 : 200;
+			message.usage.input = message.usage.totalTokens - message.usage.output;
+			message.content = reason === "toolUse"
+				? [{ type: "toolCall", id: "ask-1", name: "ask", arguments: { question: "Continue?" } }]
+				: [{ type: "text", text: "done" }];
+			t.mock.timers.tick(step * 1000);
+			stream.push({ type: "done", reason, message });
+			stream.end();
+			return stream;
+		};
+
+		await session.prompt("initial");
+		assert.equal(session.isIdle, true);
+		assert.equal(step, 2);
+		assert.equal(read().length, 1);
+		t.mock.timers.tick(60_000);
+		confirm(read()[0].questionId, "yes");
+		await session.waitForIdle();
+		assert.equal(step, 3);
+		assert.deepEqual(starts, ["user", "mpep-ask-answers"]);
+		assert.equal(steers, delivery === "steer" ? 1 : 0);
+
+		const branch = manager.getBranch();
+		const saved = JSON.stringify([manager.getHeader(), ...branch]);
+		const replay = sdk.SessionManager.inMemory(cwd, undefined, JSON.parse(saved));
+		const timings = (entries: SessionEntry[]) => collectTurns(entries).map(turn => [
+			turn.start.type === "message" ? "user" : turn.start.customType, timingForTurn(turn)?.elapsedMs,
+		]);
+		const expected = [["user", 3000], ["mpep-ask-answers", 3000]];
+		assert.deepEqual(timings(branch), expected);
+		assert.deepEqual(timings(replay.getBranch()), expected);
+		const warnings = branch.filter(e => e.type === "custom_message" && e.customType === WARNING_TYPE);
+		assert.equal(warnings.length, 1);
+		const [warning] = warnings;
+		assert.ok(warning.type === "custom_message");
+		const cycle = { forewarnVersion: 1, compactionId: null };
+		if (delivery === "steer") {
+			assert.deepEqual(warning.details, cycle);
+			return;
+		}
+		assert.deepEqual(warning.details, { ...cycle, triggerTurn: false });
+		// Matching text and timestamps alone are not evidence. Preserve the old
+		// candidate for legacy records and incomplete or contradictory metadata.
+		for (const details of [undefined, cycle, { triggerTurn: false }, { ...cycle, triggerTurn: true }]) {
+			const legacy: SessionEntry[] = branch.map((record): SessionEntry =>
+				record === warning ? { ...warning, details } : record);
+			assert.deepEqual(timings(legacy), [["user", 3000], [WARNING_TYPE, 63_000]]);
+		}
+	});
+}
 
 test("cooking history: keep ambiguous triggers, user resets and retries across passive reminders", async t => {
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
