@@ -9,7 +9,7 @@ import { takeManagedReceiver } from "../reports/managed.ts";
 import { watchReportBranch } from "../reports/ownership.ts";
 import type { WorkerReportReceiver } from "../reports/receiver.ts";
 import { registerQueueWithdrawal } from "./withdrawal.ts";
-import { installWorkerTaskQueue } from "./runtime.ts";
+import { installWorkerTaskQueue, type ContinuationNotice, type ContinuationResult } from "./runtime.ts";
 
 export const TASK_BOUNDARY_PREFIX = "MPEP_CHRISTINA_TASK_BOUNDARY:";
 
@@ -196,17 +196,23 @@ function observeOrigins(queue: Queue, target: ReportTarget, ctx: ExtensionContex
 	};
 }
 
+export type RunContinuation = (
+	guards: readonly object[], notice: ContinuationNotice, signal?: AbortSignal,
+) => Promise<ContinuationResult>;
+
 /** RPC message bodies do not identify the source queue. Tag the original objects
  * in the worker, before their identity disappears at the JSON transport. */
 export function registerWorkerTaskBoundaries(
 	pi: ExtensionAPI,
 	reportPort?: ((ctx: ExtensionContext) => ReportEmissionPort | undefined) | WorkerReportReceiver,
 	readInstanceId?: () => string | undefined,
+	connect?: (run: RunContinuation) => void,
 ): void {
 	const queue = installWorkerTaskQueue(!!reportPort);
 	let receiver: ReturnType<WorkerReportReceiver["bind"]> | undefined;
 	let reports: ReturnType<typeof bindReportEmission> | undefined;
 	let requests: ReturnType<typeof bindRequests> | undefined;
+	let continuation: Binding["continuation"] | undefined;
 	pi.on("session_start", (_event, ctx) => {
 		// Rebinding the UI does not replace a live reservation. Pi resolves
 		// ctx.ui lazily; the separate withdrawal listener still renews its token.
@@ -215,6 +221,7 @@ export function registerWorkerTaskBoundaries(
 		receiver = undefined;
 		if (requests?.retains(ctx)) return;
 		requests?.dispose();
+		continuation = undefined;
 		const binding = queue.configure(ctx) && pi.events && queue.bindCompactionQueue(ctx);
 		requests = binding ? bindRequests(pi, ctx, binding, () => ({
 			attach: receiver?.reserve(), stop: reports?.reserveStop(),
@@ -242,6 +249,7 @@ export function registerWorkerTaskBoundaries(
 				const admit = binding.reportAdmission();
 				if (!admit) return;
 				reports = bindReportEmission(target, port);
+				continuation = binding.continuation;
 				port.ready();
 				return {
 					admit,
@@ -259,11 +267,13 @@ export function registerWorkerTaskBoundaries(
 		}
 	});
 	pi.on("session_tree", () => {
+		continuation?.preempt();
 		reports?.unidentifiedDelivery();
 		receiver?.branch();
 		requests?.cancel();
 	});
 	pi.on("session_shutdown", () => {
+		continuation = undefined;
 		receiver?.dispose();
 		receiver = undefined;
 		reports?.dispose();
@@ -272,6 +282,7 @@ export function registerWorkerTaskBoundaries(
 		requests = undefined;
 	});
 	registerQueueWithdrawal(pi, (ctx, nonce) => {
+		continuation?.preempt();
 		const removed = queue.withdraw(ctx, receiver?.withdrawn);
 		requests?.withdrawn(nonce);
 		return removed;
@@ -303,5 +314,12 @@ export function registerWorkerTaskBoundaries(
 			...(report ? { report } : {}),
 		};
 		notify(ctx, boundary);
+	});
+
+	// Private integration point only. Ordinary custom sends and source
+	// notifications do not call this adapter or acquire a report writer.
+	connect?.((guards, notice, signal) => {
+		if (!continuation || !receiver || !reports) return Promise.resolve("unavailable");
+		return continuation.run(receiver, reports, guards, notice, signal);
 	});
 }

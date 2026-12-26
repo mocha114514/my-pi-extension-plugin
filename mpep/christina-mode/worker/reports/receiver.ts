@@ -342,6 +342,18 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			 * at the original foreground can independently prove settlement. */
 			readOrigin,
 			get supportsHandoff() { return !!handoff && !closed; },
+			/** Pin the same private sources across async preparation. Pi is already
+			 * busy during _prepareRun, so this is not another idle admission. */
+			pinContinuation(guards: readonly object[]) {
+				if (!handoff || !origin || !guards.length) return;
+				const task = origin;
+				const reportId = task.reportId;
+				const members = guards.map(guard => ({ guard, child: readOrigin(guard)?.child }));
+				const live = () => origin === task && task.reportId === reportId && !active && !parked && !sealing &&
+					!ordinary.size && !holds.compaction() && !holds.answers?.unanswered && !ctx.hasPendingMessages() &&
+					members.every(({ guard, child }) => !!child && readOrigin(guard)?.child === child);
+				if (live()) return live;
+			},
 			requestContinuation(guards: readonly object[]) {
 				try { return handoff?.request(guards); }
 				catch { return; }

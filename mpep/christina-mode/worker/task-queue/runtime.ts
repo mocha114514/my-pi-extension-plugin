@@ -8,7 +8,9 @@ import { bindSettledPrompts } from "./settled-prompts.ts";
 import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
 import { inspectPiRuntime } from "../launch/pi-runtime.ts";
 import { reportAdmission } from "../reports/admission.ts";
-import type { ReportFrame, ReportTransport } from "../reports/emission.ts";
+import type { ContinuationHandle } from "../reports/continuation.ts";
+import type { WorkerReportReceiver } from "../reports/receiver.ts";
+import type { bindReportEmission, ReportFrame, ReportTransport } from "../reports/emission.ts";
 
 type Delivery = "steer" | "followUp";
 type QueueMethod = (message: object, ...args: unknown[]) => unknown;
@@ -25,7 +27,13 @@ type Probe = { manager: LiveSession["sessionManager"]; agent?: WorkerAgent; sess
 // Pi exposes only the next delivery via peekQueuedMessages(), not both FIFOs.
 // Keep this version-dependent shape local and refuse unsupported runtimes.
 interface PendingQueue { messages: unknown[] }
-type QueueAgent = WorkerAgent & { steeringQueue?: PendingQueue; followUpQueue?: PendingQueue };
+type QueueAgent = WorkerAgent & {
+	steeringQueue?: PendingQueue;
+	followUpQueue?: PendingQueue;
+	state: { streamingMessage?: object };
+	signal?: AbortSignal;
+	abort(): void;
+};
 
 const key = Symbol.for("mpep.christina.worker.task-queue.v1");
 const carrier = process as NodeJS.Process & {
@@ -196,7 +204,9 @@ function withdrawQueue(session: LiveSession, withdrawn?: (message: object) => vo
 }
 
 type UserTrigger = { messageType: "user"; prompt: string; images?: PromptOptions["images"] };
-type QueueSession = LiveSession & Pick<AgentSession, "prompt" | "followUp" | "steer" | "isStreaming" | "isIdle" | "subscribe"> & {
+type QueueSession = LiveSession & Pick<AgentSession,
+	"prompt" | "followUp" | "steer" | "isStreaming" | "isIdle" | "subscribe" | "sendCustomMessage"
+> & {
 	_isEmittingAgentSettled: boolean;
 	_deferredSettledActions: Array<() => Promise<void>>;
 	_startRun(trigger: UserTrigger | { messageType: "custom" }, started?: () => void): Promise<void>;
@@ -361,6 +371,178 @@ function reserveSupplement(
 	};
 }
 
+export type ContinuationNotice = Parameters<AgentSession["sendCustomMessage"]>[0];
+export type ContinuationResult = "unavailable" | "withdrawn" | "unconfirmed" | "claimed";
+type Receiver = ReturnType<WorkerReportReceiver["bind"]>;
+type Emitter = ReturnType<typeof bindReportEmission>;
+type Start = { messageType: "custom"; message: object };
+type MessageEvent = { type: string; message?: { role?: string } };
+
+// This is a negative bound on waiting for one private pipe response. It
+// never supplies evidence, retires a taken ticket or schedules another run.
+const HANDOFF_WAIT_MS = 5_000;
+
+async function received(change: Promise<void>, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) return false;
+	const expired = Promise.withResolvers<boolean>();
+	const stop = () => expired.resolve(false);
+	const timer = setTimeout(stop, HANDOFF_WAIT_MS);
+	signal.addEventListener("abort", stop, { once: true });
+	try { return await Promise.race([change.then(() => true), expired.promise]); }
+	finally {
+		clearTimeout(timer);
+		signal.removeEventListener("abort", stop);
+	}
+}
+
+/** Only a private caller can offer a batch. Use Pi's real idle custom
+ * path, not the public message type, a text mirror or a queue receipt.
+ * An incoming ordinary instruction preempts only the unclaimed start. */
+function continuationQueue(session: QueueSession, agent: QueueAgent) {
+	let pending: { stop(): void; released: Promise<void> } | undefined;
+	let disposed = false;
+
+	async function run(
+		receiver: Receiver, reports: Emitter, guards: readonly object[], notice: ContinuationNotice, signal?: AbortSignal,
+	): Promise<ContinuationResult> {
+		const idle = () => !disposed && !signal?.aborted && session.isIdle && !session._isEmittingAgentSettled &&
+			!session._deferredSettledActions.length && Reflect.get(session, "_promptPreflightCount") === 0 &&
+			agent.steeringQueue?.messages.length === 0 && agent.followUpQueue?.messages.length === 0;
+		if (pending || !receiver.supportsHandoff || !idle() || notice.display !== false ||
+			typeof session.sendCustomMessage !== "function" || typeof Reflect.get(session, "_prepareRun") !== "function" ||
+			typeof Reflect.get(session, "_emitExtensionEvent") !== "function") return "unavailable";
+		const live = receiver.pinContinuation(guards);
+		if (!live) return "unavailable";
+		const controller = new AbortController();
+		const stopped = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+		const release = Promise.withResolvers<void>();
+		const reservation = { stop: () => controller.abort(), released: release.promise };
+		pending = reservation;
+		const cleanup: Array<() => void> = [];
+		const unhook = () => {
+			for (const restore of cleanup.splice(0)) restore();
+		};
+		const unlock = () => {
+			unhook();
+			if (pending === reservation) pending = undefined;
+			release.resolve();
+		};
+		let taken = false;
+		let claimed = false;
+		let handle: ContinuationHandle | undefined;
+		try {
+			cleanup.push(wrapMethod<QueueSession, [], Promise<void>>(session, "abort", next => {
+				reservation.stop();
+				return next();
+			}));
+			const ticket = receiver.requestContinuation(guards);
+			if (!ticket) return "unavailable";
+			handle = ticket;
+			const offered = Promise.withResolvers<void>();
+			const confirmed = Promise.withResolvers<void>();
+			let taking = false;
+			cleanup.push(ticket.onChange(() => (taking ? confirmed : offered).resolve()));
+			// Even explicit local cancellation cannot prove whether a grant
+			// has already been written to the pipe by the other endpoint.
+			if (!await received(offered.promise, stopped)) return "unconfirmed";
+			if (!idle() || stopped.aborted || !live()) return "withdrawn";
+
+			// sendCustomMessage creates a fresh application object synchronously.
+			// Bind it before _startRun marks the session busy, and remove the
+			// start wrapper before any extension or nested send can run.
+			let start: Start | undefined;
+			let message: object | undefined;
+			const check = () => {
+				if (!message || start?.message !== message || Reflect.get(message, "role") !== "custom" || stopped.aborted || disposed ||
+					Reflect.get(session, "_agentRunAbortRequested") || !live()) throw new Error("Expired worker continuation.");
+			};
+			const prepared = (messages: { role?: string }[]) => {
+				check();
+				if (messages.find(item => item.role !== "system") !== message ||
+					messages.filter(item => item === message).length !== 1) throw new Error("Changed worker continuation.");
+			};
+			cleanup.push(wrapMethod<QueueSession, [Start], Promise<object[]>>(session, "_prepareRun", async (next, trigger) => {
+				if (trigger !== start) return next(trigger);
+				check();
+				const messages = await next(trigger);
+				prepared(messages);
+				return messages;
+			}));
+			cleanup.push(wrapMethod<QueueAgent, [object[]], Promise<void>>(agent, "prompt", (next, messages) => {
+				try { prepared(messages); }
+				catch (error) {
+					unhook();
+					throw error;
+				}
+				return next(messages);
+			}));
+
+			// Pi awaits the real session event after setting streamingMessage,
+			// before extension consumers, message_end persistence or the model.
+			// A rejected extension listener alone would NOT stop the agent loop.
+			const interrupt = (): never => {
+				// Let Pi perform its own abort and settlement. Do not retain these
+				// guards across unrelated native actions inside that settlement.
+				unhook();
+				agent.abort();
+				throw new Error("Operation aborted");
+			};
+			cleanup.push(wrapMethod<QueueSession, [MessageEvent], Promise<void>>(session, "_emitExtensionEvent", async (next, event) => {
+				if (event.type !== "message_start" || event.message?.role === "system" || event.message?.role === "assistant") {
+					return next(event);
+				}
+				try {
+					check();
+					if (!message || event.message !== message || agent.state.streamingMessage !== message ||
+						!agent.signal || agent.signal.aborted) throw new Error();
+					taking = true;
+					taken = ticket.taken(message);
+					if (!taken || !await received(confirmed.promise, AbortSignal.any([stopped, agent.signal]))) throw new Error();
+					check();
+					if (agent.signal.aborted || agent.state.streamingMessage !== message || !reports.adoptContinuation(ticket, message)) {
+						throw new Error();
+					}
+					claimed = true;
+					unlock();
+				} catch { return interrupt(); }
+				return next(event);
+			}));
+			// The loop captures prepareRequest before dispatching any event.
+			// Even a missing delivery hook must fail closed on this one run.
+			cleanup.push(wrapMethod<QueueAgent, unknown[], unknown>(agent, "prepareRequest", (next, ...args) => {
+				if (!claimed) return interrupt();
+				return next(...args);
+			}));
+			const restore = wrapMethod<QueueSession, [Start], Promise<void>>(session, "_startRun", (next, trigger) => {
+				restore();
+				if (trigger.messageType !== "custom" || !idle() || stopped.aborted || !live() || !ticket.arm(trigger.message)) {
+					return Promise.reject(new Error("Unarmed worker continuation."));
+				}
+				start = trigger;
+				message = trigger.message;
+				return next(trigger);
+			});
+			try {
+				const completion = session.sendCustomMessage(notice, { triggerTurn: true, deliverAs: "steer" });
+				restore();
+				await completion;
+			} finally { restore(); }
+		} catch { /* Never pass private validation failures to Pi's public error channel. */ }
+		finally {
+			try { if (!taken) handle?.withdraw(); }
+			finally { unlock(); }
+		}
+		return claimed ? "claimed" : taken ? "unconfirmed" : "withdrawn";
+	}
+
+	function preempt() {
+		const attempt = pending;
+		attempt?.stop();
+		return attempt?.released;
+	}
+	return { run, preempt, dispose() { disposed = true; preempt(); } };
+}
+
 /** An RPC preflight can start before the tool executes and finish after Pi has
  * gone idle. Carry its own options to the atomic start-vs-queue decision; an
  * input source, body or global "next prompt" flag cannot identify that call. */
@@ -380,6 +562,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 			"role" in message && message.role === "user" && shared.deliveries.get(message) === "followUp")
 		: undefined;
 	const settled = bindSettledPrompts(session);
+	const continuation = agent && continuationQueue(session, agent);
 	const prompts = new AsyncLocalStorage<PromptOptions | undefined>();
 	let admission: ReturnType<typeof reportAdmission>;
 	let restoreSettlement: (() => void) | undefined;
@@ -392,9 +575,13 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 			const queueOnly = held && !session.isStreaming && options?.source === "rpc" && !text.startsWith("/")
 				? options.streamingBehavior : undefined;
 			const authorized = admission?.owns(options) ? admission : undefined;
-			const invoke = () => queueOnly && options
+			// B arriving during custom preparation must not be queued into a
+			// start which can still fail. Keep its original preflight and promise.
+			const barrier = authorized && continuation?.preempt();
+			const dispatch = () => queueOnly && options
 				? session[queueOnly](text, options.images, { source: "rpc" }).then(result => options.preflightResult?.(result))
 				: next(text, options);
+			const invoke = () => barrier ? barrier.then(dispatch) : dispatch();
 			const submit = queueOnly && authorized ? () => authorized.reserve(invoke) : invoke;
 			// Reserved compaction submissions already have a queue and receipt.
 			// Re-enter this wrapper for the actual deferred preflight, including
@@ -442,6 +629,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		},
 	);
 	function dispose() {
+		continuation?.dispose();
 		restoreSettlement?.();
 		admission?.dispose();
 		settled?.dispose();
@@ -534,7 +722,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 		};
 	}
 	return {
-		hold, dispose, answers,
+		hold, dispose, answers, continuation,
 		supplement(parked: () => boolean, attach: (message: object) => void, done: (result: SupplementResult) => void) {
 			const batch = settlement;
 			if (!batch || batch.expire || held || answers?.unanswered) return;

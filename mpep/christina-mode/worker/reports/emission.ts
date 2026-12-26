@@ -5,6 +5,7 @@ import {
 	type CandidateHandle, type ReportCandidate, type ReportGrant, type ReportIdentity, type TerminalReport,
 } from "../../storage/report-mailbox.ts";
 import type { ReportEntry } from "../../storage/report-source.ts";
+import type { ContinuationHandle } from "./continuation.ts";
 
 export interface ReportAssignment {
 	/** Matched by the dispatcher to the actual delivered user object. Never
@@ -412,6 +413,15 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 			};
 		},
 		unidentifiedDelivery() { active = undefined; },
+		/** A custom start is neither a user delivery nor the resumption of a
+		 * parked writer. Claim exactly once, after the private take receipt. */
+		adoptContinuation(handle: ContinuationHandle, message: object): boolean {
+			if (closed || !running || !newTurn || active || manager.getSessionId() !== sessionId) return false;
+			const assignment = handle.claim(message);
+			if (!assignment || assignment.identity.sessionId !== sessionId || !port.current(assignment.identity)) return false;
+			active = { ...assignment, startedAt: Date.now() };
+			return true;
+		},
 		/** Called before the existing delivery notification, never on queue ACK. */
 		deliver(message: object, kind: "start" | "followUp"): ReportSignal | undefined {
 			if (closed) return;
