@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+	canKillSelectAll,
+	isTranscriptSelection,
 	watchEditorDrag,
 	type EditorBox,
 	type NativeSelection,
@@ -711,16 +713,20 @@ export class StylizedDesignEditor extends CustomEditor {
 
 	// A shortcut can replace the draft or move focus before Pi reaches the
 	// action. A matching range alone does not establish ownership of the drag.
-	private captureDraftSelection() {
+	private captureDraftSelection(action: "kill" | "toggle") {
 		const renderer = this.tui.valueOf();
 		const ownsDraft = () => {
 			if (this.tui.valueOf() !== renderer) return false;
-			if (this.internalSelection) return this.focused && !this.tui.hasOverlay();
-			return !!this.drag?.ownsSelection();
+			if (!this.internalSelection) return !!this.drag?.ownsSelection(action);
+			if (!this.focused) return false;
+			if (action === "toggle") return !this.tui.hasOverlay();
+			return canKillSelectAll(renderer, this.insertionInternals, this.editorBox());
 		};
 		if (!ownsDraft()) return;
 		const range = this.getActiveEditorRange();
-		if (!range) return;
+		// Only a proven empty padding drag may fall back to a native cursor kill.
+		// A visible selection without a resolvable draft range is unsafe.
+		if (!range) return this.selectionTui.hasActiveSelection?.() === false ? null : undefined;
 		const snapshot = this.snapshotSelection(range);
 		return {
 			range,
@@ -729,7 +735,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		};
 	}
 
-	private observeSelectionKill(data: string) {
+	private observeSelectionKill(data: string, native?: NativeSelection) {
 		// Use the TUI editor's bindings only to scope the hook. Pi still decides
 		// whether a shortcut, completion, or earlier editing action wins.
 		const kb = getKeybindings();
@@ -737,14 +743,21 @@ export class StylizedDesignEditor extends CustomEditor {
 			: kb.matches(data, "tui.editor.deleteWordBackward") ? "deleteWordBackwards" : undefined;
 		if (!method || typeof Reflect.get(this, method) !== "function") return;
 
-		// Screen padding can have native bounds but no selected draft text.
-		const draft = this.captureDraftSelection();
-		if (!draft) return;
+		if (native) {
+			if (native.start.scrollView && native.start.scrollView === native.end.scrollView) return;
+			const scene = Reflect.get(this.tui, "currentLayout");
+			const chat = scene?.primaryScrollView;
+			if (!this.drag && chat && isTranscriptSelection(this.tui, native, this.findComponentBox(scene.root, chat))) return;
+		}
+		const draft = this.captureDraftSelection("kill");
+		if (draft === null) return;
+		// Keep the hook for an ambiguous or obscured selection: if Pi actually
+		// dispatches the kill, it must not delete at the unrelated old cursor.
 		const restore = wrapMethod(this, method, () => {
 			restore();
 			// Never fall back to deleting at a different cursor after a stale selection.
 			const editor = this.insertionInternals;
-			if (!draft.current() || typeof editor.killRing?.push !== "function") return;
+			if (!draft?.current() || typeof editor.killRing?.push !== "function") return;
 			// Resolve live paste IDs before deletion retires them. An explicit
 			// selection starts its own kill, even immediately after a native kill.
 			const text = this.selectionText(draft.range);
@@ -767,7 +780,7 @@ export class StylizedDesignEditor extends CustomEditor {
 			if (action !== "app.tools.expand" && action !== "app.thinking.toggle") continue;
 			if (!this.editorKeybindings.matches(data, action)) continue;
 
-			const draft = this.captureDraftSelection();
+			const draft = this.captureDraftSelection("toggle");
 			if (!draft) return;
 			let executed = false;
 			const observe = () => {
@@ -796,7 +809,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		this.version++;
 		const hasDraft = internal ? !native : inEditor && this.drag;
 		const toggle = hasDraft ? this.observeDisplayToggle(data) : undefined;
-		const restoreKill = hasDraft ? this.observeSelectionKill(data) : undefined;
+		const restoreKill = internal || native ? this.observeSelectionKill(data, native) : undefined;
 		try {
 			// Keep the selection through dispatch. The insertion hooks above consume
 			// it only when Pi actually inserts, not for commands or rejected input.

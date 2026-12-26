@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import test, { afterEach, beforeEach, type TestContext } from "node:test";
-import type { ExtensionAPI, KeybindingsManager as AppBindings } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, KeybindingsManager as AppBindings } from "@earendil-works/pi-coding-agent";
 import {
+	type Component,
 	Container,
 	Editor,
 	getKeybindings,
@@ -21,6 +22,7 @@ import {
 	VStack,
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { installListWidget } from "../../mpep/list/widget.ts";
 import { patchSelectionCopy } from "../../mpep/path-links/copy.ts";
 import { installEditorPathChips } from "../../mpep/path-links/editor.ts";
 import { decodePathHref } from "../../mpep/path-links/paths.ts";
@@ -642,6 +644,142 @@ for (const [name, key] of [["Ctrl+W", "\x17"], ["Ctrl+U", "\x15"]] as const) {
 	});
 }
 
+function listKillFixture(t: TestContext, open: boolean) {
+	const f = fixture(t, { "tui.editor.undo": "ctrl+z" });
+	const { editor, terminal, tui, draw } = f;
+	const above = new Container();
+	const dock = new Container();
+	dock.addChild(editor);
+	tui.addChild(dock);
+	tui.setLayoutRoot(new VStack([
+		{ component: new ScrollView(new Text("answer", 0, 0), { primary: true }), basis: 0, grow: 1 },
+		above,
+		dock,
+	]));
+	// Mount the real List widget, including its border button and overlay placement.
+	const list = installListWidget({
+		hasUI: true,
+		mode: "tui",
+		ui: {
+			theme: pathTheme(),
+			notify: assert.fail,
+			setWidget(_key: string, create?: (host: TuiAltScreen) => Component) {
+				above.clear();
+				if (create) above.addChild(create(tui));
+			},
+		},
+	} as unknown as ExtensionContext, () => undefined);
+	t.after(() => list.dispose());
+	editor.setText("one\na b cd");
+	const rows = draw().map(stripTerminalSequences);
+	const border = rows.findIndex(line => line.includes(" list "));
+	assert.ok(border >= 3);
+	if (open) terminal.click(rows[border]!.indexOf("list"), border);
+	const painted = draw().map(stripTerminalSequences);
+	assert.equal(tui.hasOverlay(), open);
+	assert.equal(painted.slice(0, border).some(line => line.includes("╭")), open);
+	assert.equal(painted[border + 2]!.trim(), "a b cd");
+	return { ...f, row: border + 2 };
+}
+
+for (const open of [false, true]) {
+	for (const all of [false, true]) {
+		for (const [name, key] of [["Ctrl+U", "\x15"], ["Ctrl+W", "\x17"]] as const) {
+			test(`terminal-interaction: ${name} on ${all ? "Ctrl+A" : "drag"}, List open=${open}`, t => {
+				const { editor, terminal, tui, row, draw, copied } = listKillFixture(t, open);
+				for (const restore of ["\x1a", "\x19"]) {
+					draw();
+					if (all) terminal.input!(ctrlA);
+					else {
+						terminal.click(4, row);
+						terminal.drag(5, row, 6);
+					}
+					assert.equal(highlightedText(draw()[row]!), all ? "a b cd" : "cd");
+					assert.equal(tui.getFocusedComponent(), editor);
+					assert.equal(tui.hasOverlay(), open);
+					assert.equal(editor.getCursor().col, all ? 6 : 3);
+					terminal.input!(key);
+					assert.equal(editor.getText(), all ? "" : "one\na b ");
+					terminal.input!(restore);
+					assert.equal(editor.getText(), "one\na b cd");
+				}
+				assert.deepEqual(copied, []);
+			});
+		}
+	}
+}
+
+test("terminal-interaction: an open List does not change ordinary kills or transcript selection", t => {
+	const { terminal, editor, draw, tui } = listKillFixture(t, true);
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "one\na b ");
+	terminal.input!("\x19");
+	assert.equal(stripTerminalSequences(draw()[0]!).trim(), "answer");
+	terminal.drag(0, 0, 5);
+	terminal.input!("\x15");
+	assert.equal(editor.getText(), "one\n");
+	assert.ok(tui.hasActiveSelection());
+});
+
+test("terminal-interaction: a non-capturing notice beside a wide selection is not an obstruction", t => {
+	const { terminal, editor, draw, tui } = fixture(t);
+	editor.setText("中 abc");
+	const notice = tui.showOverlay(new Text("!", 0, 0), { row: 1, col: 3, width: 1, nonCapturing: true });
+	t.after(() => notice.hide());
+	assert.match(stripTerminalSequences(draw()[1]!), /中!abc/);
+	terminal.drag(1, 1, 2);
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), " abc");
+	terminal.input!("\x19");
+	assert.equal(editor.getText(), "中 abc");
+});
+
+test("terminal-interaction: a drag into a notice in editor padding is not an empty padding drag", t => {
+	const { terminal, editor, draw, tui } = fixture(t);
+	editor.setText("a b cd");
+	const notice = tui.showOverlay(new Text("POP", 0, 0), { row: 1, col: 9, width: 3, nonCapturing: true });
+	t.after(() => notice.hide());
+	assert.match(stripTerminalSequences(draw()[1]!), /cd  POP/);
+	terminal.drag(8, 1, 10);
+	assert.ok(tui.hasActiveSelection());
+	terminal.input!("\x17");
+	assert.equal(editor.getText(), "a b cd");
+});
+
+for (const scenario of ["drag", "Ctrl+A", "overlay only", "dismissed before paint", "pending paint", "mixed"]) {
+	test(`terminal-interaction: no cursor fallback for an uncertain selection (${scenario})`, t => {
+		const { terminal, editor, draw, tui } = fixture(t);
+		const draft = "a b cd";
+		editor.setText(draft);
+		draw();
+		const show = () => tui.showOverlay(new Text("POP", 0, 0), {
+			row: 1, col: scenario === "overlay only" ? 5 : 6, width: 3, nonCapturing: true,
+		});
+		if (scenario === "pending paint") {
+			terminal.drag(5, 1, 6);
+			const handle = show();
+			t.after(() => handle.hide());
+		} else if (scenario === "mixed") {
+			mountMovingDock(tui, editor);
+			draw();
+			terminal.drag(5, 12, 0, 0);
+		} else {
+			const handle = show();
+			t.after(() => handle.hide());
+			assert.match(stripTerminalSequences(draw()[1]!), /POP/);
+			if (scenario === "Ctrl+A") terminal.input!(ctrlA);
+			else terminal.drag(5, 1, 6);
+			if (scenario === "dismissed before paint") handle.hide();
+		}
+		assert.equal(tui.getFocusedComponent(), editor);
+		if (scenario !== "Ctrl+A") assert.ok(tui.hasActiveSelection());
+		terminal.input!("\x15");
+		assert.equal(editor.getText(), draft);
+		terminal.input!("\x19");
+		assert.equal(editor.getText(), draft, "no hidden text in the kill ring");
+	});
+}
+
 test("terminal-interaction: selection kill starts a fresh entry but unselected kills still accumulate", t => {
 	const { editor, terminal, draw } = fixture(t);
 	editor.setText("ab cd ef");
@@ -732,6 +870,7 @@ test("terminal-interaction: selection kill leaves transcript ownership and overl
 	terminal.input!("\x17");
 	assert.equal(editor.getText(), "unsent ", "no editor selection: Pi deletes a word");
 	assert.ok(tui.hasActiveSelection());
+	terminal.input!(ctrlA);
 	const received: string[] = [];
 	const overlay = tui.showOverlay({
 		render: () => ["menu"],
@@ -741,7 +880,8 @@ test("terminal-interaction: selection kill leaves transcript ownership and overl
 	t.after(() => overlay.hide());
 	draw();
 	terminal.input!("\x15");
-	assert.deepEqual(received, ["\x15"]);
+	terminal.input!("\x17");
+	assert.deepEqual(received, ["\x15", "\x17"]);
 	assert.equal(editor.getText(), "unsent ");
 	assert.deepEqual(copied, []);
 });

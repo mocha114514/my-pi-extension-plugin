@@ -34,6 +34,18 @@ type Editor = VisualEditor & {
 	getPaddingX(): number;
 };
 
+interface OverlayEntry {
+	options?: { nonCapturing?: boolean };
+}
+
+interface PaintedOverlay {
+	entry: OverlayEntry;
+	row: number;
+	col: number;
+	width: number;
+	height: number;
+}
+
 // These are Pi 1.11's raw screen points, before path-links expands a chip.
 // The initial range is also used as the pivot on word/line drag reversals.
 interface SelectionHost {
@@ -43,8 +55,11 @@ interface SelectionHost {
 	selectionPressActive: boolean;
 	selectionDragged: boolean;
 	pressedUrl?: string;
-	currentLayout?: { root: unknown; width: number };
-	renderedOverlayLayouts?: readonly unknown[];
+	currentLayout?: { root: unknown; width: number; lines: readonly string[] };
+	overlayStack?: readonly OverlayEntry[];
+	renderedOverlayLayouts?: readonly PaintedOverlay[];
+	isOverlayVisible?(entry: OverlayEntry): boolean;
+	getSelectionColumns?(line: string, row: number, selection: NativeSelection): { start: number; end: number };
 	getFocusedComponent?(): object | null;
 	hasOverlay?(): boolean;
 	getSelectionBounds?(): NativeSelection | undefined;
@@ -181,6 +196,72 @@ function bodySelection(host: SelectionHost, view: Frame): NativeSelection | unde
 	return selection;
 }
 
+// Ctrl+A highlights only draft text. A native drag, however, can extend into
+// padding occupied by a notice. Use Pi's pre-overlay frame for wide glyphs and
+// include even the blank cells that a short line omits from its string.
+function selectedCells(host: SelectionHost, target: NativeSelection | Frame, row: number) {
+	if ("layout" in target) {
+		const part = target.layout.rows[row - target.y];
+		if (!part) return;
+		return { start: target.x, end: target.x + visibleWidth(part.text) };
+	}
+	const scene = host.currentLayout;
+	const line = scene?.lines?.[row];
+	if (!scene || typeof line !== "string" || typeof host.getSelectionColumns !== "function") return;
+	const padding = Math.max(0, scene.width - visibleWidth(line));
+	return host.getSelectionColumns(line + " ".repeat(padding), row, target);
+}
+
+// Pi can mount a popup before its first paint, or dismiss it before the next
+// frame. Require geometry for every visible owner and still check the old paint.
+// This exception to the overlay guard is only for the two selection kills.
+function clearForKill(host: SelectionHost, target: NativeSelection | Frame): boolean {
+	const painted = host.renderedOverlayLayouts;
+	if (!painted || !host.overlayStack || typeof host.isOverlayVisible !== "function") return false;
+	for (const entry of host.overlayStack) {
+		if (host.isOverlayVisible(entry) && !painted.some(layer => layer.entry === entry)) return false;
+	}
+	const top = "layout" in target ? target.top : target.start.row;
+	const bottom = "layout" in target ? target.bottom : target.end.row + 1;
+	if (!Number.isSafeInteger(top) || !Number.isSafeInteger(bottom) || top >= bottom) return false;
+	for (const { row, col, width, height, entry } of painted) {
+		if (entry?.options?.nonCapturing !== true || ![row, col, width, height].every(Number.isSafeInteger) ||
+			row < 0 || col < 0 || width <= 0 || height < 0) return false;
+		for (let y = Math.max(top, row); y < Math.min(bottom, row + height); y++) {
+			const span = selectedCells(host, target, y);
+			if (!span || (span.start < span.end && span.start < col + width && span.end > col)) return false;
+		}
+	}
+	return true;
+}
+
+function isEditorLeaf(box: EditorBox, editor: Editor): boolean {
+	const { component } = box;
+	return component === editor || (component.children?.length === 1 && component.children[0] === editor);
+}
+
+export function canKillSelectAll(reference: object, editor: Editor, box?: EditorBox): boolean {
+	const host = reference.valueOf() as SelectionHost;
+	if (host.getFocusedComponent?.() !== editor) return false;
+	// Ctrl+A is logical and can precede the editor's first paint.
+	if (host.hasOverlay?.() === false && !host.renderedOverlayLayouts?.length) return true;
+	if (!box || !host.currentLayout || !isEditorLeaf(box, editor)) return false;
+	return clearForKill(host, frame(editor, readEditorLayout(editor), box));
+}
+
+// With any overlay mounted Pi may use screen coordinates even for a drag
+// wholly in chat. Keep Pi's native action only for an unambiguous chat hit.
+export function isTranscriptSelection(reference: object, selection: NativeSelection, box?: EditorBox): boolean {
+	const host = reference.valueOf() as SelectionHost;
+	const { start, end } = selection;
+	if (!box || start.scrollView || end.scrollView) return false;
+	const { clip } = box;
+	const right = clip.x + clip.width;
+	return start.row >= clip.y && end.row < clip.y + clip.height &&
+		start.col >= clip.x && start.col < right && end.col >= clip.x && end.col < right + (end.boundary ? 1 : 0) &&
+		(start.row === end.row || (clip.x === 0 && right === host.currentLayout?.width)) && clearForKill(host, selection);
+}
+
 // A clipped edge is not necessarily a border: a short dock can hide either
 // rule, and completion rows can follow the bottom one. Use the painted layout,
 // never the glyphs (which may include a status label or scroll indicator).
@@ -225,7 +306,7 @@ export function watchEditorDrag(
 	fitsVisibleRows: (selection: NativeSelection, rows: VisibleRows) => boolean,
 	copyText: (selection: NativeSelection) => string,
 	onStop: () => void,
-): { stop(): void; ownsSelection(): boolean } | undefined {
+): { stop(): void; ownsSelection(action: "kill" | "toggle"): boolean } | undefined {
 	const host = reference.valueOf() as SelectionHost;
 	const required = [
 		"applySelection", "handleSelectionMouseEvent", "getSelectionSourceLine", "updateSelectionFocus", "resetTextSelection",
@@ -244,15 +325,14 @@ export function watchEditorDrag(
 		onStop();
 	}
 
-	function ownedBox(): EditorBox | undefined {
-		if (reference.valueOf() !== host || host.getFocusedComponent?.() !== editor) return;
-		// Dismissal can precede repaint. Pi still reads the composited frame
-		// until both the live and last-painted overlay lists are clear.
-		if (!host.currentLayout || host.hasOverlay?.() !== false || host.renderedOverlayLayouts?.length) return;
+	function ownedBox(kill?: NativeSelection): EditorBox | undefined {
+		if (reference.valueOf() !== host || host.getFocusedComponent?.() !== editor || !host.currentLayout) return;
+		if (host.hasOverlay?.() !== false || host.renderedOverlayLayouts?.length) {
+			if (!kill || !clearForKill(host, kill)) return;
+		}
 		const current = findBox(host.currentLayout.root);
 		if (!current || !unchanged(painted, frame(editor, layout, current))) return;
-		const { component } = current;
-		if (component === editor || (component.children?.length === 1 && component.children[0] === editor)) return current;
+		if (isEditorLeaf(current, editor)) return current;
 	}
 
 	function fitsBorder(view: Frame, current: EditorBox, anchor: SelectionPoint, focus: SelectionPoint): boolean {
@@ -371,6 +451,9 @@ export function watchEditorDrag(
 		stop,
 		// A completed word or line selection also belongs to the editor,
 		// even though only actual drags opt into the copy-on-select hook.
-		ownsSelection: () => !!ownedBox() && !!bodySelection(host, painted),
+		ownsSelection: action => {
+			const selection = bodySelection(host, painted);
+			return !!selection && !!ownedBox(action === "kill" ? selection : undefined);
+		},
 	};
 }
