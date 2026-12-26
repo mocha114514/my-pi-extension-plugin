@@ -45,6 +45,121 @@ async function transport(frames: unknown[], signal?: AbortSignal, timeoutMs = 10
     return { fetch, sent, released, http };
 }
 
+const largePost = JSON.stringify({
+    model: "fixture", stream: true, background: false,
+    input: [{ role: "user", content: "中文 📎 \uFEFF \ud800 " + "A".repeat(128 * 1024) }],
+});
+
+function sdkPost(body = largePost, signal = new AbortController().signal) {
+    const headers = new Headers({ "content-type": "application/json", "x-fixture": "original" });
+    return { signal, method: "POST", headers, body };
+}
+
+async function expectedCreate(request: Request) {
+    const { stream, background, ...fields } = await request.json() as Record<string, unknown>;
+    return { ...fields, type: "response.create" };
+}
+
+test("WS: a large SDK string matches Fetch JSON without cloning the POST body", async t => {
+    const init = sdkPost();
+    const expected = await expectedCreate(new Request(url, init).clone());
+    const f = await transport([message("response.completed")]);
+    const clone = t.mock.method(Request.prototype, "clone");
+    const result = f.fetch(url, init);
+    init.body = post.body; // The fetch invocation already captured its input.
+    assert.match(await (await result).text(), /response\.completed/);
+    assert.deepEqual(f.sent, [expected]);
+    assert.deepEqual(f.released, [true]);
+    assert.equal(f.http.length, 0);
+    assert.equal(clone.mock.callCount(), 0, "the SDK POST was already serialized");
+});
+
+test("WS: Fetch still converts raw lone surrogates, BOMs and nonstandard request inputs", async t => {
+    const lone = largePost.replace("\\ud800", "\ud800");
+    const cases: [string | URL | Request, RequestInit?][] = [
+        [url, sdkPost(lone)],
+        [url, sdkPost("\uFEFF" + largePost)],
+        [url, sdkPost(post.body)],
+        [url, { ...sdkPost(), body: new TextEncoder().encode(largePost) }],
+        [url, { ...sdkPost(), keepalive: true }],
+        [url, { ...sdkPost(), headers: new Headers({ "content-type": "text/plain" }) }],
+        [url, { ...sdkPost(), method: "post" }],
+        [new URL(url), sdkPost()],
+        [new Request(url, sdkPost())],
+    ];
+    const clone = t.mock.method(Request.prototype, "clone");
+    for (const [input, init] of cases) {
+        const expected = await expectedCreate(new Request(input instanceof Request ? input.clone() : input, init));
+        const count = clone.mock.callCount();
+        const f = await transport([message("response.completed")]);
+        await (await f.fetch(input, init)).text();
+        assert.deepEqual(f.sent, [expected]);
+        assert.equal(clone.mock.callCount(), count + 1);
+    }
+});
+
+test("WS: accessor and proxy bodies are read only by Request, never by a speculative shortcut", async () => {
+    for (const proxy of [false, true]) {
+        let reads = 0;
+        const read = () => ++reads === 1 ? largePost : post.body;
+        const init = proxy ? new Proxy(sdkPost(largePost.replace("fixture", "decoy")), {
+            get: (target, key) => key === "body" ? read() : Reflect.get(target, key),
+        }) : { ...sdkPost(), get body() { return read(); } };
+        const f = await transport([message("response.completed")]);
+        await (await f.fetch(url, init)).text();
+        assert.equal(reads, 1);
+        assert.deepEqual(f.sent, [{ model: "fixture", input: JSON.parse(largePost).input, type: "response.create" }]);
+    }
+});
+
+test("WS: unsupported or unsent large SDK posts preserve the original HTTP request", async () => {
+    const { createWsFetch } = await import("../../mpep/responses-ws/fetch-adapter.ts");
+    const endpoint = url + "?version=1";
+    for (const body of [
+        largePost,
+        largePost.slice(0, -1),
+        largePost.replace('"stream":true', '"stream":false'),
+        largePost.replace('"background":false', '"background":true'),
+    ]) {
+        const init = sdkPost(body);
+        const handshakes: [string, string | null][] = [];
+        const fetch = createWsFetch({
+            async acquire(target, headers) {
+                handshakes.push([target.href, headers.get("x-fixture")]);
+                throw new Error("offline handshake");
+            },
+        }, { provider: "fixture" }, async (input, options) => {
+            assert.ok(input instanceof Request && !input.bodyUsed);
+            assert.equal(input.method, "POST");
+            assert.equal(input.url, endpoint);
+            assert.equal(input.headers.get("x-fixture"), "original");
+            assert.equal(options?.signal?.aborted, false);
+            assert.equal(await input.text(), body);
+            return new Response("original", { status: 429 });
+        });
+        const pending = fetch(endpoint, init);
+        init.body = post.body;
+        init.headers.set("x-fixture", "later");
+        assert.equal((await pending).status, 429);
+        assert.deepEqual(handshakes, body === largePost ? [[endpoint, "original"]] : []);
+    }
+});
+
+test("WS: queued aborts beat a ready large write; an unconfirmed write never falls back", async () => {
+    for (const source of ["SDK", "owner"]) {
+        const controller = new AbortController();
+        const f = await transport([message("response.completed")], source === "owner" ? controller.signal : undefined);
+        const pending = f.fetch(url, sdkPost(largePost, source === "SDK" ? controller.signal : undefined));
+        queueMicrotask(() => queueMicrotask(() => controller.abort()));
+        await assert.rejects(pending, /aborted/i);
+        assert.deepEqual([f.sent.length, f.http.length], [0, 0]);
+    }
+    const unknown = await transport([close]);
+    await assert.rejects(unknown.fetch(url, sdkPost()), /closed/i);
+    assert.deepEqual([unknown.sent.length, unknown.http.length], [1, 0]);
+    assert.deepEqual(unknown.released, [false]);
+});
+
 test("WS: one unconfirmed write rejects fetch without an adapter HTTP replay", async () => {
     for (const failure of [close, stall, undefined, new Error("socket hang up"), { type: "reconnecting" }, { type: "raw" }]) {
         const f = await transport([{ type: "open" }, failure], undefined, 10);

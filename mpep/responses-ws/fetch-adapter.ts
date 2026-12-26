@@ -3,6 +3,7 @@
  * Pi still owns payload hooks, HTTP response hooks, and SSE event normalization.
  */
 
+import { isProxy } from "node:util/types";
 import type { FetchFunction } from "@earendil-works/pi-ai";
 import { claimResponsesAttempt, recordCreated, type ResponsesOrigin, type ResponsesReceipt } from "../shared/responses-observation.ts";
 import { acceptedInterruption, guardFallback, isResponseEvent, TERMINAL_EVENTS } from "./response-lifecycle.ts";
@@ -42,6 +43,7 @@ export function createWsFetch(
 		// errors before that point retain Pi's native status and retry policy.
 		if (accepted) return failedResponse(acceptedInterruption());
 		if (httpRoute) return httpRoute(input, init);
+		const serialized = sdkPostBody(input, init);
 		const request = new Request(input, init);
 		const receipt = claimResponsesAttempt(adapter, init, request, owner);
 		const stop = linkSignals([request.signal, context.signal]);
@@ -49,8 +51,10 @@ export function createWsFetch(
 		let eligible = false;
 		try {
 			if (stop?.aborted) throw abortedError(stop);
-			// Preserve the finalized SDK request, including its body, for the original HTTP fetch.
-			const payload = await readCreatePayload(request.clone());
+			// Keep the real, unread Request for HTTP. Only the JSON read can take a shortcut.
+			const source = serialized !== undefined && request.headers.get("content-type") === "application/json"
+				? serialized : request.clone();
+			const payload = await readCreatePayload(request, source);
 			eligible = true;
 			lease = await pool.acquire(new URL(request.url), request.headers, context, stop);
 			if (stop?.aborted) throw abortedError(stop);
@@ -172,7 +176,41 @@ function redactLeaseError(lease: WsLease, error: unknown): ResponsesWsError {
 	return new ResponsesWsError(lease.redactErrorMessage(message).slice(0, 1024));
 }
 
-async function readCreatePayload(request: Request): Promise<Record<string, unknown>> {
+// OpenAI SDK 6 passes a string URL and four own data properties. Capture the
+// immutable string before Request construction or any observer can change init.
+// Do not invoke getters or proxy traps to decide whether an input qualifies.
+function sdkPostBody(input: Parameters<FetchFunction>[0], init?: RequestInit): string | undefined {
+	if (typeof input !== "string" || !init || isProxy(init) || Object.getPrototypeOf(init) !== Object.prototype) return;
+	// Leave small requests on the usual path. This threshold measures UTF-16 code units, not bytes.
+	const body: unknown = Object.getOwnPropertyDescriptor(init, "body")?.value;
+	if (typeof body !== "string" || body.length < 64 * 1024) return;
+	if (!/^https?:\/\/[^?#]+\/responses(?:\?[^#]*)?$/.test(input)) return;
+
+	const fields = Object.getOwnPropertyDescriptors(init);
+	if (Reflect.ownKeys(fields).length !== 4 || fields.method?.value !== "POST") return;
+	const headers = fields.headers?.value;
+	if (!headers || isProxy(headers) || Object.getPrototypeOf(headers) !== Headers.prototype ||
+		Reflect.ownKeys(headers).length !== 0) return;
+	const signal = fields.signal?.value;
+	if (!signal || isProxy(signal) || Object.getPrototypeOf(signal) !== AbortSignal.prototype) return;
+
+	// Fetch replaces unpaired UTF-16 surrogates and strips a leading UTF-8 BOM.
+	// A well-formed SDK object starting at '{' round-trips through both steps unchanged.
+	return body.startsWith("{") && body.isWellFormed() ? body : undefined;
+}
+
+async function parseSdkJson(body: string): Promise<unknown> {
+	// Keep the asynchronous read and settlement boundaries of clone().json(),
+	// including failures. Queued cancellations must still beat a ready lease.
+	await new Promise<void>(resolve => queueMicrotask(resolve));
+	try {
+		return JSON.parse(body);
+	} finally {
+		await new Promise<void>(resolve => queueMicrotask(resolve));
+	}
+}
+
+async function readCreatePayload(request: Request, source: Request | string): Promise<Record<string, unknown>> {
 	if (request.method.toUpperCase() !== "POST") {
 		throw unsupported();
 	}
@@ -188,7 +226,7 @@ async function readCreatePayload(request: Request): Promise<Record<string, unkno
 
 	let parsed: unknown;
 	try {
-		parsed = await request.json();
+		parsed = await (typeof source === "string" ? parseSdkJson(source) : source.json());
 	} catch {
 		throw unsupported();
 	}
