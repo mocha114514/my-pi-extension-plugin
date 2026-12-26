@@ -13,8 +13,9 @@ import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager
 import { planWorkerLaunch } from "../../mpep/christina-mode/worker/launch/plan.ts";
 import {
 	ASK_CHANNEL_ENV, askChildEnv, askReplyPrompt, askResultDetails, createAskCard, createAskChannel,
-	readAskChannel, type AskBridge, type ChildAsk,
+	getAskBridge, readAskChannel, type AskBridge, type ChildAsk,
 } from "../../mpep/shared/ask.ts";
+import { setup as setupAsk } from "../ask/fixture.ts";
 
 const config = { remindIntervalPercent: 0, stallTimeoutSeconds: 1, christinaPrompt: "", remindPrompt: "", filePath: "" };
 const idle = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
@@ -345,6 +346,118 @@ test("multiple cards share one task; a queued reply cannot complete it or consum
 	assert.deepEqual(f.records, [{ kind: "worker_finished", text: "actual final report" }]);
 	assert.deepEqual(f.cancelled, []);
 	assert.equal(f.worker.getSnapshot().status, "idle");
+});
+
+for (const shared of [false, true]) {
+	const scope = shared ? "shared signal" : "second call only";
+	test(`ask_reply cancellation (${scope}) drops only the unwritten answer; its card can still resume the task`, async t => {
+		const f = fixture(t);
+		const foreground = setupAsk(t);
+		const bridge = getAskBridge(foreground.pi, foreground.ctx);
+		assert.ok(bridge);
+		f.rebind(bridge);
+		const first = f.ask("one"), second = f.ask("two");
+		f.inject(first, second);
+		const a = first.result.details.card, b = second.result.details.card;
+		const reply = (questionId: string, answer: string, signal?: AbortSignal) =>
+			foreground.call("ask_reply", { questionId, answer }, signal, answer);
+
+		await assert.rejects(reply(b.questionId, "pre-cancelled", AbortSignal.abort()), { name: "AbortError" });
+		assert.equal(f.writes.length, 0);
+		const cancel = new AbortController();
+		const sent = reply(a.questionId, "first", shared ? cancel.signal : new AbortController().signal);
+		const queued = reply(b.questionId, "discard", cancel.signal);
+		const results = Promise.allSettled([sent, queued]);
+		await tick();
+		assert.equal(f.worker["mutations"].size, 2);
+		assert.equal(f.writes.length, 1);
+		assert.equal(f.writes[0]!.message, askReplyPrompt("Christina", a, "first").message);
+
+		// The original write still owns its ACK even when both calls share
+		// the cancelled signal. Do not wait for that ACK to free the second slot.
+		cancel.abort();
+		await tick();
+		assert.equal(bridge.signal.aborted, false);
+		assert.equal(f.worker["mutations"].size, 1);
+		assert.ok(f.client.hasUnconfirmedPrompt());
+		await assert.rejects(reply(a.questionId, "duplicate"), /already/);
+		f.inject(f.response(0, { disposition: "queued" }));
+		await tick();
+		assert.equal(f.writes.length, 1);
+		const [accepted, cancelled] = await results;
+		assert.equal(accepted.status, "fulfilled");
+		assert.partialDeepStrictEqual(accepted.value.details, { questionId: a.questionId, receipt: "queued" });
+		assert.equal(cancelled.status, "rejected");
+		assert.equal(cancelled.reason.name, "AbortError");
+		assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+
+		f.stop("waiting for two");
+		await f.settle();
+		assert.equal(f.worker.getSnapshot().status, "waiting_answer");
+		assert.deepEqual(f.records, []);
+
+		// This time the same card's answer has been written. Cancelling its
+		// caller cannot turn a delayed started ACK into a retryable failure.
+		const afterWrite = new AbortController();
+		const retry = reply(b.questionId, "replacement", afterWrite.signal);
+		await tick();
+		assert.equal(f.writes[2]!.message, askReplyPrompt("Christina", b, "replacement").message);
+		afterWrite.abort();
+		assert.ok(f.client.hasUnconfirmedPrompt());
+		f.inject(f.response(2, { disposition: "started" }), { type: "agent_start" });
+		f.boundary("start");
+		assert.partialDeepStrictEqual((await retry).details, { questionId: b.questionId, receipt: "started" });
+		f.stop("finished");
+		await f.settle();
+		assert.deepEqual(f.records, [{ kind: "worker_finished", text: "finished" }]);
+	});
+}
+
+test("cancelling an Ask during readiness releases the caller, not the shared startup barrier", async t => {
+	const f = fixture(t);
+	f.inject(f.ask("one"));
+	const question = f.requests[0]!;
+	const ready = Promise.withResolvers<void>();
+	f.worker["startupPromise"] = ready.promise;
+	const cancel = new AbortController();
+	const pending = assert.rejects(question.deliver("discard", cancel.signal), { name: "AbortError" });
+	await tick();
+	cancel.abort();
+	await tick();
+	assert.equal(f.worker["mutations"].size, 0);
+	await pending;
+	const retry = question.deliver("retry");
+	await tick();
+	assert.equal(f.writes.length, 0);
+	ready.resolve();
+	await tick();
+	assert.equal(f.writes.length, 1);
+	assert.equal(f.writes[0]!.message, askReplyPrompt("Christina", question.card, "retry").message);
+	f.inject(f.response(0, { disposition: "queued" }));
+	assert.equal(await retry, "queued");
+});
+
+test("bridge retirement still revokes both cards without clearing an unconfirmed write", async t => {
+	const f = fixture(t);
+	f.inject(f.ask("one"), f.ask("two"));
+	const signal = new AbortController().signal;
+	const replies = Promise.allSettled(f.requests.map(request => request.deliver("yes", signal)));
+	await tick();
+	assert.equal(f.writes.length, 1);
+	f.lifetime.abort();
+	const [first, second] = await replies;
+	assert.equal(first!.status, "rejected");
+	assert.equal(first!.reason.name, "RpcDeliveryUnknownError");
+	assert.equal(second!.status, "rejected");
+	assert.equal(second!.reason.name, "AbortError");
+	assert.equal(signal.aborted, false);
+	assert.deepEqual(f.cancelled, f.requests.map(request => request.card.questionId));
+	assert.ok(f.client.hasUnconfirmedPrompt());
+	f.inject(f.response(0, { disposition: "queued" }));
+	assert.equal(f.client.hasOutstandingRemoteCommands(), false);
+	assert.equal(f.writes.length, 1);
+	assert.equal(f.activity.hasPendingAnswers, false);
+	await assert.rejects(f.requests[1]!.deliver("retry"), /no longer active/);
 });
 
 test("a matched queued ACK commits before a terminal event in the same RPC read", async t => {

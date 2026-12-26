@@ -64,7 +64,8 @@ export class WorkerQuestions {
 	}
 
 	private async send(
-		id: string, prompt: ReturnType<typeof askReplyPrompt>, client: ChristinaRpcClient, signal: AbortSignal,
+		id: string, prompt: ReturnType<typeof askReplyPrompt>, client: ChristinaRpcClient,
+		signal: AbortSignal, detachCaller: () => void,
 	): Promise<AskReceipt> {
 		this.requireActive(id);
 		if (client !== this.owner.client) throw new Error("The Christina worker was replaced.");
@@ -89,12 +90,16 @@ export class WorkerQuestions {
 			if (detached) cancel();
 			return receipt;
 		};
-		const data = await client.prompt(
+		// prompt checks the signal and submits the write synchronously. Once it
+		// returns, only the transport knows whether the employee took the reply.
+		signal.throwIfAborted();
+		const response = client.prompt(
 			prompt.message, prompt.streamingBehavior, signal, PROMPT_ACK_TIMEOUT_MS,
 			undefined, data => accept(data, true), data => accept(data),
 			this.reportTask ? { reportId: this.reportTask, questionId: id } : undefined,
 		);
-		return accept(data);
+		detachCaller();
+		return accept(await response);
 	}
 
 	register(card: AskCard): boolean {
@@ -102,14 +107,26 @@ export class WorkerQuestions {
 		const id = card.questionId;
 		if (this.seen.has(id) || !this.current()) return false;
 		let sending = false;
-		const deliver = async (answer: string): Promise<AskReceipt> => {
+		const deliver = async (answer: string, callSignal?: AbortSignal): Promise<AskReceipt> => {
 			this.requireActive(id);
 			if (sending) throw new Error("This worker answer is already being delivered.");
+			callSignal?.throwIfAborted();
+
+			// A shared tool signal may cancel several queued answers, but must not
+			// detach an earlier RPC waiting for its ACK. Relay it per attempt so
+			// bridge and worker retirement still reach the RPC after submission.
+			const beforeWrite = new AbortController();
+			const cancelWait = () => beforeWrite.abort(callSignal?.reason);
+			const detachCaller = () => callSignal?.removeEventListener("abort", cancelWait);
+			const signal = callSignal ? AbortSignal.any([bridge.signal, beforeWrite.signal]) : bridge.signal;
 			sending = true;
 			try {
+				callSignal?.addEventListener("abort", cancelWait, { once: true });
 				const prompt = askReplyPrompt("Christina", card, answer);
-				return await dispatch(prompt.message, bridge.signal, (client, signal) => this.send(id, prompt, client, signal));
+				return await dispatch(prompt.message, signal, (client, operation) =>
+					this.send(id, prompt, client, operation, detachCaller));
 			} finally {
+				detachCaller();
 				sending = false;
 			}
 		};
