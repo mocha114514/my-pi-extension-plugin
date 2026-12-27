@@ -76,7 +76,7 @@ export async function localConversation(h, scenario) {
 	assert.equal(wire.calls.length, 2);
 	if (reload) {
 		await side("Side question", "Side answer", /First question.*First answer.*Side question/);
-		h.click("[ Hide ]");
+		h.click("× ╮");
 		// A newer main turn must not replace an already open side conversation.
 		await main("Later main question", "Later main answer");
 		h.button("btw");

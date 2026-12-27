@@ -73,8 +73,9 @@ export async function fixture(t: TestContext, options: Partial<BtwPanelOptions> 
 		for (const key of keys) terminal.input!(key);
 	}
 	function click(button: string) {
-		const { x, y } = point(`[ ${button} ]`);
-		terminal.click(x + 2, y);
+		const close = button === "close";
+		const { x, y } = point(close ? "× ╮" : `[ ${button} ]`);
+		terminal.click(close ? x : x + 2, y);
 	}
 	function resize(columns: number, rows: number) {
 		terminal.columns = columns;

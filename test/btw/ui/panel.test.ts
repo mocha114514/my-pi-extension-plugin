@@ -13,6 +13,9 @@ test("BTW3: centered overlay, literal slash input, host newlines and independent
 	const top = lines.findIndex(row => row.includes("╭"));
 	const bottom = lines.findIndex(row => row.includes("╰"));
 	assert.ok(top > 0 && bottom - top > 18);
+	assert.match(lines[top], /╭ title ─+\[ refresh \]─ × ╮/);
+	assert.match(lines[bottom], /╰─+\[ copy \]─\[ send \]╯/);
+	assert.doesNotMatch(lines.join("\n"), /\[ close \]/);
 	assert.ok(Math.abs(top - (lines.length - bottom - 1)) <= 1);
 	const left = lines[top].indexOf("╭");
 	assert.ok(left > 0 && Math.abs(left - (h.terminal.columns - lines[top].indexOf("╮") - 1)) <= 1);

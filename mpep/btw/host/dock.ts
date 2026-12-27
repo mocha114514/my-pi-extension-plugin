@@ -54,8 +54,8 @@ export class BtwDock {
 		return anchor ? Math.max(0, this.tui.terminal.rows - anchor.row) : 0;
 	}
 
-	/** BtwPanel reserves two rows itself. Give it the space above the real
-	 * border rather than clipping the bottom toolbar of a full-height panel. */
+	/** The panel's height budget leaves one row for Pi's top-right flash
+	 * and two below for the editor. Account for any deeper dock here. */
 	get rows(): number {
 		return this.tui.terminal.rows - Math.max(0, this.bottom - 2);
 	}
@@ -89,7 +89,7 @@ export class BtwDock {
 		this.surface = surface;
 		const handle = this.tui.showOverlay(surface, {
 			...options,
-			get margin() { return { bottom: dock.bottom }; },
+			get margin() { return { top: 1, bottom: dock.bottom }; },
 		});
 		return {
 			...handle,

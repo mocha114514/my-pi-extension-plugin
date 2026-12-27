@@ -70,7 +70,7 @@ export async function management(h) {
 	const input = JSON.stringify(wire.calls.at(-1).body.input);
 	assert.match(input, /Only the main session.*Main without BTW.*Resampled question/);
 	assert.doesNotMatch(input, retired);
-	h.click("[ Hide ]");
+	h.click("× ╮");
 	wire.plan("After reload");
 	await session.prompt("New sample");
 	assert.doesNotMatch(JSON.stringify(wire.calls.at(-1).body.input), /Resampled question|Resampled reply/);

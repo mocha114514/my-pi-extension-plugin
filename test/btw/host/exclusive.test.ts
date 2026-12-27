@@ -74,6 +74,35 @@ test("exclusive popups: the same Christina badge toggles with BTW installed, inc
 	assert.equal(h.tui.hasOverlay(), false);
 });
 
+test("the shared × dismisses List, Ask and Christina without answering or stealing editor focus", async t => {
+	const h = await setup(t);
+	const close = async () => {
+		h.click("× ╮");
+		await h.settle();
+		assert.equal(h.tui.hasOverlay(), false);
+		assert.ok(h.editor.focused);
+	};
+
+	h.button("list");
+	h.click("Step-02");
+	assert.match(h.frame(), /Details-2/);
+	await close();
+	h.button("list");
+	assert.doesNotMatch(h.frame(), /Details-2/);
+	await close();
+
+	h.add(card("pending"));
+	assert.match(await h.settle(), /Question pending/);
+	await close();
+	assert.deepEqual(h.answers, []);
+	assert.equal(h.pending.length, 1);
+
+	h.badge();
+	assert.match(await h.settle(), /╭ Christina Mode ─+ × ╮/);
+	await close();
+	assert.equal(h.overlays.size, 0);
+});
+
 test("exclusive popups: Git and its file viewer close as one visit when switching", async t => {
 	const h = await setup(t);
 	h.button("btw");

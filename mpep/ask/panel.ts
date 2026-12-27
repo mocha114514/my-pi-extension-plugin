@@ -18,7 +18,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AskCard } from "../shared/ask.ts";
 import { t } from "../shared/i18n/index.ts";
-import { panelFrame as box } from "../shared/panel-frame.ts";
+import { hitsPopupClose, panelFrame as box, popupBorder } from "../shared/panel-frame.ts";
 import { layoutDraft, pressDraft, type DraftLine } from "./input-layout.ts";
 
 interface PanelHost {
@@ -180,7 +180,7 @@ export class AskPanel implements Component, Focusable {
 		if (event.button !== "left" || event.ctrl || event.alt || event.shift) return undefined;
 		const { x, y, width, height } = event;
 		const inside = x > 0 && x < width - 1;
-		const close = inside && y === 0 && x >= width - 4;
+		const close = hitsPopupClose(width, event);
 		const confirm = inside && y === height - 1 && x >= this.confirmStart && !!this.card;
 		const row = inside && y > 0 && y < height - 1 ? this.rows[this.offset + y - 1] : undefined;
 		// Moving the caret on press can remove an end-only row and shift the
@@ -266,17 +266,15 @@ export class AskPanel implements Component, Focusable {
 		}
 		this.scroll(0);
 
-		const border = (s: string) => theme.fg(box.color, s);
-		const side = border(box.side);
-		const fit = (s: string, size: number, fill = " ") => {
-			const clipped = truncateToWidth(s, size, "");
-			return clipped + fill.repeat(Math.max(0, size - visibleWidth(clipped)));
+		const side = theme.fg(box.color, box.side);
+		const fit = (s: string) => {
+			const clipped = truncateToWidth(s, inner, "");
+			return clipped + " ".repeat(Math.max(0, inner - visibleWidth(clipped)));
 		};
 		const progress = this.rows.length > this.pageSize
-			? ` ${this.offset + 1}–${this.offset + this.pageSize}/${this.rows.length} ` : "";
+			? `${this.offset + 1}–${this.offset + this.pageSize}/${this.rows.length} ` : "";
 		const title = this.count ? ` ask ${this.count} ` : " ask ";
-		const header = fit(title + progress, inner - 3, box.horizontal);
-		const lines = [border(box.top(`${header} × `))];
+		const lines = [popupBorder(theme, width, "top", title + progress)];
 		for (const row of this.rows.slice(this.offset, this.offset + this.pageSize)) {
 			let text = ` ${row.text}`;
 			if (row.choice !== undefined) {
@@ -284,7 +282,7 @@ export class AskPanel implements Component, Focusable {
 				const marker = !row.first ? "  " : selected ? "● " : "○ ";
 				text = theme.fg(selected ? "accent" : "muted", marker + row.text);
 			}
-			lines.push(side + fit(text, inner) + side);
+			lines.push(side + fit(text) + side);
 		}
 
 		const hint = !this.focused && this.host.key
@@ -293,13 +291,8 @@ export class AskPanel implements Component, Focusable {
 		const button = this.card ? `[ ${t("ask.panel.confirm")} ]` : "";
 		const action = visibleWidth(button) <= inner ? button : "[↵]";
 		this.confirmStart = width - 1 - visibleWidth(action);
-		const footer = fit(` ${hint} `, this.confirmStart - 1, box.horizontal);
-		if (action) {
-			const confirm = theme.fg(this.answer ? "accent" : "dim", action);
-			lines.push(border(box.bottomLeft + footer) + confirm + border(box.bottomRight));
-		} else {
-			lines.push(border(box.bottom(footer)));
-		}
+		const controls = action ? theme.fg(this.answer ? box.labelColor : "dim", action) : "";
+		lines.push(popupBorder(theme, width, "bottom", ` ${hint} `, { controls }));
 		this.painted = true;
 		return lines;
 	}

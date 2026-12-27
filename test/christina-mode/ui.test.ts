@@ -262,7 +262,25 @@ test("shared roster and panel keep archive and compaction warnings distinct from
 	assert.doesNotMatch(screen, /closing[^\n]*(?:Archive recovery blocked|Shutdown unconfirmed)/);
 	closing.state = "crashed";
 	assert.match(f.panel.render(68).join("\n"), /closing — Shutdown unconfirmed · Archive recovery blocked/);
-	assert.match(screen, /Done/);
+	assert.doesNotMatch(screen, /Done/);
+	const lines = screen.split("\n");
+	assert.match(lines[0], /^╭ Christina Mode ─+ × ╮$/);
+	assert.ok(lines.some(line => /^├ Workers \(5\) ─+┤$/.test(line)));
+	assert.match(lines.at(-1)!, /^╰ .*Click\/Enter activate · Esc close ─+╯$/);
+	assert.ok(lines.every(line => visibleWidth(line) === 68));
+});
+
+test("Christina keyboard navigation wraps between the two immediate settings, then Esc closes", () => {
+	const f = panelFixture(24, () => []);
+	f.panel.handleInput("\x1b[B");
+	f.panel.handleInput("\r");
+	assert.equal(f.defaultEnabled(), true);
+	f.panel.handleInput("\x1b[B");
+	f.panel.handleInput("\r");
+	assert.equal(f.session(), true);
+	assert.equal(f.closed(), false);
+	f.panel.handleInput("\x1b");
+	assert.equal(f.closed(), true);
 });
 
 test("inactive narrow panel scrolls a tall roster without moving or disabling its controls", () => {
@@ -280,8 +298,8 @@ test("inactive narrow panel scrolls a tall roster without moving or disabling it
 	assert.match(lines.join("\n"), /w01 — Released/);
 	assert.match(lines.join("\n"), /↕ 1/);
 	const defaultRow = lines.findIndex((line) => line.includes("Default"));
-	const doneRow = lines.findIndex((line) => line.includes("Done"));
-	assert.ok(defaultRow >= 0 && doneRow >= 0);
+	assert.ok(defaultRow >= 0);
+	assert.doesNotMatch(lines.join("\n"), /Done/);
 	f.panel.handleInput("\x1b[6~"); // Page Down
 	assert.doesNotMatch(render().join("\n"), /w01 — Released/);
 	f.panel.handleInput("\x1b[5~"); // Page Up
@@ -289,7 +307,7 @@ test("inactive narrow panel scrolls a tall roster without moving or disabling it
 	assert.deepEqual(f.panel.handleMouse(event("wheel", defaultRow, { wheelDelta: 100 })), { handled: true, render: true });
 	lines = render();
 	assert.match(lines.join("\n"), /w40 — Released/);
-	assert.ok(lines[defaultRow]?.includes("Default") && lines[doneRow]?.includes("Done"));
+	assert.ok(lines[defaultRow]?.includes("Default"));
 	f.panel.handleMouse(event("click", defaultRow));
 	assert.equal(f.defaultEnabled(), true);
 	f.panel.handleInput("\x1b[A"); // Session above Default
@@ -297,7 +315,9 @@ test("inactive narrow panel scrolls a tall roster without moving or disabling it
 	assert.equal(f.session(), true);
 	roster = [];
 	assert.match(render().join("\n"), /No Christina/);
-	f.panel.handleMouse(event("click", doneRow));
+	const top = render()[0];
+	assert.match(top, / × ╮$/);
+	f.panel.handleMouse(event("click", 0, { x: visibleWidth(top.split("×")[0]) }));
 	assert.equal(f.closed(), true);
 });
 
@@ -313,7 +333,8 @@ test("the 23 x 8 empty-roster panel preserves the one-way warning with overlay m
 		const text = f.screen().join("\n");
 		assert.match(text, /cannot turn off/);
 		assert.match(text, /Default/);
-		assert.match(text, /Done/);
+		assert.doesNotMatch(text, /Done/);
+		assert.match(text, /Christina Mode .*×/);
 		assert.match(text, /No Christina workers/);
 	} finally {
 		f.tui.stop();

@@ -503,11 +503,14 @@ test("wrapped rows scroll by line, retain position on append and map to the full
 		theme: () => theme, close() {}, confirm(_id, text) { answers.push(text); return true; },
 	});
 	const borderFocusStates = new Set<boolean>();
+	const muted = new Set<string>();
 	t.mock.method(theme, "fg", (color: string, text: string) => {
 		if (/^[╭╮╰╯│─]/u.test(text)) {
 			assert.equal(color, "accent");
+			assert.match(text, /^[╭╮╰╯│─]+$/u);
 			borderFocusStates.add(panel.focused);
 		}
+		if (color === "muted") muted.add(text.trim());
 		return text;
 	});
 	const card = { ...first, question: "标题\nline 2\nline 3", options: ["蓝色方向".repeat(6)] };
@@ -533,6 +536,9 @@ test("wrapped rows scroll by line, retain position on append and map to the full
 		assert.ok(panel.render(size).every(line => visibleWidth(line) <= size));
 	}
 	assert.deepEqual(borderFocusStates, new Set([false, true]));
+	assert.ok(muted.has("×") && muted.has("[ Confirm ]"));
+	assert.ok([...muted].some(text => text.startsWith("ask 2")));
+	assert.ok([...muted].some(text => text.includes("Enter · Esc")));
 });
 
 test("one breathing timer per live batch; cleanup releases focus, listener, overlay and pending callbacks", t => {

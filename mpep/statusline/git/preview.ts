@@ -22,7 +22,7 @@ import { type GitFileSource, readGitFileDiff } from "../../shared/git/file-diff.
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../../shared/git/history.ts";
 import { centeredPopup } from "../../shared/editor/border.ts";
 import { claimPopup } from "../../shared/exclusive-popup.ts";
-import { panelFrame as box } from "../../shared/panel-frame.ts";
+import { hitsPopupClose, panelFrame as box, popupBorder, popupCloseStart } from "../../shared/panel-frame.ts";
 import { showGitCodePreview } from "./code-preview.ts";
 import { captureDraft } from "./draft.ts";
 import { HistorySearch } from "./history-search.ts";
@@ -119,7 +119,6 @@ export class GitPreviewPanel implements Component {
 	private width = 0;
 	private viewport = 0;
 	private trailingPadding = 0;
-	private closeStart = Number.POSITIVE_INFINITY;
 	private bodyCache:
 		| { width: number; theme: PreviewTheme; locale: string; rows: PreviewRow[] }
 		| undefined;
@@ -225,7 +224,7 @@ export class GitPreviewPanel implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const closeButton = event.y === 0 && event.x >= this.closeStart && event.x < this.width - 1;
+		const closeButton = hitsPopupClose(this.width, event);
 		if (this.search && (!closeButton || event.type === "wheel")) {
 			if (this.search.view.mouse(event)) void this.loadMore();
 			return { handled: true, render: event.type !== "move" };
@@ -583,17 +582,10 @@ export class GitPreviewPanel implements Component {
 	}
 
 	private top(): string {
-		const theme = this.options.theme();
-		const inner = Math.max(0, this.width - 2);
-		const close = this.width >= 10 ? " × " : "";
-		this.closeStart = close ? this.width - close.length - 1 : Number.POSITIVE_INFINITY;
-		const available = Math.max(0, inner - close.length);
 		const title = this.search
-			? this.search.view.title(available, this.focused)
-			: truncateToWidth(` ${t("gitPreview.title")} `, available, "");
-		return theme.fg(box.color, box.topLeft) + theme.fg("accent", title) +
-			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(title) - close.length))) +
-			theme.fg("muted", close) + theme.fg(box.color, box.topRight);
+			? this.search.view.title(popupCloseStart(this.width) - 1, this.focused)
+			: ` ${t("gitPreview.title")} `;
+		return popupBorder(this.options.theme(), this.width, "top", title);
 	}
 
 	private bottom(total?: number): string {
@@ -604,10 +596,9 @@ export class GitPreviewPanel implements Component {
 		const hint = this.search
 			? ` ${this.search.view.footer()} `
 			: ` ${this.notice ?? t("gitPreview.hint")}${position} `;
-		const inner = Math.max(0, this.width - 2);
-		const fitted = truncateToWidth(hint, inner, "");
-		return theme.fg(box.color, box.bottomLeft) + theme.fg(!this.search && this.notice ? "warning" : "muted", fitted) +
-			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(fitted))) + box.bottomRight);
+		return popupBorder(theme, this.width, "bottom", hint, {
+			color: !this.search && this.notice ? "warning" : box.labelColor,
+		});
 	}
 }
 

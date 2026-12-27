@@ -22,7 +22,7 @@ import {
 	readGitFileDiff,
 } from "../../shared/git/file-diff.ts";
 import { t } from "../../shared/i18n/index.ts";
-import { panelFrame as box } from "../../shared/panel-frame.ts";
+import { hitsPopupClose, panelFrame as box, popupBorder, popupCloseStart } from "../../shared/panel-frame.ts";
 import {
 	buildDiffOverview,
 	DIFF_OVERVIEW_WIDTH,
@@ -93,7 +93,6 @@ export class GitCodePreviewPanel implements Component {
 	private vertical = 0;
 	private firstChange = -1;
 	private horizontal = 0;
-	private closeStart = Number.POSITIVE_INFINITY;
 	private overviewStart = Number.POSITIVE_INFINITY;
 	private overview: DiffOverviewBucket[] = [];
 	private painted = false;
@@ -253,7 +252,7 @@ export class GitCodePreviewPanel implements Component {
 			if (reference) this.options.onReference?.(reference);
 			return { handled: true };
 		}
-		if (event.y === 0 && event.x >= this.closeStart && event.x < this.width - 1) {
+		if (hitsPopupClose(this.width, event)) {
 			this.options.onClose();
 		} else if (event.x >= this.overviewStart && event.x < this.width - 1 &&
 			event.y >= 1 && event.y <= this.viewport) {
@@ -359,31 +358,24 @@ export class GitCodePreviewPanel implements Component {
 	}
 
 	private top(): string {
-		const theme = this.options.theme();
-		const inner = Math.max(0, this.width - 2);
-		const close = this.width >= 10 ? " × " : "";
-		this.closeStart = close ? this.width - close.length - 1 : Number.POSITIVE_INFINITY;
 		const source = this.options.source.kind === "workspace"
 			? t("gitPreview.workspace")
 			: this.options.source.commit.hash.slice(0, 8);
-		const available = Math.max(0, inner - close.length);
+		const available = popupCloseStart(this.width) - 1;
 		const label = ` ${source} · ${displayPath(this.options.path)} `;
 		const { progress } = this.options;
 		const title = progress && visibleWidth(label) + progress.length + 1 <= available
 			? `${label}${progress} `
-			: truncateToWidth(label, available, "");
-		return theme.fg(box.color, box.topLeft) + theme.fg("accent", title) +
-			theme.fg(box.color, box.line(Math.max(0, inner - visibleWidth(title) - close.length))) +
-			theme.fg("muted", close) + theme.fg(box.color, box.topRight);
+			: label;
+		return popupBorder(this.options.theme(), this.width, "top", title);
 	}
 
 	private bottom(count: number): string {
 		const theme = this.options.theme();
 		const position = count > 0 ? ` · ${this.vertical + 1}–${Math.min(count, this.vertical + this.viewport)}/${count}` : "";
 		const column = this.horizontal > 0 ? ` · ↔ ${this.horizontal}` : "";
-		const hint = truncateToWidth(` ${t("gitPreview.codeHint")}${position}${column} `, this.width - 2, "");
-		return theme.fg(box.color, box.bottomLeft) + theme.fg("muted", hint) +
-			theme.fg(box.color, box.line(Math.max(0, this.width - 2 - visibleWidth(hint))) + box.bottomRight);
+		const hint = ` ${t("gitPreview.codeHint")}${position}${column} `;
+		return popupBorder(theme, this.width, "bottom", hint);
 	}
 }
 

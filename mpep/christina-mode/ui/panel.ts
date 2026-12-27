@@ -27,7 +27,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../../shared/i18n/index.ts";
-import { panelFrame as box } from "../../shared/panel-frame.ts";
+import { hitsPopupClose, panelFrame as box, popupBorder } from "../../shared/panel-frame.ts";
 import { formatChristinaRosterRow } from "./roster-format.ts";
 import type { ChristinaRosterRow } from "../roster/types.ts";
 
@@ -53,7 +53,7 @@ export interface ChristinaModePanelOptions {
 	close(): void;
 }
 
-const OPTION_COUNT = 3; // 0: current session, 1: long-term default, 2: done
+const OPTION_COUNT = 2; // Current session and long-term default.
 const DEFAULT_KEYS = {
 	"tui.select.up": Key.up,
 	"tui.select.down": Key.down,
@@ -91,6 +91,7 @@ function panelKeyIdentity(key: KeyId): { id: string; label: string } | undefined
 export class ChristinaModePanel implements Component {
 	private selectedIndex = 0;
 	private hitRows = new Map<number, number>();
+	private titleWidth = 0;
 	private contentLeft = 0;
 	private contentRight = 0;
 	private rosterOffset = 0;
@@ -168,6 +169,10 @@ export class ChristinaModePanel implements Component {
 			return { handled: true, render: this.scrollRoster(event.wheelDelta ?? 0) };
 		}
 		if (event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+		if (hitsPopupClose(this.titleWidth, event)) {
+			if (event.type === "click") this.close();
+			return { handled: true, focus: false, render: false };
+		}
 		const index =
 			event.x >= this.contentLeft && event.x < this.contentRight
 				? this.hitRows.get(event.y)
@@ -185,8 +190,6 @@ export class ChristinaModePanel implements Component {
 			}
 			this.selectedIndex = index;
 			this.activate();
-			// If activate() closed the panel (e.g. clicking Done), do not reclaim
-			// focus back to the just-hidden panel component.
 			return { handled: true, focus: !this.closed, render: !this.closed };
 		}
 		return undefined;
@@ -194,6 +197,7 @@ export class ChristinaModePanel implements Component {
 
 	render(width: number): string[] {
 		this.hitRows.clear();
+		this.titleWidth = 0;
 		if (width <= 0) return [];
 
 		const { theme } = this.options;
@@ -202,17 +206,17 @@ export class ChristinaModePanel implements Component {
 		// Match Pi's 80% overlay cap. On extremely short displays, move the
 		// highlighted control into view instead of letting Pi clip actions.
 		const maxLines = this.options.maxHeight?.() ?? Math.max(1, Math.floor(terminalRows * 80 / 100));
-		const actionRows = maxLines >= (roster === undefined ? 3 : 4) ? OPTION_COUNT : 1;
+		const actionRows = maxLines >= OPTION_COUNT + Number(roster !== undefined) ? OPTION_COUNT : 1;
 		const rosterReserve = roster === undefined ? 0 : Math.min(
 			maxLines - actionRows,
-			maxLines >= 12 ? 4 : maxLines >= 5 ? 2 : 1,
+			!roster.length ? 1 : maxLines >= 12 ? 4 : maxLines >= 5 ? 2 : 1,
 		);
-		// If only the title and controls fit, reclaim the empty roster's
-		// spare line so the one-way warning can have its own row.
-		const emptyRosterSpare = roster?.length === 0 && rosterReserve > 1 && maxLines - rosterReserve === actionRows + 1;
-		const controlBudget = maxLines - rosterReserve + Number(emptyRosterSpare);
-		const framed = width >= 12 && actionRows === OPTION_COUNT && controlBudget >= 7;
-		const showTitle = framed || controlBudget > actionRows;
+		const controlBudget = maxLines - rosterReserve;
+		// The roster heading lives in the divider, and shortcuts in the bottom edge.
+		// Leave at least one extra line for a narrow one-way warning before framing.
+		const frameRows = 2 + Number(roster !== undefined);
+		const framed = width >= 12 && controlBudget >= OPTION_COUNT + frameRows + 1;
+		const showTitle = controlBudget > actionRows;
 		const innerWidth = Math.max(1, width - (framed ? 4 : 0));
 		this.contentLeft = framed ? 1 : 0;
 		this.contentRight = width - (framed ? 1 : 0);
@@ -226,8 +230,7 @@ export class ChristinaModePanel implements Component {
 				: clipped;
 		};
 		// Compact frame without the 1-cell horizontal padding, used only when a
-		// standalone warning tag fits inside the box interior (`width - 2`) but
-		// would otherwise be clipped by `innerWidth` (`width - 4`).
+		// warning or empty roster needs both extra cells inside the box.
 		const compactInteriorWidth = framed ? Math.max(1, width - 2) : innerWidth;
 		const frameCompact = (text: string) => {
 			const clipped = truncateToWidth(text, compactInteriorWidth, "…");
@@ -268,7 +271,7 @@ export class ChristinaModePanel implements Component {
 			},
 		];
 
-		const minimalBaseLines = actionRows + Number(showTitle) + (framed ? 2 : 0);
+		const minimalBaseLines = actionRows + (framed ? frameRows : Number(showTitle));
 		const spareRows = Math.max(0, controlBudget - minimalBaseLines);
 
 		// Format a toggle heading so both the session label and critical trailing
@@ -343,8 +346,7 @@ export class ChristinaModePanel implements Component {
 		};
 
 		// Compute wrapped descriptions up front so we can gracefully degrade
-		// spacing/hint/descriptions when terminal height is tight while keeping
-		// both toggles and Done always visible inside `maxLines`.
+		// spacing and descriptions without pushing the controls offscreen.
 		const items = toggles.filter(({ index }) => actionRows > 1 || this.selectedIndex === index).map((item) => {
 			const stateLabel = item.enabled ? on : off;
 			const padState = " ".repeat(Math.max(0, stateWidth - visibleWidth(stateLabel)));
@@ -374,16 +376,12 @@ export class ChristinaModePanel implements Component {
 			: baseLines + items.length <= controlBudget ? "single" : "none";
 		const controlLines = baseLines + (descMode === "full" ? fullDescLines : descMode === "single" ? items.length : 0);
 		const includeSpacer = items.length === 2 && controlLines < controlBudget;
-		const includeHint = controlLines + Number(includeSpacer) < controlBudget;
 
 		const lines: string[] = [];
-		const titleText = ` ${t("christina.panel.title")} `;
-		if (framed) {
-			const label = truncateToWidth(titleText, Math.max(1, width - 2), "…");
-			const fill = box.line(Math.max(0, width - 2 - visibleWidth(label)));
-			lines.push(border(box.top(label + fill)));
-		} else if (showTitle) {
-			lines.push(theme.fg("accent", truncateToWidth(titleText.trim(), width, "…")));
+		if (showTitle) {
+			this.titleWidth = width;
+			const title = t("christina.panel.title");
+			lines.push(popupBorder(theme, width, "top", framed ? ` ${title} ` : title, { frameless: !framed }));
 		}
 
 		for (const item of items) {
@@ -414,70 +412,67 @@ export class ChristinaModePanel implements Component {
 			}
 		}
 
-		if (framed) {
-			lines.push(border(box.divider(box.line(Math.max(0, width - 2)))));
-		}
-
-		const doneSelected = this.selectedIndex === 2;
-		if (actionRows > 1 || doneSelected) {
-			const doneLabel = `${doneSelected ? "→ " : "  "}${t("manager.done")}`;
-			this.hitRows.set(lines.length, 2);
-			lines.push(frame(theme.fg(doneSelected ? "accent" : "text", doneLabel)));
-		}
-
-		if (includeHint) {
-			const keys = this.keyLabels();
-			const zh = getLocale() === "zh-CN";
-			const select = [keys.up, keys.down].filter(Boolean).join("/");
-			const confirm = [zh ? "单击" : "Click", keys.confirm].filter(Boolean).join("/");
-			const hints = [
-				select && `${select} ${zh ? "选择" : "select"}`,
-				`${confirm} ${zh ? "确认" : "activate"}`,
-				keys.cancel && `${keys.cancel} ${zh ? "关闭" : "close"}`,
-			];
-			lines.push(frame(theme.fg("dim", hints.filter(Boolean).join(" · "))));
-		}
-
 		if (roster !== undefined) {
-			const height = maxLines - lines.length - Number(framed);
-			lines.push(...this.renderRoster(roster, innerWidth, height).map(frame));
+			const height = maxLines - lines.length - (framed ? 2 : 0);
+			const { heading, rows } = this.renderRoster(roster, innerWidth, height, framed);
+			if (framed) {
+				lines.push(popupBorder(theme, width, "divider", heading ? ` ${heading} ` : ""));
+			} else if (heading) {
+				lines.push(frame(theme.fg(box.labelColor, heading)));
+			}
+			const compactEmpty = roster.length === 0 && visibleWidth(rows[0] ?? "") > innerWidth;
+			lines.push(...rows.map(compactEmpty ? frameCompact : frame));
 		}
 
-		if (framed) {
-			lines.push(border(box.bottom(box.line(Math.max(0, width - 2)))));
-		}
+		if (framed) lines.push(popupBorder(theme, width, "bottom", this.shortcutHint(width - 2)));
 		return lines;
 	}
 
-	private renderRoster(roster: readonly ChristinaRosterRow[], width: number, height: number): string[] {
-		if (height < 1) {
-			this.rosterOffset = this.rosterMaxOffset = 0;
-			return [];
-		}
+	private shortcutHint(room: number): string {
+		const keys = this.keyLabels();
+		const zh = getLocale() === "zh-CN";
+		const select = [keys.up, keys.down].filter(Boolean).join("/");
+		const confirm = [zh ? "单击" : "Click", keys.confirm].filter(Boolean).join("/");
+		const hints = [
+			select && `${select} ${zh ? "选择" : "select"}`,
+			`${confirm} ${zh ? "确认" : "activate"}`,
+			keys.cancel && `${keys.cancel} ${zh ? "关闭" : "close"}`,
+		].filter(Boolean);
+		// Drop whole hints from the left before clipping the close shortcut.
+		while (hints.length > 1 && visibleWidth(hints.join(" · ")) + 2 > room) hints.shift();
+		return ` ${hints.join(" · ")} `;
+	}
+
+	private renderRoster(
+		roster: readonly ChristinaRosterRow[],
+		width: number,
+		height: number,
+		framed: boolean,
+	): { heading?: string; rows: string[] } {
 		const { theme } = this.options;
-		if (roster.length === 0) {
+		if (height < 1 || roster.length === 0) {
 			this.rosterOffset = this.rosterMaxOffset = 0;
-			return [theme.fg("dim", t("christina.roster.empty"))];
+			return { rows: height < 1 ? [] : [theme.fg("dim", t("christina.roster.empty"))] };
 		}
 
 		const now = Date.now();
 		const body = roster.flatMap((row) => wrapTextWithAnsi(formatChristinaRosterRow(row, theme, now), width));
-		const showHeading = height >= 3 || (height === 2 && body.length > height);
-		this.rosterPage = height - Number(showHeading);
+		const showHeading = framed || height >= 3 || (height === 2 && body.length > height);
+		this.rosterPage = height - Number(showHeading && !framed);
 		this.rosterMaxOffset = Math.max(0, body.length - this.rosterPage);
 		this.scrollRoster(0);
 		const visible = body.slice(this.rosterOffset, this.rosterOffset + this.rosterPage);
-		if (!showHeading) return visible;
+		if (!showHeading) return { rows: visible };
 
 		const title = t("christina.roster.title", { count: roster.length });
-		if (!this.rosterMaxOffset) return [theme.fg("accent", title), ...visible];
+		if (!this.rosterMaxOffset) return { heading: title, rows: visible };
 		const position = `${this.rosterOffset + 1}–${this.rosterOffset + visible.length}/${body.length}`;
 		const keys = this.keyLabels();
 		const zh = getLocale() === "zh-CN";
 		const scroll = [zh ? "滚轮" : "Wheel", keys.pageUp, keys.pageDown].filter(Boolean).join("/");
 		const heading = `${title} · ${position} · ${scroll} ${zh ? "滚动员工列表" : "scroll workers"}`;
 		const compact = `↕ ${position} ${title}`;
-		return [theme.fg("accent", visibleWidth(heading) <= width ? heading : compact), ...visible];
+		return { heading: visibleWidth(heading) <= width ? heading : compact, rows: visible };
 	}
 
 	private keyLabels(): Record<PanelAction, string> {
@@ -527,10 +522,8 @@ export class ChristinaModePanel implements Component {
 			// and cannot be turned off.
 			if (this.options.isBusy() || this.options.getSessionEnabled()) return;
 			this.options.onToggleSession(true);
-		} else if (this.selectedIndex === 1) {
-			this.options.onToggleDefault(!this.options.getDefaultEnabled());
 		} else {
-			this.close();
+			this.options.onToggleDefault(!this.options.getDefaultEnabled());
 		}
 	}
 

@@ -149,7 +149,6 @@ export const zhCN = {
   "btw.panel.question": "你",
   "btw.panel.answer": "助手",
   "btw.panel.send": "发送",
-  "btw.panel.close": "收起",
   "btw.panel.refresh": "刷新",
   "btw.panel.copy": "复制",
   "btw.panel.loading": "正在获取背景…",

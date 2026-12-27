@@ -4,7 +4,7 @@ import type { BtwState, BtwTurn } from "../core/session.ts";
 
 /** The integration supplies localized strings. There is no panel-local dictionary. */
 export type BtwLabel =
-	| "title" | "question" | "answer" | "send" | "close" | "refresh" | "copy"
+	| "title" | "question" | "answer" | "send" | "refresh" | "copy"
 	| "loading" | "unavailable" | "generating" | "empty" | "too-long" | "failed" | "cancelled"
 	| "confirmRefresh" | "confirm" | "cancel" | "tooSmall" | "copied" | "copyFailed";
 

@@ -34,7 +34,7 @@ async function conversation(h, scenario) {
 
 	// Hiding does not end a stream. Neither the reply nor a later draft
 	// becomes a main turn, a tool execution, or an item in either queue.
-	h.click("[ Hide ]");
+	h.click("× ╮");
 	assert.equal(h.focus(), mode.editor);
 	assert.equal(side.cancelled(), false);
 	finishSide();

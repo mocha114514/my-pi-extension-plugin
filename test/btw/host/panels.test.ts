@@ -73,7 +73,7 @@ for (const first of [true, false]) {
 		assert.deepEqual(h.answers, [["one", "easXt"]]);
 		assert.match(h.frame(), /Question two/);
 		h.button("btw");
-		h.click("[ Hide ]");
+		h.click("× ╮");
 		assertBtwColor("muted");
 		assert.ok(h.editor.focused);
 		assert.doesNotMatch(h.frame(), /Question two|live answer/);
@@ -200,8 +200,15 @@ for (const [locale, refresh, warning, copy, copied] of [
 		const top = before.findIndex(row => row.includes("╭"));
 		const bottom = before.findLastIndex(row => row.includes("╰"));
 		assert.ok(top >= 0 && bottom > top);
-		assert.ok(after[top].includes(warning) && after[bottom].includes(copied));
-		assert.deepEqual(after.slice(top + 1, bottom), before.slice(top + 1, bottom));
+		assert.ok(after[top].includes(`[ ${refresh} ]─ × ╮`));
+		assert.equal(after[top], before[top]);
+		assert.ok(after[bottom].includes(copied) && after[bottom].includes(`[ ${copy} ]`));
+		assert.deepEqual(h.point(`[ ${copy} ]`), button);
+		// The warning needs more cells than the top edge has beside Refresh and ×.
+		const divider = after.findIndex(row => row.includes(warning));
+		assert.ok(divider > top && divider < bottom && after[divider].includes("├"));
+		assert.deepEqual(after.slice(top + 1, divider), before.slice(top + 1, divider));
+		assert.deepEqual(after.slice(divider + 1, bottom), before.slice(divider + 1, bottom));
 		assert.equal(h.host.state.draft, "d");
 		assert.equal(h.calls[0].request.signal.aborted, false);
 		assert.deepEqual(h.notices, []);

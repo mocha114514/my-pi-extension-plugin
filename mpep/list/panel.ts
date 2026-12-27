@@ -23,7 +23,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../shared/i18n/index.ts";
-import { panelFrame as box } from "../shared/panel-frame.ts";
+import { hitsPopupClose, panelFrame as box, popupBorder, popupCloseStart } from "../shared/panel-frame.ts";
 import { blockedBy, type ListItem, type ListState } from "./model.ts";
 import { itemsInDisplayOrder } from "./order.ts";
 
@@ -97,6 +97,7 @@ export class ListPanel implements Component {
 		readState: (listNumber?: number) => ListState | undefined,
 		theme: () => Theme,
 		readCount?: () => number,
+		private readonly onClose?: () => void,
 	) {
 		this.readState = readState;
 		this.theme = theme;
@@ -150,6 +151,12 @@ export class ListPanel implements Component {
 		}
 		if (event.type === "click") {
 			if (event.button === "left" && !event.shift && !event.alt && !event.ctrl) {
+				if (hitsPopupClose(this.width, event)) {
+					// The host checks the visit on press. After a fast reopen Pi may
+					// count a new press on the same cell as a second click.
+					this.onClose?.();
+					return { handled: true, focus: false, render: false };
+				}
 				const state = this.readSelected();
 				const body = this.measure(state);
 				const { height, viewport } = this.frame(body);
@@ -177,7 +184,7 @@ export class ListPanel implements Component {
 					return { handled: true, focus: false, render: true };
 				}
 			}
-			// Borders, details, and modified clicks neither dismiss nor focus it.
+			// Inert borders, details, and modified clicks neither dismiss nor focus it.
 			return { handled: true, focus: false, render: false };
 		}
 		// press / drag / release / move stay with the renderer so a drag can
@@ -429,66 +436,47 @@ export class ListPanel implements Component {
 	private top(state: ListState | undefined, width: number): string {
 		const items = state?.items ?? [];
 		const done = items.filter(item => item.done).length;
-		const progress = this.paint("text", t("list.progress", { done, total: items.length }));
-		const list = this.paint("accent", "list");
-		if (width < 8) return this.rule(box.topLeft, box.topRight, ` ${list} ${progress} `, width);
-
+		const progress = t("list.progress", { done, total: items.length });
 		const number = this.historyNumber ?? this.listCount;
 		const current = this.historyNumber === undefined;
-		const color = current ? "accent" : "muted";
-		const status = this.paint(color, t(current ? "list.current" : "list.history"));
-		const shortStatus = this.paint(color, t(current ? "list.currentShort" : "list.historyShort"));
-		const numbered = this.paint("text", `#${number}`);
-		const total = this.paint("text", `#${number}/${this.listCount}`);
-		const room = width - 2;
+		const status = t(current ? "list.current" : "list.history");
+		const shortStatus = t(current ? "list.currentShort" : "list.historyShort");
+		const numbered = `#${number}`;
+		const total = `#${number}/${this.listCount}`;
+		const room = popupCloseStart(width) - 1;
 		// Prefer full metadata, then drop progress and shorten the identity.
 		// Number and status take priority over decoration in narrow terminals.
 		const labels = this.listCount > 0
 			? [
-				` ${list} ${total} ${status} ${progress} `,
-				` ${list} ${total} ${status} `,
-				` ${list} ${numbered} ${status} `,
+				` list ${total} ${status} ${progress} `,
+				` list ${total} ${status} `,
+				` list ${numbered} ${status} `,
 				` ${numbered} ${status} `,
 				`${numbered}${shortStatus}`,
 			]
-			: [` ${list} ${progress} `, ` ${list} `, list];
+			: [` list ${progress} `, " list ", "list"];
 		const label = labels.find(text => visibleWidth(text) <= room) ?? labels[labels.length - 1]!;
-		return this.rule(box.topLeft, box.topRight, label, width);
+		return popupBorder(this.theme(), width, "top", label);
 	}
 
 	private bottom(total: number, viewport: number, width: number): string {
-		const overflow = viewport > 0 && total > viewport;
-		const label = overflow
-			? ` ${this.paint("dim", t("list.scroll", {
+		const label = viewport > 0 && total > viewport
+			? ` ${t("list.scroll", {
 				start: this.scrollOffset + 1,
 				end: this.scrollOffset + viewport,
 				total,
-			}))} `
+			})} `
 			: "";
 		const buttonWidth = this.navigationButtonWidth(width);
-		if (buttonWidth === 0) return this.rule(box.bottomLeft, box.bottomRight, label, width);
+		if (buttonWidth === 0) return popupBorder(this.theme(), width, "bottom", label);
 
-		// Reserve the right-hand controls before clipping the scroll indicator.
-		const room = width - 2 - 2 * buttonWidth - 1;
-		const text = truncateToWidth(label, room, "");
-		const fill = this.paint(box.color, box.line(Math.max(0, room - visibleWidth(text))));
 		const number = this.historyNumber ?? this.listCount;
 		const previous = buttonWidth === 3 ? "[‹]" : "‹";
 		const next = buttonWidth === 3 ? "[›]" : "›";
-		return this.paint(box.color, box.bottomLeft) + text + fill +
-			this.paint(number > 1 ? "accent" : "dim", previous) +
+		const controls = this.paint(number > 1 ? box.labelColor : "dim", previous) +
 			this.paint(box.color, box.horizontal) +
-			this.paint(number < this.listCount ? "accent" : "dim", next) +
-			this.paint(box.color, box.bottomRight);
-	}
-
-	private rule(left: string, right: string, label: string, width: number): string {
-		if (width <= 0) return "";
-		if (width === 1) return this.paint(box.color, right);
-		const inner = width - 2;
-		const text = truncateToWidth(label, inner, "");
-		const fill = box.line(Math.max(0, inner - visibleWidth(text)));
-		return this.paint(box.color, left) + text + this.paint(box.color, fill + right);
+			this.paint(number < this.listCount ? box.labelColor : "dim", next);
+		return popupBorder(this.theme(), width, "bottom", label, { controls });
 	}
 
 	private row(content: string, width: number): string {

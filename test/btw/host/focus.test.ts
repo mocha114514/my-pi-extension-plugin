@@ -58,7 +58,7 @@ test("BTW host: participating buttons and panels leave an unrelated modal focuse
 		modal.check();
 	}
 	h.click("[ Send ]");
-	h.click("[ Hide ]");
+	h.click("× ╮");
 	h.input(f6, "k");
 	h.list.toggle();
 	await h.host.toggle();

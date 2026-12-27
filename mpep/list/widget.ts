@@ -41,6 +41,13 @@ export function installListWidget(
 		visit = undefined;
 	};
 
+	// Only explicit dismissal (badge or ×) resets the list. Switching to a
+	// different popup preserves the user's reading position.
+	const dismiss = () => {
+		close();
+		panel?.resetNavigation();
+	};
+
 	const position = (): boolean => {
 		if (!tui || !panel || !options || tui.mode !== "fullscreen") return false;
 		const anchor = border?.getAnchor() ?? clickAnchor;
@@ -68,13 +75,7 @@ export function installListWidget(
 			ctx.ui.notify(t("list.fullscreenRequired"), "warning");
 			return;
 		}
-		if (overlay) {
-			close();
-			// An explicit dismissal resets the list. Switching away preserves
-			// its reading position, but never reopens the window automatically.
-			panel.resetNavigation();
-			return;
-		}
+		if (overlay) return dismiss();
 		options = { margin: 0, minWidth: 1, nonCapturing: true };
 		if (!position()) {
 			options = undefined;
@@ -118,7 +119,7 @@ export function installListWidget(
 
 	ctx.ui.setWidget(WIDGET_KEY, (host) => {
 		tui = host;
-		panel = new ListPanel(readState, () => ctx.ui.theme, readCount);
+		panel = new ListPanel(readState, () => ctx.ui.theme, readCount, dismiss);
 		border = createEditorBorder(host, {
 			position: "right",
 			label: () => host.mode === "fullscreen" ? ctx.ui.theme.fg(overlay ? "accent" : "muted", "list") : "",

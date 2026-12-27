@@ -148,7 +148,6 @@ export const en = {
   "btw.panel.question": "You",
   "btw.panel.answer": "Assistant",
   "btw.panel.send": "Send",
-  "btw.panel.close": "Hide",
   "btw.panel.refresh": "Refresh",
   "btw.panel.copy": "Copy",
   "btw.panel.loading": "Loading context…",

@@ -50,7 +50,7 @@ export async function toolCycle() {
 	assert.match(partial, /Baseline question.*Baseline answer.*Before the pair/);
 	assert.doesNotMatch(partial, /Collect both receipts|Receipt 1|Receipt 2/);
 	assert.ok(!wire.calls.at(-1).body.input.some(item => item.type === "function_call"));
-	h.click("[ Hide ]");
+	h.click("× ╮");
 
 	// Both results now belong to a complete cycle. The next model response
 	// is still streaming, so it must not enter even a freshly sampled chat.

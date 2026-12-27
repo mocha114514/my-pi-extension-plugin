@@ -4,7 +4,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { BtwCapture } from "../core/contracts.ts";
 import { BtwSession, type BtwRefresh, type BtwState } from "../core/session.ts";
-import { panelFrame as box } from "../../shared/panel-frame.ts";
+import { panelFrame as box, popupBorder, popupCloseStart } from "../../shared/panel-frame.ts";
 import { Composer } from "./composer.ts";
 import { plainText, Transcript, type BtwDisplay, type BtwLabel as DisplayLabel } from "./transcript.ts";
 import { BtwViewport } from "./viewport.ts";
@@ -29,7 +29,8 @@ export interface BtwPanelOptions extends BtwDisplay {
 	readonly changed?: () => void;
 }
 
-type Action = "refresh" | "close" | "send" | "copy" | "confirm" | "cancel";
+type Button = "refresh" | "send" | "copy" | "confirm" | "cancel";
+type Action = Button | "close";
 interface Hit { action: Action; row: number; left: number; right: number }
 interface Decision { accept: boolean; finish: (approve: boolean) => void }
 
@@ -294,7 +295,7 @@ export class BtwPanel implements Component, Focusable {
 		if (event.button !== "left") return handled;
 		const hit = this.hits.find(item => y === item.row && x >= item.left && x < item.right);
 		const column = x - 2;
-		const row = y - 2;
+		const row = y - 1;
 		const inBody = row >= 0 && row < this.bodyHeight && column >= 0 && column < this.width;
 		if (type === "press") {
 			this.pressed = hit;
@@ -315,7 +316,7 @@ export class BtwPanel implements Component, Focusable {
 			else if (!this.decision && !hit) {
 				this.tab = undefined;
 				this.viewport.clear();
-				const editorRow = row - this.bodyHeight;
+				const editorRow = y - (event.height - 1 - this.editorHeight);
 				if (editorRow > 0 && editorRow < this.editorHeight - 1) {
 					this.editor().click(event, this.width, editorRow, column);
 				}
@@ -324,40 +325,28 @@ export class BtwPanel implements Component, Focusable {
 		return handled;
 	}
 
-	private toolbar(row: number, title: string, actions: Action[]): string {
+	/** Lay buttons out from the right so changing status text cannot move a hit target. */
+	private buttons(row: number, right: number, actions: Button[]): string {
 		const { theme, label } = this.options;
 		const active = this.decision ? (this.decision.accept ? "confirm" : "cancel") : this.tab;
-		const limit = Math.floor((this.width - 3) / actions.length);
-		const buttons = actions.map(action => `[ ${truncateToWidth(label(action), limit - 4)} ]`);
-		const left = this.width - visibleWidth(buttons.join(" "));
-		const caption = truncateToWidth(title, left - 1);
-		let line = caption + " ".repeat(left - visibleWidth(caption));
-		for (const [i, action] of actions.entries()) {
-			const x = 2 + visibleWidth(line);
-			this.hits.push({ action, row, left: x, right: x + visibleWidth(buttons[i]) });
-			line += action === active ? theme.bold(theme.fg("accent", buttons[i])) : theme.fg("text", buttons[i]);
-			if (i < actions.length - 1) line += " ";
+		const limit = Math.floor((right - 1) / actions.length) - 1;
+		const buttons: string[] = [];
+		for (const action of actions.toReversed()) {
+			const text = `[ ${truncateToWidth(label(action), limit - 4)} ]`;
+			const left = right - visibleWidth(text);
+			this.hits.push({ action, row, left, right });
+			const button = theme.fg(box.labelColor, text);
+			buttons.unshift(action === active ? theme.bold(button) : button);
+			right = left - 1;
 		}
-		return line;
-	}
-
-	/** Reuse the frame rows to keep the viewport and button hit boxes fixed.
-	 * A transient clipboard result must never cover a retained-context warning. */
-	private edge(width: number, feedback?: Feedback): string {
-		if (!feedback) return box.line(width);
-		const text = this.options.label(feedback);
-		const caption = visibleWidth(text) + 2 <= width ? ` ${text} ` : truncateToWidth(text, width);
-		const spare = width - visibleWidth(caption);
-		const left = Math.floor(spare / 2);
-		const color = feedback === "copied" ? "success" : "warning";
-		return box.line(left) + this.options.theme.fg(color, caption) + box.line(spare - left);
+		return buttons.join(theme.fg(box.color, box.horizontal));
 	}
 
 	render(width: number): string[] {
 		if (!this.state.open) return [];
 		if (!this.fits() || width < 30) { this.tooSmall(); return []; }
 		const { tui, theme, label } = this.options;
-		const height = Math.min(tui.terminal.rows - 2, Math.ceil(tui.terminal.rows * 0.88));
+		const height = Math.min(tui.terminal.rows - 3, Math.ceil(tui.terminal.rows * 0.88));
 		this.width = width - 4;
 		this.paintedDecision = this.decision;
 		this.hits = [];
@@ -367,12 +356,36 @@ export class BtwPanel implements Component, Focusable {
 			const body = truncateToWidth(value, this.width, "");
 			return `${side} ${body}\x1b[0m${" ".repeat(this.width - visibleWidth(body))} ${side}`;
 		};
+		const close = popupCloseStart(width);
+		this.hits.push({ action: "close", row: 0, left: close, right: width - 1 });
+		const refresh = this.decision ? "" : this.buttons(0, close - 1, ["refresh"]) + frame(box.horizontal);
+		const actions = this.buttons(height - 1, width - 1, this.decision ? ["cancel", "confirm"] : ["copy", "send"]);
+
+		// Keep the title and both sets of buttons fixed. If a notice cannot fit
+		// beside them, use the full width above the editor instead of clipping it.
+		const notices: string[] = [];
+		const feedback = (key: Feedback | undefined, room: number) => {
+			if (!key) return "";
+			const color = key === "copied" ? "success" : "warning";
+			const text = label(key);
+			if (visibleWidth(text) + 2 <= room) return theme.fg(color, ` ${text} `);
+			const caption = visibleWidth(text) + 2 <= width - 2 ? ` ${text} ` : text;
+			notices.push(popupBorder(theme, width, "divider", caption, { color }));
+			return "";
+		};
+		const title = ` ${label("title")} `;
+		const warning = feedback(
+			this.refreshFailed ? "refreshFailed" : undefined,
+			close - 1 - visibleWidth(title) - visibleWidth(refresh),
+		);
+		const copied = feedback(this.copying?.result, width - 2 - visibleWidth(actions));
+
 		const ready = this.state.background === "ready";
 		const editor = this.decision
 			? wrapTextWithAnsi(theme.fg("warning", label("confirmRefresh")), this.width).slice(0, height - 5)
 			: ready ? this.editor().render(this.width, Math.max(3, Math.floor(height / 3))) : [];
 		this.editorHeight = editor.length;
-		this.bodyHeight = height - 4 - editor.length;
+		this.bodyHeight = height - 2 - editor.length - notices.length;
 		const rows = this.transcript.render(this.state, this.width);
 		const hint = ready ? "empty" : this.state.background === "loading" ? "loading" : "unavailable";
 		const body = this.viewport.render(rows.length ? rows : wrapTextWithAnsi(theme.fg("muted", label(hint)), this.width),
@@ -380,14 +393,22 @@ export class BtwPanel implements Component, Focusable {
 		const progress = this.refreshing?.visible && !this.decision
 			? label("loading")
 			: this.state.generating ? label("generating") : "";
-		const status = [this.viewport.position, progress].filter(Boolean).join(" · ");
+		const position = this.viewport.position;
+		const status = [position, progress].filter(Boolean).join(" · ");
+		const controls = copied + actions;
+		const room = width - 2 - visibleWidth(controls);
+		// On a narrow edge prefer a whole status over a fragment beside a copy result.
+		const caption = [status, progress, position].find(text => text && visibleWidth(text) <= room);
+		const footer = caption && visibleWidth(caption) + 2 <= room ? ` ${caption} ` : caption ?? "";
 		return [
-			frame(box.top(this.edge(width - 2, this.refreshFailed ? "refreshFailed" : undefined))),
-			line(this.toolbar(1, theme.bold(label("title")), this.decision ? ["close"] : ["refresh", "close"])),
+			popupBorder(theme, width, "top", title, {
+				controls: warning + refresh,
+				focusClose: this.tab === "close" ? text => theme.bold(text) : undefined,
+			}),
 			...body.map(line),
+			...notices,
 			...editor.map(line),
-			line(this.toolbar(height - 2, theme.fg("muted", status), this.decision ? ["cancel", "confirm"] : ["copy", "send"])),
-			frame(box.bottom(this.edge(width - 2, this.copying?.result))),
+			popupBorder(theme, width, "bottom", footer, { controls }),
 		];
 	}
 }
