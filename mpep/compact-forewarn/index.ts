@@ -18,6 +18,8 @@ import {
 import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildCompactionCompletedNotice, NativeCompactionContinuation } from "./continuation.ts";
+import { ForegroundResume } from "./foreground-resume.ts";
+import { COMPLETION_TYPE, PairedNotices, projectSummary } from "./paired-notices.ts";
 import { WARNING_HEADER, WARNING_TYPE, WarningCycles } from "./warnings.ts";
 
 /**
@@ -95,6 +97,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	let deferredOnly: (() => boolean) | undefined;
 	let nativeOutcome: "completed" | "aborted" | undefined;
 	const nativeContinuation = new NativeCompactionContinuation();
+	const foreground = new ForegroundResume(pi);
+	const pairs = new PairedNotices();
 	const cursor = new CompactionCursor();
 	const warnings = new WarningCycles();
 	let checkFinalText = false;
@@ -127,6 +131,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	const emit = (signal: CompactionSignal) => pi.events?.emit(COMPACTION_REQUEST, signal);
 	const cancel = (reason: "aborted" | "failed" | "continued", source?: ExtensionContext) => {
 		const request = current;
+		if (request) foreground.reset();
 		detachAbort?.();
 		detachAbort = undefined;
 		current = undefined;
@@ -184,7 +189,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		open = false;
 	};
 
-	const resume = (ctx: ExtensionContext, request: CompactionRequest, text: string) => {
+	const resume = (ctx: ExtensionContext, request: CompactionRequest, text: string, completed = false) => {
 		if (current !== request) return;
 		if (!matchesCompaction(request, ctx)) return cancel("aborted", ctx);
 		resetCompactionRequest();
@@ -201,7 +206,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		current = undefined;
 		deferredOnly = undefined;
 		release("resume", text);
-		if (!taken) pi.sendUserMessage(text, { deliverAs: "followUp" });
+		if (taken || (completed && foreground.defer(request, ctx, text))) return;
+		pi.sendUserMessage(text, { deliverAs: "followUp" });
 	};
 
 	// Idle-only. agent_settled is emitted after the run flag is cleared, so
@@ -218,7 +224,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		try {
 			ctx.compact({
 				customInstructions: pendingInstructions,
-				onComplete: () => resume(ctx, request, buildCompactionCompletedNotice(new Date().toISOString())),
+				onComplete: () => resume(ctx, request, buildCompactionCompletedNotice(new Date().toISOString()), true),
 				// A failed compaction still needs the original continuation. An abort
 				// invalidates this request in session_compact_failed before onError.
 				onError: () => resume(ctx, request,
@@ -312,7 +318,11 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	const bindBranch = (ctx: ExtensionContext, rebind = false) => {
 		// A UI bind may fall between a boundary commit and its observation.
 		// Do not consume that cut or retire the original callback/claim.
-		if (!rebind) cursor.bind(ctx);
+		if (!rebind) {
+			foreground.reset();
+			pairs.reset();
+			cursor.bind(ctx);
+		}
 		const previousCycle = warnings.details().compactionId;
 		warnings.bind(ctx);
 		// bindExtensions re-emits startup even during a run. Keep the live
@@ -335,6 +345,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		binding = undefined;
+		foreground.reset();
+		pairs.reset();
 		steers.clear();
 		cancel("aborted");
 	});
@@ -356,11 +368,11 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			nativeContinuation.cancel();
 		}
 	});
-	pi.on("input", (event) => {
+	pi.on("input", (event, ctx) => {
 		// A reserved follow-up arriving during native summarization is not a
 		// turn. Preserve the request evidence until actual delivery above.
 		if (deferredOnly && event.streamingBehavior === "followUp") return;
-		return nativeContinuation.handleInput(event.source, event.text);
+		return nativeContinuation.handleInput(event.source, event.text) ?? foreground.input(event, ctx);
 	});
 	pi.on("turn_end", (event, ctx) => {
 		// Observe the raw completed response even if a later boundary handler
@@ -388,7 +400,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (checkFinalText) checkForewarning(ctx, false);
 		checkFinalText = false;
 	});
-	pi.on("session_before_compact", ({ preparation, branchEntries }, ctx) => {
+	pi.on("session_before_compact", (event, ctx) => {
+		projectSummary(event);
+		const { preparation, branchEntries } = event;
 		// Pi prepares summaries without running context. A committed boundary may
 		// still be unobserved, so use the prepared branch without advancing live state.
 		const cycles = new WarningCycles();
@@ -403,8 +417,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	pi.on("context", ({ messages }, ctx) => {
 		observeCompaction(ctx, "boundary", false);
 		const missing = !pending && steers.size ? steers.projectMissing()[0] : undefined;
-		if (!missing && !messages.some(message => warnings.obsolete(message))) return;
-		const visible = messages.filter(message => !warnings.obsolete(message));
+		if (!missing && !messages.some(message => warnings.obsolete(message) ||
+			(message.role === "custom" && message.customType === COMPLETION_TYPE))) return;
+		const visible = pairs.project(messages.filter(message => !warnings.obsolete(message)), ctx);
 		if (missing) {
 			// A passive append survives reload but only flushes after this turn.
 			// Bridge the exact notice into this natural request without re-queuing
@@ -495,6 +510,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		const id = cursor.take(ctx);
 		if (!id) return;
 		warnings.bind(ctx);
+		if (reason === "manual" && !willRetry && compactionStarted && current && !deferredOnly && ctx.mode === "tui") {
+			foreground.open(current, id);
+		}
 		const requestQueued = pending && !compactionStarted;
 		const supplement = nativeContinuation.observeCompaction({ id, reason, willRetry }, requestQueued);
 		if (requestQueued || supplement) {
