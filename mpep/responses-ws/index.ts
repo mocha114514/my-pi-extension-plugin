@@ -7,6 +7,7 @@ import { onResponsesSession } from "../shared/responses-owner.ts";
 import { loadWsRules, type WsRules } from "./config.ts";
 import { createWsFetch } from "./fetch-adapter.ts";
 import { installResponsesOverlay, type Installation } from "./provider-overlay.ts";
+import { bindRetryRoutes } from "./retry-route.ts";
 import { ResponsesWsPool } from "./ws-client.ts";
 
 const RESPONSES_API = "openai-responses";
@@ -19,6 +20,7 @@ export function shouldUseWs(model: Model<Api>, rules: WsRules): boolean {
 export default function responsesWsExtension(pi: ExtensionAPI): void {
     if (!isPluginEnabled("responses-ws")) return onResponsesSession(pi);
 
+    const retries = bindRetryRoutes(pi);
     let disposeSession: (() => void) | undefined;
     let reconcile: (() => void) | undefined;
     let sameSession: ((next: ExtensionContext) => boolean) | undefined;
@@ -43,6 +45,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
         const dispose = () => {
             if (!active) return;
             active = false;
+            retries.reset();
             sameSession = undefined;
             reconcile = undefined;
             for (const installation of overlays.values()) installation.dispose();
@@ -98,7 +101,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                 }, options?.fetch, () => {
                     if (!header || !run || run !== ctx.signal) return;
                     return { registry, manager, header, model, signal: run, current };
-                }),
+                }, run && options ? retries.prepare(manager, model, options, current) : undefined),
             } as Options;
         };
 

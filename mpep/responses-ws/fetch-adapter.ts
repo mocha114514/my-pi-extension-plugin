@@ -6,6 +6,7 @@
 import { isProxy } from "node:util/types";
 import type { FetchFunction } from "@earendil-works/pi-ai";
 import { claimResponsesAttempt, recordCreated, type ResponsesOrigin, type ResponsesReceipt } from "../shared/responses-observation.ts";
+import type { RetryRoute } from "./retry-route.ts";
 import { acceptedInterruption, guardFallback, isResponseEvent, TERMINAL_EVENTS } from "./response-lifecycle.ts";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
@@ -19,18 +20,24 @@ import {
 } from "./ws-client.ts";
 
 const encoder = new TextEncoder();
+const LARGE_POST_CHARS = 64 * 1024;
 
 type ResponseMessage = Extract<ResponsesStreamMessage, { type: "message" }>["message"];
 
 /** An upstream rejection is not a transport failure and must not be resubmitted over HTTP. */
 class WsProviderRejection extends ResponsesWsError {}
 
+/** Only an SDK reconnect notification, never an error message match. */
+class WsReconnect extends ResponsesWsError {}
+
 export function createWsFetch(
 	pool: Pick<ResponsesWsPool, "acquire">,
 	context: WsRequestContext,
 	httpFetch: FetchFunction = globalThis.fetch,
 	owner?: () => (ResponsesOrigin & { current: () => boolean }) | undefined,
+	retry?: RetryRoute,
 ): FetchFunction {
+	let firstPost = true;
 	let httpRoute: FetchFunction | undefined;
 	let accepted = false;
 	const fallback = async (input: Parameters<FetchFunction>[0], init?: RequestInit, receipt?: ResponsesReceipt) => {
@@ -43,19 +50,29 @@ export function createWsFetch(
 		// errors before that point retain Pi's native status and retry policy.
 		if (accepted) return failedResponse(acceptedInterruption());
 		if (httpRoute) return httpRoute(input, init);
-		const serialized = sdkPostBody(input, init);
+		const serialized = sdkPostBody(input, init, !!retry);
 		const request = new Request(input, init);
 		const receipt = claimResponsesAttempt(adapter, init, request, owner);
+		// Only the first POST on a fresh adapter can attest a delegated HTTP exit.
+		const httpReceipt = firstPost && httpFetch === globalThis.fetch ? receipt : undefined;
+		firstPost = false;
 		const stop = linkSignals([request.signal, context.signal]);
+		let route: ReturnType<RetryRoute["begin"]>;
 		let lease: WsLease | undefined;
 		let eligible = false;
 		try {
 			if (stop?.aborted) throw abortedError(stop);
 			// Keep the real, unread Request for HTTP. Only the JSON read can take a shortcut.
-			const source = serialized !== undefined && request.headers.get("content-type") === "application/json"
+			const source = serialized !== undefined && serialized.length >= LARGE_POST_CHARS &&
+				request.headers.get("content-type") === "application/json"
 				? serialized : request.clone();
 			const payload = await readCreatePayload(request, source);
 			eligible = true;
+			if (stop?.aborted) throw abortedError(stop);
+			route = retry?.begin(request, serialized);
+			// This is a new invocation by Pi. Let its original HTTP failure reach
+			// Pi directly; never catch it here and issue a second POST.
+			if (route?.sse) return fallback(request, { signal: stop }, httpReceipt);
 			lease = await pool.acquire(new URL(request.url), request.headers, context, stop);
 			if (stop?.aborted) throw abortedError(stop);
 
@@ -84,17 +101,17 @@ export function createWsFetch(
 			if (stop?.aborted) throw abortedError(stop);
 			if (rejection) return failedResponse(rejection);
 			if (accepted) return failedResponse(acceptedInterruption());
-			// A missing acknowledgement does not prove non-delivery. Reject this
-			// fetch without committing the logical request or pinning an HTTP route:
-			// only Pi may decide whether to try again. SDK send errors are ambiguous too.
+			// Only the pre-ack read after send can produce this notification.
+			// Count it for Pi's next call, never replay this ambiguous write.
+			if (lease && error instanceof WsReconnect) route?.interrupted();
 			if (lease && !(error instanceof WsNotSentError)) throw redactLeaseError(lease, error);
 			// Unsupported requests were never WS creates. Do not observe their
 			// HTTP bodies. A real fallback keeps its guard across SDK retries.
 			httpRoute = eligible ? fallback : httpFetch;
 			// Only the first proven pre-send fallback forwards this exact Request.
 			// A retry, an arbitrary delegate or an unsupported create has no witness.
-			if (eligible && receipt && httpFetch === globalThis.fetch) {
-				return fallback(request, { signal: stop }, receipt);
+			if (eligible && httpReceipt) {
+				return fallback(request, { signal: stop }, httpReceipt);
 			}
 			return httpRoute(request, { signal: stop });
 		}
@@ -176,14 +193,18 @@ function redactLeaseError(lease: WsLease, error: unknown): ResponsesWsError {
 	return new ResponsesWsError(lease.redactErrorMessage(message).slice(0, 1024));
 }
 
-// OpenAI SDK 6 passes a string URL and four own data properties. Capture the
+// Pi's OpenAI SDK passes a string URL and four own data properties. Capture the
 // immutable string before Request construction or any observer can change init.
 // Do not invoke getters or proxy traps to decide whether an input qualifies.
-function sdkPostBody(input: Parameters<FetchFunction>[0], init?: RequestInit): string | undefined {
+function sdkPostBody(
+	input: Parameters<FetchFunction>[0],
+	init: RequestInit | undefined,
+	trackRetries: boolean,
+): string | undefined {
 	if (typeof input !== "string" || !init || isProxy(init) || Object.getPrototypeOf(init) !== Object.prototype) return;
-	// Leave small requests on the usual path. This threshold measures UTF-16 code units, not bytes.
+	// Small posts still use Request.clone().json(); the string is only for retry identity.
 	const body: unknown = Object.getOwnPropertyDescriptor(init, "body")?.value;
-	if (typeof body !== "string" || body.length < 64 * 1024) return;
+	if (typeof body !== "string" || (!trackRetries && body.length < LARGE_POST_CHARS)) return;
 	if (!/^https?:\/\/[^?#]+\/responses(?:\?[^#]*)?$/.test(input)) return;
 
 	const fields = Object.getOwnPropertyDescriptors(init);
@@ -283,7 +304,7 @@ async function nextResponseMessage(
 			);
 		}
 		if (event.type === "reconnecting" || event.type === "reconnected") {
-			throw new ResponsesWsError(
+			throw new WsReconnect(
 				`Responses WebSocket error: connection interrupted before a terminal response (${event.type}).`,
 			);
 		}

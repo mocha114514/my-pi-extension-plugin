@@ -3,6 +3,8 @@ import { EventEmitter, getEventListeners } from "node:events";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { Model } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import type { ResponsesReceipt } from "../../mpep/shared/responses-observation.ts" with { "resolution-mode": "import" };
 
 import type { WsRequestContext } from "../../mpep/responses-ws/ws-client.ts" with { "resolution-mode": "import" };
 
@@ -33,7 +35,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
     const context: WsRequestContext = {
         provider: model.provider, sessionId: "fixture", signal: owner.signal, env: { no_proxy: "*" },
     };
-    const transport = { autoOpen: true, sockets: [] as Socket[] };
+    const transport = { autoOpen: true, sockets: [] as Socket[], onSend: () => {} };
 
     class Socket extends EventEmitter {
         readonly platformSocket = this;
@@ -49,6 +51,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
 
         send() {
             counts.sends++;
+            transport.onSend();
             for (const frame of frames) {
                 if (frame === disconnect) return this.close(1006);
                 this.emit("message", JSON.stringify(frame), false);
@@ -322,17 +325,27 @@ test("WS SDK: scrub failed terminal errors without changing normal output", asyn
     assert.equal(f.isRetryableAssistantError(fallback), false);
 });
 
-// Pi can call the same fetch again for a provider retry or start a fresh
-// provider request on an Agent retry. Neither is an adapter fallback.
-for (const [fault, retry, turns, attempts] of [
-    ["disconnect", "none", 1, 1],
-    ["disconnect", "provider", 1, 2],
-    ["ping then disconnect", "agent", 2, 2],
-    ["SDK timeout", "agent", 2, 2],
-    ["ping then SDK timeout", "agent", 2, 2],
-    ["ping then acceptance", "both", 1, 1],
+// W and S count only actual creates and POSTs. Each column of retries is
+// additional attempts; false disables Agent retries, undefined keeps Pi defaults.
+for (const [mode, fault, agent, providerRetries, turns, path] of [
+    ["rpc", "disconnect", false, 0, 1, "W"],
+    ["rpc", "disconnect", false, 1, 1, "WS"],
+    ["tui", "ping then disconnect", 1, 0, 2, "WS"],
+    ["tui", "transient", undefined, 0, 2, "WW"],
+    ["tui", "disconnect", undefined, 0, 4, "WWSS"],
+    ["rpc", "disconnect", 4, 0, 5, "WWWSS"],
+    ["rpc", "disconnect", 2, 1, 3, "WWWSSS"],
+    ["tui", "disconnect", 1, 2, 2, "WWWSSS"],
+    ["rpc", "lost SSE", undefined, 0, 3, "WWS"],
+    ["rpc", "new identity", 1, 0, 2, "WW"],
+    ["rpc", "split branch", 1, 0, 2, "WW"],
+    ["tui", "tool continuation", 1, 0, 3, "WSW"],
+    ["rpc", "weekly limit", 1, 0, 2, "WW"],
+    ["tui", "SDK timeout", 1, 0, 2, "WW"],
+    ["rpc", "ping then SDK timeout", 1, 0, 2, "WW"],
+    ["rpc", "ping then acceptance", 1, 1, 1, "W"],
 ] as const) {
-    test(`WS dispatch: ${fault}, retry=${retry}`, async t => {
+    test(`WS dispatch: ${mode} ${fault}, retries=${agent}/${providerRetries}, exits=${path}`, async t => {
         const { randomUUID } = await import("node:crypto");
         const { join } = await import("node:path");
         const { pathToFileURL } = await import("node:url");
@@ -343,10 +356,37 @@ for (const [fault, retry, turns, attempts] of [
         const dir = join(process.cwd(), "vb-test", `ws-dispatch-${randomUUID()}`);
         process.env = {
             HOME: dir, USERPROFILE: dir, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: dir,
-            GOOGLE_CLOUD_API_KEY: "offline-vertex",
+            GOOGLE_CLOUD_API_KEY: "offline-vertex", NO_PROXY: "*",
+            ...(mode === "rpc" ? { MPEP_CHRISTINA_WORKER: "1" } : {}),
         };
         t.after(() => { process.env = previous; });
-        const http = t.mock.method(globalThis, "fetch", async () => new Response("Unexpected HTTP", { status: 400 }));
+        const exits: string[] = [];
+        let currentPost: string | undefined;
+        let fetches = 0;
+        let verifiedPosts = 0;
+        let executions = 0;
+        const tool = { type: "function_call", name: "synthetic_tool", call_id: "call_a", id: "fc_a", arguments: "{}" };
+        const http = t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            exits.push("S");
+            const post = new Request(input, init);
+            assert.equal(post.method, "POST");
+            assert.equal(post.url, model.baseUrl + "/responses");
+            assert.equal(await post.text(), currentPost);
+            verifiedPosts++;
+            const events: object[] = [created];
+            if (fault === "tool continuation") {
+                events.push(
+                    { type: "response.output_item.added", output_index: 0, item: tool },
+                    { type: "response.output_item.done", output_index: 0, item: tool },
+                );
+            } else if (exits.length < path.length) {
+                throw new Error("Synthetic HTTP connection error");
+            }
+            if (fault !== "lost SSE") events.push(completed);
+            return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), {
+                headers: { "Content-Type": "text/event-stream" },
+            });
+        });
         const sdk = await import("@earendil-works/pi-coding-agent");
         const ai = await import("@earendil-works/pi-ai");
         const { default: ws } = await import("../../mpep/responses-ws/index.ts");
@@ -356,21 +396,33 @@ for (const [fault, retry, turns, attempts] of [
             credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
             modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
         });
-        const physical = runtime.getModels("openai").find(m => m.api === model.api);
-        assert.ok(physical);
+        const base = runtime.getModels("openai").find(m => m.api === model.api);
+        assert.ok(base);
+        const physical = { ...base, baseUrl: model.baseUrl };
         await runtime.setRuntimeApiKey(physical.provider, "offline-test-token");
         const requests = t.mock.method(runtime, "streamSimple");
         const provider = runtime.getProvider(physical.provider);
         assert.ok(provider);
         const streamSimple = provider.streamSimple.bind(provider);
-        let fetches = 0;
+        const { expectResponsesAttempt } = await import("../../mpep/shared/responses-observation.ts");
+        let owner: ExtensionContext;
+        const receipts: Readonly<ResponsesReceipt>[] = [];
         const counted: typeof provider.streamSimple = (route, context, options) => {
             const fetch = options?.fetch;
             assert.ok(fetch);
             return streamSimple(route, context, {
                 ...options,
                 fetch(...args) {
+                    const [input, init] = args;
+                    assert.ok(typeof input === "string" && typeof init?.body === "string");
+                    currentPost = init.body;
                     fetches++;
+                    // The same weak handoff used by BTW. A later provider POST on this
+                    // adapter must not mint a new witness for the original request.
+                    receipts.push(expectResponsesAttempt({
+                        manager: owner.sessionManager, registry: owner.modelRegistry,
+                        header: owner.sessionManager.getHeader()!, signal: owner.signal!, model: route,
+                    }, fetch, init, input, init.body));
                     return fetch(...args);
                 },
             });
@@ -380,16 +432,32 @@ for (const [fault, retry, turns, attempts] of [
         const settingsManager = sdk.SettingsManager.inMemory({
             compaction: { enabled: false }, cacheWarming: "off",
             retry: {
-                enabled: retry === "agent" || retry === "both", maxRetries: 1, baseDelayMs: 100,
-                provider: { maxRetries: retry === "provider" || retry === "both" ? 1 : 0, timeoutMs: 25 },
+                enabled: agent !== false, maxRetries: agent === false ? 3 : agent,
+                provider: { maxRetries: providerRetries, timeoutMs: timeout ? 25 : undefined },
             },
         });
         const resourceLoader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager });
         const loaded = resourceLoader.getExtensions();
-        loaded.extensions.push(await loadExtensionFromFactory(ws, dir, sdk.createEventBus(), loaded.runtime));
+        const extension = (pi: ExtensionAPI) => {
+            ws(pi);
+            pi.on("agent_start", (_, ctx) => { owner = ctx; });
+            if (fault === "new identity") {
+                pi.on("before_provider_headers", event => { event.headers["x-tenant"] = randomUUID(); });
+            }
+        };
+        loaded.extensions.push(await loadExtensionFromFactory(extension, dir, sdk.createEventBus(), loaded.runtime));
+        const { Type } = await import("typebox");
         const { session } = await sdk.createAgentSession({
             cwd: dir, agentDir: dir, modelRuntime: runtime, model: physical, settingsManager, resourceLoader,
-            sessionManager: sdk.SessionManager.inMemory(dir), noTools: "all",
+            sessionManager: sdk.SessionManager.inMemory(dir),
+            tools: fault === "tool continuation" ? [tool.name] : [],
+            customTools: fault === "tool continuation" ? [{
+                name: tool.name, label: "Fixture", description: "Synthetic tool", parameters: Type.Object({}),
+                async execute() {
+                    executions++;
+                    return { content: [{ type: "text", text: "Synthetic result" }], details: {} };
+                },
+            }] : [],
         });
         t.after(async () => { session.dispose(); await runtime.dispose(); });
         assert.equal(sdk.getAgentDir(), dir);
@@ -400,23 +468,34 @@ for (const [fault, retry, turns, attempts] of [
         });
         syncBuiltinESMExports();
         try {
-            await session.bindExtensions({ mode: "print", onError: e => assert.fail(e.error) });
+            await session.bindExtensions({ mode, onError: e => assert.fail(e.error) });
         } finally {
             read.mock.restore();
             syncBuiltinESMExports();
         }
         const f = await fixture(t);
+        f.transport.onSend = () => { exits.push("W"); };
         if (fault.startsWith("ping")) f.frames.push({ type: "ping" });
         if (fault === "ping then acceptance") f.frames.push(created);
+        if (fault === "weekly limit") {
+            // Pi may independently retry a 429. A refusal is never a reconnect notification.
+            f.frames.push({ type: "error", error: { code: "weekly_limit", message: "429 refused" } });
+        }
         if (!timeout) f.frames.push(disconnect);
         f.transport.autoOpen = !timeout;
         const outcomes: string[] = [];
         session.subscribe(event => {
+            if (fault === "split branch" && event.type === "auto_retry_start") {
+                // Break the adjacent failed-message -> omission edge without changing the POST.
+                session.sessionManager.appendCustomEntry("fixture", {});
+            }
             if (event.type === "message_end" && event.message.role === "assistant") {
                 outcomes.push(event.message.errorMessage ?? event.message.stopReason);
             }
         });
-        const pending = session.prompt("synthetic");
+        const prompt = () => session.prompt("synthetic", mode === "rpc" ? { source: "rpc" } : {});
+        let settled = false;
+        const pending = prompt().finally(() => { settled = true; });
         await setImmediate();
         if (timeout) {
             // Open 5 ms into the SDK budget. Its deadline now precedes WS idle.
@@ -427,17 +506,41 @@ for (const [fault, retry, turns, attempts] of [
             t.mock.timers.tick(20);
             await setImmediate();
         }
-        assert.equal(f.counts.sends, 1);
-        f.frames.splice(0, f.frames.length, completed);
-        t.mock.timers.tick(501);
-        await setImmediate();
+        assert.deepEqual(exits, ["W"], "no HTTP submission before Pi retries");
+        if (timeout || ["transient", "new identity", "split branch", "tool continuation", "weekly limit"].includes(fault)) {
+            f.frames.splice(0, f.frames.length, completed);
+        }
+        for (let i = 0; !settled && i < 40; i++) {
+            t.mock.timers.tick(1000);
+            await setImmediate();
+        }
+        assert.ok(settled);
         await pending;
         const observed = [requests.mock.callCount(), fetches, f.counts.sends, http.mock.callCount()];
         t.diagnostic(`Pi requests / adapter calls / WS creates / HTTP: ${observed.join(" / ")}`);
-        assert.deepEqual(observed, [turns, attempts, attempts, 0]);
+        assert.equal(exits.join(""), path);
+        const writes = [...path].filter(exit => exit === "W").length;
+        assert.equal(executions, fault === "tool continuation" ? 1 : 0);
+        assert.deepEqual(observed, [turns, path.length, writes, path.length - writes]);
+        assert.equal(verifiedPosts, http.mock.callCount());
         assert.equal(outcomes.length, turns);
-        if (fault === "ping then acceptance") assert.match(outcomes[0], /server accepted/i);
-        else assert.ok(outcomes.every(result => !/server accepted|offline-test-token/i.test(result)));
-        if (attempts > 1) assert.equal(outcomes.at(-1), "stop");
+        if (fault === "ping then acceptance" || fault === "lost SSE") {
+            assert.match(outcomes.at(-1)!, /server accepted/i);
+        } else {
+            assert.ok(outcomes.every(result => !/server accepted|offline-test-token/i.test(result)));
+            if (path.length > 1) assert.equal(outcomes.at(-1), "stop");
+        }
+        if (path.includes("S")) {
+            const finalHttp = path.lastIndexOf("S");
+            const firstOnAdapter = finalHttp % (providerRetries + 1) === 0;
+            assert.equal(receipts[finalHttp].confirmed?.transport, firstOnAdapter ? "http" : undefined);
+        }
+        if (path === "WWSS") {
+            // A new user task, even with the same text, gets its own WS budget.
+            f.frames.splice(0, f.frames.length, completed);
+            await prompt();
+            assert.equal(exits.join(""), "WWSSW");
+            assert.equal(outcomes.at(-1), "stop");
+        }
     });
 }
