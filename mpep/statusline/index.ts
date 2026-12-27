@@ -7,6 +7,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../shared/i18n/index.ts";
+import { canUsePopup, popupPress } from "../shared/exclusive-popup.ts";
 import { setEditorStatusSlot } from "../shared/editor/status-row.ts";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { showGitPreview } from "./git/preview.ts";
@@ -129,7 +130,8 @@ export function registerStatusline(
 			// Geometry of the git area in the last render, shared by refresh and preview clicks.
 			let gitRegion: { start: number; end: number } | null = null;
 			let closePreview: (() => void) | undefined;
-			let previewRequested = false;
+			let previewRequested: (() => boolean) | undefined;
+			let press: (() => boolean) | undefined;
 
 			let disposed = false;
 			let markerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -167,8 +169,9 @@ export function registerStatusline(
 				if (disposed || !previewRequested || closePreview) return;
 				const root = tracker.getPreviewRoot();
 				if (root === undefined) return;
-				previewRequested = false;
-				if (!root) return;
+				const stillRequested = previewRequested;
+				previewRequested = undefined;
+				if (!root || !stillRequested()) return;
 				closePreview = openPreview({
 					tui,
 					theme: () => ui.theme,
@@ -343,18 +346,26 @@ export function registerStatusline(
 					return lines;
 				},
 				/** Claim presses so the renderer reports clicks back to this footer.
-				 * A first click refreshes; the second opens an on-demand file browser.
+				 * A first click refreshes; the second toggles the whole Git browser.
 				 */
 				handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 					if (disposed || event.y !== 0 || event.button !== "left") return undefined;
 					if (event.type !== "press" && event.type !== "click") return undefined;
 					if (gitRegion === null || event.x < gitRegion.start || event.x >= gitRegion.end) return undefined;
-					if (event.type === "click") {
-						if ((event.clickCount ?? 1) === 1) {
-							previewRequested = false;
-							tracker.refresh({ manual: true });
-						} else if (event.clickCount === 2 && !closePreview) {
-							previewRequested = true;
+					if (event.type === "press") {
+						press = popupPress(tui);
+						return { handled: true };
+					}
+					const valid = press;
+					press = undefined;
+					if (!(valid?.() ?? canUsePopup(tui))) return { handled: true };
+					if ((event.clickCount ?? 1) === 1) {
+						previewRequested = undefined;
+						tracker.refresh({ manual: true });
+					} else if (event.clickCount === 2) {
+						if (closePreview) closePreview();
+						else {
+							previewRequested = popupPress(tui);
 							tryOpenPreview();
 						}
 					}

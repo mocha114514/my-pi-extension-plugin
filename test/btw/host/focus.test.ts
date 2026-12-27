@@ -44,7 +44,7 @@ function fixture(t: TestContext) {
 	return { ...h, ...peers, ...api, host, modal };
 }
 
-test("BTW host: modal owns keyboard and exposed border, panel and editor cells do not steal it", async t => {
+test("BTW host: participating buttons and panels leave an unrelated modal focused", async t => {
 	const h = fixture(t);
 	h.button("btw");
 	await h.settle();
@@ -59,7 +59,6 @@ test("BTW host: modal owns keyboard and exposed border, panel and editor cells d
 	}
 	h.click("[ Send ]");
 	h.click("[ Hide ]");
-	h.click("main-draft");
 	h.input(f6, "k");
 	h.list.toggle();
 	await h.host.toggle();
@@ -77,9 +76,19 @@ test("BTW host: modal owns keyboard and exposed border, panel and editor cells d
 	h.input("!");
 	assert.equal(h.host.state.draft, "d!");
 	h.button("btw");
-	assert.match(h.frame(), /Question new/);
+	assert.doesNotMatch(h.frame(), /Question new/);
+	assert.match(h.frame(), /ask 1/);
 	assert.ok(h.editor.focused);
 	assert.deepEqual(h.answers, []);
+});
+
+test("BTW host: the editor receives its own mouse input with a foreign overlay", t => {
+	const h = fixture(t);
+	const modal = h.modal();
+	h.click("main-draft");
+	assert.equal(h.renderer.getFocusedComponent(), h.editor);
+	assert.deepEqual(modal.actions, []);
+	modal.close();
 });
 
 test("BTW host: approval during refresh blocks both confirmation paths and stale clicks", async t => {
@@ -187,7 +196,9 @@ test("BTW host: retiring a covered panel never brings back a hidden target or st
 	modal.close();
 	assert.equal(h.renderer.getFocusedComponent(), h.editor);
 	h.frame();
-	assert.match(await h.settle(), /Question waiting/);
+	assert.doesNotMatch(await h.settle(), /Question waiting/);
+	h.button("ask");
+	assert.match(h.frame(), /Question waiting/);
 	assert.ok(h.editor.focused);
 	assert.deepEqual(h.answers, []);
 });

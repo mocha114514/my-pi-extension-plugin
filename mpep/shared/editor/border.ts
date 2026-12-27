@@ -51,6 +51,8 @@ export interface EditorBorderContribution {
 	/** Higher values keep their space first. Ties use ascending order, as before. */
 	priority?: number;
 	label(): string;
+	/** Optional validity check for this button only, captured on mouse-down. */
+	captureClick?(): () => boolean;
 	onClick?(event: TuiMouseEvent): void;
 }
 
@@ -132,6 +134,38 @@ function findTopBorder(box: LayoutBox, editor: CustomEditor, hit?: TuiMouseEvent
 	return { row, col: x, width };
 }
 
+/** Keep centered popups clear of the clickable editor rows and footer. Read
+ * the last painted dock depth rather than assuming a fixed number of lines:
+ * multiline drafts and extension statuses can both move the buttons. */
+export function centeredPopup(tui: TUI, width: number | `${number}%`, percent: number, inset = 1) {
+	let measured: LayoutBox | undefined;
+	let dockRows = 0;
+
+	function bounds() {
+		const rows = tui.terminal.rows;
+		const root = layoutRoot(tui);
+		if (root !== measured) {
+			measured = root;
+			const editor = root && findEditor(tui.children);
+			const anchor = root && editor && findTopBorder(root, editor);
+			dockRows = root && anchor ? root.rect.height - anchor.row : 0;
+		}
+		const height = Math.min(rows - 2 * inset, Math.floor(rows * percent / 100));
+		// Preserve normal centering when it fits. On tiny terminals, do not
+		// sacrifice the last usable action row just to expose the border.
+		const overlaps = dockRows > Math.ceil((rows - height) / 2);
+		const bottom = overlaps && rows - dockRows >= inset + 3 ? dockRows : inset;
+		return { bottom, height: Math.max(1, Math.min(height, rows - inset - bottom)) };
+	}
+
+	return {
+		anchor: "center" as const,
+		width,
+		get maxHeight() { return bounds().height; },
+		get margin() { return { left: 1, right: 1, top: inset, bottom: bounds().bottom }; },
+	};
+}
+
 function mountEditor(editor: CustomEditor, tui: TUI): BorderMount {
 	const existing = mounts.get(editor);
 	if (existing) return existing;
@@ -143,6 +177,7 @@ function mountEditor(editor: CustomEditor, tui: TUI): BorderMount {
 	const bottomDescriptor = Object.getOwnPropertyDescriptor(editor, "renderBottomBorder");
 	const mouseDescriptor = Object.getOwnPropertyDescriptor(editor, "handleMouse");
 	const contributions = new Map<symbol, EditorBorderContribution>();
+	let press: { contribution: EditorBorderContribution; valid: () => boolean } | undefined;
 	let hits: { start: number; end: number; contribution: EditorBorderContribution }[] = [];
 	let bottomHit: { row: number; start: number; end: number; contribution: EditorBorderContribution } | undefined;
 
@@ -273,12 +308,20 @@ function mountEditor(editor: CustomEditor, tui: TUI): BorderMount {
 			}
 			// Claim the press before fullscreen word selection sees it. Otherwise a
 			// quick second click inside the label may copy text instead of toggling.
-			if (event.type === "press") return { handled: true, capture: true, focus: false };
+			if (event.type === "press") {
+				const { contribution } = target;
+				press = contribution.captureClick ? { contribution, valid: contribution.captureClick() } : undefined;
+				return { handled: true, capture: true, focus: false };
+			}
 			// Pi already keeps a captured button press until release. Leave these
 			// events unhandled so a selection started elsewhere can finish here.
 			if (event.type === "release" || event.type === "drag") return undefined;
 			if (event.type === "click") {
-				target.contribution.onClick(event);
+				const down = press;
+				press = undefined;
+				if (!target.contribution.captureClick || (down?.contribution === target.contribution && down.valid())) {
+					target.contribution.onClick(event);
+				}
 				return { handled: true, focus: false };
 			}
 		}

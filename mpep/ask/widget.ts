@@ -13,7 +13,7 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { AskCard } from "../shared/ask.ts";
-import { canUsePanels, hasBtw, panelPress, watchSidePanel } from "../shared/editor/ask-list.ts";
+import { canUsePopup, claimPopup, hasPopup, popupPress, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import { AskPanel } from "./panel.ts";
@@ -60,12 +60,12 @@ class WidgetPanel extends AskPanel {
 	override handleMouse(event: TuiMouseEvent) {
 		// Pi can still dispatch to the uncovered part of a card below a modal.
 		const tui = this.currentTui();
-		if (!tui || !canUsePanels(tui) || (event.type === "click" && !this.pressedHere?.())) {
+		if (!tui || !canUsePopup(tui) || (event.type === "click" && !this.pressedHere?.())) {
 			this.pressedHere = undefined;
 			return { handled: true };
 		}
 		const result = super.handleMouse(event);
-		if (event.type === "press") this.pressedHere = result?.handled ? panelPress(tui) : undefined;
+		if (event.type === "press") this.pressedHere = result?.handled ? popupPress(tui) : undefined;
 		if (event.type === "click") this.pressedHere = undefined;
 		return result;
 	}
@@ -85,19 +85,14 @@ export function installAskWidget(
 	let overlay: OverlayHandle | undefined;
 	let placement: OverlayOptions | undefined;
 	let unsubscribe: (() => void) | undefined;
-	let unwatchSide: (() => void) | undefined;
-	let closeSide: (() => void) | undefined;
+	let visit: PopupVisit | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let started = 0;
 	let count = 0;
-	let expanded = false;
 	let scheduled = false;
 	let disposed = false;
 
-	// Temporary suspension must not overwrite the user's expansion choice or
-	// freeze the queue: changed() still handles arrivals and withdrawals.
-	const shouldShow = () => expanded && !closeSide;
-	const canInteract = () => !disposed && !!tui && canUsePanels(tui);
+	const canInteract = () => !disposed && !!tui && canUsePopup(tui);
 
 	const panel = new WidgetPanel({
 		theme: () => ui.theme,
@@ -106,7 +101,7 @@ export function installAskWidget(
 		confirm(id, answer) {
 			// A click may have been dispatched from the previous frame. Do not
 			// answer a replacement card, or call the core after teardown.
-			if (!canInteract() || !shouldShow() || readPending()[0]?.questionId !== id) return false;
+			if (!canInteract() || !visit || readPending()[0]?.questionId !== id) return false;
 			try {
 				confirm(id, answer);
 				return true;
@@ -116,7 +111,7 @@ export function installAskWidget(
 				return false;
 			}
 		},
-	}, () => shouldShow() && !disposed ? tui : undefined);
+	}, () => visit && !disposed ? tui : undefined);
 
 	function releasePanel(): void {
 		// Only remove our handle, even if another extension has a dialog above it.
@@ -127,14 +122,20 @@ export function installAskWidget(
 		panel.detach();
 	}
 
+	function expand(): void {
+		if (!tui || visit) return;
+		visit = claimPopup(tui, panel, collapse);
+	}
+
 	function collapse(): void {
-		expanded = false;
+		visit?.release();
+		visit = undefined;
 		releasePanel();
 		tui?.requestRender();
 	}
 
 	function position(click?: EditorAnchor): void {
-		if (disposed || !shouldShow() || !tui || tui.mode !== "fullscreen") return;
+		if (disposed || !visit || !tui || tui.mode !== "fullscreen") return;
 		const anchor = border?.getAnchor() ?? click;
 		const { columns, rows } = tui.terminal;
 		if (!anchor || Math.min(anchor.width, columns) < 10 || Math.min(anchor.row, rows) < 3) {
@@ -167,9 +168,8 @@ export function installAskWidget(
 
 	function toggle(click: EditorAnchor): void {
 		if (!canInteract()) return;
-		if (shouldShow()) return collapse();
-		closeSide?.();
-		expanded = true;
+		if (visit) return collapse();
+		expand();
 		position(click);
 		tui?.requestRender();
 	}
@@ -182,9 +182,8 @@ export function installAskWidget(
 			return { consume: true };
 		}
 		// Do not steal focus from a selector, an approval dialog or another overlay.
-		if (!border?.getEditor()?.focused && !(closeSide && hasBtw(tui))) return;
-		closeSide?.();
-		expanded = true;
+		if (!border?.getEditor()?.focused && !hasPopup(tui)) return;
+		expand();
 		if (tui.mode === "fullscreen") {
 			position();
 			overlay?.focus();
@@ -204,7 +203,9 @@ export function installAskWidget(
 		// Only an empty -> nonempty edge opens a batch. Appending or advancing
 		// within the same batch never undoes an explicit collapse.
 		if (wasEmpty && count) {
-			expanded = true;
+			// A new batch may announce itself only in an idle UI. A busy arrival
+			// updates the counter, never a deferred request to open on peer close.
+			if (tui && !hasPopup(tui) && canUsePopup(tui)) expand();
 			started = Date.now();
 			timer = setInterval(() => tui?.requestRender(), 60);
 			timer.unref?.();
@@ -223,8 +224,7 @@ export function installAskWidget(
 		disposed = true;
 		clearInterval(timer);
 		unsubscribe?.();
-		unwatchSide?.();
-		releasePanel();
+		collapse();
 		panel.update(undefined, 0);
 		border?.dispose();
 		tui = undefined;
@@ -237,26 +237,20 @@ export function installAskWidget(
 			order: -1, // Immediately before List's default-order label, regardless of load order.
 			label() {
 				const label = count ? pendingLabel(ui.theme, count, Date.now() - started)
-					: ui.theme.fg(shouldShow() ? "accent" : "muted", "ask");
+					: ui.theme.fg(visit ? "accent" : "muted", "ask");
 				return host.mode === "regular" && key ? `${label} ${key.toUpperCase()}` : label;
 			},
+			captureClick: () => popupPress(host),
 			onClick(event) {
 				toggle({ row: event.screenY, col: event.screenX - event.x, width: event.width });
 			},
 		});
 		border.sync();
-		unwatchSide = watchSidePanel(host, panel, close => {
-			closeSide = close;
-			// Removing our own handle lets Pi restore the editor or keep a dialog
-			// focused. Remounting is non-capturing; only an explicit key takes focus.
-			if (close) releasePanel();
-			else position();
-		});
 		return {
 			render(width) {
 				if (disposed) return [];
 				border?.sync();
-				if (!shouldShow()) return [];
+				if (!visit) return [];
 				// Regular terminals have no mouse viewport. Render directly above
 				// the editor so even a short transcript leaves the prompt visible.
 				if (host.mode === "regular") {
@@ -269,7 +263,7 @@ export function installAskWidget(
 					// after it settles, including editor growth and renderer changes.
 					queueMicrotask(() => {
 						scheduled = false;
-						if (disposed || !shouldShow()) return;
+						if (disposed || !visit) return;
 						if (host.mode === "fullscreen") position();
 						else if (panel.focused) releasePanel();
 					});

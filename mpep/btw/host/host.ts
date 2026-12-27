@@ -1,6 +1,5 @@
 import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
-import { cancelPanelPress } from "../../shared/editor/ask-list.ts";
 import { t } from "../../shared/i18n/index.ts";
 import { BtwPanel, type BtwPanelOptions } from "../ui/panel.ts";
 import { BtwDock } from "./dock.ts";
@@ -113,7 +112,7 @@ export class BtwHost {
 
 	/** Only a committed tree change needs an explicit reset. */
 	reset(): void {
-		if (this.mount?.dock) cancelPanelPress(this.mount.dock.tui);
+		this.mount?.dock?.cancelPress();
 		this.panel.reset();
 	}
 

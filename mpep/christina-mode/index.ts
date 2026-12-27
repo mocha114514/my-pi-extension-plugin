@@ -25,6 +25,8 @@ import {
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
 import { hasPendingCompaction } from "../shared/compaction-request.ts";
+import { centeredPopup } from "../shared/editor/border.ts";
+import { canUsePopup, claimPopup, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
@@ -935,6 +937,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			new ChristinaModePanel({
 				theme,
 				rows: () => inputHost.terminal.rows,
+				maxHeight: () => overlayOptions.maxHeight,
 				matches,
 				getKeys,
 				getInputHost: () => inputHost,
@@ -985,17 +988,15 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				close,
 			});
 
-		const overlayOptions = {
-			anchor: "center" as const,
-			width: 68,
-			maxHeight: "80%" as const,
-			margin: { left: 1, right: 1 },
-		};
+		let overlayOptions: ReturnType<typeof centeredPopup>;
 
 		// Pi's overlay done() closes its own handle, even with another panel above it.
+		let visit: PopupVisit | undefined;
 		let panelDone: (() => void) | undefined;
 		let panelClosed = false;
 		const cleanupPanelState = () => {
+			visit?.release();
+			visit = undefined;
 			if (activePanelToken !== openToken) return;
 			if (closeActivePanel === closePanel) closeActivePanel = undefined;
 			panelDone = undefined;
@@ -1017,19 +1018,28 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		try {
 			await ctx.ui.custom<void>(
 				(hostTui, theme, keys, done) => {
-					panelTui = hostTui;
-					panelDone = done;
-					return buildPanel(
+					overlayOptions = centeredPopup(hostTui, 68, 80, 0);
+					const panel = buildPanel(
 						hostTui,
 						theme,
 						closePanel,
 						(data, action) => keys.matches(data, action),
 						(action) => keys.getKeys(action),
 					);
+					// Claim before Pi's asynchronous mount, not after the first paint.
+					// Calling done now also cancels a mount superseded in this turn.
+					if (!panelIsCurrent() || !canUsePopup(hostTui)) {
+						done();
+						return panel;
+					}
+					panelTui = hostTui;
+					panelDone = done;
+					visit = claimPopup(hostTui, panel, closePanel);
+					return panel;
 				},
 				{
 					overlay: true,
-					overlayOptions,
+					overlayOptions: () => overlayOptions,
 				},
 			);
 		} catch (error) {

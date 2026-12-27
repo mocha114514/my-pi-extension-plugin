@@ -20,6 +20,8 @@ import {
 import { getLocale, t, type MessageKey } from "../../shared/i18n/index.ts";
 import { type GitFileSource, readGitFileDiff } from "../../shared/git/file-diff.ts";
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../../shared/git/history.ts";
+import { centeredPopup } from "../../shared/editor/border.ts";
+import { claimPopup } from "../../shared/exclusive-popup.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import { showGitCodePreview } from "./code-preview.ts";
 import { captureDraft } from "./draft.ts";
@@ -624,7 +626,6 @@ export function showGitPreview(options: {
 	readers?: typeof defaultReaders;
 }): () => void {
 	const { tui, root, readers = defaultReaders } = options;
-	const append = captureDraft(tui);
 	const controller = new AbortController();
 	const { signal } = controller;
 	let closed = false;
@@ -637,11 +638,13 @@ export function showGitPreview(options: {
 		controller.abort();
 		closeFile?.();
 		handle?.hide();
+		visit.release();
 		options.onClose();
 	};
+	const layout = centeredPopup(tui, "90%", 80);
 	const panel = new GitPreviewPanel({
 		theme: options.theme,
-		maxHeight: () => Math.max(1, Math.min(tui.terminal.rows - 2, Math.floor(tui.terminal.rows * 0.8))),
+		maxHeight: () => layout.maxHeight,
 		requestRender: () => { if (!closed) tui.requestRender(); },
 		onClose: close,
 		loadHistory: page => readers.history(root, page),
@@ -651,6 +654,7 @@ export function showGitPreview(options: {
 			closeFile?.();
 			closeFile = showGitCodePreview({
 				tui,
+				parent: visit,
 				theme: options.theme,
 				root,
 				file,
@@ -667,7 +671,11 @@ export function showGitPreview(options: {
 			});
 		},
 	});
-	handle = tui.showOverlay(panel, { anchor: "center", width: "90%", maxHeight: "80%", margin: 1 });
+	// A focused peer may own a draft of its own. Close it before capturing
+	// the main editor, and keep nested file views in this same visit.
+	const visit = claimPopup(tui, panel, close);
+	const append = captureDraft(tui);
+	handle = tui.showOverlay(panel, layout);
 	panel.start();
 	void readers.workspace(root, signal).then(files => {
 		if (closed) return;

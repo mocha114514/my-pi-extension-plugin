@@ -183,6 +183,8 @@ for (const listFirst of [false, true]) {
 		assert.ok(f.editor.focused);
 
 		f.click("── list ──", 3);
+		assert.equal(f.tui.hasOverlay(), false);
+		f.click("── ask 1 ──", 3);
 		assert.match(f.frame().join("\n"), /● B\. South/);
 		assert.ok(f.editor.focused);
 		f.terminal.send("\r");
@@ -228,7 +230,7 @@ for (const listFirst of [false, true]) {
 	});
 }
 
-test("C01: a Confirm press cannot cross List suspension and finish on the restored card", t => {
+test("C01: a Confirm press cannot cross a List switch and finish on a reopened card", t => {
 	const f = fixture(t);
 	const ask = f.mount();
 	const list = f.mountList();
@@ -240,15 +242,17 @@ test("C01: a Confirm press cannot cross List suspension and finish on the restor
 	list.toggle();
 	assert.match(f.frame().join("\n"), /Checklist/);
 	list.toggle();
+	assert.equal(f.tui.hasOverlay(), false);
+	f.terminal.send(F6);
 	assert.match(f.frame().join("\n"), /● B\. South/);
 	release();
 	assert.deepEqual(f.answers, []);
-	assert.ok(f.editor.focused);
+	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
 	f.click("[ Confirm ]", 2);
 	assert.deepEqual(f.answers, [["one", "South"]]);
 });
 
-test("C01: List suspends a draft and its caret; only explicit Ask input takes focus", async t => {
+test("C01: switching to List closes Ask but keeps the draft and caret for explicit reopening", async t => {
 	const f = fixture(t);
 	const ask = f.mount();
 	const list = f.mountList();
@@ -269,7 +273,7 @@ test("C01: List suspends a draft and its caret; only explicit Ask input takes fo
 	assert.equal(f.editor.getText(), "x");
 	list.toggle();
 	assert.ok(f.editor.focused);
-	assert.match(f.frame().join("\n"), /east/);
+	assert.equal(f.tui.hasOverlay(), false);
 
 	list.toggle();
 	f.terminal.send(F6);
@@ -313,6 +317,8 @@ test("C01: List respects manual collapse, withdrawals and a new batch arriving w
 	ask.changed();
 	assert.match(f.frame().join("\n"), /Checklist/);
 	list.toggle();
+	assert.equal(f.tui.hasOverlay(), false);
+	f.click("─ ask 1 ──", 2);
 	const restored = f.frame().join("\n");
 	assert.match(restored, /What else/);
 	assert.doesNotMatch(restored, /South/);
@@ -320,7 +326,7 @@ test("C01: List respects manual collapse, withdrawals and a new batch arriving w
 	assert.deepEqual(f.answers, []);
 });
 
-test("C01: an unrelated dialog keeps focus through List open, Ask shortcut and List close", async t => {
+test("C01: an unrelated dialog keeps focus and rejects attempts to switch between panels", async t => {
 	const f = fixture(t);
 	const ask = f.mount();
 	const list = f.mountList();
@@ -328,23 +334,23 @@ test("C01: an unrelated dialog keeps focus through List open, Ask shortcut and L
 	f.pending.push(first);
 	ask.changed();
 	f.click("A. North");
+	const before = f.tui.getFocusedComponent();
+	assert.ok(before instanceof AskPanel);
 	const input: string[] = [];
 	const dialog = { render: () => ["Dialog"], invalidate() {}, handleInput(key: string) { input.push(key); } };
 	const handle = f.tui.showOverlay(dialog);
 	list.toggle();
 	f.terminal.send(F6);
 	assert.equal(f.tui.getFocusedComponent(), dialog);
-	assert.match(f.frame().join("\n"), /Checklist/);
-	list.toggle();
+	assert.doesNotMatch(f.frame().join("\n"), /Checklist/);
 	f.terminal.send("\r");
 	assert.deepEqual(input, [F6, "\r"]);
 	assert.equal(f.tui.getFocusedComponent(), dialog);
-	assert.doesNotMatch(f.frame().join("\n"), /Choose a path/);
 	handle.hide();
 	f.frame();
 	await Promise.resolve();
 	assert.match(f.frame().join("\n"), /● A\. North/);
-	assert.ok(f.editor.focused);
+	assert.equal(f.tui.getFocusedComponent(), before);
 	assert.deepEqual(f.answers, []);
 });
 
@@ -370,12 +376,14 @@ test("C01: independent TUIs, late mount, widget replacement and teardown release
 	const list = f.mountList();
 	oldList.dispose();
 	oldList.toggle();
+	assert.equal(f.tui.hasOverlay(), false);
+	f.click("── ask 1 ──", 3);
 	assert.match(f.frame().join("\n"), /What else/);
 	assert.ok(f.editor.focused);
 	list.toggle();
 	assert.match(f.frame().join("\n"), /Checklist/);
 	list.dispose();
-	assert.match(f.frame().join("\n"), /What else/);
+	assert.equal(f.tui.hasOverlay(), false);
 	const next = f.mountList();
 	f.frame();
 	next.toggle();

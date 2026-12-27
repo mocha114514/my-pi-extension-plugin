@@ -92,7 +92,7 @@ async function setup(t: TestContext) {
 	paint();
 	updates.mock.resetCalls();
 	return {
-		updates, list, context, entries, statuses, state, ctx, readStatus, resolveRoot, opened, hide, emit, paint, click, settle,
+		tui, updates, list, context, entries, statuses, state, ctx, readStatus, resolveRoot, opened, hide, emit, paint, click, settle,
 		branchChanged: () => branchChanged?.(),
 		marker: translate("status.gitRefreshed"),
 	};
@@ -157,11 +157,13 @@ test("a double click waits behind background work and opens the newly resolved r
 	await setImmediate();
 	assert.deepEqual(f.opened, ["/fixture/nested"]);
 	assert.ok(f.paint().includes(f.marker));
+	f.click();
+	assert.equal(f.hide.mock.callCount(), 0, "a single click only refreshes");
 	f.click(2);
+	assert.equal(f.hide.mock.callCount(), 1, "a second double click closes the preview");
 	assert.equal(f.opened.length, 1);
 
 	// The next pair can arrive with the opposite timing: completion before click two.
-	f.hide();
 	f.click();
 	await setImmediate();
 	assert.equal(f.opened.length, 1);
@@ -169,6 +171,22 @@ test("a double click waits behind background work and opens the newly resolved r
 	assert.deepEqual(f.opened, ["/fixture/nested", "/fixture"]);
 	f.emit("session_shutdown");
 	assert.equal(f.hide.mock.callCount(), 2);
+});
+
+test("a late Git probe cannot replace a newer popup, even after it closes", async t => {
+	const f = await setup(t);
+	const { claimPopup } = await import("../../mpep/shared/exclusive-popup.ts");
+	const root = Promise.withResolvers<string>();
+	f.resolveRoot.mock.mockImplementationOnce(() => root.promise);
+	f.click();
+	f.click(2);
+	const surface = { render: () => [], invalidate() {} };
+	const tui = f.tui as unknown as Parameters<typeof claimPopup>[0];
+	const visit = claimPopup(tui, surface, () => {});
+	visit.release();
+	root.resolve("/fixture");
+	await setImmediate();
+	assert.deepEqual(f.opened, []);
 });
 
 test("a background refresh between clicks must confirm the same root or cancel the preview", async t => {

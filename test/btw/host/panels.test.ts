@@ -65,7 +65,8 @@ for (const first of [true, false]) {
 		h.button("list");
 		assert.deepEqual(h.frame().match(/Step-\d+/g), reading);
 		h.button("list");
-		assert.match(await h.settle(), /Question one/);
+		assert.doesNotMatch(await h.settle(), /Question one|Checklist|live answer/);
+		assert.equal(h.tui.hasOverlay(), false, "closing List must not restore Ask or BTW");
 		assert.ok(h.editor.focused);
 		assert.deepEqual(h.answers, []);
 		h.input(f6, "X", "\r");
@@ -75,14 +76,14 @@ for (const first of [true, false]) {
 		h.click("[ Hide ]");
 		assertBtwColor("muted");
 		assert.ok(h.editor.focused);
-		assert.match(h.frame(), /Question two/);
+		assert.doesNotMatch(h.frame(), /Question two|live answer/);
 		assert.equal(request.signal.aborted, false);
 		assert.equal(h.captures(), 1);
 		assert.equal(h.editor.getText(), "main-draft");
 	});
 }
 
-test("BTW host: a new batch waits behind BTW; hide restores a passive card, not an explicit collapse", async t => {
+test("BTW host: a new batch behind BTW updates the counter but never auto-opens after hide", async t => {
 	const h = fixture(t);
 	h.button("btw");
 	await h.settle();
@@ -97,11 +98,12 @@ test("BTW host: a new batch waits behind BTW; hide restores a passive card, not 
 	assert.equal(h.host.state.draft, "d");
 	assert.doesNotMatch(h.frame(), /Question first/);
 	h.button("btw");
-	assert.match(await h.settle(), /Question first/);
+	assert.doesNotMatch(await h.settle(), /Question first/);
+	assert.match(h.frame(), /ask 1/);
 	assert.deepEqual(h.answers, []);
 	assert.ok(h.editor.focused);
 	h.button("ask");
-	assert.doesNotMatch(h.frame(), /Question first/);
+	assert.match(h.frame(), /Question first/);
 	request.onDelta("  \ncontinued");
 	h.button("btw");
 	assert.deepEqual(h.frame().match(/row-\d+/g), visible);
@@ -217,7 +219,8 @@ test("BTW host: tiny resize yields focus and keeps the stream; growing the termi
 	assert.equal(h.host.state.open, false);
 	assert.equal(h.notices.length, 1);
 	h.calls[0].request.onDelta("continued");
-	assert.match(await h.resize(86, 25), /Question pending/);
+	assert.doesNotMatch(await h.resize(86, 25), /Question pending/);
+	assert.match(h.frame(), /ask 1/);
 	assert.ok(h.editor.focused);
 	assert.doesNotMatch(h.frame(), /continued/);
 	h.button("btw");

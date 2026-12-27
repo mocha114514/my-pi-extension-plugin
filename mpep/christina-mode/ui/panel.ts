@@ -39,6 +39,7 @@ export type PanelKey = `tui.select.${PanelAction}`;
 export interface ChristinaModePanelOptions {
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
+	maxHeight?(): number;
 	matches?(data: string, action: PanelKey): boolean;
 	getKeys?(action: PanelKey): readonly KeyId[];
 	/** Read the current renderer state, including after a terminal-mode change. */
@@ -200,7 +201,7 @@ export class ChristinaModePanel implements Component {
 		const terminalRows = Math.max(1, Math.trunc(this.options.rows()));
 		// Match Pi's 80% overlay cap. On extremely short displays, move the
 		// highlighted control into view instead of letting Pi clip actions.
-		const maxLines = Math.max(1, Math.floor(terminalRows * 80 / 100));
+		const maxLines = this.options.maxHeight?.() ?? Math.max(1, Math.floor(terminalRows * 80 / 100));
 		const actionRows = maxLines >= (roster === undefined ? 3 : 4) ? OPTION_COUNT : 1;
 		const rosterReserve = roster === undefined ? 0 : Math.min(
 			maxLines - actionRows,

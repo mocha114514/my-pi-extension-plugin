@@ -12,6 +12,8 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { centeredPopup } from "../../shared/editor/border.ts";
+import type { PopupVisit } from "../../shared/exclusive-popup.ts";
 import type { GitChangeFile } from "../../shared/git/changes.ts";
 import {
 	type GitFileDiff,
@@ -387,6 +389,7 @@ export class GitCodePreviewPanel implements Component {
 
 export function showGitCodePreview(options: {
 	tui: TUI;
+	parent?: PopupVisit;
 	theme: () => CodeTheme;
 	root: string;
 	file: GitChangeFile;
@@ -409,9 +412,10 @@ export function showGitCodePreview(options: {
 		handle?.hide();
 		options.onClose(group[index]);
 	};
+	const layout = centeredPopup(options.tui, "96%", 90);
 	const panel = new GitCodePreviewPanel({
 		theme: options.theme,
-		maxHeight: () => Math.max(1, Math.min(options.tui.terminal.rows - 2, Math.floor(options.tui.terminal.rows * 0.9))),
+		maxHeight: () => layout.maxHeight,
 		requestRender: () => { if (!closed) options.tui.requestRender(); },
 		onClose: close,
 		get path() { return group[index].path; },
@@ -445,7 +449,8 @@ export function showGitCodePreview(options: {
 		options.tui.requestRender();
 	}
 
-	handle = options.tui.showOverlay(panel, { anchor: "center", width: "96%", maxHeight: "90%", margin: 1 });
+	options.parent?.include(panel);
+	handle = options.tui.showOverlay(panel, layout);
 	void load();
 	return close;
 }

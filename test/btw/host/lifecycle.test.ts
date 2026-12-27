@@ -187,14 +187,15 @@ test("BTW host: a hidden editor slot and delayed callbacks never receive the wro
 	h.slot.addChild(h.editor);
 	h.tui.setFocus(h.editor);
 	h.frame();
-	assert.match(await h.settle(), /Question deferred/);
+	assert.doesNotMatch(await h.settle(), /Question deferred/);
+	assert.match(h.frame(), /ask 1/);
 	assert.ok(h.editor.focused);
 	h.button("btw");
 	assert.match(h.frame(), /waiting/);
 	assert.equal(api.captures(), 1);
 });
 
-test("BTW host: no local UI is a no-op; disabling restores Ask/List defaults", async t => {
+test("BTW host: no local UI is a no-op; unmounting leaves Ask/List usable", async t => {
 	const h = screen(t);
 	const api = transport();
 	const host = new BtwHost();

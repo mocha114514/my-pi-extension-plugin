@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
-import { canUsePanels, hasBtw, panelPress, sidePanelOpened } from "../shared/editor/ask-list.ts";
+import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import { canUsePopup, claimPopup, popupPress, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
 import type { ListState } from "./model.ts";
@@ -27,7 +27,7 @@ export function installListWidget(
 	let border: EditorBorderHandle | undefined;
 	let panel: ListPanel | undefined;
 	let overlay: OverlayHandle | undefined;
-	let releaseList: (() => void) | undefined;
+	let visit: PopupVisit | undefined;
 	let options: OverlayOptions | undefined;
 	let clickAnchor: EditorAnchor | undefined;
 	let disposed = false;
@@ -37,8 +37,8 @@ export function installListWidget(
 		overlay?.hide();
 		overlay = undefined;
 		options = undefined;
-		releaseList?.();
-		releaseList = undefined;
+		visit?.release();
+		visit = undefined;
 	};
 
 	const position = (): boolean => {
@@ -63,37 +63,39 @@ export function installListWidget(
 	};
 
 	const toggle = () => {
-		if (disposed || !tui || !panel || !canUsePanels(tui)) return;
+		if (disposed || !tui || !panel || !canUsePopup(tui)) return;
 		if (tui.mode !== "fullscreen") {
 			ctx.ui.notify(t("list.fullscreenRequired"), "warning");
 			return;
 		}
 		if (overlay) {
 			close();
+			// An explicit dismissal resets the list. Switching away preserves
+			// its reading position, but never reopens the window automatically.
+			panel.resetNavigation();
 			return;
 		}
-		// A switch between the three panels is a suspension, not a new visit.
-		if (!hasBtw(tui)) panel.resetNavigation();
 		options = { margin: 0, minWidth: 1, nonCapturing: true };
 		if (!position()) {
 			options = undefined;
 			ctx.ui.notify(t("list.noRoom"), "warning");
 			return;
 		}
-		releaseList = sidePanelOpened(tui, close);
 		const current = panel;
-		const visit = options;
+		const placement = options;
 		let press: (() => boolean) | undefined;
-		overlay = tui.showOverlay({
+		const surface: Component = {
 			render: width => current.render(width),
 			invalidate: () => current.invalidate(),
 			handleMouse(event) {
-				if (!tui || visit !== options || !canUsePanels(tui)) return { handled: true };
-				if (event.type === "press") press = panelPress(tui);
-				if (event.type === "click" && hasBtw(tui) && !press?.()) return { handled: true };
+				if (!tui || placement !== options || !canUsePopup(tui)) return { handled: true };
+				if (event.type === "press") press = popupPress(tui);
+				if (event.type === "click" && !press?.()) return { handled: true };
 				return current.handleMouse(event);
 			},
-		}, options);
+		};
+		visit = claimPopup(tui, surface, close);
+		overlay = tui.showOverlay(surface, options);
 	};
 
 	const onResize = () => {
@@ -120,6 +122,7 @@ export function installListWidget(
 		border = createEditorBorder(host, {
 			position: "right",
 			label: () => host.mode === "fullscreen" ? ctx.ui.theme.fg(overlay ? "accent" : "muted", "list") : "",
+			captureClick: () => popupPress(host),
 			onClick(event) {
 				clickAnchor = { row: event.screenY, col: event.screenX - event.x, width: event.width };
 				toggle();

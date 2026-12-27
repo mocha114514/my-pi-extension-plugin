@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { createEditorBorder, type EditorBorderHandle } from "../../shared/editor/border.ts";
+import { hasPopup, popupPress } from "../../shared/exclusive-popup.ts";
 import { createChristinaRosterHover } from "./roster-hover.ts";
 import type { ChristinaRosterRow } from "../roster/types.ts";
 
@@ -159,7 +160,7 @@ export function createChristinaBorderBadge(
 			hover = createChristinaRosterHover(renderer, {
 				label: LABEL_TEXT,
 				isActive: () => options.isActive(),
-				isPanelOpen: () => options.isPanelOpen(),
+				isPanelOpen: () => options.isPanelOpen() || hasPopup(host),
 				isCurrentRenderer: () => tui === host && host.valueOf() === renderer,
 				readRoster: () => options.readRoster(),
 				theme: () => ctx.ui.theme,
@@ -177,6 +178,7 @@ export function createChristinaBorderBadge(
 		const mountedBorder = createEditorBorder(host, {
 			position: "bottom-right",
 			label: renderLabel,
+			captureClick: () => popupPress(host),
 			onClick: () => {
 				if (!disposed) options.onClick();
 			},
