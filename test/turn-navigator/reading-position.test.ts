@@ -197,6 +197,134 @@ test("reflow returns to the wrapped text, not to the old screen row or the begin
 	assert.equal(f.paint()[0], away);
 });
 
+// Mount Pi's actual folded assistant as the last reply. Only the test oracle
+// inspects the painted transcript for the expected absolute row.
+async function foldedReply(t: TestContext, answer: string, work?: string) {
+	const { viewport } = await setup(t);
+	const { AssistantMessageComponent } = await import("@earendil-works/pi-coding-agent");
+	const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+	const { stripTerminalSequences } = await import("@earendil-works/pi-tui");
+	const { installActivityComponents } = await import("../../mpep/turn-fold/view/activity-components.ts");
+	const state = await import("../../mpep/turn-fold/state/turn-manager.ts");
+	const f = viewport();
+	const dispose = installActivityComponents();
+	t.after(() => {
+		dispose();
+		state.resetTurnState();
+	});
+	const message = fauxAssistantMessage([
+		...(work ? [{ type: "text" as const, text: work }] : []),
+		{ type: "thinking", thinking: "sample activity" },
+		{ type: "text", text: answer },
+	]);
+	function replay() {
+		state.syncFromSessionHistory([{ type: "message", message }]);
+		f.chat.removeChild(f.chat.children.at(-1)!);
+		const reply = new AssistantMessageComponent(message);
+		f.chat.addChild(reply);
+		f.paint();
+		return reply;
+	}
+	const reply = replay();
+	function rows(label: string) {
+		const lines: string[] = Reflect.get(f.document, "childLines").joined;
+		return lines.flatMap((line, index) => stripTerminalSequences(line).includes(label) ? [index] : []);
+	}
+	function leave(row: number) {
+		f.transcript.scrollTo(row);
+		f.paint();
+		assert.equal(f.transcript.scrollTop, row);
+		f.click(f.row("─"));
+		f.paint();
+		assert.ok(f.transcript.scrollTop < row);
+		return f.transcript.scrollTop;
+	}
+	function expand(value: boolean) {
+		state.setAllGlobalExpanded(value);
+		f.paint();
+	}
+	return { ...f, message, reply, replay, rows, leave, expand, swap: () => f.click(0, true) };
+}
+
+test("Ctrl-click follows the same final answer through process expansion and collapse", async t => {
+	const paragraphs = Array.from({ length: 45 }, (_, i) => "B" + i + " - sample paragraph");
+	const f = await foldedReply(t, paragraphs.join("\n\n"));
+	const [before] = f.rows("B29");
+	const away = f.leave(before);
+	f.expand(true);
+	const [after] = f.rows("B29");
+	assert.ok(after > before);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, after);
+	assert.match(f.paint()[0], /B29/);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, away);
+	f.expand(false);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, before);
+});
+
+test("identical process and answer paragraphs cannot steal one another's return", async t => {
+	const repeated = Array<string>(45).fill("same paragraph").join("\n\n");
+	const f = await foldedReply(t, repeated, repeated);
+	f.leave(f.rows("same paragraph")[29]);
+	f.expand(true);
+	const both = f.rows("same paragraph");
+	assert.equal(both.length, 90);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, both[45 + 29]);
+
+	// In the other direction the original process text no longer exists on screen.
+	const away = f.leave(both[29]);
+	f.expand(false);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, away);
+	f.expand(true);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, away);
+});
+
+test("width reflow uses the offset inside the answer, not the expanded assistant", async t => {
+	const words = Array.from({ length: 420 }, (_, i) => "token" + String(i).padStart(3, "0"));
+	const f = await foldedReply(t, words.join(" "));
+	const [top] = f.rows("token210");
+	f.transcript.scrollTo(top);
+	const word = f.paint()[0].match(/token\d+/)?.[0];
+	assert.ok(word);
+	f.leave(top);
+	f.terminal.columns = 38;
+	f.expand(true);
+	f.swap();
+	assert.ok(f.paint()[0].includes(word));
+});
+
+test("a rewritten slice cannot return to identical text inserted before the original", async t => {
+	const answer = "same paragraph\n\n".repeat(45);
+	const f = await foldedReply(t, answer);
+	const away = f.leave(f.rows("same paragraph")[29]);
+	// Pi can reuse the Markdown instance when it replaces the contents of a slot.
+	f.reply.updateContent({
+		...f.message,
+		content: [f.message.content[0], { type: "text", text: "same paragraph\n\n" + answer }],
+	});
+	f.paint();
+	assert.equal(f.rows("same paragraph").length, 46);
+	f.swap();
+	assert.equal(f.transcript.scrollTop, away);
+});
+
+for (const change of ["slot replacement", "history rebuild"] as const) {
+	test("identical folded reply loses its return after " + change, async t => {
+		const f = await foldedReply(t, "repeated answer\n\n".repeat(45));
+		const away = f.leave(f.rows("repeated answer")[29]);
+		if (change === "history rebuild") f.replay();
+		else f.reply.setOutputPad(2); // Same assistant; Pi creates new Markdown slots.
+		f.paint();
+		f.swap();
+		assert.equal(f.transcript.scrollTop, away);
+	});
+}
+
 test("removing the anchored component clears the return even if identical messages occupy its path", async t => {
 	const { viewport } = await setup(t);
 	const { Text } = await import("@earendil-works/pi-tui");
