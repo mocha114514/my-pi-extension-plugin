@@ -56,12 +56,30 @@ function orientedSar(value: string | undefined, rotation: number): number | unde
 	return rotation % 180 === 0 ? width / height : height / width;
 }
 
+// Scale ffprobe's fixed-point text before converting to a number. Never round
+// a finer timestamp onto the microsecond clock or assume an unsafe integer is exact.
+function probeMicros(value: string | undefined): number {
+	if (typeof value !== "string" || !/^-?\d+(?:\.\d{1,6})?$/.test(value)) return NaN;
+	const ticks = Number(`${value}e6`);
+	return Number.isSafeInteger(ticks) ? ticks : NaN;
+}
+
+function streamEnd(stream: Stream, origin = "0"): number {
+	if (stream.codec_type === "audio") {
+		// Keep both operations exact until the final conversion to playback seconds.
+		const delay = probeMicros(stream.start_time) - probeMicros(origin);
+		const length = probeMicros(stream.duration);
+		const end = delay + length;
+		if (delay > 0 && length > 0 && Number.isSafeInteger(end)) return end / 1e6;
+	}
+	const start = Number(stream.start_time);
+	const offset = Number.isFinite(start) ? start - (Number(origin) || 0) : 0;
+	return offset + Number(stream.duration);
+}
+
 function durationOf(format: ProbeOutput["format"], streams: Stream[]): number {
 	const origin = Number(format?.start_time) || 0;
-	const ends = streams.map((stream) => {
-		const start = Number(stream.start_time);
-		return (Number.isFinite(start) ? start - origin : 0) + Number(stream.duration);
-	});
+	const ends = streams.map(stream => streamEnd(stream, format?.start_time));
 	// Track durations are lengths. Keep any delay relative to the container,
 	// not its absolute start (which may be large, negative, or unrelated to FPS).
 	if (ends.every((end) => end > 0 && validSeconds(end))) return Math.max(...ends);
@@ -79,7 +97,7 @@ function audioEnd(format: ProbeOutput["format"], stream: Stream, durationSeconds
 	if (![origin, stream.start_time, stream.duration].every(value => typeof value === "string" && value.trim())) return;
 	const start = Number(stream.start_time) - Number(origin);
 	const length = Number(stream.duration);
-	const end = start + length;
+	const end = streamEnd(stream, origin);
 	if (validSeconds(start) && length > 0 && end > start && end <= durationSeconds) return end;
 }
 
