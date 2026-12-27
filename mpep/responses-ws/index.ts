@@ -5,6 +5,7 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { onResponsesSession } from "../shared/responses-owner.ts";
 import { loadWsRules, type WsRules } from "./config.ts";
+import { WsCooldown } from "./cooldown.ts";
 import { createWsFetch } from "./fetch-adapter.ts";
 import { installResponsesOverlay, type Installation } from "./provider-overlay.ts";
 import { bindRetryRoutes } from "./retry-route.ts";
@@ -37,6 +38,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
         const file = manager.getSessionFile();
         const header = manager.getHeader();
         const pool = new ResponsesWsPool();
+        const cooldown = new WsCooldown();
         const overlays = new Map<string, Extract<Installation, { status: "installed" }>>();
         const warnings = new Map<string, string>();
         let active = true;
@@ -79,6 +81,9 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                 : hookAbort.signal;
             const onResponse = options?.onResponse;
             const run = options?.onPayload && !options.disableContinuation ? options.signal : undefined;
+            const retry = run && options ? retries.prepare(
+                manager, model, options, current, ctx.mode === "tui" || ctx.mode === "rpc" ? cooldown : undefined,
+            ) : undefined;
             return {
                 ...options,
                 // Release an unread lease on hook failure without treating it as a caller abort.
@@ -101,7 +106,7 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                 }, options?.fetch, () => {
                     if (!header || !run || run !== ctx.signal) return;
                     return { registry, manager, header, model, signal: run, current };
-                }, run && options ? retries.prepare(manager, model, options, current) : undefined),
+                }, retry),
             } as Options;
         };
 

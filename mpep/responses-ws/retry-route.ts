@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Api, Model, StreamOptions } from "@earendil-works/pi-ai";
 import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CooldownAttempt, WsCooldown } from "./cooldown.ts";
 
 interface Chain {
     key: string;
@@ -9,6 +10,7 @@ interface Chain {
 
 interface Turn {
     signal: AbortSignal;
+    attempt?: CooldownAttempt;
     incoming?: { edit: string; chain: Chain };
     parent?: string | null;
     chain?: Chain;
@@ -17,6 +19,7 @@ interface Turn {
 export interface RetryRoute {
     begin(request: Request, body: string | undefined): {
         sse: boolean;
+        cooldown?: CooldownAttempt;
         interrupted(): void;
     } | undefined;
 }
@@ -28,6 +31,7 @@ export function bindRetryRoutes(pi: ExtensionAPI) {
     let pending: { failed: string; chain: Chain } | undefined;
 
     function reset() {
+        active?.attempt?.release();
         active = undefined;
         pending = undefined;
     }
@@ -55,6 +59,15 @@ export function bindRetryRoutes(pi: ExtensionAPI) {
         }
     });
 
+    // message_end precedes tool execution. A terminal frame alone is not
+    // enough: parsing, cancellation or a later provider error can still fail.
+    pi.on("message_end", ({ message }, ctx) => {
+        const turn = active;
+        if (!turn?.attempt || turn.signal.aborted || turn.signal !== ctx.signal) return;
+        if (message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "toolUse") &&
+            message.rawStopReason === "completed" && message.responseId) turn.attempt.confirm(message.responseId);
+    });
+
     pi.on("turn_end", (event, ctx) => {
         const turn = active;
         reset();
@@ -71,6 +84,7 @@ export function bindRetryRoutes(pi: ExtensionAPI) {
         model: Model<Api>,
         options: StreamOptions,
         current: () => boolean,
+        cooldown?: WsCooldown,
     ): RetryRoute | undefined {
         const turn = active;
         if (!turn || turn.signal !== options.signal || turn.signal.aborted || !current()) return;
@@ -85,6 +99,8 @@ export function bindRetryRoutes(pi: ExtensionAPI) {
                 // Consume the carried state once. A failed preparation or a different
                 // WS failure must not carry a previous interruption into another turn.
                 const prior = turn.incoming?.edit === parent ? turn.incoming.chain : turn.chain;
+                turn.attempt?.release();
+                turn.attempt = undefined;
                 turn.incoming = undefined;
                 turn.chain = undefined;
                 if (!body || manager.getLeafId() !== parent) return;
@@ -96,11 +112,23 @@ export function bindRetryRoutes(pi: ExtensionAPI) {
                     .update(body)
                     .digest("hex");
                 const chain = prior && prior.key === identity() ? prior : undefined;
-                if (chain?.wsRemaining === 0) turn.chain = chain;
+                const switched = chain?.wsRemaining === 0;
+                if (switched) turn.chain = chain;
+                let attempt: CooldownAttempt | undefined;
+                try {
+                    attempt = cooldown?.begin(model.provider, model.id, request.url, switched);
+                } catch { /* Missing cooldown evidence must not turn a WS create into a fallback. */ }
+                turn.attempt = attempt;
                 return {
-                    sse: chain?.wsRemaining === 0,
+                    sse: switched || !!attempt?.sse,
+                    cooldown: attempt,
                     interrupted() {
                         if (turn !== active || turn.signal.aborted || !current()) return;
+                        if (attempt?.probe) {
+                            attempt.unavailable();
+                            turn.chain = { key: identity(), wsRemaining: 0 };
+                            return;
+                        }
                         if (chain) {
                             turn.chain = { key: chain.key, wsRemaining: chain.wsRemaining - 1 };
                             return;

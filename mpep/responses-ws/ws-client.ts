@@ -23,7 +23,7 @@ import type WebSocket from "ws";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 import { wireDigest } from "../shared/responses-observation.ts";
 import { WsHeartbeat, type HeartbeatOptions } from "./heartbeat.ts";
-import type { ResponsesStreamMessage } from "openai/resources/responses/internal-base";
+import { WebSocketError, type ResponsesStreamMessage } from "openai/resources/responses/internal-base";
 import {
 	ResponsesWS,
 	type ResponsesWSClientOptions,
@@ -137,6 +137,9 @@ export class ResponsesWsError extends Error {
 
 /** Only local lease checks before SDK handoff can prove a create was never sent. */
 export class WsNotSentError extends ResponsesWsError {}
+
+/** Unlike a generic upgrade failure, a known transport fault can inform routing. */
+export class WsConnectFault extends ResponsesWsError {}
 
 type PlatformSocket = WebSocket;
 
@@ -522,7 +525,7 @@ export class ResponsesWsPool {
 					throw new ResponsesWsError("Responses WebSocket pool is disposed.");
 				}
 				if (winner.kind === "timeout") {
-					throw new ResponsesWsError("Responses WebSocket connection timed out.");
+					throw new WsConnectFault("Responses WebSocket connection timed out.");
 				}
 				if (winner.kind === "fail") {
 					throw asConnectionError(winner.error, entry.secrets);
@@ -1055,6 +1058,25 @@ function redactErrorObject(error: unknown, secrets: readonly string[]): void {
 	}
 }
 
+const NETWORK_CODES = new Set([
+	"ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN",
+]);
+
+// SDK 6 wraps physical socket errors as causes. Protocol errors, HTTP
+// rejections and ws's text-only upgrade errors are not network evidence.
+function isConnectFault(error: unknown): boolean {
+	try {
+		if (error instanceof WebSocketError) {
+			if (error.error) return false;
+			error = error.cause;
+		}
+		if (!(error instanceof Error) || "status" in error || "statusCode" in error || "response" in error) return false;
+		return "code" in error && typeof error.code === "string" && NETWORK_CODES.has(error.code);
+	} catch {
+		return false;
+	}
+}
+
 function asConnectionError(error: unknown, secrets: readonly string[]): ResponsesWsError {
 	if (error instanceof ResponsesWsError) {
 		return error;
@@ -1062,10 +1084,8 @@ function asConnectionError(error: unknown, secrets: readonly string[]): Response
 	redactErrorObject(error, secrets);
 	const raw = error instanceof Error ? error.message : "";
 	const cleaned = redact(raw, secrets).trim();
-	if (!cleaned) {
-		return new ResponsesWsError("Responses WebSocket connection failed.");
-	}
-	return new ResponsesWsError(`Responses WebSocket connection failed: ${cleaned}`);
+	const message = cleaned ? `Responses WebSocket connection failed: ${cleaned}` : "Responses WebSocket connection failed.";
+	return isConnectFault(error) ? new WsConnectFault(message) : new ResponsesWsError(message);
 }
 
 function platformSocket(socket: ResponsesWS): PlatformSocket | undefined {

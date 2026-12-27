@@ -35,7 +35,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
     const context: WsRequestContext = {
         provider: model.provider, sessionId: "fixture", signal: owner.signal, env: { no_proxy: "*" },
     };
-    const transport = { autoOpen: true, sockets: [] as Socket[], onSend: () => {} };
+    const transport = { autoOpen: true, sockets: [] as Socket[], onSend: () => {}, disconnectCode: 1006 };
 
     class Socket extends EventEmitter {
         readonly platformSocket = this;
@@ -53,7 +53,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
             counts.sends++;
             transport.onSend();
             for (const frame of frames) {
-                if (frame === disconnect) return this.close(1006);
+                if (frame === disconnect) return this.close(transport.disconnectCode);
                 this.emit("message", JSON.stringify(frame), false);
             }
         }
@@ -61,7 +61,7 @@ async function fixture(t: TestContext, ...frames: (object | typeof disconnect)[]
         close(code = 1000) {
             if (this.readyState === 3) return;
             this.readyState = 3;
-            this.emit("close", code, "");
+            this.emit("close", code, code === 1013 ? "no available account" : "");
         }
 
         terminate() { this.close(1006); }
@@ -332,14 +332,14 @@ for (const [mode, fault, agent, providerRetries, turns, path] of [
     ["rpc", "disconnect", false, 1, 1, "WS"],
     ["tui", "ping then disconnect", 1, 0, 2, "WS"],
     ["tui", "transient", undefined, 0, 2, "WW"],
-    ["tui", "disconnect", undefined, 0, 4, "WWSS"],
+    ["tui", "close 1013", undefined, 0, 4, "WWSS"],
     ["rpc", "disconnect", 4, 0, 5, "WWWSS"],
     ["rpc", "disconnect", 2, 1, 3, "WWWSSS"],
     ["tui", "disconnect", 1, 2, 2, "WWWSSS"],
     ["rpc", "lost SSE", undefined, 0, 3, "WWS"],
     ["rpc", "new identity", 1, 0, 2, "WW"],
     ["rpc", "split branch", 1, 0, 2, "WW"],
-    ["tui", "tool continuation", 1, 0, 3, "WSW"],
+    ["tui", "tool continuation", 1, 0, 3, "WSS"],
     ["rpc", "weekly limit", 1, 0, 2, "WW"],
     ["tui", "SDK timeout", 1, 0, 2, "WW"],
     ["rpc", "ping then SDK timeout", 1, 0, 2, "WW"],
@@ -374,7 +374,7 @@ for (const [mode, fault, agent, providerRetries, turns, path] of [
             assert.equal(await post.text(), currentPost);
             verifiedPosts++;
             const events: object[] = [created];
-            if (fault === "tool continuation") {
+            if (fault === "tool continuation" && !executions) {
                 events.push(
                     { type: "response.output_item.added", output_index: 0, item: tool },
                     { type: "response.output_item.done", output_index: 0, item: tool },
@@ -474,6 +474,7 @@ for (const [mode, fault, agent, providerRetries, turns, path] of [
             syncBuiltinESMExports();
         }
         const f = await fixture(t);
+        if (fault === "close 1013") f.transport.disconnectCode = 1013;
         f.transport.onSend = () => { exits.push("W"); };
         if (fault.startsWith("ping")) f.frames.push({ type: "ping" });
         if (fault === "ping then acceptance") f.frames.push(created);
@@ -536,10 +537,11 @@ for (const [mode, fault, agent, providerRetries, turns, path] of [
             assert.equal(receipts[finalHttp].confirmed?.transport, firstOnAdapter ? "http" : undefined);
         }
         if (path === "WWSS") {
-            // A new user task, even with the same text, gets its own WS budget.
+            // A proven HTTP result persists across user tasks, independent of the retry chain.
             f.frames.splice(0, f.frames.length, completed);
             await prompt();
-            assert.equal(exits.join(""), "WWSSW");
+            assert.equal(exits.join(""), "WWSSS");
+            assert.equal(receipts.at(-1)?.confirmed?.transport, "http");
             assert.equal(outcomes.at(-1), "stop");
         }
     });

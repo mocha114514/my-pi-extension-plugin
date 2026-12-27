@@ -1,3 +1,4 @@
+import type { CooldownAttempt } from "./cooldown.ts";
 import { recordCreated, type ResponsesReceipt } from "../shared/responses-observation.ts";
 import { ResponsesWsError } from "./ws-client.ts";
 
@@ -22,7 +23,10 @@ export function acceptedInterruption(): ResponsesWsError {
  * Keep at most the unfinished record, not a second copy of the response stream.
  */
 class FallbackProgress {
-	constructor(private readonly receipt?: ResponsesReceipt) {}
+	constructor(
+		private readonly receipt?: ResponsesReceipt,
+		private readonly cooling?: CooldownAttempt,
+	) {}
 
 	accepted = false;
 	terminal = false;
@@ -56,6 +60,7 @@ class FallbackProgress {
 				}
 				this.accepted = true;
 				this.terminal = TERMINAL_EVENTS.has(event.type);
+				if (this.terminal) this.cooling?.terminal("http", event);
 			}
 		} catch {
 			// Invalid JSON is for the SDK to diagnose, never evidence of acceptance.
@@ -101,10 +106,18 @@ export function guardFallback(
 	signal: AbortSignal | undefined,
 	onAccepted: () => void,
 	receipt?: ResponsesReceipt,
+	cooling?: CooldownAttempt,
 ): Response {
 	if (!response.ok || !response.body) return response;
 	const reader = response.body.getReader();
-	const progress = new FallbackProgress(receipt);
+	// A missing or opaque media type disables only cooldown evidence, never the guard.
+	let sse = false;
+	if (cooling) {
+		try {
+			sse = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "text/event-stream";
+		} catch { /* A custom fetch may not expose ordinary Headers. */ }
+	}
+	const progress = new FallbackProgress(receipt, sse ? cooling : undefined);
 	const body = new ReadableStream<Uint8Array>({
 		async pull(controller) {
 			let chunk: Awaited<ReturnType<typeof reader.read>>;

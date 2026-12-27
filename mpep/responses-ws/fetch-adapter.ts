@@ -6,11 +6,13 @@
 import { isProxy } from "node:util/types";
 import type { FetchFunction } from "@earendil-works/pi-ai";
 import { claimResponsesAttempt, recordCreated, type ResponsesOrigin, type ResponsesReceipt } from "../shared/responses-observation.ts";
+import type { CooldownAttempt } from "./cooldown.ts";
 import type { RetryRoute } from "./retry-route.ts";
 import { acceptedInterruption, guardFallback, isResponseEvent, TERMINAL_EVENTS } from "./response-lifecycle.ts";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	ResponsesWsError,
+	WsConnectFault,
 	WsNotSentError,
 	type ResponsesWsPool,
 	type ResponsesStreamMessage,
@@ -40,10 +42,12 @@ export function createWsFetch(
 	let firstPost = true;
 	let httpRoute: FetchFunction | undefined;
 	let accepted = false;
-	const fallback = async (input: Parameters<FetchFunction>[0], init?: RequestInit, receipt?: ResponsesReceipt) => {
+	const fallback = async (
+		input: Parameters<FetchFunction>[0], init?: RequestInit, receipt?: ResponsesReceipt, cooling?: CooldownAttempt,
+	) => {
 		const response = await httpFetch(input, init);
 		const signal = linkSignals([context.signal, init?.signal ?? (input instanceof Request ? input.signal : undefined)]);
-		return guardFallback(response, signal, () => { accepted = true; }, receipt);
+		return guardFallback(response, signal, () => { accepted = true; }, receipt, cooling);
 	};
 	const adapter: FetchFunction = async (input, init) => {
 		// Acknowledgement on either transport commits this logical create. HTTP
@@ -70,9 +74,10 @@ export function createWsFetch(
 			eligible = true;
 			if (stop?.aborted) throw abortedError(stop);
 			route = retry?.begin(request, serialized);
+			const cooling = route?.cooldown;
 			// This is a new invocation by Pi. Let its original HTTP failure reach
 			// Pi directly; never catch it here and issue a second POST.
-			if (route?.sse) return fallback(request, { signal: stop }, httpReceipt);
+			if (route?.sse) return fallback(request, { signal: stop }, httpReceipt, cooling);
 			lease = await pool.acquire(new URL(request.url), request.headers, context, stop);
 			if (stop?.aborted) throw abortedError(stop);
 
@@ -94,7 +99,7 @@ export function createWsFetch(
 			if (receipt && write?.digest && first.type === "response.created" && write.received.has(first)) {
 				recordCreated(receipt, first.response?.id, { transport: "websocket", written: write.digest });
 			}
-			return streamWsResponse(lease, stop, idleMs, first);
+			return streamWsResponse(lease, stop, idleMs, first, cooling);
 		} catch (error) {
 			const rejection = error instanceof WsProviderRejection && lease ? redactLeaseError(lease, error) : undefined;
 			lease?.release(false, !rejection && lease.interrupted.aborted && !stop?.aborted);
@@ -105,13 +110,15 @@ export function createWsFetch(
 			// Count it for Pi's next call, never replay this ambiguous write.
 			if (lease && error instanceof WsReconnect) route?.interrupted();
 			if (lease && !(error instanceof WsNotSentError)) throw redactLeaseError(lease, error);
+			const cooling = route?.cooldown;
+			if (error instanceof WsConnectFault || error instanceof WsNotSentError) cooling?.unavailable();
 			// Unsupported requests were never WS creates. Do not observe their
 			// HTTP bodies. A real fallback keeps its guard across SDK retries.
-			httpRoute = eligible ? fallback : httpFetch;
+			httpRoute = eligible ? (next, options) => fallback(next, options, undefined, cooling) : httpFetch;
 			// Only the first proven pre-send fallback forwards this exact Request.
 			// A retry, an arbitrary delegate or an unsupported create has no witness.
 			if (eligible && httpReceipt) {
-				return fallback(request, { signal: stop }, httpReceipt);
+				return fallback(request, { signal: stop }, httpReceipt, cooling);
 			}
 			return httpRoute(request, { signal: stop });
 		}
@@ -124,6 +131,7 @@ function streamWsResponse(
 	stop: AbortSignal | undefined,
 	idleMs: number,
 	first: ResponseMessage,
+	cooling?: CooldownAttempt,
 ): Response {
 	let buffered: ResponseMessage | undefined = first;
 	let finished = false;
@@ -160,6 +168,7 @@ function streamWsResponse(
 				// Never start a second transport after exposing any WS output to Pi.
 				streamController.enqueue(encoder.encode(sseFrame(message, lease)));
 				if (TERMINAL_EVENTS.has(message.type)) {
+					if (cooling?.probe) cooling.terminal("websocket", message);
 					finish(true, undefined, lease.interrupted.aborted);
 					streamController.close();
 				}
