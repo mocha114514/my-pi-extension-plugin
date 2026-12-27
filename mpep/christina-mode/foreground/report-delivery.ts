@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import {
 	AgentSession, type CustomMessageEntry, type ExtensionContext, type SessionEntry, type SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { probeAgentSession } from "../../shared/agent-session.ts";
 import { wrapMethod } from "../../shared/method-wrappers.ts";
 import { formatWakeupBatchJson, type ChristinaNoticeEvent } from "../protocol.ts";
 import type { DeliveryProof } from "../storage/report-handoff.ts";
@@ -18,27 +19,6 @@ type Batch = {
 	receipts: Map<ChristinaNoticeEvent, Receipt>;
 	message?: { content: unknown };
 };
-
-// Pi 1.11's text counters omit custom steers and settled actions. Resolve
-// only the session behind this context, as in the runner lifecycle probe.
-// Forward the original getter unchanged and restore it before any yield.
-function sessionFor(ctx: ExtensionContext, proto: object): AgentSession | undefined {
-	const descriptor = Object.getOwnPropertyDescriptor(proto, "isIdle");
-	const read = descriptor?.get;
-	if (!descriptor?.configurable || !read) return;
-	const manager = ctx.sessionManager;
-	let session: AgentSession | undefined;
-	Object.defineProperty(proto, "isIdle", {
-		...descriptor,
-		get(this: AgentSession) {
-			if (this.sessionManager === manager) session = this;
-			return read.call(this);
-		},
-	});
-	try { ctx.isIdle(); }
-	finally { Object.defineProperty(proto, "isIdle", descriptor); }
-	return session;
-}
 
 function digest(id: string, entry: CustomMessageEntry): string {
 	return createHash("sha256").update(JSON.stringify([
@@ -83,9 +63,9 @@ export class ReportDelivery {
 			Object.setPrototypeOf(delivery, ReportDelivery.prototype);
 		}
 		// A bundled CLI can own a different SDK class from the extension.
-		delivery.session = sessionFor(ctx, AgentSession.prototype);
+		delivery.session = probeAgentSession(ctx, AgentSession.prototype);
 		if (!delivery.session) {
-			try { delivery.session = sessionFor(ctx, createRequire(cli)("./index.js").AgentSession.prototype); }
+			try { delivery.session = probeAgentSession(ctx, createRequire(cli)("./index.js").AgentSession.prototype); }
 			catch { /* An unavailable witness is not evidence of a cleared ticket. */ }
 		}
 	}

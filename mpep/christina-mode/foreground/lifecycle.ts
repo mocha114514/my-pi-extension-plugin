@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { AgentSession, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { probeAgentSession } from "../../shared/agent-session.ts";
 import { registerSigintCleanup } from "../../shared/sigint.ts";
 import { ReportInbox } from "../storage/report-handoff.ts";
 import { FleetSession } from "./fleet-session.ts";
@@ -104,27 +105,11 @@ export function matchesForeground(owner: ForegroundOwner, manager: ForegroundOwn
 /** Resolve the exact SDK session as in ReportDelivery. The value of isIdle
  * is irrelevant. The synchronous getter is restored before any callback. */
 function originSession(ctx: ExtensionContext): AgentSession | undefined {
-	function probe(proto: object) {
-		const descriptor = Object.getOwnPropertyDescriptor(proto, "isIdle");
-		const read = descriptor?.get;
-		if (!descriptor?.configurable || !read) return;
-		let found: AgentSession | undefined;
-		Object.defineProperty(proto, "isIdle", {
-			...descriptor,
-			get(this: AgentSession) {
-				if (this.sessionManager === ctx.sessionManager) found = this;
-				return read.call(this);
-			},
-		});
-		try { ctx.isIdle(); }
-		finally { Object.defineProperty(proto, "isIdle", descriptor); }
-		return found;
-	}
 	try {
-		const session = probe(AgentSession.prototype);
+		const session = probeAgentSession(ctx);
 		if (session) return session;
 		const cli = inspectPiRuntime().activeCli;
-		if (cli?.bundle) return probe(createRequire(cli.file)("./index.js").AgentSession.prototype);
+		if (cli?.bundle) return probeAgentSession(ctx, createRequire(cli.file)("./index.js").AgentSession.prototype);
 	} catch { /* No origin without an exact runner witness. */ }
 }
 

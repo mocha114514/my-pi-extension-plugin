@@ -52,6 +52,7 @@
       "./tips/index.ts",
       "./christina-mode/index.ts",
       "./btw/index.ts",
+      "./continue/index.ts",
       "./delete-guard/index.ts"
     ],
     "themes": [

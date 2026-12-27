@@ -26,20 +26,23 @@ async function checkFactories() {
 	const bundle = join(repo, "mpep");
 	assert.deepEqual(paths, [bundle]);
 	const expected = manifest(bundle).pi.extensions.map(entry => realpathSync(resolve(bundle, entry)));
-	assert.equal(expected.length, 28);
-	const btw = realpathSync(join(bundle, "btw/index.ts"));
-	assert.equal(expected.filter(path => path !== btw).length, 27, "Keep every original extension");
+	assert.equal(expected.length, 29);
 	const registry = JSON.parse(readFileSync(join(bundle, "manager/registry.json"), "utf8"));
-	assert.equal(registry.length, 25);
-	assert.equal(new Set(registry.map(item => item.id)).size, 25);
-	const item = registry.find(item => item.id === "btw");
-	assert.equal(item?.enabled, true);
-	assert.equal(realpathSync(resolve(bundle, item.path)), btw);
+	assert.equal(registry.length, 26);
+	assert.equal(new Set(registry.map(item => item.id)).size, registry.length);
+	for (const id of ["btw", "continue"]) {
+		const path = realpathSync(join(bundle, id, "index.ts"));
+		const item = registry.find(item => item.id === id);
+		assert.equal(item?.enabled, true);
+		assert.equal(realpathSync(resolve(bundle, item.path)), path);
+		assert.ok(expected.includes(path));
+	}
 	assert.equal(new Set(expected).size, expected.length, "Duplicate manifest entry");
 
 	const { extensions, errors } = await pi.discoverAndLoadExtensions(paths, cwd, agentDir);
 	assert.deepEqual(errors, []);
 	assert.deepEqual(extensions.map(ext => realpathSync(ext.resolvedPath)), expected);
+	assert.equal(extensions.filter(ext => ext.commands.has("m-continue")).length, 1);
 	for (const ext of extensions) {
 		assert.ok(ext.handlers.size || ext.commands.size || ext.tools.size, `Inactive factory: ${ext.path}`);
 	}

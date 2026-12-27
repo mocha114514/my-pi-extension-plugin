@@ -14,6 +14,7 @@ const builtinIds = [
 	"list",
 	"ask",
 	"btw",
+	"continue",
 	"delete-guard",
 	"statusline",
 	"tps",

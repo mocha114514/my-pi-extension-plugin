@@ -63,6 +63,13 @@
     "enabled": true
   },
   {
+    "id": "continue",
+    "name": "继续任务 (/m-continue)",
+    "path": "./continue/index.ts",
+    "desc": "报错或手动中断后，沿用当前上下文继续，不添加新消息",
+    "enabled": true
+  },
+  {
     "id": "delete-guard",
     "name": "删除操作审批",
     "path": "./delete-guard/index.ts",
