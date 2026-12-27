@@ -11,13 +11,29 @@ export interface MediaAccess {
 
 export type NativeVideoPolicy = (model: PhysicalModel) => boolean;
 
-// Pi can import the two plugins with different module caches. Only the native
-// policy crosses that boundary; call grants and audio stay with their owner.
+// Pi loads these plugins in separate module graphs. Share only policy and
+// declaration queries; call grants and audio stay with their owner.
+type DeclarationMode = (manager: object, model: PhysicalModel) => MediaMode | undefined;
 const key = Symbol.for("mpep.media.native-video-policy.v1");
+const declarationKey = Symbol.for("mpep.media.declaration-mode.v1");
 const shared = globalThis as typeof globalThis & {
 	[key]?: WeakMap<ModelRegistry, { policy: NativeVideoPolicy }>;
+	[declarationKey]?: WeakMap<ModelRegistry, DeclarationMode>;
 };
 const policies = shared[key] ??= new WeakMap();
+const declarations = shared[declarationKey] ??= new WeakMap();
+
+export function registerMediaDeclaration(registry: ModelRegistry, read: DeclarationMode): () => void {
+	declarations.set(registry, read);
+	return () => {
+		if (declarations.get(registry) === read) declarations.delete(registry);
+	};
+}
+
+/** A missing binding is not evidence of an audio-disabled model. */
+export function mediaDeclarationMode(registry: ModelRegistry, manager: object, model: PhysicalModel): MediaMode | undefined {
+	return declarations.get(registry)?.(manager, model);
+}
 
 /** Publish priority, not bridge readiness: a failed native bridge must not grant generic video access. */
 export function registerNativeVideoPolicy(registry: ModelRegistry, policy: NativeVideoPolicy): () => void {

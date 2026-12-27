@@ -1,6 +1,8 @@
 import type { StreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { usesNativeVideo, type MediaAccess, type MediaMode, type PhysicalModel } from "../../shared/media/access.ts";
+import {
+	registerMediaDeclaration, usesNativeVideo, type MediaAccess, type MediaMode, type PhysicalModel,
+} from "../../shared/media/access.ts";
 import { getAudioAdapter } from "../adapters/index.ts";
 import type { MediaRules } from "../config.ts";
 import { isolateMedia, mediaExposure, mediaName, projectMedia, type Exposure } from "./projection.ts";
@@ -62,13 +64,28 @@ export function installMediaPermissions(pi: ExtensionAPI) {
 	// A new context supersedes only its own signal's snapshot, never a sibling's.
 	const requests = new Map<AbortSignal | undefined, Request>();
 	const active = () => pi.getActiveTools().includes(mediaName);
+	let unpublish: (() => void) | undefined;
 	const clear = () => {
+		unpublish?.();
+		unpublish = undefined;
 		requests.clear();
 		session = undefined;
 	};
 	const bind = (owner: Session) => {
 		clear();
 		session = owner;
+
+		// Read the same live rules as project(), including any installed revocation.
+		// A declaration query neither creates a request nor grants a tool call.
+		const { manager, registry, rules, id } = owner;
+		const header = manager.getHeader?.();
+		if (!header || !owner.canRoute) return;
+		const file = manager.getSessionFile();
+		unpublish = registerMediaDeclaration(registry, (current, model) => {
+			if (current !== manager || manager.getHeader() !== header || manager.getSessionId() !== id ||
+				manager.getSessionFile() !== file || model.api === "pi-virtual" || !active()) return;
+			return mediaMode(registry, rules, model);
+		});
 	};
 	function owns(ctx: ExtensionContext): boolean {
 		return !!session && ctx.sessionManager === session.manager && session.registry === ctx.modelRegistry &&

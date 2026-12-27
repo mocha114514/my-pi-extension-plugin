@@ -13,7 +13,7 @@ import { resolve as resolveImport } from "import-meta-resolve";
 import { createMediaTool, getMediaDeclaration } from "../../media-reader/tool/definition.ts";
 import { verifiedCitationSource, type MpepWebSearchTextContent } from "../../responses-openai-hosted-tools/citations.ts";
 import { isCommittedCitation } from "../../shared/citation-source.ts";
-import { usesNativeVideo } from "../../shared/media/access.ts";
+import { mediaDeclarationMode, usesNativeVideo } from "../../shared/media/access.ts";
 import { responsesSource } from "../responses-source.ts";
 import { copyData, fingerprint, omittedReply, project, requireEvidence, type Projection } from "./transcript.ts";
 
@@ -487,12 +487,14 @@ export function inspectBranch(scope: SnapshotScope, branch: Branch) {
     if (grammar && view.messages.filter(message => message.role === "system").length === 1) {
         requireEvidence(isDeepStrictEqual(declared.map(tool => tool.name), [...active]));
     }
-    if (changed || grammar || declared.some(tool => tool.name === "codemode")) {
-        checkCodemode(scope, active, catalog, declared, view);
-    }
-    const digest = fingerprint({ sources, origins, view });
+    const codemode = changed || grammar || declared.some(tool => tool.name === "codemode");
+    if (codemode) checkCodemode(scope, active, catalog, declared, view);
     const attachment = declared.find(tool => tool.name === "attach_video");
     const reader = declared.find(tool => tool.name === "read_media");
+    // Recheck the installed mode at open time too. An audio revocation need
+    // not change the branch, the registered superset or the basic hook.
+    const mode = reader && mediaDeclarationMode(scope.registry, scope.manager, model);
+    const digest = fingerprint({ sources, origins, view, mode });
     if (!attachment && !reader) return { digest, hook: view, physical: view, hosted: false, native: false };
 
     const owns = (name: string, expected: string) => {
@@ -503,12 +505,27 @@ export function inspectBranch(scope: SnapshotScope, branch: Branch) {
     requireEvidence(!attachment || hosted);
     requireEvidence(!reader || owns("read_media", readerPath));
     const native = usesNativeVideo(scope.registry, scope.model);
+    if (reader) {
+        requireEvidence(native ? mode === "hidden" || mode === "audio-only" : mode === "basic" || mode === "full");
+    }
+    const audio = mode === "full" || mode === "audio-only";
+    if (audio) {
+        // Only the declaration is new. Do not admit a media exchange, even
+        // when its public result looks like ordinary text without attachments.
+        requireEvidence(!view.messages.some(message => message.role === "toolResult" &&
+            (message.toolName === "read_media" || message.toolName === "attach_video")));
+    }
     const head = view.messages.find(message => message.role === "system");
     requireEvidence(head?.toolsAdded && !head.toolsRemoved?.length);
     requireEvidence(!attachment || head.toolsAdded.includes(attachment));
     requireEvidence(!reader || head.toolsAdded.includes(reader));
     if (view.messages.filter(message => message.role === "system").length === 1) {
         requireEvidence(head.toolsAdded.length === declared.length);
+        // Codemode and the incremental Tool Search path verify the reader themselves.
+        if (audio && reader && !codemode) {
+            readerReference(reader, catalog.find(tool => tool.name === reader.name)!);
+            requireEvidence(reader.constrainedSampling === undefined);
+        }
         // A successful native load cannot already have been in the initial
         // declaration. Do not let folding the entire delta select this path.
         if (catalog.some(t => t.name === "tool_search" && t.sourceInfo.path === "builtin:tool-search")) {
@@ -523,22 +540,25 @@ export function inspectBranch(scope: SnapshotScope, branch: Branch) {
         requireEvidence(!native && !changed && !declared.some(tool => tool.name === "codemode"));
         checkSearchHistory(model, branch, view, catalog, activeNames);
     }
-    const tools: Tool[] = [];
-    for (const tool of head.toolsAdded) {
-        if (tool === attachment) continue;
-        if (tool === reader) {
-            if (!native) tools.push(copyData(getMediaDeclaration("basic")) as Tool);
-        } else {
-            tools.push(tool);
+    // The context hook never exposes audio. Only the physical overlay can
+    // replace basic with full/audio-only, in the original declaration slot.
+    const initial = head.toolsAdded;
+    const withTools = (outbound: boolean): Projection => {
+        const added: Tool[] = [];
+        for (const tool of initial) {
+            if (tool === attachment) continue;
+            if (tool !== reader) {
+                added.push(tool);
+            } else if (mode && mode !== "hidden") {
+                added.push(copyData(getMediaDeclaration(outbound ? mode : "basic")) as Tool);
+            }
         }
-    }
-    const withTools = (added: Tool[]): Projection => {
+        // The native bridge appends its declaration after the hook.
+        if (outbound && native && attachment) added.push(attachment);
         const system = { ...head, toolsAdded: added.length ? added : undefined };
         return { messages: view.messages.map(message => message === head ? system : message), reasoning: view.reasoning };
     };
-    const hook = withTools(tools);
-    // The native bridge can move its declaration to the end. This shape must
-    // independently match BOTH the physical transcript and the actual POST.
-    const physical = native && attachment ? withTools([...tools, attachment]) : hook;
+    const hook = withTools(false);
+    const physical = audio || (native && attachment) ? withTools(true) : hook;
     return { digest, hook, physical, hosted, native };
 }
