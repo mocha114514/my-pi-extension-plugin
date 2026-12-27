@@ -98,6 +98,8 @@ test("retained workers see only the committed foreground Ask route, never the re
 		askBridge: () => bridge,
 		make(id: string, hooks: ChristinaWorkerHooks) {
 			const manager = fakeManager(id, hooks);
+			// Only legacy managers need a wrapper around the original Ask bridge.
+			manager.setApprovalRequired = () => {};
 			manager.refreshAskAvailability = () => { observed.push(hooks.askBridge?.() === bridge); };
 			return manager;
 		},
