@@ -22,6 +22,7 @@ import {
 	type LoadedTemplate,
 } from "./model.ts";
 import { openTipsPanel } from "./panel.ts";
+import { createTipIssuer } from "./receipt.ts";
 import { readTemplate, selectTemplates } from "./templates.ts";
 
 /**
@@ -100,7 +101,7 @@ function formatTips(state: TipsState): string {
 	).join("\n");
 }
 
-const TipsParams = Type.Object({
+const createTipsParams = () => Type.Object({
 	action: Type.Union([
 		Type.Literal("add"),
 		Type.Literal("list"),
@@ -110,11 +111,14 @@ const TipsParams = Type.Object({
 	id: Type.Optional(Type.Number({ description: "Tip id, required for update and remove" })),
 	content: Type.Optional(Type.String({ description: "Reminder text, required for add and update" })),
 });
-type TipsArgs = Static<typeof TipsParams>;
+type TipsArgs = Static<ReturnType<typeof createTipsParams>>;
 type TipsReminder = Extract<ContextEvent["messages"][number], { role: "custom" }>;
 
 export default function tipsExtension(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("tips")) return;
+	// Each registration owns its reader, even when two sessions share a module.
+	const parameters = createTipsParams();
+	const issuer = createTipIssuer(parameters);
 	let phase: "active" | "detached" | "retired" = "active";
 	let binding: { manager: ExtensionContext["sessionManager"]; id: string } | undefined;
 	const matches = (ctx: ExtensionContext) =>
@@ -219,6 +223,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		const previous = state;
 		state = resolveTemplates(ctx, currentModel);
 		if (!entry || migrated || state !== previous) persist();
+		issuer.reset(ctx.sessionManager, state);
 		notifyPanels();
 		// A panel edit can be durable before its passive notice is sent. Reload
 		// must recover that pending delivery even if no template changed.
@@ -237,16 +242,19 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	 * Direct delivery path for mid-run updates, milestones, and compaction.
 	 * triggerTurn: false appends to the session tree WITHOUT starting a turn.
 	 */
-	const injectReminder = (reason: string, includeEmpty = false) => {
+	const injectReminder = (reason: string, includeEmpty = false, milestone = false) => {
 		if (state.tips.length === 0 && !includeEmpty) return;
+		const content = buildReminder(state, reason, new Date().toISOString());
 		const reminder: TipsReminder = {
 			role: "custom",
 			customType: REMINDER_TYPE,
-			content: buildReminder(state, reason, new Date().toISOString()),
+			content,
 			display: false,
 			timestamp: Date.now(),
 		};
+		const delivered = issuer.before(content, milestone);
 		pi.sendMessage(reminder, { triggerTurn: false });
+		delivered?.();
 		return reminder;
 	};
 
@@ -254,6 +262,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	const commitState = (next: TipsState) => {
 		pi.appendEntry(ENTRY_TYPE, next);
 		state = next;
+		issuer.reset(binding?.manager, state);
 		notifyPanels();
 	};
 
@@ -294,6 +303,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		const reminder = injectReminder(
 			`Context usage has reached about ${percent}% of the configured context window ` +
 			`(${usage.tokens.toLocaleString("en-US")} / ${effectiveWindow.toLocaleString("en-US")} tokens)`,
+			/* includeEmpty */ false, /* milestone */ true,
 		);
 		// This notice already contains every staged change.
 		pendingReason = null;
@@ -315,7 +325,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 			"of the compaction window and right after every successful compaction, so they are never forgotten. " +
 			"Template-imported tips are read-only: update/remove can only change session-owned tips. " +
 			"Templates are matched automatically by startup directory and provider/model ID. The user can view them or edit session tips via /m-tips.",
-		parameters: TipsParams,
+		parameters,
 		async execute(_toolCallId, args: TipsArgs, _signal, _onUpdate, ctx) {
 			ensureBound(ctx);
 			switch (args.action) {
@@ -450,11 +460,13 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		cursor.bind(ctx);
 		bridge = undefined;
 		milestonePending = false;
+		issuer.reset(ctx.sessionManager, state);
 		pendingReason = needsReminder(ctx) ? "Session tips were restored for this branch" : null;
 	});
 	pi.on("session_shutdown", ({ reason }) => {
 		if (phase === "retired") return;
 		phase = reason === "reload" || reason === "quit" ? "retired" : "detached";
+		issuer.reset();
 		binding = undefined;
 		currentModel = undefined;
 		pendingReason = null;
@@ -482,6 +494,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		// A committed cut can hide the reminder that prompted a pending withdrawal.
 		const withdraw = state.tips.length === 0 && (pendingReason !== null || needsReminder(ctx));
 		pendingReason = null;
+		issuer.reset(ctx.sessionManager, state);
 		bridge = injectReminder("This is the post-compaction reminder: the context was just compacted", withdraw);
 	};
 	pi.on("session_compact", (_event, ctx) => {

@@ -1,5 +1,6 @@
 import type { Api, AssistantMessage, FetchFunction, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry, SessionProjection, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { readTipReceipt, type TipReceipt } from "../../tips/receipt.ts";
 import { expectResponsesAttempt, type ResponsesReceipt } from "../../shared/responses-observation.ts";
 import { authIdentity, cacheHint, cacheProof, type CacheHint, type CacheProof } from "./cache.ts";
 import { identify, matchesSnapshotModel, verifyCreate, type MainEffort, type SnapshotModel } from "./evidence.ts";
@@ -94,6 +95,7 @@ interface Candidate extends Reply {
     cacheHint?: CacheHint;
     cacheProof?: CacheProof;
     messages?: Message[];
+    tip?: SentTip;
     delegated?: { receipt: Readonly<ResponsesReceipt>; expected: string };
     transport?: Snapshot["transport"];
     final?: { entry: string; digest: string; message: WeakRef<AssistantMessage> };
@@ -137,6 +139,52 @@ function checkBookmark(
         manager.getEntry(parent.id) === parent && manager.getEntry(entry.targetId)?.id === entry.targetId);
 }
 
+type TipEntry = Extract<SessionEntry, { type: "custom_message" }>;
+interface SentTip {
+    entry: WeakRef<TipEntry>;
+    issue: TipReceipt;
+    position: number;
+}
+
+function matchesNotice(message: Transcript[number], entry: TipEntry) {
+    return message?.role === "custom" && message.customType === entry.customType &&
+        message.content === entry.content && message.display === false && message.details === undefined &&
+        message.timestamp === Date.parse(entry.timestamp);
+}
+
+// A persisted custom entry need not survive Pi's request-time projectors.
+// Pin its exact position in the final hook; the physical transcript and POST
+// must still be verified below. A missing receipt never blocks ordinary BTW.
+function priorTip(scope: SnapshotScope, projection: SessionProjection, hook: Transcript): SentTip | undefined {
+    try {
+        const row = projection.entries.findLast(({ sourceEntry: e }) =>
+            e.type === "custom_message" && e.customType === "tips-reminder");
+        const entry = row?.sourceEntry;
+        if (!row || row.messages.length !== 1 || entry?.type !== "custom_message") return;
+        const issue = readTipReceipt(scope.api, scope.manager, entry);
+        if (!issue || !matchesNotice(row.messages[0], entry)) return;
+        const index = projection.messages.indexOf(row.messages[0]);
+        if (index < 0 || !matchesNotice(hook[index], entry) ||
+            hook.findLastIndex(m => m.role === "custom" && m.customType === entry.customType) !== index) return;
+        const position = hook.slice(0, index).filter(m => !omittedReply(m)).length;
+        return { entry: new WeakRef(entry), issue, position };
+    } catch { return; }
+}
+
+function checkRepeat(candidate: Candidate, entry: TipEntry) {
+    const prior = candidate.tip;
+    const original = prior?.entry.deref();
+    requireEvidence(prior && original && original !== entry);
+    const sent = candidate.messages?.[prior.position];
+    requireEvidence(sent?.role === "user" && sent.timestamp === Date.parse(original.timestamp) &&
+        Array.isArray(sent.content) && sent.content.length === 1 && sent.content[0].type === "text" &&
+        sent.content[0].text === original.content);
+    const { api, owner } = candidate;
+    requireEvidence(readTipReceipt(api, owner, original) === prior.issue);
+    const repeat = readTipReceipt(api, owner, entry);
+    requireEvidence(repeat?.milestone && repeat.generation === prior.issue.generation);
+}
+
 /** Only a committed reply can have a metadata tail. Pi keeps the raw entries
  * in its projection even when they contribute no messages. Walk the actual
  * parent chain; a search for the last visible message would skip edits, model
@@ -144,26 +192,36 @@ function checkBookmark(
 function replyPosition(candidate: Candidate, projection: SessionProjection) {
     const { entries, model } = projection;
     let index = entries.length - 1;
+    let end = projection.messages.length;
     let entry = candidate.owner.getLeafEntry();
     requireEvidence(entry && entry.id === candidate.owner.getLeafId());
     const { final } = candidate;
-    if (!final || entry.id === final.entry) return { entry, index };
+    if (!final || entry.id === final.entry) return { entry, index, end };
 
     requireEvidence(model?.provider === candidate.model.provider && model.modelId === candidate.model.id);
     while (entry.id !== final.entry) {
         const row = entries[index];
-        requireEvidence(row?.sourceEntry === entry && row.messages.length === 0);
         const parent = entries[index - 1]?.sourceEntry;
-        requireEvidence(parent && entry.parentId === parent.id);
-        if (entry.type === "label") checkBookmark(candidate.owner, entry, parent);
-        else requireEvidence(entry.type === "session_info" || entry.type === "thinking_level_change");
+        requireEvidence(row?.sourceEntry === entry && parent && entry.parentId === parent.id);
+        if (entry.type === "custom_message") {
+            // A single attested milestone directly after this committed reply
+            // belongs to the NEXT main request. It is not zero-message metadata.
+            requireEvidence(index === entries.length - 1 && parent.id === final.entry && row.messages.length === 1);
+            requireEvidence(row.messages[0] === projection.messages[end - 1] && matchesNotice(row.messages[0], entry));
+            checkRepeat(candidate, entry);
+            end--;
+        } else {
+            requireEvidence(row.messages.length === 0);
+            if (entry.type === "label") checkBookmark(candidate.owner, entry, parent);
+            else requireEvidence(entry.type === "session_info" || entry.type === "thinking_level_change");
+        }
         entry = parent;
         index--;
     }
     // The projection must lead back to the very message Pi committed, not a
     // replacement with a matching response ID. Do not retain its private data.
     requireEvidence(entry.type === "message" && entry.message === final.message.deref());
-    return { entry, index };
+    return { entry, index, end };
 }
 
 function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
@@ -174,12 +232,12 @@ function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
     if (manager.getLeafId() !== candidate.leaf) {
         // Only this attempt's direct child can extend its input. Results,
         // edits, further user messages and new attempts all need a new ticket.
-        const { entry, index } = replyPosition(candidate, projection);
+        const { entry, index, end } = replyPosition(candidate, projection);
         const last = projection.entries[index];
         requireEvidence(entry.type === "message" && entry.parentId === candidate.leaf && last?.sourceEntry.id === entry.id);
         const reply = entry.message;
         requireEvidence(reply.role === "assistant" && sameReply(candidate, candidate.model, reply));
-        requireEvidence(last.messages.length === 1 && last.messages[0] === projection.messages.at(-1) && last.messages[0] === reply);
+        requireEvidence(last.messages.length === 1 && last.messages[0] === projection.messages[end - 1] && last.messages[0] === reply);
         if (candidate.final) {
             requireEvidence(candidate.final.entry === entry.id);
             const checked = finalReply(candidate, candidate.model, reply);
@@ -190,7 +248,9 @@ function verifyPrefix(candidate: Candidate, scope: SnapshotScope) {
             requireEvidence(reply.content.some(block => block.type === "toolCall"));
             issuer = reply;
         }
-        projection = { ...projection, messages: projection.messages.slice(0, -1), entries: projection.entries.slice(0, index) };
+        projection = {
+            ...projection, messages: projection.messages.slice(0, end - 1), entries: projection.entries.slice(0, index),
+        };
     } else {
         requireEvidence(!candidate.final);
     }
@@ -237,6 +297,7 @@ export class ResponsesSnapshots {
                 id: manager.getSessionId(), file: manager.getSessionFile(),
                 model: identify(model), signal: scope.signal, api: scope.api, registry: scope.registry,
                 branch: branch.digest, physical: fingerprint(hook), hosted: branch.hosted, native: branch.native,
+                tip: priorTip(scope, projection, messages),
             };
             return ticket;
         } catch {
