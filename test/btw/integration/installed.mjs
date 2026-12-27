@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { setImmediate as tick } from "node:timers/promises";
+import { setImmediate as tick, setTimeout as wait } from "node:timers/promises";
 import { abortMain, localConversation } from "./bundle.mjs";
 import { host } from "./host.mjs";
 import { management, panelsAndTree } from "./lifecycle.mjs";
@@ -74,24 +74,41 @@ async function conversation(h, scenario) {
 	assert.match(after, /Visible fragment and final/);
 	assert.doesNotMatch(after, /Side question|Side final|second draft|Pending answer/);
 
+	// The main stream has since finished. Rewind across the cancelled reply:
+	// the next serialized request must still start at the original snapshot.
+	h.input("\x1b\x1b");
+	await h.shown("[ Rewind ]");
+	h.key("\x1b[A");
+	h.input("\r");
+	await h.shown("[ Send ]");
+	assert.equal(wire.calls.length, 4);
+	wire.planSide("Side question edited", "Revised reply");
+	h.input(" edited\r");
+	await h.shown("Revised reply");
+	const rewound = JSON.stringify(wire.calls.at(-1).body.input);
+	assert.match(rewound, /Main request.*Committed answer.*Side question edited/);
+	assert.doesNotMatch(rewound, /Unfinished question|Visible fragment|Side final|second draft|Pending answer/);
+	assert.equal(h.mainState(), after);
+
 	h.click("[ Refresh ]");
 	await h.shown("Refresh context?");
 	h.input("\t\r");
 	await h.shown("Ask a side question");
-	assert.equal(wire.calls.length, 4);
+	assert.equal(wire.calls.length, 5);
 	wire.planSide("Fresh question", "Fresh reply");
 	h.input("Fresh question");
 	h.click("[ Send ]");
 	await h.shown("Fresh reply");
 	const fresh = wire.calls.at(-1);
 	assert.match(JSON.stringify(fresh.body.input), /Unfinished question.*Visible fragment and final.*Fresh question/);
-	assert.doesNotMatch(JSON.stringify(fresh.body.input), /Side question|Side final|second draft|Pending answer/);
+	assert.doesNotMatch(JSON.stringify(fresh.body.input), /Side question|Side final|second draft|Pending answer|Revised reply/);
 	assert.equal(h.mainState(), after);
 	h.input("\x1b");
+	await wait(500);
 	assert.equal(h.focus(), mode.editor);
 	h.input("!");
 	assert.equal(mode.editor.getText(), "reserved draft!");
-	assert.equal(wire.calls.length, 5);
+	assert.equal(wire.calls.length, 6);
 }
 
 const scenario = process.argv[2];

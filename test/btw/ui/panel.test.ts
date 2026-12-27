@@ -49,8 +49,78 @@ test("BTW3: centered overlay, literal slash input, host newlines and independent
 	assert.match(await h.settle(), /keep this text/);
 	assert.equal(h.panel.state.draft, "later");
 	assert.equal(h.tui.getFocusedComponent(), h.panel);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	h.input("\x1b");
+	t.mock.timers.tick(499);
+	assert.equal(h.tui.getFocusedComponent(), h.panel);
+	t.mock.timers.tick(1);
 	assert.equal(h.tui.getFocusedComponent(), h.main);
+});
+
+test("BTW3: double Escape previews only questions and rewinds the chosen turn into the editor", async t => {
+	const h = await fixture(t);
+	const original = "  question B\n中文 😀  ";
+	for (const question of ["question A", original, "question C"]) {
+		h.input(paste(question), "\r");
+		h.calls.at(-1)!.result.resolve({ kind: "done", text: "reply " + h.calls.length });
+		await h.settle();
+	}
+
+	const before = h.panel.state;
+	h.input("\x1b", "\x1b");
+	const choices = await h.settle();
+	assert.match(choices, /› 3\. question C/);
+	assert.doesNotMatch(choices, /reply|\[ send \]|\[ refresh \]/);
+	h.input("\x1b[A", "\x1b[A", "\x1b[B");
+	assert.match(await h.settle(), /› 2\. question B 中文 😀/);
+	h.input("\x1b");
+	assert.match(await h.settle(), /reply 3/);
+	assert.equal(h.panel.state, before);
+
+	h.input("\x1b\x1b", "\x1b[A", "\r");
+	assert.deepEqual(h.panel.state.turns, before.turns.slice(0, 1));
+	assert.equal(h.panel.state.draft, original);
+	assert.equal(h.calls.length, 3);
+	const frame = await h.settle();
+	assert.match(frame, /reply 1/);
+	assert.doesNotMatch(frame, /reply [23]|question C|rewindHint/);
+	h.input("!", "\r");
+	assert.equal(h.calls[3].request.question, original + "!");
+	assert.deepEqual(h.calls[3].request.history, [{ question: "question A", answer: "reply 1" }]);
+	assert.equal(h.captures(), 1);
+	assert.deepEqual(h.released, []);
+});
+
+test("BTW3: stopping a reply is not the first Escape; draft and later visits are protected", async t => {
+	const h = await fixture(t);
+	h.input("q", "\r");
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	h.input("\x1b", "\x1b");
+	assert.ok(h.calls[0].request.signal.aborted);
+	assert.doesNotMatch(await h.settle(), /rewindHint/);
+	h.input("d");
+	t.mock.timers.tick(500);
+	assert.equal(h.panel.state.draft, "d");
+	h.input("\x1b", "\x1b");
+	assert.match(await h.settle(), /rewindDraft/);
+	assert.equal(h.panel.state.draft, "d");
+	assert.equal(h.panel.state.turns.length, 1);
+
+	h.input("\x7f", "\x1b");
+	h.click("close");
+	await h.panel.toggle();
+	t.mock.timers.tick(500);
+	assert.equal(h.tui.getFocusedComponent(), h.panel);
+	h.input("\x1b");
+	t.mock.timers.tick(400);
+	h.input("\x1b");
+	t.mock.timers.tick(500);
+	assert.match(await h.settle(), /› 1\. q/);
+	h.click("rewind");
+	assert.equal(h.panel.state.draft, "q");
+	assert.deepEqual(h.panel.state.turns, []);
+	h.calls[0].result.resolve({ kind: "done", text: "late reply" });
+	assert.doesNotMatch(await h.settle(), /late reply|cancelled|rewindDraft/);
 });
 
 test("BTW3: custom Pi submit binding and bracketed paste bypass commands and preserve whitespace", async t => {

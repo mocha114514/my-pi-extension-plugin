@@ -1,17 +1,20 @@
 import {
-	getKeybindings, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
+	getKeybindings, isKeyRepeat, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
 	type Component, type Focusable, type OverlayHandle, type TUI, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { BtwCapture } from "../core/contracts.ts";
 import { BtwSession, type BtwRefresh, type BtwState } from "../core/session.ts";
 import { panelFrame as box, popupBorder, popupCloseStart } from "../../shared/panel-frame.ts";
 import { Composer } from "./composer.ts";
+import { RewindPicker } from "./rewind.ts";
 import { plainText, Transcript, type BtwDisplay, type BtwLabel as DisplayLabel } from "./transcript.ts";
 import { BtwViewport } from "./viewport.ts";
 
+const DOUBLE_ESCAPE_MS = 500;
+
 type CopyResult = "copied" | "copyFailed";
-type Feedback = "refreshFailed" | CopyResult;
-export type BtwLabel = DisplayLabel | Feedback;
+type Warning = "refreshFailed" | "rewindDraft";
+export type BtwLabel = DisplayLabel | Warning | "rewind" | "rewindHint";
 
 interface CopyOperation {
 	result?: CopyResult;
@@ -29,7 +32,7 @@ export interface BtwPanelOptions extends BtwDisplay {
 	readonly changed?: () => void;
 }
 
-type Button = "refresh" | "send" | "copy" | "confirm" | "cancel";
+type Button = "refresh" | "send" | "copy" | "confirm" | "cancel" | "rewind";
 type Action = Button | "close";
 interface Hit { action: Action; row: number; left: number; right: number }
 interface Decision { accept: boolean; finish: (approve: boolean) => void }
@@ -48,7 +51,9 @@ export class BtwPanel implements Component, Focusable {
 	private decision?: Decision;
 	private paintedDecision?: Decision;
 	private refreshing?: { visible: boolean };
-	private refreshFailed = false;
+	private warning?: Warning;
+	private escapeTimer?: ReturnType<typeof setTimeout>;
+	private picker?: RewindPicker;
 	private copying?: CopyOperation;
 	private hits: Hit[] = [];
 	private pressed?: Hit;
@@ -67,7 +72,7 @@ export class BtwPanel implements Component, Focusable {
 	set focused(value: boolean) {
 		this.active = value;
 		if (!value) this.clearGesture();
-		if (this.composer) this.composer.focused = value && !this.tab && !this.decision;
+		if (this.composer) this.composer.focused = value && !this.tab && !this.decision && !this.picker;
 	}
 
 	private fits(): boolean {
@@ -91,6 +96,7 @@ export class BtwPanel implements Component, Focusable {
 
 	private changed(): void {
 		const { tui, changed } = this.options;
+		if (this.warning === "rewindDraft" && !this.state.draft) this.warning = undefined;
 		if (this.state.open && !this.overlay) {
 			// Do not use visible(): auto-hidden overlays silently redirect input
 			// and can steal focus again when the terminal grows.
@@ -109,9 +115,10 @@ export class BtwPanel implements Component, Focusable {
 
 	private hide(): void {
 		this.clearGesture();
+		this.picker = undefined;
 		this.tab = undefined;
 		this.clearCopy();
-		this.refreshFailed = false;
+		this.warning = undefined;
 		// Hiding ends this visit's feedback, not the controller's capture or consent flow.
 		if (this.refreshing) this.refreshing.visible = false;
 		this.paintedDecision = undefined;
@@ -122,9 +129,10 @@ export class BtwPanel implements Component, Focusable {
 
 	private clearView(): void {
 		this.clearGesture();
+		this.picker = undefined;
 		this.tab = undefined;
 		this.clearCopy();
-		this.refreshFailed = false;
+		this.warning = undefined;
 		this.refreshing = undefined;
 		this.composer = undefined;
 		this.viewport = new BtwViewport();
@@ -172,9 +180,10 @@ export class BtwPanel implements Component, Focusable {
 	});
 
 	async refresh(): Promise<BtwRefresh> {
-		if (!this.state.open) return "stale";
+		if (!this.state.open || this.picker) return "stale";
+		this.cancelEscape();
 		this.clearCopy();
-		this.refreshFailed = false;
+		this.warning = undefined;
 		const operation = this.refreshing = { visible: true };
 		this.options.tui.requestRender();
 		const outcome = await this.chat.refresh(this.options.capture, this.ask);
@@ -183,7 +192,7 @@ export class BtwPanel implements Component, Focusable {
 		if (outcome === "updated") this.clearView();
 		// Without an old snapshot the body already shows the unavailable hint.
 		if (outcome === "unavailable" && operation.visible && this.state.background === "ready") {
-			this.refreshFailed = true;
+			this.warning = "refreshFailed";
 		}
 		this.options.tui.requestRender();
 		return outcome;
@@ -214,6 +223,14 @@ export class BtwPanel implements Component, Focusable {
 	private activate(action: Action): void {
 		this.tab = undefined;
 		if (action === "close") return this.collapse();
+		if (this.picker) {
+			const { selected } = this.picker;
+			this.picker = undefined;
+			this.clearGesture();
+			if (action === "rewind" && this.chat.rewind(selected)) this.clearView();
+			this.options.tui.requestRender();
+			return;
+		}
 		if (this.decision) {
 			if (action === "confirm" || action === "cancel") this.decision.finish(action === "confirm");
 			return;
@@ -233,8 +250,35 @@ export class BtwPanel implements Component, Focusable {
 		if (!this.composer || this.composer.text !== draft) {
 			this.composer = new Composer(this.options.tui, this.options.theme, draft);
 		}
-		this.composer.focused = this.focused && !this.tab && !this.decision;
+		this.composer.focused = this.focused && !this.tab && !this.decision && !this.picker;
 		return this.composer;
+	}
+
+	private cancelEscape(): void {
+		clearTimeout(this.escapeTimer);
+		this.escapeTimer = undefined;
+	}
+
+	private escape(double: boolean): void {
+		const { generating, turns, draft } = this.state;
+		if (generating || !turns.length || this.refreshing) return this.chat.escape();
+
+		// Keep focus in BTW for the second press. Stopping a reply never arms
+		// this timer, and hiding or losing focus ends the gesture immediately.
+		if (!double && !this.escapeTimer) {
+			this.escapeTimer = setTimeout(() => {
+				this.escapeTimer = undefined;
+				this.collapse();
+			}, DOUBLE_ESCAPE_MS);
+			this.escapeTimer.unref?.();
+			return;
+		}
+
+		this.clearGesture();
+		this.tab = undefined;
+		if (draft) this.warning = "rewindDraft";
+		else this.picker = new RewindPicker(turns);
+		this.options.tui.requestRender();
 	}
 
 	handleInput(data: string): void {
@@ -246,7 +290,17 @@ export class BtwPanel implements Component, Focusable {
 		const keys = getKeybindings();
 		const tab = keys.matches(data, "tui.input.tab");
 		const reverse = matchesKey(data, Key.shift("tab"));
-		const escape = matchesKey(data, Key.escape);
+		// Some terminals deliver two adjacent raw Esc bytes as one input event.
+		const double = data === "\x1b\x1b";
+		const escape = double || matchesKey(data, Key.escape);
+		if (escape && isKeyRepeat(data)) return;
+		if (!escape) this.cancelEscape();
+		if (this.picker) {
+			const action = escape ? "cancel" : this.picker.input(data);
+			if (action) this.activate(action);
+			else this.options.tui.requestRender();
+			return;
+		}
 		if (this.decision) {
 			if (escape) this.decision.finish(false);
 			else if (tab || reverse || matchesKey(data, Key.left) || matchesKey(data, Key.right)) {
@@ -255,7 +309,7 @@ export class BtwPanel implements Component, Focusable {
 			else this.viewport.navigate(data);
 			return;
 		}
-		if (escape) return this.chat.escape();
+		if (escape) return this.escape(double);
 		if (keys.matches(data, "tui.input.copy")) return void this.copy();
 		if (this.viewport.navigate(data)) return;
 		if (tab || reverse) {
@@ -276,6 +330,7 @@ export class BtwPanel implements Component, Focusable {
 	}
 
 	private clearGesture(): void {
+		this.cancelEscape();
 		this.dragging = false;
 		this.pressed = undefined;
 		this.hits = [];
@@ -288,8 +343,10 @@ export class BtwPanel implements Component, Focusable {
 		if (!this.state.open || !this.focused) return handled;
 		if (!this.fits()) { this.tooSmall(); return handled; }
 		const { x, y, type } = event;
+		if (type === "press" || type === "wheel") this.cancelEscape();
 		if (type === "wheel") {
-			this.viewport.scroll(event.wheelDelta ?? 0);
+			if (this.picker) this.picker.move(event.wheelDelta ?? 0);
+			else this.viewport.scroll(event.wheelDelta ?? 0);
 			return handled;
 		}
 		if (event.button !== "left") return handled;
@@ -299,8 +356,8 @@ export class BtwPanel implements Component, Focusable {
 		const inBody = row >= 0 && row < this.bodyHeight && column >= 0 && column < this.width;
 		if (type === "press") {
 			this.pressed = hit;
-			this.dragging = inBody;
-			if (inBody) this.viewport.start(column, row);
+			this.dragging = !this.picker && inBody;
+			if (this.dragging) this.viewport.start(column, row);
 			return { handled: true, capture: true };
 		}
 		if (this.dragging && type === "drag") this.viewport.drag(column, row);
@@ -313,6 +370,7 @@ export class BtwPanel implements Component, Focusable {
 			const pressed = this.pressed;
 			this.pressed = undefined;
 			if (hit && hit.action === pressed?.action) this.activate(hit.action);
+			else if (this.picker) this.picker.selectRow(row);
 			else if (!this.decision && !hit) {
 				this.tab = undefined;
 				this.viewport.clear();
@@ -358,13 +416,22 @@ export class BtwPanel implements Component, Focusable {
 		};
 		const close = popupCloseStart(width);
 		this.hits.push({ action: "close", row: 0, left: close, right: width - 1 });
+		if (this.picker) {
+			const controls = this.buttons(height - 1, width - 1, ["cancel", "rewind"]);
+			const rows = this.picker.render(theme, label("rewindHint"), this.width, height - 2);
+			return [
+				popupBorder(theme, width, "top", ` ${label("title")} · ${label("rewind")} `),
+				...rows.map(line),
+				popupBorder(theme, width, "bottom", ` ${this.picker.position} `, { controls }),
+			];
+		}
 		const refresh = this.decision ? "" : this.buttons(0, close - 1, ["refresh"]) + frame(box.horizontal);
 		const actions = this.buttons(height - 1, width - 1, this.decision ? ["cancel", "confirm"] : ["copy", "send"]);
 
 		// Keep the title and both sets of buttons fixed. If a notice cannot fit
 		// beside them, use the full width above the editor instead of clipping it.
 		const notices: string[] = [];
-		const feedback = (key: Feedback | undefined, room: number) => {
+		const feedback = (key: Warning | CopyResult | undefined, room: number) => {
 			if (!key) return "";
 			const color = key === "copied" ? "success" : "warning";
 			const text = label(key);
@@ -375,7 +442,7 @@ export class BtwPanel implements Component, Focusable {
 		};
 		const title = ` ${label("title")} `;
 		const warning = feedback(
-			this.refreshFailed ? "refreshFailed" : undefined,
+			this.warning,
 			close - 1 - visibleWidth(title) - visibleWidth(refresh),
 		);
 		const copied = feedback(this.copying?.result, width - 2 - visibleWidth(actions));

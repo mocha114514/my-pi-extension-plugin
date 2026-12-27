@@ -85,8 +85,8 @@ class Block {
 	}
 }
 
-/** Append-only within a generation. Reflow only on width/theme changes, and
- * never reconstruct or inspect the main conversation to render these lines. */
+/** Cache settled rows between appends. Rebuild after a rewind or reflow,
+ * without reconstructing or inspecting the main conversation. */
 export class Transcript {
 	private width = 0;
 	private settled: string[] = [];

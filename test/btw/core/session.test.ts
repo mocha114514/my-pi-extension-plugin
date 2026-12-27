@@ -85,6 +85,41 @@ test("BTW1: only Send submits; literal text and immutable exchanges stay separat
 	assert.deepEqual(fake.counts(), [1, 1]);
 });
 
+test("BTW1: rewind targets the exact turn, never an active reply, a draft or a stale generation", async () => {
+	const fake = adapter();
+	const chat = new BtwSession();
+	await chat.toggle(fake.capture);
+	for (const answer of ["one", "two"]) {
+		chat.setDraft("same");
+		chat.send();
+		fake.calls.at(-1)!.result.resolve({ kind: "done", text: answer });
+		await tick();
+	}
+	const [first, second] = chat.state.turns;
+	chat.setDraft(" ");
+	assert.equal(chat.rewind(first), false);
+	assert.equal(chat.state.draft, " ");
+	chat.setDraft("");
+	assert.equal(chat.rewind(second), true);
+	assert.deepEqual(chat.state.turns, [first]);
+	assert.ok(Object.isFrozen(chat.state.turns));
+	assert.equal(chat.state.draft, "same");
+	chat.send();
+	assert.equal(chat.rewind(first), false);
+	assert.deepEqual(fake.calls[2].request.history, [{ question: "same", answer: "one" }]);
+	chat.escape();
+	assert.equal(chat.rewind(second), false);
+	assert.deepEqual(fake.counts(), [1, 0]);
+
+	await chat.refresh(fake.capture, () => true);
+	chat.setDraft("same");
+	chat.send();
+	chat.escape();
+	assert.equal(chat.rewind(first), false);
+	assert.equal(chat.state.turns.length, 1);
+	chat.dispose();
+});
+
 test("BTW1: Escape fences synchronous abort output and a late success even for identical questions", async () => {
 	const fake = adapter();
 	const chat = new BtwSession();

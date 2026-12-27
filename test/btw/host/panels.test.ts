@@ -110,7 +110,9 @@ test("BTW host: a new batch behind BTW updates the counter but never auto-opens 
 	h.input("\x1b");
 	assert.ok(request.signal.aborted);
 	assert.equal(h.host.state.open, true);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	h.input("\x1b");
+	t.mock.timers.tick(500);
 	reply.resolve({ kind: "done", text: "obsolete" });
 	assert.doesNotMatch(await h.settle(), /Question first|obsolete/);
 	assert.ok(h.editor.focused);

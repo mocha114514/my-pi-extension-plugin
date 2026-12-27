@@ -171,6 +171,21 @@ export class BtwSession {
 		if (this.#state.open && this.#snapshot && draft !== this.#state.draft) this.#update({ draft });
 	}
 
+	/** Rewind in place, keeping the pinned background. Match the actual turn,
+	 * not its text or a position that another conversation might reuse. */
+	rewind(turn: BtwTurn): boolean {
+		const { open, draft, turns } = this.#state;
+		if (!open || !this.#snapshot || this.#answer || this.#sampling || draft) return false;
+		const index = turns.indexOf(turn);
+		if (index < 0) return false;
+
+		this.#update({
+			turns: Object.freeze(turns.slice(0, index)),
+			draft: turn.question,
+		});
+		return true;
+	}
+
 	/** Explicit send only. A second press while busy does not enqueue a turn. */
 	send(): boolean {
 		const { open, draft, turns } = this.#state;
