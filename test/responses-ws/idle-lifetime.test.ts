@@ -7,8 +7,12 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import type * as Pi from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
+import type * as PiAi from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import type { ResponsesWsPoolOptions } from "../../mpep/responses-ws/ws-client.ts" with { "resolution-mode": "import" };
 
+const root = join(__dirname, "../..");
+const rootManifest = pathToFileURL(join(root, "package.json"));
 const minute = 60_000;
 // Beyond the first SDK backoff (including jitter). No changes to the retry policy.
 const recovery = 2_000;
@@ -16,7 +20,9 @@ const recovery = 2_000;
 /** Only the physical adapter and clock are fake. SDK 6 owns reconnects,
  * including its asynchronous sleep, socket swap and permanent close. */
 async function transport(t: TestContext) {
-    const { ResponsesWS } = await import("openai/resources/responses/ws");
+    // Patch the same ESM class used by the pool, not the separate CommonJS export.
+    const { resolve } = await import("import-meta-resolve");
+    const { ResponsesWS } = await import(resolve("openai/resources/responses/ws", rootManifest.href));
     const { ResponsesWsPool } = await import("../../mpep/responses-ws/ws-client.ts");
     t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
     const http = t.mock.method(globalThis, "fetch", async () => assert.fail("unexpected HTTP fallback"));
@@ -75,7 +81,7 @@ async function fixture(t: TestContext, options: ResponsesWsPoolOptions) {
 
 test("WS idle: one real Pi branch summary retires despite repeated successful idle recovery", async t => {
     const previous = process.env;
-    const dir = join(process.cwd(), "vb-test", "ws-idle-" + randomUUID());
+    const dir = join(root, "vb-test", "ws-idle-" + randomUUID());
     process.env = {
         HOME: dir, USERPROFILE: dir, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: "1", NO_PROXY: "*",
         GOOGLE_CLOUD_API_KEY: "offline-vertex", JITI_FS_CACHE: "false",
@@ -85,13 +91,15 @@ test("WS idle: one real Pi branch summary retires despite repeated successful id
         syncBuiltinESMExports();
         process.env = previous;
     });
-    const sdk = await import("@earendil-works/pi-coding-agent");
-    const ai = await import("@earendil-works/pi-ai");
-    const { default: ws } = await import("../../mpep/responses-ws/index.ts");
     const { resolve } = await import("import-meta-resolve");
-    const entry = resolve("@earendil-works/pi-coding-agent", pathToFileURL(join(process.cwd(), "package.json")).href);
+    const { devDependencies } = JSON.parse(fs.readFileSync(rootManifest, "utf8"));
+    const sdkName = "@earendil-works/pi-coding-agent";
+    const entry = resolve(sdkName, rootManifest.href);
+    const sdk: typeof Pi = await import(entry);
+    const ai: typeof PiAi = await import(resolve("@earendil-works/pi-ai", rootManifest.href));
+    const { default: ws } = await import("../../mpep/responses-ws/index.ts");
     const { loadExtensionFromFactory } = await import(new URL("./core/extensions/loader.js", entry).href);
-    assert.equal(sdk.VERSION, "1.11.0");
+    assert.equal(sdk.VERSION, devDependencies[sdkName]);
     assert.equal(sdk.getAgentDir(), dir);
     const runtime = await sdk.ModelRuntime.create({
         credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),

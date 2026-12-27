@@ -8,15 +8,12 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
 import { after, before, mock, type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { compileFunction } from "node:vm";
 import type { ChristinaRpcClient } from "../../../mpep/christina-mode/rpc-client.ts";
+import { assertReportSdk, dist, jsonl, load } from "./report-sdk.ts";
 
 const project = process.cwd();
-export const dist = resolve("node_modules/@earendil-works/pi-coding-agent/dist");
-export const load = (file: string) => import(pathToFileURL(join(dist, file)).href);
 export const original = { env: process.env, argv: process.argv, stdin: Object.getOwnPropertyDescriptor(process, "stdin")! };
 export let root: string;
 
@@ -50,27 +47,13 @@ after(() => {
 	fs.rmSync(root, { recursive: true, force: true });
 });
 
-// Use the actual compiled JSONL callbacks. The bundle exports runRpcMode
-// but keeps these helpers local in the same chunk as the RPC implementation.
-async function jsonl(bundle: boolean) {
-	if (!bundle) return load("modes/rpc/jsonl.js");
-	const entry = fs.readFileSync(join(dist, "bundle/index.js"), "utf8");
-	const name = /import\{[^}]*\brunRpcMode\b[^}]*\}from"\.\/(chunks\/[^"/]+\.js)"/.exec(entry)?.[1];
-	assert.ok(name);
-	const chunk = fs.readFileSync(join(dist, "bundle", name), "utf8");
-	const start = chunk.indexOf("function serializeJsonLine(");
-	const end = chunk.indexOf("var RpcClient=class", start);
-	assert.ok(start >= 0 && end > start && end - start < 2000);
-	return compileFunction(chunk.slice(start, end) + ";return {serializeJsonLine,attachJsonlLineReader}", ["StringDecoder3"])(StringDecoder);
-}
-
 export type SDK = typeof import("@earendil-works/pi-coding-agent");
 export async function managedHost(t: TestContext, client: ChristinaRpcClient, bundle: boolean) {
 	const sdk: SDK = await load(bundle ? "bundle/index.js" : "index.js");
 	const ai = await import("@earendil-works/pi-ai");
 	const { WorkerGuardChannel, GUARD_TOKEN_ENV } = await import("../../../mpep/christina-mode/worker/guard-channel.ts");
 	const { REPORT_ENV } = await import("../../../mpep/christina-mode/worker/reports/protocol.ts");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const guard = new WorkerGuardChannel();
 	const input = new PassThrough();
 	const writes: string[] = [];

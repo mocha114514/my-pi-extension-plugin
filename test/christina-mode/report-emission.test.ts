@@ -12,6 +12,7 @@ import { wrapMethod } from "../../mpep/shared/method-wrappers.ts";
 import type { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
 import type { FormatReport } from "../../mpep/christina-mode/storage/report-handoff.ts";
 import type { ReportAssignment } from "../../mpep/christina-mode/worker/reports/emission.ts";
+import { assertReportSdk } from "./helpers/report-sdk.ts";
 
 const environment = process.env;
 let root: string;
@@ -46,7 +47,7 @@ async function fixture(
 ) {
 	const sdk = await import("@earendil-works/pi-coding-agent");
 	const ai = await import("@earendil-works/pi-ai");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const modes = join(process.cwd(), "node_modules/@earendil-works/pi-coding-agent/dist/modes");
 	const { toJsonEvent: encode } = await import(pathToFileURL(join(modes, "json-event.js")).href);
 	const { serializeJsonLine } = await import(pathToFileURL(join(modes, "rpc/jsonl.js")).href);
@@ -85,7 +86,7 @@ async function fixture(
 	};
 	const output = (value: unknown) => write(serializeJsonLine(value));
 	const checkShutdownRequested = () => {};
-	// Keep the exact Pi 1.11 callback, not a test-only lookup by index.
+	// Keep the exact Pi dist callback, not a test-only lookup by index.
 	const rpc = (event: AgentSessionEvent) => {
 		output(toJsonEvent(event));
 		if (event.type === "agent_settled") {
@@ -130,7 +131,7 @@ async function fixture(
 	};
 }
 
-test("Pi 1.11 legacy: a done-only stream sends the entire answer before append, through the instance emitter", async t => {
+test("Pi legacy: a done-only stream sends the entire answer before append, through the instance emitter", async t => {
 	const { registerWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
 	const f = await fixture(t, registerWorkerTaskBoundaries);
 	const source = fs.readFileSync(join(f.modes, "rpc/rpc-mode.js"), "utf8").replace(/\s/g, "");

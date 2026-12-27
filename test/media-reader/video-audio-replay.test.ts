@@ -99,7 +99,8 @@ async function exercise(t: TestContext, scenario: Scenario) {
 	const sdk: typeof import("@earendil-works/pi-coding-agent") = await import(
 		scenario.host === "bundle" ? new URL("./bundle/index.js", entry).href : entry
 	);
-	assert.equal(sdk.VERSION, "1.11.0");
+	const { isReviewedModelCatalogVersion } = await import("../../mpep/shared/model-catalog-compat.ts");
+	assert.ok(isReviewedModelCatalogVersion(sdk.VERSION), `Unreviewed Pi SDK: ${sdk.VERSION}`);
 	const ai = await import("@earendil-works/pi-ai");
 	assert.equal(sdk.getAgentDir(), dir);
 	const modelRuntime = await sdk.ModelRuntime.create({

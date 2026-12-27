@@ -1,6 +1,7 @@
 import type { Provider } from "@earendil-works/pi-ai";
 import { VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { wrapMethod } from "../shared/method-wrappers.ts";
+import { isReviewedModelCatalogVersion } from "../shared/model-catalog-compat.ts";
 import { createModelRulesReader } from "../shared/model-flags.ts";
 
 export interface HostedToolsModel {
@@ -85,7 +86,7 @@ interface CatalogRuntime {
 /** A selector refresh can revoke a strict opt-in, never grant or restore one. */
 export function bindVideoRules(ctx: ExtensionContext, path: string, loaded: HostedToolsRules) {
     const unchanged = { rules: loaded, dispose: undefined };
-    if (ctx.mode !== "tui" || VERSION !== "1.11.0" || !loaded.hasVideoModels) return unchanged;
+    if (ctx.mode !== "tui" || !isReviewedModelCatalogVersion(VERSION) || !loaded.hasVideoModels) return unchanged;
 
     const runtime: unknown = Reflect.get(ctx.modelRegistry, "runtime");
     if (!runtime || typeof runtime !== "object" || Reflect.get(runtime, "modelsPath") !== path ||

@@ -7,16 +7,13 @@ import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import path, { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
 import test, { type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { compileFunction } from "node:vm";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ReportInbox } from "../../mpep/christina-mode/storage/report-handoff.ts";
 import type { ReportGrant, ReportIdentity } from "../../mpep/christina-mode/storage/report-mailbox.ts";
+import { assertReportSdk, dist, jsonl, load } from "./helpers/report-sdk.ts";
 
-const dist = resolve("node_modules/@earendil-works/pi-coding-agent/dist");
-const load = (file: string) => import(pathToFileURL(join(dist, file)).href);
 const root = resolve("vb-test", "memory-only-" + crypto.randomUUID());
 const owner = { storageKey: "main-00112233", mainSessionId: "synthetic-main", workerId: "w1" };
 const archive = join(root, owner.storageKey);
@@ -111,20 +108,6 @@ function isolate(t: TestContext) {
 	return allocate;
 }
 
-// Use the actual compiled JSONL callbacks. The bundle exports runRpcMode
-// but keeps these helpers local in the same chunk as the RPC implementation.
-async function jsonl(bundle: boolean) {
-	if (!bundle) return load("modes/rpc/jsonl.js");
-	const entry = fs.readFileSync(join(dist, "bundle/index.js"), "utf8");
-	const name = /import\{[^}]*\brunRpcMode\b[^}]*\}from"\.\/(chunks\/[^"/]+\.js)"/.exec(entry)?.[1];
-	assert.ok(name);
-	const chunk = fs.readFileSync(join(dist, "bundle", name), "utf8");
-	const start = chunk.indexOf("function serializeJsonLine(");
-	const end = chunk.indexOf("var RpcClient=class", start);
-	assert.ok(start >= 0 && end > start && end - start < 2000);
-	return compileFunction(chunk.slice(start, end) + ";return {serializeJsonLine,attachJsonlLineReader}", ["StringDecoder3"])(StringDecoder);
-}
-
 type SDK = typeof import("@earendil-works/pi-coding-agent");
 
 type Hooks = {
@@ -157,7 +140,7 @@ async function worker(t: TestContext, bundle: boolean) {
 	const { createAskChannel, askChildEnv, readChildAsk } = await import("../../mpep/shared/ask.ts");
 	const { installAsk } = await import("../../mpep/ask/runtime.ts");
 	const ask = askChildEnv(createAskChannel());
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const guard = new WorkerGuardChannel();
 	guard.setApprovalRequired(true);
 	Object.assign(process.env, {

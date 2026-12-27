@@ -7,7 +7,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaRpcClient } from "../../../mpep/christina-mode/rpc-client.ts";
 import type { ChristinaWorkerNoticeEvent } from "../../../mpep/christina-mode/protocol.ts";
-import { dist, load, managedHost, original, root, type SDK } from "./managed-report-host.ts";
+import { managedHost, original, root, type SDK } from "./managed-report-host.ts";
+import { assertReportSdk, dist, load } from "./report-sdk.ts";
 
 export async function until(check: () => boolean, label: string) {
 	const deadline = Date.now() + 5000;
@@ -106,7 +107,7 @@ export function closePipe(client: ChristinaRpcClient, dead: boolean) {
 
 export async function fixture(t: TestContext, bundle: boolean, persistent: boolean) {
 	const sdk: SDK = await load(bundle ? "bundle/index.js" : "index.js");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const cwd = fs.mkdtempSync(join(root, "product-"));
 	const project = process.cwd();
 	process.chdir(root);

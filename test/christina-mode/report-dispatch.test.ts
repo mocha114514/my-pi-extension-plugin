@@ -14,6 +14,7 @@ import { observeRpcInput, rpcPreflight } from "../../mpep/christina-mode/worker/
 import type { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
 import type { ReportGrant } from "../../mpep/christina-mode/storage/report-mailbox.ts";
 import { wrapMethod } from "../../mpep/shared/method-wrappers.ts";
+import { assertReportSdk } from "./helpers/report-sdk.ts";
 
 const environment = process.env;
 let root: string;
@@ -76,7 +77,7 @@ async function runRpc(t: TestContext, session: AgentSession, stdin: PassThrough,
 async function memory(t: TestContext, install: (pi: ExtensionAPI) => void) {
 	const sdk = await import("@earendil-works/pi-coding-agent");
 	const ai = await import("@earendil-works/pi-ai");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const cwd = fs.mkdtempSync(join(root, "session-"));
 	const faux = ai.fauxProvider();
 	const modelRuntime = await sdk.ModelRuntime.create({
@@ -112,7 +113,16 @@ async function memory(t: TestContext, install: (pi: ExtensionAPI) => void) {
 	return { cwd, session, ai, calls: () => calls };
 }
 
-test("Pi 1.11: one synchronous request witness per actual callback, independent of JSONL chunking", async t => {
+test("only the reviewed Pi releases may probe for managed reports", async () => {
+	const { isReviewedReportVersion } = await import("../../mpep/christina-mode/worker/launch/pi-runtime.ts");
+	assert.equal(isReviewedReportVersion("1.11.0"), true);
+	assert.equal(isReviewedReportVersion("1.12.0"), true);
+	for (const version of ["1.10.0", "1.11.1", "1.12.0-rc.1", "1.12.1", "1.13.0"]) {
+		assert.equal(isReviewedReportVersion(version), false, version);
+	}
+});
+
+test("Pi RPC: one synchronous request witness per actual callback, independent of JSONL chunking", async t => {
 	const input = new PassThrough();
 	const original = input.on;
 	const reader = observeRpcInput(input);

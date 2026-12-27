@@ -141,7 +141,8 @@ test("Hosted Tools: reload projects only marked historical display blocks at all
     const entry = resolve("@earendil-works/pi-coding-agent", pathToFileURL(join(process.cwd(), "package.json")).href);
     const sdk: typeof Pi = await import(new URL("./bundle/index.js", entry).href);
     const ai = await import("@earendil-works/pi-ai");
-    assert.equal(sdk.VERSION, "1.11.0");
+    const { isReviewedModelCatalogVersion } = await import("../../mpep/shared/model-catalog-compat.ts");
+    assert.ok(isReviewedModelCatalogVersion(sdk.VERSION), `Unreviewed Pi SDK: ${sdk.VERSION}`);
     assert.equal(sdk.getAgentDir(), dir);
     const modelRuntime = await sdk.ModelRuntime.create({
         credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),

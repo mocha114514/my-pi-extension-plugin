@@ -7,18 +7,18 @@ import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const manifest = dir => JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+const root = manifest(repo);
+const sdk = "@earendil-works/pi-coding-agent";
+const pinnedVersion = root.devDependencies[sdk];
 
 async function checkFactories() {
 	const cwd = process.cwd();
 	const agentDir = join(cwd, "agent");
 	assert.equal(process.env.PI_CODING_AGENT_DIR, agentDir);
-	const root = manifest(repo);
-	const sdk = "@earendil-works/pi-coding-agent";
 	const pi = await import(sdk);
 	assert.equal(pi.getAgentDir(), agentDir);
 	assert.equal(realpathSync(pi.getPackageDir()), realpathSync(join(repo, "node_modules", sdk)));
-	assert.equal(root.devDependencies[sdk], "1.11.0");
-	assert.equal(pi.VERSION, root.devDependencies[sdk]);
+	assert.equal(pi.VERSION, pinnedVersion);
 
 	// Give Pi the directory, not a pre-expanded file list. Its loader discovers the
 	// manifest, evaluates each module and awaits each factory without starting a session.
@@ -48,7 +48,13 @@ async function checkFactories() {
 if (process.argv[2] === "--check-factories") {
 	await checkFactories();
 } else {
-	test("Pi 1.11.0 loads every MPEP manifest factory once, in order, offline", t => {
+	test(`Pi ${pinnedVersion} loads every MPEP manifest factory once, in order, offline`, t => {
+		// Check the workspace lock here, without granting the factory process access to it.
+		const { packages } = JSON.parse(readFileSync(join(repo, "package-lock.json"), "utf8"));
+		assert.match(pinnedVersion, /^\d+\.\d+\.\d+$/, "Pin the development SDK to an exact version");
+		assert.equal(packages[""].devDependencies[sdk], pinnedVersion);
+		assert.equal(packages[`node_modules/${sdk}`].version, pinnedVersion);
+
 		// Factories patch host prototypes and seed local presets. Keep both in a fresh
 		// process with no inherited Pi settings, credentials, preload hooks or user home.
 		const parent = join(repo, "vb-test", "pi-manifest");

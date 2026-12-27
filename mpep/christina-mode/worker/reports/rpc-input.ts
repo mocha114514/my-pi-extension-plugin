@@ -3,7 +3,7 @@ import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { wrapMethod } from "../../../shared/method-wrappers.ts";
 
-// Pi 1.11 dist and bundled CLI. Identify the actual LF reader between the
+// Reviewed Pi dist and bundled CLI. Identify the actual LF reader between the
 // RPC shutdown listener and its own EOF listener, never by listener index.
 // These are compatibility witnesses, NOT authority to dispatch a request.
 const readers = new Set([

@@ -7,32 +7,15 @@ import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import path, { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
 import type { TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { compileFunction } from "node:vm";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaWorkerNoticeEvent } from "../../../mpep/christina-mode/protocol.ts";
+import { assertReportSdk, dist, jsonl, load } from "./report-sdk.ts";
 
-const dist = resolve("node_modules/@earendil-works/pi-coding-agent/dist");
-const load = (file: string) => import(pathToFileURL(join(dist, file)).href);
 const entry = (name: string) => resolve("mpep", name + ".ts");
 const pocket = "__christinaIntegration_" + crypto.randomUUID().replaceAll("-", "");
-
-// Use the actual compiled JSONL callbacks. The bundle exports runRpcMode
-// but keeps these helpers local in the same chunk as the RPC implementation.
-async function jsonl(bundle: boolean) {
-	if (!bundle) return load("modes/rpc/jsonl.js");
-	const entry = fs.readFileSync(join(dist, "bundle/index.js"), "utf8");
-	const name = /import\{[^}]*\brunRpcMode\b[^}]*\}from"\.\/(chunks\/[^"/]+\.js)"/.exec(entry)?.[1];
-	assert.ok(name);
-	const chunk = fs.readFileSync(join(dist, "bundle", name), "utf8");
-	const start = chunk.indexOf("function serializeJsonLine(");
-	const end = chunk.indexOf("var RpcClient=class", start);
-	assert.ok(start >= 0 && end > start && end - start < 2000);
-	return compileFunction(chunk.slice(start, end) + ";return {serializeJsonLine,attachJsonlLineReader}", ["StringDecoder3"])(StringDecoder);
-}
 
 type SDK = typeof import("@earendil-works/pi-coding-agent");
 
@@ -286,7 +269,7 @@ export async function integration(t: TestContext, bundle: boolean) {
 	]);
 	const files = memory(t, root, modules);
 	const sdk: SDK = await load(bundle ? "bundle/index.js" : "index.js");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const ai = await import("@earendil-works/pi-ai");
 	const { getSharedLifecycle } = await import("../../../mpep/christina-mode/foreground/lifecycle.ts");
 	const { HANDOFF_COMMAND, REPORT_NOTICE, HANDOFF_NOTICE } = await import("../../../mpep/christina-mode/worker/reports/protocol.ts");

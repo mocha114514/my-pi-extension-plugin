@@ -7,17 +7,14 @@ import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import path, { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
 import test, { type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { compileFunction } from "node:vm";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RunContinuation } from "../../mpep/christina-mode/worker/task-queue/boundaries.ts";
 import type { ChildAsk } from "../../mpep/shared/ask.ts";
 import type { ReportGrant, ReportIdentity, TerminalReport } from "../../mpep/christina-mode/storage/report-mailbox.ts";
+import { assertReportSdk, dist, jsonl, load } from "./helpers/report-sdk.ts";
 
-const dist = resolve("node_modules/@earendil-works/pi-coding-agent/dist");
-const load = (file: string) => import(pathToFileURL(join(dist, file)).href);
 const root = resolve("vb-test", "memory-only-" + crypto.randomUUID());
 const owner = { storageKey: "main-00112233", mainSessionId: "synthetic-main", workerId: "w1" };
 const archive = join(root, "cache", "sessions", owner.storageKey);
@@ -140,20 +137,6 @@ function isolate(t: TestContext) {
 	syncBuiltinESMExports();
 }
 
-// Use the actual compiled JSONL callbacks. The bundle exports runRpcMode
-// but keeps these helpers local in the same chunk as the RPC implementation.
-async function jsonl(bundle: boolean) {
-	if (!bundle) return load("modes/rpc/jsonl.js");
-	const entry = fs.readFileSync(join(dist, "bundle/index.js"), "utf8");
-	const name = /import\{[^}]*\brunRpcMode\b[^}]*\}from"\.\/(chunks\/[^"/]+\.js)"/.exec(entry)?.[1];
-	assert.ok(name);
-	const chunk = fs.readFileSync(join(dist, "bundle", name), "utf8");
-	const start = chunk.indexOf("function serializeJsonLine(");
-	const end = chunk.indexOf("var RpcClient=class", start);
-	assert.ok(start >= 0 && end > start && end - start < 2000);
-	return compileFunction(chunk.slice(start, end) + ";return {serializeJsonLine,attachJsonlLineReader}", ["StringDecoder3"])(StringDecoder);
-}
-
 type SDK = typeof import("@earendil-works/pi-coding-agent");
 
 type Reply = { text: string; tool?: "ask" | "subagent" | "request_compaction"; input?: number; output?: number; error?: string };
@@ -165,7 +148,7 @@ async function worker(t: TestContext, bundle: boolean) {
 	Object.defineProperty(process, "stdin", { configurable: true, value: input });
 	process.argv = [process.execPath, join(dist, bundle ? "bundle/cli.js" : "cli.js"), "--mode", "rpc"];
 	const sdk: SDK = await load(bundle ? "bundle/index.js" : "index.js");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const ai = await import("@earendil-works/pi-ai");
 	const { ChristinaRpcClient } = await import("../../mpep/christina-mode/rpc-client.ts");
 	const { ReportInbox } = await import("../../mpep/christina-mode/storage/report-handoff.ts");
@@ -449,7 +432,7 @@ async function worker(t: TestContext, bundle: boolean) {
 }
 
 for (const bundle of [true, false]) {
-	test("private continuation on Pi 1.11.0 " + (bundle ? "bundle" : "dist"), { timeout: 45_000 }, async t => {
+	test("private continuation on Pi " + (bundle ? "bundle" : "dist"), { timeout: 45_000 }, async t => {
 		const f = await worker(t, bundle);
 		try {
 			await t.test("real custom start consumes only after confirmation; two independent final seals", async () => {

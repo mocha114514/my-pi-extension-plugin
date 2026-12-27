@@ -7,6 +7,14 @@ const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 const PI_DIST_ENTRIES = ["dist/cli.js", "dist/bundle/cli.js", "dist/bun/cli.js"] as const;
 const PI_SOURCE_ENTRIES = ["src/cli.ts", "src/bun/cli.ts"] as const;
 
+/** Both releases ship the same RPC reader and event callbacks in each Node layout.
+ * A reviewed version permits probing only; the live transport must still prove its identity. */
+export function isReviewedReportVersion(version: string): boolean {
+	return version === "1.11.0" || version === "1.12.0";
+}
+
+export const reviewedReportRuntime = isReviewedReportVersion(VERSION);
+
 interface PiCliEntry {
 	file: string;
 	kind: "node-dist" | "bun-dist" | "node-source" | "bun-source";

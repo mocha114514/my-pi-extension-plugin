@@ -1,11 +1,11 @@
 import { fileURLToPath } from "node:url";
-import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installManagedDeleteGuard } from "../../delete-guard/index.ts";
 import { installManagedRuntime } from "../../delete-guard/managed-runtime.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
 import { radiusPublisher } from "../../subagent/radius.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV } from "./guard-channel.ts";
-import { inspectPiRuntime } from "./launch/pi-runtime.ts";
+import { inspectPiRuntime, reviewedReportRuntime } from "./launch/pi-runtime.ts";
 import { managedReportLaunch } from "./reports/managed.ts";
 import { REPORT_ENV } from "./reports/protocol.ts";
 import { installWorkerTaskQueue } from "./task-queue/runtime.ts";
@@ -22,7 +22,7 @@ export default function workerGuard(pi: ExtensionAPI): void {
 	const requested = process.env[REPORT_ENV] === "1";
 	delete process.env[REPORT_ENV];
 	const radius = radiusPublisher(token);
-	const reports = requested && token && VERSION === "1.11.0" && inspectPiRuntime().kind === "node-dist"
+	const reports = requested && token && reviewedReportRuntime && inspectPiRuntime().kind === "node-dist"
 		? managedReportLaunch(token) : undefined;
 	// The host subscribes before calling bindExtensions. Waiting for attach
 	// to discover that subscription would miss the actual encoder.

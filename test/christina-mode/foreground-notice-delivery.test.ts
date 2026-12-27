@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaWakeupBatchEnvelope } from "../../mpep/christina-mode/protocol.ts";
 import type { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
+import { assertReportSdk } from "./helpers/report-sdk.ts";
 
 // Only the storage medium and the roster lease are synthetic. Use the real
 // grant, sealed publication, output, unread journal, pointer and Pi appends.
@@ -140,7 +141,7 @@ async function foreground(t: TestContext) {
 	const { ChristinaRosterStore } = await import("../../mpep/christina-mode/roster/store.ts");
 	const { publishReport } = await import("../../mpep/christina-mode/storage/report-mailbox.ts");
 	const { compactionIdentity, publishCompaction } = await import("../../mpep/shared/compaction-request.ts");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const memory = memoryArchive(t, root);
 	t.mock.method(ChristinaRosterStore, "open", memory.open);
 	// Pi's persistent manager flushes and appends only to the map above.

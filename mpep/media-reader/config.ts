@@ -1,6 +1,7 @@
 import type { Provider } from "@earendil-works/pi-ai";
 import { VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { wrapMethod } from "../shared/method-wrappers.ts";
+import { isReviewedModelCatalogVersion } from "../shared/model-catalog-compat.ts";
 import { createModelRulesReader, type ModelFlagRules } from "../shared/model-flags.ts";
 
 export type MediaRules = ModelFlagRules;
@@ -41,13 +42,13 @@ interface CatalogRuntime {
 	compositionErrors: ReadonlyMap<string, unknown>;
 }
 
-/** Pi 1.11 replaces config even for a refresh scoped to a different provider.
+/** Pi replaces config even for a refresh scoped to a different provider.
  * Observe the synchronous installation of the physical provider instead. The
  * snapshot alone is neither evidence of installation nor a source of grants.
  */
 export function bindMediaRules(ctx: ExtensionContext, path: string, ceiling: MediaRules) {
 	const unchanged = { rules: ceiling, dispose: undefined };
-	if (ctx.mode !== "tui" || VERSION !== "1.11.0" || !ceiling.providers.size) return unchanged;
+	if (ctx.mode !== "tui" || !isReviewedModelCatalogVersion(VERSION) || !ceiling.providers.size) return unchanged;
 
 	const runtime: unknown = Reflect.get(ctx.modelRegistry, "runtime");
 	if (!runtime || typeof runtime !== "object" || Reflect.get(runtime, "modelsPath") !== path ||
@@ -63,14 +64,16 @@ export function bindMediaRules(ctx: ExtensionContext, path: string, ceiling: Med
 	const dispose = wrapMethod<object, [string], Provider | undefined>(runtime, "recomposeProvider", (next, provider) => {
 		const physical = next(provider);
 		const { config } = catalog;
-		if (!physical || !ceiling.providers.has(provider) || initial.has(config) ||
+		if (!physical || physical.id !== provider || !ceiling.providers.has(provider) || initial.has(config) ||
 			config.getError() || catalog.compositionErrors.has(provider)) return physical;
 
 		const loaded = config.getProvider(provider);
 		if (!loaded) return physical;
 		const ids = revoked.get(provider) ?? new Set<string>();
-		for (const { id } of physical.getModels()) {
-			if (ceiling.enabled(provider, id) && explicitlyDisabled(loaded, id)) ids.add(id);
+		for (const model of physical.getModels()) {
+			if (model.provider === provider && ceiling.enabled(provider, model.id) && explicitlyDisabled(loaded, model.id)) {
+				ids.add(model.id);
+			}
 		}
 		if (ids.size) revoked.set(provider, ids);
 		return physical;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { join } from "node:path";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
 import { integration, until } from "./helpers/continuation-integration.ts";
@@ -13,9 +13,22 @@ function deliveries(request: string, name: string) {
 	return request.split(prefix.slice(1, -1)).length - 1;
 }
 
+type Host = Awaited<ReturnType<typeof integration>>;
+
+function continuation(bundle: boolean, run: (t: TestContext, host: Host) => Promise<void>) {
+	test("production continuation: " + (bundle ? "bundle" : "dist"), async layout => {
+		// One managed host per SDK layout. Bound cold extension loading separately
+		// so it cannot consume the budget for the 19 sequential scenarios.
+		let host: Host;
+		layout.before(async () => {
+			host = await integration(layout, bundle);
+		}, { timeout: 20_000 });
+		await layout.test("managed worker scenarios", { timeout: 60_000 }, t => run(t, host));
+	});
+}
+
 for (const bundle of [true, false]) {
-	test("production continuation: " + (bundle ? "bundle" : "dist"), { timeout: 60_000 }, async t => {
-		const h = await integration(t, bundle);
+	continuation(bundle, async (t, h) => {
 		function mailbox(name: string) {
 			const suffix = join("memory-" + name, "meta.json");
 			for (const [path, file] of h.files) {

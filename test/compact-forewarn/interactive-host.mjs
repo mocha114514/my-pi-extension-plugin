@@ -3,19 +3,22 @@ import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join, parse, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 
 const entry = fileURLToPath(new URL("../../mpep/compact-forewarn/index.ts", import.meta.url));
-const bundle = new URL("./bundle/index.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
+const sdk = "@earendil-works/pi-coding-agent";
+const bundle = new URL("./bundle/index.js", import.meta.resolve(sdk));
+const { devDependencies } = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
 export const human = "inspect X:/offline/example.png";
 
 // Test workers are isolated by node:test. Install the synthetic environment *before*
 // loading the CLI bundle: InteractiveMode.init also looks for managed tools and git.
 function isolate(t) {
 	const previous = process.env;
-	const home = join(parse(process.cwd()).root, `forewarn-${randomUUID()}`);
+	const home = join(tmpdir(), `forewarn-${randomUUID()}`);
 	process.env = {
 		HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMPDIR: home,
 		PI_CODING_AGENT_DIR: join(home, "agent"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1",
@@ -23,13 +26,19 @@ function isolate(t) {
 	};
 	const mock = t.mock;
 	const exists = fs.existsSync;
-	mock.method(fs, "existsSync", path => typeof path === "string" &&
-		(path.startsWith(home) || path.endsWith(".git")) ? false : exists(path));
+	const cwd = join(home, "work");
+	// Stop Pi's ancestor skill discovery at the synthetic project, not the drive root.
+	const gitBoundary = join(cwd, ".git");
+	mock.method(fs, "existsSync", path => {
+		if (path === gitBoundary) return true;
+		if (typeof path === "string" && (path.startsWith(home) || path.endsWith(".git"))) return false;
+		return exists(path);
+	});
 	mock.method(childProcess, "spawnSync", () => ({ status: 1, stdout: "", stderr: "" }));
 	mock.method(globalThis, "fetch", async () => { throw new Error("Offline fixture"); });
 	syncBuiltinESMExports();
 	return {
-		cwd: join(home, "work"), agentDir: process.env.PI_CODING_AGENT_DIR,
+		cwd, agentDir: process.env.PI_CODING_AGENT_DIR,
 		restore() {
 			mock.restoreAll();
 			syncBuiltinESMExports();
@@ -76,7 +85,7 @@ export async function foreground(t, { scenario = "ordinary", keepRecentTokens = 
 	const pi = await import(bundle.href);
 	const { InMemoryCredentialStore, InMemoryModelsStore, createAssistantMessageEventStream } =
 		await import("@earendil-works/pi-ai");
-	assert.equal(pi.VERSION, "1.11.0");
+	assert.equal(pi.VERSION, devDependencies[sdk]);
 	const terminal = virtualTerminal();
 	const manager = pi.SessionManager.inMemory(cwd);
 	const settingsManager = pi.SettingsManager.inMemory({

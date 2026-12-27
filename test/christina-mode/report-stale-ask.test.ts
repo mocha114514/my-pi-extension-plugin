@@ -14,6 +14,7 @@ import { compileFunction } from "node:vm";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { ReportInbox } from "../../mpep/christina-mode/storage/report-handoff.ts";
 import type { ReportGrant, ReportIdentity } from "../../mpep/christina-mode/storage/report-mailbox.ts";
+import { assertReportSdk } from "./helpers/report-sdk.ts";
 
 const dist = resolve("node_modules/@earendil-works/pi-coding-agent/dist");
 const load = (file: string) => import(pathToFileURL(join(dist, file)).href);
@@ -155,7 +156,7 @@ test("managed v2: reject only the authenticated late Ask before admission and ke
 	const { reportArchive } = await import("../../mpep/christina-mode/worker/reports/archive.ts");
 	const { reportPin, statReportPath } = await import("../../mpep/christina-mode/storage/report-files.ts");
 	const { collectReport, mailboxFile, reportSlotPin } = await import("../../mpep/christina-mode/storage/report-mailbox.ts");
-	assert.equal(sdk.VERSION, "1.11.0");
+	assertReportSdk(sdk);
 	const parent = setup(t);
 	const askBridge = () => getAskBridge(parent.pi, parent.ctx);
 	const bridge = askBridge();

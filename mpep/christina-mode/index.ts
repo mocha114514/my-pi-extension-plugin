@@ -20,7 +20,7 @@
 import { randomUUID } from "node:crypto";
 import type { TUI } from "@earendil-works/pi-tui";
 import {
-	SettingsManager, VERSION, type ExtensionAPI, type ExtensionContext, type SessionCompactEvent,
+	SettingsManager, type ExtensionAPI, type ExtensionContext, type SessionCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
@@ -32,7 +32,7 @@ import { FleetSession, refreshFleetWorker } from "./foreground/fleet-session.ts"
 import { ApprovalProjection } from "./foreground/approval-projection.ts";
 import { wakeupReview } from "./foreground/wakeup-validity.ts";
 import { NOTICE_TYPE, ReportDelivery } from "./foreground/report-delivery.ts";
-import { inspectPiRuntime } from "./worker/launch/pi-runtime.ts";
+import { inspectPiRuntime, reviewedReportRuntime } from "./worker/launch/pi-runtime.ts";
 import {
 	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, clearParkedFleets, departingHandoffs,
 	forgetForegroundArchive, forgetHandoff, foregroundStorageKey, getSharedLifecycle, matchesForeground,
@@ -860,7 +860,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			activeInSession = true;
 			claimed.activation = undefined;
 			current.commitBinding();
-			const cli = VERSION === "1.11.0" && inspectPiRuntime().activeCli;
+			const cli = reviewedReportRuntime && inspectPiRuntime().activeCli;
 			if (cli && cli.kind === "node-dist" && ReportDelivery.supported(claimed.sessionManager)) {
 				prepareFleetReports();
 				current.startReportRecovery(claimed.sessionManager, () => {

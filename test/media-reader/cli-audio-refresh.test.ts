@@ -101,7 +101,7 @@ function fakeEndpoint(wav: (marker: number) => Buffer) {
 	return { wire, transport, issue: (name?: string) => { call = name; } };
 }
 
-// Narrow test view of Pi 1.11's private editor loop. Do not run the process
+// Narrow test view of Pi's private editor loop. Do not run the process
 // terminal, startup checks, package discovery or the unbounded input loop.
 interface Cli {
 	setupEditorSubmitHandler(): void;
@@ -135,7 +135,8 @@ async function fixture(t: TestContext, initial = profile(true)) {
 	const cwd = join(agentDir, "work");
 	const sdk = await import("@earendil-works/pi-coding-agent");
 	const ai = await import("@earendil-works/pi-ai");
-	assert.equal(sdk.VERSION, "1.11.0");
+	const { isReviewedModelCatalogVersion } = await import("../../mpep/shared/model-catalog-compat.ts");
+	assert.ok(isReviewedModelCatalogVersion(sdk.VERSION), `Unreviewed Pi SDK: ${sdk.VERSION}`);
 	assert.equal(sdk.getAgentDir(), agentDir);
 	const runtime = await sdk.ModelRuntime.create({
 		credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(), allowModelNetwork: false,

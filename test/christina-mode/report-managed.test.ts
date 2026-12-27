@@ -7,7 +7,8 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import type { ChristinaNoticeEvent, ChristinaWorkerNoticeEvent } from "../../mpep/christina-mode/protocol.ts";
 import { wrapMethod } from "../../mpep/shared/method-wrappers.ts";
-import { dist, managedHost, original, root } from "./helpers/managed-report-host.ts";
+import { managedHost, original, root } from "./helpers/managed-report-host.ts";
+import { dist } from "./helpers/report-sdk.ts";
 
 async function fixture(t: TestContext, bundle: boolean) {
 	const { claimForeground, releaseForeground, getSharedLifecycle, prepareFleetReports } =

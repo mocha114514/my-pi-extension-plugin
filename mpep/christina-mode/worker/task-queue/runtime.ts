@@ -1,12 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
-import { AgentSession, VERSION, type ExtensionContext, type PromptOptions } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionContext, type PromptOptions } from "@earendil-works/pi-coding-agent";
 import { readAskChannel } from "../../../shared/ask.ts";
 import { wrapMethod } from "../../../shared/method-wrappers.ts";
 import { bindAskHandoff } from "./ask-handoff.ts";
 import { bindSettledPrompts } from "./settled-prompts.ts";
 import { RESUME_WITHDRAWAL, type WithdrawnInstruction } from "./withdrawal.ts";
-import { inspectPiRuntime } from "../launch/pi-runtime.ts";
+import { inspectPiRuntime, reviewedReportRuntime } from "../launch/pi-runtime.ts";
 import { reportAdmission } from "../reports/admission.ts";
 import type { ContinuationHandle } from "../reports/continuation.ts";
 import type { WorkerReportReceiver } from "../reports/receiver.ts";
@@ -74,7 +74,7 @@ function observeSession(proto: object | undefined): void {
 	shared.prototypes.add(proto);
 }
 
-// Pi subscribes before session_start. Match only its pinned 1.11 RPC callback
+// Pi subscribes before session_start. Match only the reviewed RPC callbacks
 // (dist and bundled CLI), never the listener's position. This is an adapter
 // compatibility check, not permission to dispatch or proof of task identity.
 const rpcEncoders = new Set([
@@ -757,7 +757,7 @@ function bindCompactionQueue(ctx: ExtensionContext) {
 export function installWorkerTaskQueue(observeReports = false) {
 	const observe = (proto: object | undefined) => {
 		observeSession(proto);
-		if (observeReports && VERSION === "1.11.0") observeReportTransport(proto);
+		if (observeReports && reviewedReportRuntime) observeReportTransport(proto);
 	};
 	observe(AgentSession?.prototype);
 	const { activeCli, root } = inspectPiRuntime();
@@ -770,7 +770,7 @@ export function installWorkerTaskQueue(observeReports = false) {
 	return {
 		bindCompactionQueue,
 		reportSession(ctx: ExtensionContext) {
-			if (ctx.mode !== "rpc" || VERSION !== "1.11.0") return;
+			if (ctx.mode !== "rpc" || !reviewedReportRuntime) return;
 			const session = probeSession(ctx).session;
 			const transport = session && shared.reportTransports?.get(session);
 			if (session?.agent && transport?.subscribers === 1) return { session, agent: session.agent, transport };
