@@ -7,7 +7,10 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent" with { "res
 import {
 	CURSOR_MARKER,
 	encodeKitty,
+	HStack,
 	Markdown,
+	ScrollView,
+	Text,
 	stripTerminalSequences,
 	TuiAltScreen,
 	TuiMainScreen,
@@ -484,6 +487,91 @@ test("fullscreen: a public-only renderer supplies fresh rows when borrowing is u
 	assert.deepEqual(readFullscreenLines(host, "borrow"), ["after"]);
 	assert.equal(readFullscreenLines({}, "borrow"), undefined);
 });
+
+for (const scenario of [
+	"forward", "reverse", "overlay", "panel origin", "rail", "flash", "indicator", "scroll", "resize", "replacement",
+	"transient cover", "wide boundary", "detour",
+]) {
+	test(`fullscreen: a non-capturing panel and a bubble drag — ${scenario}`, async t => {
+		t.after(installSelectionCopy());
+		const short = scenario === "indicator" || scenario === "scroll";
+		const terminal = new RecordingTerminal(41, short ? 4 : 10);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: true,
+			copySelection: async text => { copied.push(text); return true; },
+			scrollToEndIndicator: scenario === "indicator" ? () => "MORE" : undefined,
+		});
+		const bubble = new UserBubbleBox();
+		const first = "  literal │ ▲ Copied!  ";
+		const last = scenario === "wide boundary" ? "  012中" : "  0123456789abcdefghijk";
+		let lines = [...markWrapLines([first], first), "secret", ...markWrapLines([last], last)];
+		bubble.addChild({ render: () => lines, invalidate() {} });
+		const chat = new ScrollView(bubble, { primary: true, follow: "end" });
+		tui.setLayoutRoot(new HStack([
+			{ component: chat, grow: 1, basis: 0 },
+			{ component: new Text("▲\n▲\n▲\n▲", 0, 0), basis: 1, shrink: 0 },
+		]));
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		const panel = (row: number, col: number) => {
+			const handle = tui.showOverlay(new Text("PANEL!", 0, 0), { row, col, width: 6, nonCapturing: true });
+			t.after(() => handle.hide());
+			return handle;
+		};
+		panel(short ? 0 : 8, 12);
+		tui.renderNow();
+		if (short) chat.scrollToStart();
+		const cover = scenario === "panel origin" ? panel(1, 3) : undefined;
+		if (scenario === "overlay") panel(2, 3);
+		// Cover only the right cell. Pi blanks the left cell during compositing.
+		if (scenario === "wide boundary") panel(3, 9);
+		if (scenario === "flash") {
+			// Flash rows are composited after selection, outside the overlay stack.
+			tui.flash("first");
+			tui.flash("second");
+			tui.flash("MASK".repeat(10));
+		}
+		tui.renderNow();
+		const mouse = (button: number, x: number, y: number, release = false) =>
+			terminal.input!(`\x1b[<${button};${x + 1};${y + 1}${release ? "m" : "M"}`);
+		const reverse = scenario === "reverse";
+		const x = reverse ? 3 : scenario === "rail" ? 40 : 3 + last.length - 1;
+		const y = reverse ? 1 : 3;
+		mouse(0, reverse ? 3 + last.length - 1 : 3, reverse ? 3 : 1);
+		cover?.hide();
+		if (scenario === "resize") terminal.columns++;
+		if (scenario === "replacement") lines = [...lines]; // Same paint, different document output.
+		if (cover || scenario === "resize" || scenario === "replacement") tui.renderNow();
+		if (scenario === "detour") mouse(32, 13, 8);
+		mouse(32, x, y);
+		tui.renderNow();
+		if (scenario === "transient cover") {
+			const notice = panel(2, 3);
+			tui.renderNow();
+			notice.hide();
+			tui.renderNow();
+		}
+		if (scenario === "scroll") chat.scrollToEnd(); // Pending, not painted yet.
+		mouse(0, x, y, true);
+		assert.equal(copied.length, 1, "the release callback reads synchronously");
+		assert.equal(Reflect.get(tui, "selectionAnchor").scrollView, undefined);
+		assert.ok(await tui.copyActiveSelectionToClipboard());
+		assert.equal(copied[1], copied[0]);
+		if (scenario === "forward" || reverse) {
+			assert.equal(copied[0], `${first}\nsecret\n${last}`);
+		} else {
+			// A flash covers the rail too, but the next row's left edge stays visible.
+			assert.match(copied[0]!, /\n │ /, "mixed or stale selections keep the screen frame");
+			if (scenario === "overlay" || scenario === "flash") {
+				assert.ok(!copied[0]!.includes("secret"));
+				assert.ok(copied[0]!.includes(scenario === "overlay" ? "PANEL!" : "MASK"));
+			}
+			if (scenario === "indicator") assert.ok(copied[0]!.includes("MORE"));
+			if (scenario === "wide boundary") assert.ok(!copied[0]!.includes("中"));
+		}
+	});
+}
 
 test("fullscreen: a screen selection borrows during drag and takes one fresh snapshot for copy", async (t) => {
 	t.after(installSelectionCopy());

@@ -5,6 +5,7 @@
 
 import { TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { readFullscreenLines } from "../fullscreen-lines.ts";
+import { findScrollBox, watchChatDrag, type LayoutNode } from "./chat-drag.ts";
 import { installNativeTerminalWrap } from "./native-terminal-wrap.ts";
 import {
 	planSelection,
@@ -14,13 +15,6 @@ import {
 	type HighlightState,
 	type SelectionBounds,
 } from "./plan.ts";
-
-interface LayoutNode {
-	scrollView?: unknown;
-	scrollContentLines?: readonly string[];
-	rect?: { x: number; y: number };
-	children?: LayoutNode[];
-}
 
 interface SelectionInternals {
 	getSelectionBounds?: () => SelectionBounds | undefined;
@@ -54,15 +48,6 @@ interface InstallRecord {
 }
 
 const installs = globalThis as unknown as Record<symbol, InstallRecord | undefined>;
-
-function findScrollBox(box: LayoutNode, scrollView: unknown): LayoutNode | undefined {
-	if (box.scrollView === scrollView) return box;
-	for (const child of box.children ?? []) {
-		const found = findScrollBox(child, scrollView);
-		if (found) return found;
-	}
-	return undefined;
-}
 
 function selectionLines(internals: SelectionInternals, selection: SelectionBounds): readonly string[] | undefined {
 	if (selection.start.scrollView && internals.currentLayout) {
@@ -117,10 +102,17 @@ function mount(): (() => void) | undefined {
 		return originalColumns.call(this, line, row, selection);
 	};
 
+	const chat = watchChatDrag(proto);
 	const installedText = function (this: object): string | undefined {
 		const internals = this as SelectionInternals;
 		const selection = internals.getSelectionBounds?.();
 		if (!selection) return originalText.call(this);
+		// Mouse-up and manual copy share this read. Do not project Pi's live
+		// endpoints or change the screen selection used for highlighting.
+		if (!selection.start.scrollView) {
+			const plan = chat.plan(this, selection, columnsOf.bind(this));
+			if (plan) return plan.lines.join("\n") || undefined;
+		}
 		const lines = selectionLines(internals, selection);
 		if (!lines) return originalText.call(this);
 		const plan = planSelection(lines, selection, columnsOf.bind(this));
@@ -170,6 +162,7 @@ function mount(): (() => void) | undefined {
 
 	return () => {
 		releaseWrap();
+		chat.dispose();
 		if (proto.getActiveSelectionText === installedText) proto.getActiveSelectionText = originalText;
 		if (proto.getSelectionColumns === installedColumns) proto.getSelectionColumns = originalColumns;
 		if (proto.applySelection === installedApply) proto.applySelection = originalApply;
