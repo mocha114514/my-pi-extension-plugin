@@ -1,25 +1,12 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import type {
-    AgentSession, CreateAgentSessionRuntimeFactory, ExtensionAPI,
+    AgentSession, AgentSessionRuntime, CreateAgentSessionRuntimeFactory, ModelRuntime,
 } from "@earendil-works/pi-coding-agent" with { "resolution-mode": "import" };
 import type { BtwCapture } from "../../../mpep/btw/core/contracts.ts" with { "resolution-mode": "import" };
-import { peers } from "../integration/manifest.ts";
-import { isolate, Socket, type Frame } from "../request/offline.ts";
+import { isolate, type Frame } from "../request/offline.ts";
 
-const endpoint = "https://fixture.invalid/v1";
-const id = "gpt-5.4";
-
-interface Body {
-    input: unknown[];
-    tools?: { type: string }[];
-    tool_choice?: string;
-    type?: string;
-    stream?: boolean;
-}
-
+// Shared wire data for callers outside this fixture. The binding tests run above the wire.
 export function answer(key: string, text: string, tool = false, phase?: "commentary" | "final_answer") {
     const item = {
         type: "message", id: `msg_${key}`, role: "assistant", status: "completed", phase,
@@ -48,143 +35,143 @@ export interface Reply {
     hold?: (finish: Write, write: Write) => void;
 }
 
-/** A physical oracle only. No synthetic extension invokes a snapshot method,
- * supplies an event to the binding or hands it any of these requests. */
-export async function fixture(t: TestContext, websocket = false, full = true) {
-    const { root, dir, state } = isolate(t);
+interface ModelCall {
+    model: string;
+    text: string;
+    signal?: AbortSignal;
+    finish(): void;
+}
+
+/** Use real Pi sessions and extension dispatch. Only the model stream is local:
+ * observe conversation text, not a provider's encoding or request options. */
+export async function fixture(t: TestContext) {
+    const owners = new Set<AgentSessionRuntime>();
+    const errors: string[] = [];
+    let runtime: ModelRuntime | undefined;
+
+    // Register teardown before isolate's restore hook so shutdown also stays offline.
+    t.after(async () => {
+        for (const owner of owners) await owner.dispose();
+        await runtime?.dispose();
+        assert.deepEqual(errors, []);
+        assert.equal(state.network, 0);
+    });
+    const { dir, state } = isolate(t);
     const sdk = await import("@earendil-works/pi-coding-agent");
     const ai = await import("@earendil-works/pi-ai");
-    const { ResponsesWS } = await import("openai/resources/responses/ws");
-    const { Type } = await import("typebox");
     const { bindBtwCapture } = await import("../../../mpep/btw/binding/main.ts");
-    const { loadExtensionFromFactory } = await import(pathToFileURL(join(root,
-        "node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js")).href);
-    const files: string[] = full ? peers(root) : [];
-    const factories = await Promise.all(files.map(async file => {
-        const path = join(root, "mpep", file);
-        const mod = await import(pathToFileURL(path).href);
-        return { path, factory: mod.default?.default ?? mod.default };
-    }));
-    const wire: { via: "ws" | "http"; body: Body }[] = [];
-    const server = {
-        reply: (_body: Body): Reply => ({ frames: answer(`main_${wire.length}`, "Main final").all }),
-    };
-    const route = (via: "ws" | "http", body: Body): Reply => {
-        wire.push({ via, body });
-        return body.tool_choice === "none"
-            ? { frames: answer(`side_${wire.length}`, "Side final").all }
-            : server.reply(body);
-    };
-    t.mock.method(ResponsesWS.prototype as unknown as { _createSocket(url: URL): Socket }, "_createSocket", (url: URL) => {
-        assert.equal(url.href, "wss://fixture.invalid/v1/responses");
-        const socket = new Socket(serialized => {
-            const { frames, hold } = route("ws", JSON.parse(serialized));
-            const write: Write = rest => {
-                for (const frame of rest) socket.emit("message", JSON.stringify(frame), false);
-            };
-            hold?.(write, write);
-            return frames;
-        });
-        return socket;
+    const modelRuntime = await sdk.ModelRuntime.create({
+        credentials: new ai.InMemoryCredentialStore(),
+        modelsStore: new ai.InMemoryModelsStore(),
+        modelsPath: null,
+        refreshOnCreate: false,
+        allowModelNetwork: false,
     });
-    t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
-        const req = new Request(input, init);
-        assert.equal(req.url, `${endpoint}/responses`);
-        const { frames, hold } = route("http", await req.json() as Body);
-        return new Response(new ReadableStream<Uint8Array>({
-            start(controller) {
-                const write = (events: Frame[]) => {
-                    for (const event of events) controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
-                };
-                write(frames);
-                if (!hold) return controller.close();
-                req.signal.addEventListener("abort", () => controller.error(new Error("cancelled")), { once: true });
-                hold(rest => { write(rest); controller.close(); }, write);
-            },
-        }), { headers: { "content-type": "text/event-stream" } });
-    });
-    state.models = JSON.stringify({ providers: { openai: { baseUrl: endpoint } } });
-    const runtime = await sdk.ModelRuntime.create({
-        credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
-        modelsPath: join(dir, "models.json"), refreshOnCreate: false, allowModelNetwork: false,
-    });
-    await runtime.setRuntimeApiKey("openai", "sk-synthetic");
-    const model = runtime.getModel("openai", id);
-    assert.ok(model && model.baseUrl === endpoint);
-    state.models = JSON.stringify({ providers: { openai: { baseUrl: endpoint, models: [{
-        id, ws: websocket, "openai-hosted-tools": { web_search: true, image_generation: true },
-    }] } } });
-    state.tips = full;
-    const sessions = new Set<AgentSession>();
-    const errors: string[] = [];
-    const original = Reflect.get(runtime, "prepareRequest");
-    t.after(() => {
-        for (const session of sessions) session.dispose();
-        runtime.dispose();
-        assert.equal(state.network, 0);
-        assert.deepEqual(errors, []);
-    });
+    runtime = modelRuntime;
+    await modelRuntime.setRuntimeApiKey("openai", "offline-only");
+    const [model, alternative] = modelRuntime.getModels("openai");
+    assert.ok(model);
+    const provider = modelRuntime.getProvider(model.provider);
+    assert.ok(provider);
 
-    async function open(enabled = true) {
+    // Pi's main runtime and BTW's independent session meet only at the provider.
+    const calls: ModelCall[] = [];
+    let heldText: string | undefined;
+    const stream: typeof provider.streamSimple = (selected, context, options) => {
+        const pause = heldText;
+        heldText = undefined;
+        const text = pause ?? "Fixture reply";
+        const message = {
+            ...ai.fauxAssistantMessage(text),
+            api: selected.api, provider: selected.provider, model: selected.id,
+        };
+        const output = ai.createAssistantMessageEventStream();
+        const finish = () => {
+            output.push({ type: "done", reason: "stop", message });
+            output.end();
+        };
+        const conversation = context.messages
+            .filter(item => item.role === "user" || item.role === "assistant")
+            .map(({ content }) => {
+                if (typeof content === "string") return content;
+                return content.map(block => block.type === "text" ? block.text : "").join("");
+            });
+        calls.push({ model: selected.id, text: conversation.join("\n"), signal: options?.signal, finish });
+
+        output.push({ type: "start", partial: { ...message, content: [] } });
+        output.push({ type: "text_delta", contentIndex: 0, delta: text, partial: message });
+        if (pause === undefined) finish();
+        else options?.signal?.addEventListener("abort", () => {
+            output.push({ type: "error", reason: "aborted", error: { ...message, stopReason: "aborted" } });
+            output.end();
+        }, { once: true });
+        return output;
+    };
+    t.mock.method(provider, "streamSimple", stream);
+
+    async function open() {
         const panel = {
             capture: (() => undefined) as BtwCapture,
-            binds: 0, resets: 0, disposed: 0, tools: 0, cancelTree: false,
-            tool: async () => {}, disable: () => {},
+            binds: 0, resets: 0, disposed: 0, cancelTree: false,
+            disable: () => {},
         };
         const create: CreateAgentSessionRuntimeFactory = async ({ sessionManager, sessionStartEvent }) => {
             const settingsManager = sdk.SettingsManager.inMemory({
-                compaction: { enabled: false, keepRecentTokens: 1 }, cacheWarming: "off",
+                compaction: { enabled: false, keepRecentTokens: 1 },
+                cacheWarming: "off",
                 retry: { enabled: false, provider: { maxRetries: 0 } },
             });
-            const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager });
-            loader.getAgentsFiles = () => ({ agentsFiles: [{ path: join(dir, "AGENTS.md"), content: "Synthetic fixture only" }] });
-            loader.reload = async () => {
-                const loaded = loader.getExtensions();
-                const bus = sdk.createEventBus();
-                loaded.runtime = sdk.createExtensionRuntime();
-                loaded.extensions = [];
-                for (const { factory, path } of factories) {
-                    loaded.extensions.push(await loadExtensionFromFactory(factory, dir, bus, loaded.runtime, path));
-                }
-                const extension = (pi: ExtensionAPI) => {
-                    pi.on("session_before_tree", () => panel.cancelTree ? { cancel: true } : undefined);
-                    if (enabled) panel.disable = bindBtwCapture(pi, {
+            const resourceLoader = new sdk.DefaultResourceLoader({
+                cwd: dir, agentDir: dir, settingsManager,
+                noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+                extensionFactories: [pi => {
+                    pi.on("session_before_tree", () => ({ cancel: panel.cancelTree }));
+                    pi.on("session_before_compact", ({ preparation }) => {
+                        const { firstKeptEntryId, tokensBefore } = preparation;
+                        return { compaction: { summary: "Main summary", firstKeptEntryId, tokensBefore } };
+                    });
+                    panel.disable = bindBtwCapture(pi, {
                         bind(_ctx, capture) { panel.binds++; panel.capture = capture; },
                         reset() { panel.resets++; },
                         dispose() { panel.disposed++; },
                     });
-                };
-                loaded.extensions.push(await loadExtensionFromFactory(extension, dir, bus, loaded.runtime));
-            };
-            await loader.reload();
-            const services = { cwd: dir, agentDir: dir, settingsManager, resourceLoader: loader, modelRuntime: runtime, diagnostics: [] };
-            const result = await sdk.createAgentSession({
-                ...services, sessionManager, sessionStartEvent, model, thinkingLevel: "off",
-                customTools: [{
-                    name: "fixture_tool", label: "Fixture", description: "Synthetic local tool", parameters: Type.Object({}),
-                    async execute() {
-                        panel.tools++;
-                        await panel.tool();
-                        return { content: [{ type: "text", text: "Tool receipt" }], details: { draft: "PRIVATE_DETAIL" } };
-                    },
                 }],
             });
-            sessions.add(result.session);
+            await resourceLoader.reload();
+            assert.deepEqual(resourceLoader.getExtensions().errors, []);
+            const services = {
+                cwd: dir, agentDir: dir, settingsManager, resourceLoader, modelRuntime, diagnostics: [],
+            };
+            const result = await sdk.createAgentSession({
+                ...services, sessionManager, sessionStartEvent, model, thinkingLevel: "off", noTools: "all",
+            });
             return { ...result, services, diagnostics: [] };
         };
-        // Deliberately use the same ID across independently owned runners.
+
+        // Cleanup is broadcast by ID. Distinct runners deliberately share one.
         const manager = sdk.SessionManager.inMemory(dir, { id: "shared-name" });
         const initial = await create({ cwd: dir, agentDir: dir, sessionManager: manager });
         const owner = new sdk.AgentSessionRuntime(initial.session, initial.services, create);
-        const bind = (session: AgentSession) => session.bindExtensions({ mode: "print", onError: e => errors.push(e.event) });
-        owner.setBeforeSessionInvalidate(() => sessions.delete(owner.session));
+        owners.add(owner);
+        const bind = (session: AgentSession) => session.bindExtensions({
+            mode: "print",
+            onError: error => errors.push(error.event),
+        });
         owner.setRebindSession(bind);
         await bind(owner.session);
         const dispose = () => {
-            sessions.delete(owner.session);
+            owners.delete(owner);
             owner.session.dispose();
         };
-        return { panel, owner, manager, bind, dispose, session: initial.session, settings: initial.services.settingsManager };
+        return {
+            panel, owner, manager, bind, dispose,
+            session: initial.session,
+            settings: initial.services.settingsManager,
+        };
     }
-    return { open, runtime, server, wire, original, count: files.length };
+
+    return {
+        open, calls, model, alternative,
+        holdNext(text: string) { heldText = text; },
+    };
 }

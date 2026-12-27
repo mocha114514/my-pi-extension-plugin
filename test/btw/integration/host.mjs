@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import * as ai from "@earendil-works/pi-ai";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { endpoint, manifest, MemoryTerminal, offlineWire } from "./wire.mjs";
+import { assertReviewedPiVersion } from "./reviewed-pi.ts";
+import { endpoint, manifest, MemoryTerminal, offlineWire, promptMarker } from "./wire.mjs";
 
 // Use the same public SDK entry as Pi's Node bundle. In particular, let
 // Pi itself supply every virtual module to extensions, including pi-ai.
 const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
 const bundled = process.argv[2].startsWith("bundle-");
+const local = process.argv[2].startsWith("bundle-local-");
 const pi = await import(bundled ? new URL("./bundle/index.js", entry) : entry);
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const cwd = process.cwd();
@@ -21,18 +23,24 @@ const { createChatViewport } = await import(new URL(
 ));
 
 async function resources(settingsManager) {
-	const loader = new pi.DefaultResourceLoader({ cwd, agentDir, settingsManager });
 	const { packages, files } = manifest(root);
 	const expected = files.map(file => realpathSync(join(packages[0], file)));
-	// Restrict resource discovery to the real package. No project files, global
-	// settings or injected factories, including on AgentSession.reload().
-	loader.reload = async () => {
-		const loaded = await pi.discoverAndLoadExtensions(packages, cwd, agentDir);
-		assert.deepEqual(loaded.errors, []);
-		assert.deepEqual(loaded.extensions.map(ext => realpathSync(ext.resolvedPath)), expected);
-		Object.assign(loader.getExtensions(), loaded);
-	};
+	// Use Pi's normal loader, including on reload. Only the synthetic profile
+	// and the manifest's own extensions are available inside the sandbox.
+	const loader = new pi.DefaultResourceLoader({
+		cwd, agentDir, settingsManager, additionalExtensionPaths: packages,
+		noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+		appendSystemPrompt: [promptMarker],
+		extensionFactories: local ? [
+			{ name: "codemode", builtin: true, factory: pi.createCodemodeExtension() },
+			{ name: "tool-search", builtin: true, factory: pi.createToolSearchExtension() },
+		] : [],
+	});
 	await loader.reload();
+	const { extensions, errors } = loader.getExtensions();
+	assert.deepEqual(errors, []);
+	const plugins = extensions.filter(ext => !ext.path.startsWith("builtin:"));
+	assert.deepEqual(plugins.map(ext => realpathSync(ext.resolvedPath)), expected);
 	return loader;
 }
 
@@ -87,36 +95,59 @@ function fullscreen(session, services) {
 	};
 }
 
-export async function host(ws, headless = false) {
+// Both roots are inside this child's fake profile. A side session must not
+// add its own journal, even when Pi is persisting the main conversation.
+function journals() {
+	return [join(cwd, "sessions"), join(agentDir, "sessions")].flatMap(dir => {
+		if (!existsSync(dir)) return [];
+		return readdirSync(dir, { recursive: true }).filter(file => file.endsWith(".jsonl"));
+	}).sort();
+}
+
+export async function host(ws, headless = false, customTools = []) {
 	assert.ok(process.execArgv.includes("--permission"));
 	assert.equal(process.env.HOME, cwd);
-	assert.equal(pi.VERSION, "1.11.0");
+	assertReviewedPiVersion(root, pi.VERSION);
 	assert.equal(pi.getAgentDir(), agentDir);
 	// Stop the real footer from walking past the synthetic worktree.
 	mkdirSync(join(cwd, ".git"));
 	mkdirSync(agentDir, { recursive: true });
 	const wire = offlineWire();
 	const modelsPath = join(agentDir, "models.json");
+	const provider = local ? "local-openai" : "openai";
 	const configure = options => writeFileSync(modelsPath, JSON.stringify({
-		providers: { openai: { baseUrl: endpoint, ...options } },
+		providers: { [provider]: { baseUrl: endpoint, ...options } },
 	}));
-	configure({});
+	configure(local ? {
+		api: "openai-responses", apiKey: "sk-synthetic",
+		models: [{
+			id, reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 16384,
+			"openai-hosted-tools": process.argv[2] === "bundle-local-grep-hosted" ? { web_search: true } : undefined,
+		}],
+	} : {});
 	const modelRuntime = await pi.ModelRuntime.create({
 		credentials: new ai.InMemoryCredentialStore(), modelsStore: new ai.InMemoryModelsStore(),
 		modelsPath, refreshOnCreate: false, allowModelNetwork: false,
 	});
-	await modelRuntime.setRuntimeApiKey("openai", "sk-synthetic");
-	const model = modelRuntime.getModel("openai", id);
+	await modelRuntime.setRuntimeApiKey(provider, "sk-synthetic");
+	const model = modelRuntime.getModel(provider, id);
 	assert.equal(model?.baseUrl, endpoint);
-	configure({ models: [{ id, ws, "openai-hosted-tools": { web_search: true, image_generation: true } }] });
+	if (!local) configure({ models: [{ id, ws, "openai-hosted-tools": { web_search: true, image_generation: true } }] });
 	const settingsManager = pi.SettingsManager.inMemory({
+		...(local ? { codemode: { mode: "on" }, defaultTools: ["+codemode", "+tool_search"] } : {}),
 		compaction: { enabled: false }, cacheWarming: "off",
 		retry: { enabled: false, provider: { maxRetries: 0 } },
 	});
 	const loader = await resources(settingsManager);
 	const services = { cwd, agentDir, settingsManager, resourceLoader: loader, modelRuntime, diagnostics: [] };
-	const manager = pi.SessionManager.inMemory(cwd);
-	const { session } = await pi.createAgentSession({ ...services, sessionManager: manager, model, thinkingLevel: "off" });
+	const manager = local ? pi.SessionManager.create(cwd, join(cwd, "sessions")) : pi.SessionManager.inMemory(cwd);
+	const { session } = await pi.createAgentSession({
+		...services, sessionManager: manager, model, customTools, thinkingLevel: local ? "high" : "off",
+	});
+	const executions = [];
+	session.subscribe(event => {
+		if (event.type === "tool_execution_start") executions.push(event.toolName);
+	});
 	const ui = headless ? undefined : fullscreen(session, services);
 	const errors = [];
 	const notices = [];
@@ -138,10 +169,23 @@ export async function host(ws, headless = false) {
 		assert.deepEqual(errors, []);
 	};
 	await bind();
+	const entryPath = realpathSync(join(root, "mpep/btw/index.ts"));
+	const btw = () => loader.getExtensions().extensions.find(ext => ext.resolvedPath === entryPath);
+	// Ordinary lifecycle handlers are fine. Sampling must not need a hook
+	// on the main prompt or the outgoing provider request.
+	for (const event of ["context", "context_with_system", "before_provider_request"]) {
+		assert.equal(btw().handlers.get(event)?.length ?? 0, 0, event);
+	}
 	return {
-		...ui, wire, manager, session, notices, settings: settingsManager, bind,
-		btw: () => loader.getExtensions().extensions.find(ext => ext.resolvedPath === realpathSync(join(root, "mpep/btw/index.ts"))),
-		overlays: () => globalThis[Symbol.for("mpep.request-dispatch.v3")]?.get(modelRuntime)?.overlays.size ?? 0,
+		...ui, wire, manager, session, notices, settings: settingsManager, bind, btw,
+		executions,
+		mainState() {
+			return JSON.stringify({
+				branch: manager.getBranch(), leaf: manager.getLeafId(), messages: session.messages,
+				steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages(),
+				tools: session.getActiveToolNames(), streaming: session.isStreaming, executions, journals: journals(),
+			});
+		},
 		async close() {
 			if (ui) {
 				await ui.owner.dispose();
@@ -161,6 +205,7 @@ export async function host(ws, headless = false) {
 				if (level === "error") assert.match(message, /^Usage .*failed: .*ERR_ACCESS_DENIED.*fsync/);
 			}
 			wire.verify();
+			if (!customTools.length) assert.deepEqual(executions, []);
 		},
 	};
 }

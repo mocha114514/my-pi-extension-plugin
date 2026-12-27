@@ -1,12 +1,11 @@
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { installRequestOverlay } from "../../shared/request-overlay.ts";
 import type { BtwCapture } from "../core/contracts.ts";
-import { createResponsesCapture } from "../transport/capture.ts";
-import { observeMain } from "./observe.ts";
+import { createSideSession } from "../transport/side-session.ts";
+import { captureBranch } from "./branch.ts";
 
-/** The caller owns the panel and its services. This binding alone subscribes
- * to Pi's lifecycle, revokes old captures and retires the request overlay. */
+/** The host owns the panel. The binding supplies an on-demand reader and
+ * revokes its entire generation on a committed branch or session change. */
 export interface BtwCaptureTarget {
     bind(ctx: ExtensionContext, capture: BtwCapture): void;
     reset(): void;
@@ -14,14 +13,12 @@ export interface BtwCaptureTarget {
 }
 
 function safely(action: () => void) {
-    try { action(); } catch { /* Optional observation must not break a main turn or teardown. */ }
+    try { action(); } catch { /* A stale UI must not interrupt Pi's lifecycle. */ }
 }
 
-/** Call once from the enabled extension factory, after the context projectors.
- * Rebinding a UI is not a new extension factory. The returned disposer is also
- * suitable for an explicit disable; shutdown and SDK disposal invoke it too. */
+/** A UI rebind is not a session change. No main turn or provider hooks are
+ * needed: only the panel can request a new copy of the effective branch. */
 export function bindBtwCapture(pi: ExtensionAPI, target: BtwCaptureTarget): () => void {
-    type Observer = ReturnType<typeof observeMain>;
     let owner: ReturnType<typeof createOwner> | undefined;
     let runner: { ctx: ExtensionContext; id: string } | undefined;
     let retired = false;
@@ -31,39 +28,55 @@ export function bindBtwCapture(pi: ExtensionAPI, target: BtwCaptureTarget): () =
         const id = manager.getSessionId();
         const header = manager.getHeader();
         const file = manager.getSessionFile();
-        const observer = observeMain(pi, ctx);
-        // Branch authority outlives any individual agent run. In particular,
-        // neither cancellation nor compaction cancels an already opened chat.
         const revoked = new AbortController();
+        let trusted = ctx.isProjectTrusted();
+
+        // A leaf changes on ordinary appends and compaction. Only session_tree
+        // distinguishes committed navigation from those harmless changes.
         const same = (current: ExtensionContext) => current.sessionManager === manager &&
             current.modelRegistry === registry && manager.getSessionId() === id &&
             manager.getHeader() === header && manager.getSessionFile() === file;
-        const trusted = () => {
-            if (revoked.signal.aborted) return false;
+
+        function isCurrent(): boolean {
+            const current = runner?.ctx;
+            if (revoked.signal.aborted || !current) return false;
             try {
-                if (same(ctx) && ctx.isProjectTrusted()) return true;
-            } catch { /* An invalidated runner cannot authorize a side request. */ }
-            if (owner?.observer === observer) reset();
+                if (same(current)) {
+                    if (current.isProjectTrusted()) {
+                        trusted = true;
+                        return true;
+                    }
+                    // No main request will re-arm this panel. Give it a fresh,
+                    // dormant reader so trust recovery cannot revive old leases.
+                    if (trusted) {
+                        reset();
+                        start(current);
+                    }
+                    return false;
+                }
+            } catch { /* The runner can be invalidated before SDK cleanup. */ }
+            reset();
             return false;
+        }
+
+        const capture: BtwCapture = signal => {
+            if (signal.aborted || !isCurrent()) return;
+            try {
+                const background = captureBranch(manager);
+                if (!background.length || signal.aborted || !isCurrent() || !runner) return;
+                return createSideSession(runner.ctx, background, isCurrent, revoked.signal);
+            } catch {
+                // An unavailable projection must not disturb an existing chat.
+                return undefined;
+            }
         };
-        const capture = createResponsesCapture({
-            registry, revoked: revoked.signal, isProjectTrusted: trusted, open: observer.open,
-        });
-        const detach = installRequestOverlay(registry, observer.overlay);
-        return {
-            same, trusted, observer, capture,
-            release() {
-                observer.dispose();
-                revoked.abort();
-                safely(detach);
-            },
-        };
+        return { same, capture, revoked };
     }
 
     function release() {
         const previous = owner;
         owner = undefined;
-        previous?.release();
+        previous?.revoked.abort();
     }
 
     function reset() {
@@ -75,25 +88,13 @@ export function bindBtwCapture(pi: ExtensionAPI, target: BtwCaptureTarget): () =
         if (retired) return;
         try {
             runner = { ctx, id: ctx.sessionManager.getSessionId() };
-            if (owner && !owner.same(ctx)) reset();
-            if (!ctx.isProjectTrusted()) {
-                if (owner) reset();
-            } else owner ??= createOwner(ctx);
+            if (owner && (!owner.same(ctx) || !ctx.isProjectTrusted())) reset();
+            owner ??= createOwner(ctx);
         } catch {
             reset();
         }
         const capture = owner?.capture ?? (() => undefined);
         safely(() => target.bind(ctx, capture));
-    }
-
-    function observe(ctx: ExtensionContext, action: (observer: Observer) => void) {
-        const current = owner;
-        if (!current) return;
-        try {
-            if (current.same(ctx) && current.trusted()) action(current.observer);
-        } catch {
-            current.observer.invalidate();
-        }
     }
 
     function dispose() {
@@ -123,20 +124,6 @@ export function bindBtwCapture(pi: ExtensionAPI, target: BtwCaptureTarget): () =
             start(ctx);
         }),
         pi.on("session_shutdown", dispose),
-        pi.on("agent_start", (_, ctx) => observe(ctx, main => main.invalidate())),
-        pi.on("turn_start", (_, ctx) => observe(ctx, main => main.invalidate())),
-        pi.on("session_compact", (_, ctx) => observe(ctx, main => main.invalidate())),
-        pi.on("context_with_system", (event, ctx) => {
-            if (!owner) start(ctx);
-            observe(ctx, main => main.begin(event.messages));
-        }),
-        pi.on("before_provider_request", (event, ctx) => observe(ctx, main => main.before(event.payload))),
-        pi.on("message_update", (event, ctx) => observe(ctx, main => main.update(event))),
-        pi.on("message_end", ({ message }, ctx) => {
-            if (message.role === "assistant") observe(ctx, main => main.end(message));
-        }),
-        pi.on("turn_end", (event, ctx) => observe(ctx, main => main.finish(event))),
-        pi.on("agent_end", (_, ctx) => observe(ctx, main => main.settle())),
     ];
     return dispose;
 }

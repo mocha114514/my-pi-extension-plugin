@@ -96,11 +96,11 @@ export class BtwSession {
 		this.#replace();
 	}
 
-	/** The bottom button never sends, stops or implicitly retries a capture. */
+	/** Reopening retries a missing background, never a pending capture or a question. */
 	async toggle(capture: BtwCapture): Promise<void> {
 		if (this.#disposed) return;
 		if (this.#state.open) return this.collapse();
-		if (this.#state.background !== "empty") return this.#update({ open: true });
+		if (this.#snapshot || this.#sampling) return this.#update({ open: true });
 		await this.#sample(capture);
 	}
 
@@ -114,10 +114,11 @@ export class BtwSession {
 	}
 
 	async #sample(capture: BtwCapture, confirm?: BtwConfirmation): Promise<BtwRefresh> {
+		const opening = !this.#state.open;
 		const pending: Sampling = { controller: new AbortController() };
 		this.#discardSampling(pending);
 		const { signal } = pending.controller;
-		if (this.#state.background === "empty" && !signal.aborted) {
+		if (opening && !signal.aborted) {
 			this.#update({ open: true, background: "loading" });
 		}
 		// Rendering the initial view may synchronously retire this binding.

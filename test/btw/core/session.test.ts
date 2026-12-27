@@ -65,6 +65,8 @@ test("BTW1: only Send submits; literal text and immutable exchanges stay separat
 	assert.equal(chat.send(), false);
 	await chat.toggle(fake.capture);
 	assert.deepEqual(fake.counts(), [1, 0]);
+	assert.equal(fake.calls.length, 1);
+	assert.equal(chat.state.draft, "next");
 	assert.ok(Object.isFrozen(chat.state.turns) && Object.isFrozen(chat.state.turns[0]));
 	assert.deepEqual(chat.state.turns, [{ question, answer: "full answer", outcome: "done" }]);
 	chat.send();
@@ -134,7 +136,32 @@ for (const next of ["", "do not replace me"]) {
 	});
 }
 
-test("BTW1: failed capture is not retried by toggles; exceptions and private adapter fields stay private", async () => {
+test("BTW1: reopening retries an unavailable background without duplicating a pending capture", async () => {
+	const fake = adapter();
+	const chat = new BtwSession();
+	await chat.toggle(() => undefined);
+	assert.equal(chat.state.background, "unavailable");
+
+	await chat.toggle(fake.capture);
+	assert.equal(chat.state.open, false);
+	const retry = Promise.withResolvers<BtwSnapshot>();
+	const reopening = chat.toggle(() => retry.promise);
+	assert.equal(chat.state.open, true);
+	assert.equal(chat.state.background, "loading");
+
+	await chat.toggle(fake.capture);
+	await chat.toggle(fake.capture);
+	assert.deepEqual(fake.counts(), [0, 0]);
+	retry.resolve(fake.capture());
+	await reopening;
+	assert.equal(chat.state.open, true);
+	assert.equal(chat.state.background, "ready");
+	assert.deepEqual(fake.counts(), [1, 0]);
+	assert.equal(fake.calls.length, 0);
+	chat.dispose();
+});
+
+test("BTW1: exceptions and private adapter fields stay private", async () => {
 	const chat = new BtwSession();
 	const marker = "synthetic-private-data";
 	const fail = (): never => { throw new Error(marker); };
@@ -142,11 +169,6 @@ test("BTW1: failed capture is not retried by toggles; exceptions and private ada
 	assert.equal(chat.state.background, "unavailable");
 	chat.setDraft("ignored");
 	assert.equal(chat.send(), false);
-	let attempts = 0;
-	const retry = () => { attempts++; return undefined; };
-	await chat.toggle(retry);
-	await chat.toggle(retry);
-	assert.equal(attempts, 0);
 	assert.equal(await chat.refresh(fail, unexpected), "unavailable");
 	let calls = 0;
 	const snapshot = {

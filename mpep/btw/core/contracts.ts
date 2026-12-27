@@ -29,8 +29,9 @@ export interface BtwSnapshot {
 	readonly release: () => void;
 }
 
-/** Called only on first open or explicit refresh. Each success transfers a
- * fresh independent lease, including a late success after cancellation.
+/** Called when opening without a snapshot (including retries) or on explicit
+ * refresh. Each success transfers a fresh independent lease, including a
+ * late success after cancellation.
  * Return undefined when no safe background/model is available. */
 export type BtwCapture = (signal: AbortSignal) =>
 	| BtwSnapshot | undefined
