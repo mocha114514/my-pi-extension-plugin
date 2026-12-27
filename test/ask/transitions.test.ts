@@ -97,6 +97,65 @@ async function host(
 	return { session, manager, api, target, bridge, settled, starts, requests, replies, errors };
 }
 
+type Host = Awaited<ReturnType<typeof host>>;
+type RequestMessage = { role: string; content: unknown };
+
+// A seen notice belongs immediately before the retained reply. A new delivery
+// at the end of the request would pass a simple occurrence count as well.
+async function continueWithHistory(h: Host, input: string, marker: string) {
+	const evidence = () => h.manager.getBranch().filter(entry =>
+		(entry.type === "custom" || entry.type === "custom_message") &&
+		(entry.customType.startsWith("mpep.ask.") || entry.customType.startsWith("mpep-ask-")),
+	);
+	const saved = structuredClone(evidence());
+	const reply = h.manager.getBranch().findLast(e => e.type === "message" && e.message.role === "assistant");
+	assert.ok(reply?.type === "message" && reply.message.role === "assistant");
+	const original = h.requests.find(request => request.includes(marker));
+	assert.ok(original);
+	const notice = (JSON.parse(original) as RequestMessage[]).find(m => JSON.stringify(m.content)?.includes(marker));
+	assert.ok(notice && notice.role === "user");
+
+	const starts = h.starts.length;
+	const count = h.requests.length;
+	await h.session.prompt(input);
+	assert.deepEqual(h.starts.slice(starts), [false], "only the explicit prompt starts a run");
+	assert.equal(h.requests.length, count + 1);
+	assert.deepEqual(evidence(), saved, "reading history must not append another source, delivery or receipt");
+	const request = h.requests.at(-1)!;
+	assert.equal(request.split(marker).length - 1, 1);
+	const messages = (JSON.parse(request) as RequestMessage[]).filter(m => m.role !== "system");
+	assert.deepEqual(messages.at(-3)?.content, notice.content);
+	assert.equal(messages.at(-3)?.role, "user");
+	assert.deepEqual(messages.at(-2), JSON.parse(JSON.stringify(reply.message)));
+	assert.equal(messages.at(-1)?.role, "user");
+	assert.ok(JSON.stringify(messages.at(-1)?.content).includes(input));
+	return reply;
+}
+
+function checkChildHistory(
+	h: Host,
+	id: string,
+	reply: Awaited<ReturnType<typeof continueWithHistory>>,
+	projected: boolean,
+) {
+	const branch = h.manager.getBranch();
+	const saved = branch.filter(e => e.type === "custom" && e.customType === "mpep.ask.child-history.v1");
+	assert.equal(saved.length, projected ? 1 : 0);
+	if (!projected) return;
+	assert.ok(saved[0].type === "custom");
+	const data = saved[0].data as {
+		assistantId: string;
+		sourceId: string;
+		children: { details: { questionId: string } }[];
+	};
+	assert.deepEqual(data.children.map(child => child.details.questionId), [id]);
+	assert.equal(data.assistantId, reply.id);
+	assert.equal(data.sourceId, reply.parentId);
+	assert.ok(branch.some(e =>
+		e.id === data.sourceId && e.type === "custom" && e.customType === "mpep.ask.local-projection-source.v1",
+	));
+}
+
 for (const when of ["before receipt", "during threshold compaction"] as const) {
 	test(`Ask: a real local confirmation reaches the first continuation once (${when})`, async t => {
 		let view!: { read: () => readonly AskCard[]; confirm: (id: string, answer: string) => void };
@@ -166,18 +225,25 @@ for (const when of ["before receipt", "during threshold compaction"] as const) {
 		assert.ok(reply);
 		assert.equal(reply.parentId, sources[0].id);
 		const count = h.requests.length;
+		const starts = h.starts.length;
 		await h.session.navigateTree(reply.id);
 		assert.equal(h.manager.getLeafId(), reply.id);
 		assert.equal(h.requests.length, count, "navigation cannot start a run");
-		await h.session.prompt("continue from the exact assistant node");
+		assert.equal(h.starts.length, starts);
+		const selected = await continueWithHistory(h, "continue from the exact assistant node", answer);
+		assert.equal(selected.id, reply.id);
 		assert.equal(h.requests.length, count + 1);
-		assert.ok(!h.requests.at(-1)!.includes(answer), "the selected reply already saw the answer");
+		assert.deepEqual(view.read(), []);
 
+		// The fork ends at the same reply, before any later receipt or passive copy.
 		h.manager.createBranchedSession(reply.id);
 		await h.session.bindExtensions({ mode: "tui" });
-		await h.session.prompt("continue from a fork of the same node");
+		assert.equal(h.starts.length, starts + 1);
+		assert.equal(h.manager.getLeafId(), reply.id);
+		const forked = await continueWithHistory(h, "continue from a fork of the same node", answer);
+		assert.equal(forked.id, reply.id);
 		assert.equal(h.requests.length, count + 2);
-		assert.ok(!h.requests.at(-1)!.includes(answer), "fork must not require a later receipt");
+		assert.deepEqual(view.read(), []);
 		assert.deepEqual(h.errors, []);
 	});
 }
@@ -274,10 +340,11 @@ for (const cleared of [false, true]) {
 		assert.ok(id && head && delivered);
 		assert.equal(delivered === head, !cleared);
 		assert.deepEqual(h.starts, [false]);
-		await h.session.prompt("next natural request");
+		const reply = await continueWithHistory(h, "next natural request", id);
 		assert.deepEqual(h.errors, []);
 		const copies = h.requests.map(request => request.split(id).length - 1);
-		assert.deepEqual(copies, cleared ? [0, 1, 0] : [0, 0, 1, 1]);
+		assert.deepEqual(copies, cleared ? [0, 1, 1] : [0, 0, 1, 1]);
+		checkChildHistory(h, id, reply, cleared);
 		const formal = h.manager.getBranch().filter(e => e.type === "custom_message" && e.customType === "mpep-ask-child");
 		assert.equal(formal.length, cleared ? 0 : 1);
 	});
@@ -287,9 +354,11 @@ for (const recovery of ["cancelled", "failed", "retry", "retry limit", "output l
 	test(`Ask: only an omitted length attempt needs its projection again (${recovery})`, async t => {
 		const failures: Array<{ aborted: boolean; willRetry: boolean }> = [];
 		const attempts: boolean[] = [];
+		let firstKept: string | undefined;
 		const h = await host(t, pi => {
 			pi.on("session_before_compact", ({ preparation, willRetry }) => {
 				attempts.push(willRetry);
+				firstKept = preparation.firstKeptEntryId;
 				if (recovery === "cancelled") return { cancel: true };
 				return { compaction: {
 					firstKeptEntryId: preparation.firstKeptEntryId,
@@ -305,8 +374,8 @@ for (const recovery of ["cancelled", "failed", "retry", "retry limit", "output l
 			pi.on("session_compact_failed", ({ aborted, willRetry }) => { failures.push({ aborted, willRetry }); });
 		});
 
-		// Lose a real queued ticket. Only the next request-time projection can
-		// contain it; neither the raw session nor its summary has the notice.
+		// Lose a real queued ticket. An omitted attempt must not own the
+		// history slot; the first retained reply should own it exactly once.
 		let id = "";
 		const detach = h.session.subscribe(event => {
 			if (event.type !== "agent_start") return;
@@ -337,10 +406,22 @@ for (const recovery of ["cancelled", "failed", "retry", "retry limit", "output l
 			const first = branch.find(e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "length");
 			assert.ok(first && edits[0].type === "context_edit" && edits[0].targetId === first.id);
 		}
-		assert.equal(h.requests.length, recovery === "retry" || recovery === "retry limit" ? 3 : 2);
-		if (recovery === "cancelled" || recovery === "failed") await h.session.prompt("next real request");
-		await h.session.prompt("already consumed");
-		assert.deepEqual(h.requests.map(request => request.split(id).length - 1), omitted ? [0, 1, 1, 0] : [0, 1, 0]);
+		const retried = recovery === "retry" || recovery === "retry limit";
+		assert.equal(h.requests.length, retried ? 3 : 2);
+		const cuts = branch.filter(e => e.type === "compaction");
+		assert.deepEqual(cuts.map(cut => cut.firstKeptEntryId), retried ? [firstKept] : []);
+		if (recovery === "cancelled" || recovery === "failed") {
+			assert.ok(!branch.some(e => e.type === "custom" && e.customType === "mpep.ask.child-history.v1"));
+			await h.session.prompt("next real request");
+		}
+
+		const reply = await continueWithHistory(h, "already consumed", id);
+		assert.deepEqual(h.requests.map(request => request.split(id).length - 1), omitted ? [0, 1, 1, 1] : [0, 1, 1]);
+		assert.ok(reply.message.role === "assistant");
+		assert.equal(reply.message.stopReason, recovery === "retry limit" || recovery === "output limit" ? "length" : "stop");
+		assert.ok(!edits.some(edit => edit.type === "context_edit" && edit.targetId === reply.id));
+		checkChildHistory(h, id, reply, true);
+		assert.ok(!h.manager.getBranch().some(e => e.type === "custom_message" && e.customType === "mpep-ask-child"));
 		assert.deepEqual(h.errors, []);
 	});
 }

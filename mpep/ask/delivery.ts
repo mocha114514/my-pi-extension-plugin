@@ -3,9 +3,10 @@ import type { ContextEvent, ExtensionAPI, ExtensionContext, SessionBeforeCompact
 import type { ChildAsk } from "../shared/ask.ts";
 import type { CompactionHandoff, CompactionRequest } from "../shared/compaction-request.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
-import { ANSWERS, confirmationId, type AnswerBatch, type AskHistory } from "./history.ts";
+import { ANSWERS, confirmationId, type AnswerBatch, type AskHistory, type PendingChildren } from "./history.ts";
+import { captureChild, CHILD_NOTICE, childNotice, verifiedChild, type ChildCopy } from "./child-history.ts";
 
-export const CHILD_NOTICE = "mpep-ask-child";
+export { CHILD_NOTICE };
 type Notice = Parameters<ExtensionAPI["sendMessage"]>[0] & { details: object };
 type Message = ContextEvent["messages"][number];
 
@@ -46,12 +47,13 @@ function checkedAnswer<T extends { content: unknown; details?: unknown }>(histor
 /** Pi clones normal requests; summaries instead supply two independent slices.
  * Use only a unique, unchanged reply in the supplied ranges. A missing anchor
  * means the slot is outside this request, not permission to append at the end. */
-function withAnswerHistory(
-	history: Pick<AskHistory, "answerSlots">,
+function withAskHistory(
+	history: Pick<AskHistory, "projectionSlots">,
 	ranges: Message[][],
 	compaction?: SessionBeforeCompactEvent,
+	pending?: PendingChildren,
 ): Message[][] {
-	const slots = [...history.answerSlots()];
+	const slots = [...history.projectionSlots(pending)];
 	if (!slots.length) return ranges;
 
 	// An identical reply in the summarized head cannot stand in for a reply
@@ -64,6 +66,7 @@ function withAnswerHistory(
 		summarized = new Set(branchEntries.slice(0, cut).map(entry => entry.id));
 	}
 	const present = new Set<string>();
+	const presentChildren = new Set<string>();
 	const replies = new Map<number, Message[]>();
 	for (const messages of ranges) {
 		for (const message of messages) {
@@ -74,18 +77,23 @@ function withAnswerHistory(
 				const group = replies.get(message.timestamp) ?? [];
 				group.push(message);
 				replies.set(message.timestamp, group);
+			} else {
+				const id = childId(message);
+				if (id) presentChildren.add(id);
 			}
 		}
 	}
 
 	const before = new Map<Message, Message[]>();
-	for (const { reply, batch } of slots) {
-		if (present.has(batch.confirmationId) || (summarized && !summarized.has(reply.id))) continue;
+	for (const { reply, batch, child } of slots) {
+		if (summarized && !summarized.has(reply.id)) continue;
+		if (child ? presentChildren.has(child.details.questionId) : present.has(batch.confirmationId)) continue;
 		const { timestamp } = reply.message;
 		const matches = replies.get(timestamp)?.filter(message => isDeepStrictEqual(message, reply.message));
 		if (matches?.length !== 1) continue;
 		const notices = before.get(matches[0]) ?? [];
-		notices.push({ ...answerNotice(batch), role: "custom", timestamp });
+		const notice = child ? childNotice(child) : answerNotice(batch);
+		notices.push({ ...notice, role: "custom", timestamp });
 		before.set(matches[0], notices);
 	}
 	return ranges.map(messages => messages.some(message => before.has(message))
@@ -151,7 +159,8 @@ export class AskDelivery {
 	private navigating = false;
 	private waitingFor?: "controller" | "agent_start" | "context";
 	private projectedRun?: AbortSignal;
-	private projectedStop?: { reason: string; entryId?: string; recorded?: boolean };
+	private projectedChildren: ChildCopy[] = [];
+	private projectedStop?: PendingChildren & { reason: string; recorded?: boolean };
 
 	constructor(
 		private readonly pi: Pick<ExtensionAPI, "sendMessage">,
@@ -184,6 +193,7 @@ export class AskDelivery {
 		for (const id of this.live.keys()) this.forget(id);
 		this.projectedRun = undefined;
 		this.projected.clear();
+		this.projectedChildren = [];
 		if (!this.held.size) this.stopProbe();
 	}
 
@@ -251,6 +261,7 @@ export class AskDelivery {
 		const ticket = this.awaitingStart.get(id);
 		this.awaitingStart.delete(id);
 		if (ticket && cancelled) this.withdrawn.set(id, { source, taskId, ticket, started: false });
+		if (cancelled) this.projectedChildren = this.projectedChildren.filter(child => child.details.questionId !== id);
 		if (!this.held.size) this.stopProbe();
 	}
 
@@ -259,12 +270,12 @@ export class AskDelivery {
 	beforeCompact(event: SessionBeforeCompactEvent): void {
 		this.compacting = true;
 		const { preparation, branchEntries } = event;
-		if (!preparation || !this.history.active) return;
+		if (!preparation || !branchEntries) return;
 		const { messagesToSummarize, turnPrefixMessages } = preparation;
 		const evidence = this.history.answerEvidence(branchEntries);
-		const [history, prefix] = withAnswerHistory(evidence, [messagesToSummarize, turnPrefixMessages], event);
-		preparation.messagesToSummarize = filterAnswers(history, evidence).messages;
-		preparation.turnPrefixMessages = filterAnswers(prefix, evidence).messages;
+		const [history, prefix] = withAskHistory(evidence, [messagesToSummarize, turnPrefixMessages], event, this.projectedStop);
+		preparation.messagesToSummarize = this.history.active ? filterAnswers(history, evidence).messages : history;
+		preparation.turnPrefixMessages = this.history.active ? filterAnswers(prefix, evidence).messages : prefix;
 	}
 
 	treeReady(): void {
@@ -388,7 +399,8 @@ export class AskDelivery {
 	}
 
 	verifyProjection(messages: Message[]): void {
-		if (!this.projected.size) return;
+		if (!this.projected.size && !this.projectedChildren.length) return;
+		this.projectedChildren = this.projectedChildren.filter(child => verifiedChild(child, messages));
 		// Pi runs this phase after all conversation-only transforms. Do not
 		// acknowledge an answer a later context handler removed or replaced.
 		// Projected batches normally sit at the tail of the request.
@@ -407,25 +419,28 @@ export class AskDelivery {
 			this.projected.delete(id);
 			this.forget(id);
 		}
-		if (this.projected.size) this.projectedRun = this.ctx.signal;
+		if (this.projected.size || this.projectedChildren.length) this.projectedRun = this.ctx.signal;
 	}
 
 	messageEnded(message: Extract<Message, { role: "assistant" }>): void {
 		const run = this.projectedRun;
 		this.projectedRun = undefined;
-		if (!this.steers.size && !this.projected.size) return;
+		const children = this.projectedChildren;
+		this.projectedChildren = [];
+		if (!this.steers.size && !this.projected.size && !children.length) return;
 		this.projectedStop = { reason: message.stopReason };
 		// Pi has not assigned the assistant entry ID yet. Leave a small witness
 		// on its parent path, never on the message or in the provider payload.
-		if (run && !run.aborted && run === this.ctx.signal && this.projected.size) {
-			this.projectedStop.recorded = this.history.recordSource(message, this.projected);
+		if (run && !run.aborted && run === this.ctx.signal && (this.projected.size || children.length)) {
+			this.projectedStop.recorded = this.history.recordSource(message, this.projected, children);
+			if (this.projectedStop.recorded && children.length) this.projectedStop.children = children;
 		}
 	}
 
 	observeReply(reason: string, entryId: string): void {
 		// turn_end supplies the persisted stop reason and exact source ID even
 		// if another message_end handler replaced the provisional message.
-		if (this.steers.size || this.projected.size) {
+		if (this.steers.size || this.projected.size || this.projectedStop?.children) {
 			this.projectedStop = { ...this.projectedStop, reason, entryId };
 		}
 	}
@@ -450,12 +465,13 @@ export class AskDelivery {
 				entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined;
 			}
 		}
-		if (projected.size && stop.reason !== "error" && stop.reason !== "aborted") {
+		if ((projected.size || stop.children) && stop.reason !== "error" && stop.reason !== "aborted") {
 			// Only turn_end identifies the actual persisted reply. A provisional
 			// message_end, a failed attempt or an omitted response is not proof.
 			if (!stop.entryId) return this.steers.deferProjection();
 			this.syncLocal();
-			this.history.acknowledge(stop.entryId, projected);
+			if (stop.children) this.history.projectionIndex().saveChildren(stop.entryId, stop.children);
+			if (projected.size) this.history.acknowledge(stop.entryId, projected);
 			for (const id of projected) this.forget(id);
 		}
 		this.steers.finishProjection(stop.reason);
@@ -463,7 +479,7 @@ export class AskDelivery {
 
 	agentSettled(aborted: boolean): void {
 		this.projectedRun = undefined;
-		if (aborted && this.projected.size) {
+		if (aborted && (this.projected.size || this.projectedStop?.children)) {
 			const stop = this.projectedStop;
 			this.projectedStop = undefined;
 			this.projected.clear();
@@ -498,13 +514,16 @@ export class AskDelivery {
 		this.projectedRun = undefined;
 		this.syncLocal();
 		this.settleProjection();
-		const [withHistory] = withAnswerHistory(this.history, [messages]);
+		const [withHistory] = withAskHistory(this.history.projectionIndex(), [messages]);
 		const { messages: visible, present } = filterAnswers(
 			withHistory,
 			this.history.active ? this.history : undefined,
 			message => message.role === "custom" && (message.customType === DISCARDED || this.isWithdrawn(message)),
 		);
 		const missing = this.steers.projectMissing();
+		// Only lost steers qualify. Compaction bridges already have a formal copy en route.
+		const lost = new Set(missing);
+		this.projectedChildren = [];
 		const bridged = this.bridgeCompaction();
 		// Recovered batches bypass sendMessage entirely. Live batches still
 		// belong to the FIFO or compaction bridge until proven lost.
@@ -524,7 +543,13 @@ export class AskDelivery {
 			if (id) this.projected.add(id);
 			const message = { ...checked, role: "custom" as const, timestamp: Date.now() };
 			const child = childId(message);
-			if (child) this.awaitingStart.delete(child);
+			if (child) {
+				this.awaitingStart.delete(child);
+				if (lost.has(notice)) {
+					const copy = captureChild(message, this.projected.size);
+					if (copy) this.projectedChildren.push(copy);
+				}
+			}
 			recovered.push(message);
 		}
 		if (visible === messages && !recovered.length) return;
@@ -535,6 +560,9 @@ export class AskDelivery {
 		this.stopProbe();
 		this.live.clear();
 		this.projected.clear();
+		this.projectedChildren = [];
+		this.projectedStop = undefined;
+		this.projectedRun = undefined;
 		this.held.clear();
 		this.awaitingStart.clear();
 		this.withdrawn.clear();

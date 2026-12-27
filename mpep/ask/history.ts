@@ -4,6 +4,7 @@ import {
 	buildContextEntries, type ExtensionAPI, type ExtensionContext, type MessageEndEvent, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { AskCard } from "../shared/ask.ts";
+import { CHILD_HISTORY, CHILD_NOTICE, childDigest, provenChildren, type ChildCopy } from "./child-history.ts";
 
 export const ANSWERS = "mpep-ask-answers";
 const NESTED = "mpep.ask.local-source.v1";
@@ -25,11 +26,18 @@ interface ProjectionSource {
 	id: string;
 	confirmations: string[];
 	fingerprint: string;
+	childDigests: string[];
 }
 
 interface ProjectionSlot extends ProjectionSource {
 	reply: Extract<SessionEntry, { type: "message" }>;
 	retained: boolean;
+	children?: ChildCopy[];
+}
+
+export interface PendingChildren {
+	entryId?: string;
+	children?: ChildCopy[];
 }
 
 interface Question {
@@ -92,12 +100,14 @@ function fingerprint(message: MessageEndEvent["message"]): string | undefined {
 	return createHash("sha256").update(JSON.stringify(message)).digest("hex");
 }
 
-/** Local questions only. Replay never appends, queues mail or touches child routes. */
+/** Replay never appends, queues mail or restores child routes. */
 export class AskHistory {
 	readonly waiting = new Map<string, Question>();
 	readonly undelivered = new Map<string, AnswerBatch>();
 	private readonly questions = new Map<string, string>(); // Question ID -> original tool result (or nested parent).
 	private readonly formal = new Set<string>();
+	private readonly formalChildren = new Set<string>();
+	private passive?: AskHistory;
 	private readonly edited = new Set<string>();
 	private readonly slots = new Map<string, ProjectionSlot>();
 	private source?: ProjectionSource;
@@ -111,6 +121,7 @@ export class AskHistory {
 	constructor(
 		private readonly pi: Pick<ExtensionAPI, "appendEntry">,
 		private readonly manager: Manager,
+		private readonly childrenOnly = false,
 	) {}
 
 	get active(): boolean { return this.leaf !== undefined; }
@@ -122,6 +133,8 @@ export class AskHistory {
 		this.undelivered.clear();
 		this.questions.clear();
 		this.formal.clear();
+		this.formalChildren.clear();
+		this.passive = undefined;
 		this.edited.clear();
 		this.slots.clear();
 		this.source = undefined;
@@ -154,7 +167,17 @@ export class AskHistory {
 			const data = entry.data;
 			if (!record(data) || !text(data.fingerprint) || !Array.isArray(data.confirmations)) return;
 			const confirmations = data.confirmations.filter(id => text(id) && this.undelivered.has(id));
-			if (confirmations.length) this.source = { id: entry.id, confirmations, fingerprint: data.fingerprint };
+			const childDigests = Array.isArray(data.childDigests) ? data.childDigests.filter(text) : [];
+			if (confirmations.length || childDigests.length) {
+				this.source = { id: entry.id, confirmations, fingerprint: data.fingerprint, childDigests };
+			}
+		} else if (entry.type === "custom" && entry.customType === CHILD_HISTORY) {
+			const data = entry.data;
+			if (!record(data) || !text(data.assistantId)) return;
+			const slot = this.slots.get(data.assistantId);
+			if (!slot || slot.id !== data.sourceId || slot.children) return;
+			const children = provenChildren(data.children, slot.childDigests);
+			if (children.length) slot.children = children;
 		} else if (entry.type === "message") {
 			const source = this.source;
 			this.source = undefined;
@@ -166,17 +189,60 @@ export class AskHistory {
 			if (entry.type === "custom_message" && entry.customType === ANSWERS) {
 				const id = confirmationId(entry.details);
 				if (id) this.formal.add(id);
+			} else if (entry.type === "custom_message" && entry.customType === CHILD_NOTICE &&
+				record(entry.details) && text(entry.details.questionId)) {
+				// Even an edited or summarized formal notice belongs to the original delivery path.
+				this.formalChildren.add(entry.details.questionId);
 			}
 		}
 	}
 
-	/** Only references are indexed. The current branch's surviving confirmations
-	 * are the sole source of answer text, never an acknowledgement or the FIFO. */
-	*answerSlots() {
+	/** RPC has no local inbox. Keep its replay cursor separate so reading a
+	 * child history cannot activate local confirmations or expose a card. */
+	projectionIndex(): AskHistory {
+		if (this.active) return this;
+		const index = this.passive ??= new AskHistory(this.pi, this.manager, true);
+		if (index.active) index.sync();
+		else index.restore();
+		return index;
+	}
+
+	/** Only a successful, settled projection may persist the child's body.
+	 * The earlier witness contains hashes only; cancellation leaves no question. */
+	saveChildren(assistantId: string, projected: ChildCopy[]): void {
+		const slot = this.slots.get(assistantId);
+		if (!slot || slot.children || this.edited.has(assistantId)) return;
+		const known = new Set(this.formalChildren);
+		for (const saved of this.slots.values()) {
+			for (const child of saved.children ?? []) known.add(child.details.questionId);
+		}
+		const children = provenChildren(projected, slot.childDigests)
+			.filter(child => !known.has(child.details.questionId));
+		if (!children.length) return;
+		this.pi.appendEntry(CHILD_HISTORY, { sourceId: slot.id, assistantId, children });
+		this.sync();
+	}
+
+	/** Use the verified in-flight body only for a cut that precedes settlement.
+	 * Local text still comes exclusively from the surviving confirmations. */
+	*projectionSlots(pending?: PendingChildren) {
 		const used = new Set<string>();
+		const seenChildren = new Set<string>();
 		for (const [id, slot] of this.slots) {
 			if (this.edited.has(id)) continue;
-			for (const confirmation of slot.confirmations) {
+			const children = slot.children ?? (pending?.entryId === id
+				? provenChildren(pending.children, slot.childDigests) : []);
+			let next = 0;
+			for (let index = 0; index <= slot.confirmations.length; index++) {
+				while (next < children.length && (children[next].after <= index || index === slot.confirmations.length)) {
+					const child = children[next++];
+					const key = child.details.questionId;
+					if (seenChildren.has(key) || this.formalChildren.has(key)) continue;
+					seenChildren.add(key);
+					if (slot.retained) yield { reply: slot.reply, child };
+				}
+				const confirmation = slot.confirmations[index];
+				if (!confirmation) break;
 				if (used.has(confirmation) || this.formal.has(confirmation)) continue;
 				used.add(confirmation);
 				const batch = this.batches.get(confirmation)?.batch;
@@ -187,10 +253,13 @@ export class AskHistory {
 		}
 	}
 
-	recordSource(message: MessageEndEvent["message"], projected: ReadonlySet<string>): boolean {
+	recordSource(message: MessageEndEvent["message"], projected: ReadonlySet<string>, children: ChildCopy[]): boolean {
 		const digest = fingerprint(message);
 		if (!digest) return false;
-		this.pi.appendEntry(SOURCE, { confirmations: [...projected], fingerprint: digest });
+		this.pi.appendEntry(SOURCE, {
+			confirmations: [...projected], fingerprint: digest,
+			...(children.length ? { childDigests: children.map(childDigest) } : {}),
+		});
 		return true;
 	}
 
@@ -217,7 +286,7 @@ export class AskHistory {
 		// confirmation sequence. Otherwise removing the last click would move
 		// the survivors to a different batch and lose their delivery receipt.
 		const withdrawn = new Map<string, string>();
-		if (edits.size) {
+		if (edits.size && !this.childrenOnly) {
 			for (const [index, entry] of path.entries()) {
 				if (entry.type !== "custom" || entry.customType !== CONFIRM || !record(entry.data)) continue;
 				const { sourceId, questionId, answer } = entry.data;
@@ -230,6 +299,7 @@ export class AskHistory {
 		}
 		for (const entry of path) {
 			this.trackProjection(entry);
+			if (this.childrenOnly) continue;
 			const revoked = withdrawn.get(entry.id);
 			// Hiding a formal answer from context cannot make it unsent.
 			const receipt = entry.type === "custom_message" && entry.customType === ANSWERS && confirmationId(entry.details);
@@ -361,9 +431,9 @@ export class AskHistory {
 	/** Compaction can follow an edit before the next ordinary context sync.
 	 * Replay the full path Pi used for the cut, not either summary slice.
 	 * Keep pending questions, delivery receipts and the live cursor untouched. */
-	answerEvidence(path: SessionEntry[]): Pick<AskHistory, "match" | "answerSlots"> {
+	answerEvidence(path: SessionEntry[]): Pick<AskHistory, "match" | "projectionSlots"> {
 		if (this.leaf === path.at(-1)?.id) return this;
-		const snapshot = new AskHistory(this.pi, this.manager);
+		const snapshot = new AskHistory(this.pi, this.manager, !this.active || this.childrenOnly);
 		snapshot.applyPath(path);
 		return snapshot;
 	}
