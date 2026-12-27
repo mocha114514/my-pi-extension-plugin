@@ -1,8 +1,8 @@
 import { decodeArgs, MAX_OUTPUT_BYTES } from "../ffmpeg/input.ts";
 import { packets } from "../ffmpeg/packets.ts";
 import type { SourceInfo } from "../ffmpeg/probe.ts";
-import { runMediaProcess, type ProcessOutput } from "../ffmpeg/process.ts";
-import type { MediaFrame } from "../types.ts";
+import { checkAbort, runMediaProcess, type ProcessOutput } from "../ffmpeg/process.ts";
+import type { MediaFrame, TrackSelection } from "../types.ts";
 import { checkFrameSource, frameBatches, frameFilters, type FramePlan } from "./sampling.ts";
 
 export function frameArgs(
@@ -25,11 +25,14 @@ export function frameArgs(
 	];
 }
 
+const MIN_JPEG_BYTES = 4; // Start and end markers.
+
 export function collectFrames(output: ProcessOutput, plan: FramePlan, frames: Map<number, MediaFrame>): void {
 	let count = 0;
 	for (const { timestampSeconds, data } of packets(output)) {
 		count++;
-		if (data.length < 4 || data.readUInt16BE(0) !== 0xffd8 || data.readUInt16BE(data.length - 2) !== 0xffd9) {
+		if (data.length < MIN_JPEG_BYTES || data.readUInt16BE(0) !== 0xffd8
+			|| data.readUInt16BE(data.length - 2) !== 0xffd9) {
 			throw new Error("Incomplete frame image");
 		}
 		const range = plan.interval;
@@ -43,17 +46,36 @@ export function collectFrames(output: ProcessOutput, plan: FramePlan, frames: Ma
 	if (plan.mode === "index" && count !== plan.points.length) throw new RangeError("Frame index out of range");
 }
 
+function minimumFrameBytes(frames: Map<number, MediaFrame>, pendingSlots: number): number {
+	// A later time sample can overwrite any earlier PTS, but cannot remove it.
+	// -frames:v bounds each batch to one packet per slot. Give every remaining
+	// slot the best possible saving: replace a largest image with a minimal JPEG.
+	const sizes = Array.from(frames.values(), frame => frame.data.length).sort((a, b) => b - a);
+	const replacements = Math.min(pendingSlots, sizes.length);
+	let bytes = replacements * MIN_JPEG_BYTES;
+	for (let i = replacements; i < sizes.length; i++) bytes += sizes[i];
+	return bytes;
+}
+
 export async function decodeFrames(
 	ffmpeg: string,
 	file: string,
 	source: SourceInfo,
 	plan: FramePlan,
 	signal?: AbortSignal,
+	checkFrameBytes?: TrackSelection["checkFrameBytes"],
 ): Promise<MediaFrame[]> {
 	const video = checkFrameSource(plan, source);
 	const frames = new Map<number, MediaFrame>();
 	let remaining = MAX_OUTPUT_BYTES;
+	let pendingSlots = plan.points.length;
 	for (const batch of frameBatches(plan)) {
+		// Leave an exhausted pipe budget to the existing process preflight.
+		if (checkFrameBytes && frames.size && remaining > 0) {
+			checkAbort(signal);
+			checkFrameBytes(minimumFrameBytes(frames, pendingSlots));
+		}
+		pendingSlots -= batch.length;
 		const args = frameArgs(file, video, plan, batch);
 		const output = await runMediaProcess(ffmpeg, args, remaining, signal);
 		remaining -= output.data.length;

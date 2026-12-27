@@ -107,6 +107,12 @@ export function getMediaDeclaration(mode: Exclude<MediaMode, "hidden">): Tool {
 	return { name: "read_media", description: descriptions[mode], parameters: mediaParameters[mode] };
 }
 
+function checkFrameBytes(bytes: number): void {
+	if (bytes > MAX_IMAGE_BYTES) {
+		throw new Error("Images exceed 12 MiB. Request fewer frames or a smaller size.");
+	}
+}
+
 function checkFrames(frames: readonly MediaFrame[], indices?: readonly number[]): void {
 	if (!frames.length) throw new Error("No frames were returned for this selection.");
 	if (frames.length > MAX_FRAMES) throw new Error(`The reader exceeded the ${MAX_FRAMES}-frame limit.`);
@@ -123,9 +129,7 @@ function checkFrames(frames: readonly MediaFrame[], indices?: readonly number[])
 			throw new Error("The media reader returned an invalid image.");
 		}
 		bytes += data.length;
-		if (bytes > MAX_IMAGE_BYTES) {
-			throw new Error("Images exceed 12 MiB. Request fewer frames or a smaller size.");
-		}
+		checkFrameBytes(bytes);
 	}
 }
 
@@ -165,6 +169,7 @@ export function createMediaTool(deps: MediaToolDeps): ToolDefinition<typeof medi
 				return {
 					frames: request.frames && planFrames(request.frames, probe),
 					audio: interval,
+					checkFrameBytes,
 					validateFrames: frames => checkFrames(frames, request.frames?.frameIndices),
 				};
 			}

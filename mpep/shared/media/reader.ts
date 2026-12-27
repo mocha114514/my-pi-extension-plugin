@@ -68,7 +68,9 @@ export function createReader(
 					checkFrameSource(framesPlan, source);
 					throw output.error;
 				}
-				const frames = framesPlan ? await decodeFrames(ffmpeg, file, source, framesPlan, signal) : [];
+				const frames = framesPlan
+					? await decodeFrames(ffmpeg, file, source, framesPlan, signal, selection.checkFrameBytes)
+					: [];
 				if (framesPlan) {
 					selection.validateFrames?.(frames);
 					await verify();

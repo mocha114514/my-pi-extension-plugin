@@ -65,7 +65,9 @@ export interface VideoReader {
 export interface TrackSelection {
 	frames?: ReadFramesOptions;
 	audio?: ReadAudioOptions;
-	/** Apply the caller's image budget before decoding a second track. */
+	/** Optional, repeatable guard between batches. Throw only on a definite byte overflow. */
+	checkFrameBytes?(minimumBytes: number): void;
+	/** Validate the complete frame selection once, before decoding a second track. */
 	validateFrames?(frames: readonly MediaFrame[]): void;
 }
 
