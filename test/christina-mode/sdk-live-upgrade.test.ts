@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
@@ -10,6 +10,9 @@ import { attachWorkerId } from "../../mpep/christina-mode/protocol.ts";
 import { workerDir } from "../../mpep/christina-mode/paths.ts";
 import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/roster/worker-name.ts";
 import { setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
+import { runForegroundFixture, type WaitForRetirement } from "./helpers/foreground-fixture.ts";
+
+const sdkTimeout = 30_000;
 
 function fixtureUI(notices: string[], widgetOps: string[] = [], failMount = false): ExtensionUIContext {
 	return {
@@ -21,29 +24,31 @@ function fixtureUI(notices: string[], widgetOps: string[] = [], failMount = fals
 	} as unknown as ExtensionUIContext;
 }
 
-async function withForegroundSdk<T>(run: (fixture: {
+async function withForegroundSdk(t: TestContext, run: (fixture: {
 	dir: string;
 	sdk: typeof import("@earendil-works/pi-coding-agent");
 	shared: ReturnType<typeof import("../../mpep/christina-mode/foreground/lifecycle.ts").getSharedLifecycle>;
+	waitForRetirement: WaitForRetirement;
 	create: (manager: import("@earendil-works/pi-coding-agent").SessionManager, getFactory: () => ExtensionFactory) =>
 		Promise<import("@earendil-works/pi-coding-agent").AgentSession>;
-}) => Promise<T>): Promise<T> {
+}) => Promise<void>): Promise<void> {
+	const deadline = performance.now() + sdkTimeout;
 	const sdk = await import("@earendil-works/pi-coding-agent");
 	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground/lifecycle.ts");
+	t.signal.throwIfAborted();
 	const shared = getSharedLifecycle();
 	const dir = mkdtempSync(join(tmpdir(), "christina-foreground-sdk-"));
 	const priorDir = process.env.PI_CODING_AGENT_DIR;
 	const savedArgv = process.argv;
 	const savedOffline = process.env.PI_OFFLINE;
 	const savedWorkerRole = process.env.MPEP_CHRISTINA_WORKER;
-	const keepAlive = setInterval(() => {}, 1_000);
 	const restoreEntry = setChristinaPiEntryForTest(fileURLToPath(new URL("./fixtures/rpc-worker.mjs", import.meta.url)));
-	process.env.PI_CODING_AGENT_DIR = dir;
-	process.env.PI_OFFLINE = "1";
-	delete process.env.MPEP_CHRISTINA_WORKER;
 	const sessions: import("@earendil-works/pi-coding-agent").AgentSession[] = [];
-	try {
-		return await run({ dir, sdk, shared, async create(sessionManager, getFactory) {
+	await runForegroundFixture(t, deadline, async waitForRetirement => {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		process.env.PI_OFFLINE = "1";
+		delete process.env.MPEP_CHRISTINA_WORKER;
+		await run({ dir, sdk, shared, waitForRetirement, async create(sessionManager, getFactory) {
 			const loader = new sdk.DefaultResourceLoader({
 				cwd: dir, agentDir: dir, noExtensions: true, noSkills: true, noPromptTemplates: true,
 				noThemes: true, noContextFiles: true, extensionFactories: [pi => getFactory()(pi)],
@@ -54,24 +59,26 @@ async function withForegroundSdk<T>(run: (fixture: {
 			sessions.push(session);
 			return session;
 		} });
-	} finally {
-		try {
+	}, {
+		async shutdown() {
 			for (const session of sessions) {
 				try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
 				finally { session.dispose(); }
 			}
-			await Promise.all(shared.retiringFleets.values());
-		} finally {
-			clearInterval(keepAlive);
+			return shared;
+		},
+		restore() {
 			restoreEntry();
 			process.argv = savedArgv;
 			for (const [key, value] of [["PI_CODING_AGENT_DIR", priorDir], ["PI_OFFLINE", savedOffline], ["MPEP_CHRISTINA_WORKER", savedWorkerRole]] as const) {
 				if (value === undefined) delete process.env[key];
 				else process.env[key] = value;
 			}
+		},
+		remove() {
 			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-		}
-	}
+		},
+	});
 }
 
 async function until(check: () => boolean, message: string): Promise<void> {
@@ -94,8 +101,8 @@ async function manageWorker(
 	await tool.execute("foreground-worker", args, undefined, undefined, runner.createToolContext("foreground-worker", undefined));
 }
 
-test("the first SDK create after reload persists its name with a legacy-shaped store", { timeout: 30_000 }, t =>
-	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+test("the first SDK create after reload persists its name with a legacy-shaped store", { timeout: sdkTimeout }, t =>
+	withForegroundSdk(t, async ({ dir, sdk, shared, create }) => {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const manager = sdk.SessionManager.create(dir, dir);
 		manager.appendCustomEntry(christinaStateType, { enabled: true });
@@ -127,8 +134,8 @@ test("the first SDK create after reload persists its name with a legacy-shaped s
 	}));
 
 // One manager and one transcript ID are deliberately reused; the physical file is the only difference.
-test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: 30_000 }, t =>
-	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: sdkTimeout }, t =>
+	withForegroundSdk(t, async ({ dir, sdk, shared, create }) => {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { saveChristinaPreferences } = await import("../../mpep/christina-mode/preferences.ts");
 		saveChristinaPreferences({ defaultEnabled: true });
@@ -200,8 +207,8 @@ test("SDK rebinding uses the exact file identity and returns the claim on UI ini
 		assert.equal(shared.sessionStateFallback.has(first.key), false);
 	}));
 
-test("SDK rebinding A drains a notice held during a temporary switch to B exactly once", { timeout: 30_000 }, t =>
-	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+test("SDK rebinding A drains a notice held during a temporary switch to B exactly once", { timeout: sdkTimeout }, t =>
+	withForegroundSdk(t, async ({ dir, sdk, shared, create }) => {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const fileA = join(dir, "A.jsonl");
 		const fileB = join(dir, "B.jsonl");
@@ -244,8 +251,8 @@ test("SDK rebinding A drains a notice held during a temporary switch to B exactl
 		} finally { t.mock.timers.reset(); }
 	}));
 
-test("SDK print rebind preserves the ephemeral archive and retries a rolled-back append", { timeout: 30_000 }, t =>
-	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+test("SDK print rebind preserves the ephemeral archive and retries a rolled-back append", { timeout: sdkTimeout }, t =>
+	withForegroundSdk(t, async ({ dir, sdk, shared, create, waitForRetirement }) => {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { saveChristinaPreferences } = await import("../../mpep/christina-mode/preferences.ts");
 		const { mainSessionDir } = await import("../../mpep/christina-mode/paths.ts");
@@ -274,7 +281,7 @@ test("SDK print rebind preserves the ephemeral archive and retries a rolled-back
 		assert.notEqual(manager.getLeafId(), failedWrites[0].id, "Pi does not retain the unsaved leaf");
 		assert.ok(!manager.getEntries().some(entry => entry.id === failedWrites[0].id), "Pi removes the failed entry");
 		await session.bindExtensions({ mode: "print" });
-		await Promise.all(shared.retiringFleets.values());
+		await waitForRetirement(Promise.all(shared.retiringFleets.values()));
 		assert.equal(shared.owner, undefined);
 		assert.equal(shared.fleet, undefined);
 		assert.equal(existsSync(archive), true);
@@ -298,6 +305,6 @@ test("SDK print rebind preserves the ephemeral archive and retries a rolled-back
 		await session.reload();
 		assert.equal(existsSync(archive), true);
 		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		await Promise.all(shared.retiringFleets.values());
+		await waitForRetirement(Promise.all(shared.retiringFleets.values()));
 		await until(() => !existsSync(archive), "headless quit must remove the matching ephemeral archive");
 	}));

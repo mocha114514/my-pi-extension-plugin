@@ -18,6 +18,7 @@ import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/storage/unr
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { type BeforeAgentStartUserEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runForegroundFixture } from "./helpers/foreground-fixture.ts";
 
 function parseWakeupBatch(raw: string): ChristinaWakeupBatchEnvelope {
 	const parsed = JSON.parse(raw) as ChristinaWakeupBatchEnvelope;
@@ -46,7 +47,11 @@ test("session state uses the latest persisted toggle even on a sibling branch", 
 	assert.deepEqual(readSessionChristinaState(ctx, undefined), { value: false, needsPersistence: false });
 });
 
-test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold reopen", async (t) => {
+// This scenario starts and reopens multiple real RPC workers in series.
+const sessionTimeout = 180_000;
+
+test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold reopen", { timeout: sessionTimeout }, async t => {
+	const deadline = performance.now() + sessionTimeout;
 	const dir = mkdtempSync(join(tmpdir(), "christina-session-test-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
 	const previousArgv = process.argv;
@@ -56,10 +61,11 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 	const entry = fileURLToPath(new URL("./fixtures/rpc-worker.mjs", import.meta.url));
 	const restorePiEntry = setChristinaPiEntryForTest(entry);
 	process.argv = [process.execPath, entry]; // Also exercise the predecessor's argv-based launcher.
-	const keepAlive = setInterval(() => {}, 1000); // Idle RPC pipes are deliberately unreferenced.
-	let shutdown: (() => Promise<void>) | undefined;
-	const { getSharedLifecycle, releaseForeground } = await import("../../mpep/christina-mode/foreground/lifecycle.ts");
-	try {
+	let closeHost: (() => Promise<void>) | undefined;
+	let closeDeferred: (() => Promise<void>) | undefined;
+	const lifecycle = import("../../mpep/christina-mode/foreground/lifecycle.ts");
+	await runForegroundFixture(t, deadline, async waitForRetirement => {
+		const { getSharedLifecycle, releaseForeground } = await lifecycle;
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { ChristinaWorkerManager } = await import("../../mpep/christina-mode/worker/index.ts");
 		const { writePluginStates } = await import("../../mpep/manager/preferences.ts");
@@ -139,7 +145,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 				else assert.equal(warnings.length, 0, warnings.join("\n"));
 				assert.equal(active.length, excludeTool || options.expectInactive ? 0 : 5);
 			};
-			if (!options.independent) shutdown = () => close("quit");
+			if (!options.independent) closeHost = () => close("quit");
 			if (!options.deferStart) await start();
 			const pressShortcut = (onShortcutModelRead = () => {}) => {
 				const snapshot = Object.create(ctx, {
@@ -417,7 +423,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			assert.equal(getSharedLifecycle().lateReload, parked);
 			assert.ok(!notices.some(notice => notice.includes("parked-pre-bind-notice")));
 			confirmStop();
-			await parked.stopped;
+			await waitForRetirement(parked.stopped);
 
 			await host.close("reload");
 			host = await open("reload", true);
@@ -526,30 +532,32 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		let now = 0;
 		abandoned.reloadWatch = new ReloadWatch(() => releaseForeground(abandoned), 60_000, 60_000, () => now);
 		const deferred = await open("startup", false, false, { independent: true, expectInactive: true });
-		try {
-			assert.equal(getSharedLifecycle().owner, abandoned);
-			now = 120_000;
-			abandoned.reloadWatch.expireIfDue();
-			assert.equal(getSharedLifecycle().owner, undefined);
-			const opening = deferred.pressShortcut();
-			for (let n = 0; n < 50 && !deferred.isPanelOpen(); n++) await delay(30);
-			assert.ok(getSharedLifecycle().owner?.runtime);
-			assert.deepEqual(deferred.activeTools(), ["christina_worker", "christina_send", "christina_status", "christina_control", "christina_approval"]);
-			deferred.usePanel("\x03");
-			await opening;
-		} finally { await deferred.close("quit"); }
-	} finally {
-		try {
-			await shutdown?.();
-			await Promise.all(getSharedLifecycle().retiringFleets.values());
-		} finally {
-			clearInterval(keepAlive);
+		closeDeferred = () => deferred.close("quit");
+		assert.equal(getSharedLifecycle().owner, abandoned);
+		now = 120_000;
+		abandoned.reloadWatch.expireIfDue();
+		assert.equal(getSharedLifecycle().owner, undefined);
+		const opening = deferred.pressShortcut();
+		for (let n = 0; n < 50 && !deferred.isPanelOpen(); n++) await delay(30);
+		assert.ok(getSharedLifecycle().owner?.runtime);
+		assert.deepEqual(deferred.activeTools(), ["christina_worker", "christina_send", "christina_status", "christina_control", "christina_approval"]);
+		deferred.usePanel("\x03");
+		await opening;
+	}, {
+		async shutdown() {
+			try { await closeDeferred?.(); }
+			finally { await closeHost?.(); }
+			return (await lifecycle).getSharedLifecycle();
+		},
+		restore() {
 			restorePiEntry();
 			process.argv = previousArgv;
 			if (previousRole !== undefined) process.env.MPEP_CHRISTINA_WORKER = previousRole;
 			if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = previousDir;
+		},
+		remove() {
 			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-		}
-	}
+		},
+	});
 });
