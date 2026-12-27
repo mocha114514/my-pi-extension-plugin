@@ -842,6 +842,53 @@ test("a superseded truncation cannot cut the following assistant away from the f
 	f.compareReplay();
 });
 
+test("cancelling argument generation keeps Pi's abort notice without counting an execution", async t => {
+	const f = await replacementFixture(t);
+	const draft = f.fauxAssistantMessage([
+		{ type: "text", text: "partial response" },
+		readCall("unfinished.txt"),
+	], { timestamp: 1 });
+	await f.stream(draft);
+	const message = await f.finish(draft, { ...draft, stopReason: "aborted" });
+	f.state.endLiveCollection();
+
+	function check() {
+		assert.doesNotMatch(f.output(), /Operation aborted/);
+		f.state.setAllGlobalExpanded(true);
+		const expanded = f.output();
+		assert.deepEqual(expanded.match(/[!✓⋯] read \d+(?: \d+)?/g), ["! read 0"]);
+		assert.match(expanded, /partial response[\s\S]*unfinished\.txt/);
+		assert.deepEqual(expanded.match(/Operation aborted/g), ["Operation aborted"]);
+		assert.equal(message.content[1].type, "toolCall");
+	}
+	check();
+	f.replay([entry("cancelled", message)]);
+	check();
+});
+
+test("a later abort with a reused tool ID leaves the earlier failed result intact", async t => {
+	const f = await setup(t);
+	const earlier = f.fauxAssistantMessage(readCall("earlier.txt"), { timestamp: 1, stopReason: "toolUse" });
+	const cancelled = f.fauxAssistantMessage(readCall("unfinished.txt"), { timestamp: 2, stopReason: "aborted" });
+	const failure = { ...readResult("independent failure"), isError: true };
+	f.replay([entry("earlier", earlier), entry("failure", failure), entry("cancelled", cancelled)]);
+	f.state.setAllGlobalExpanded(true);
+	const expanded = f.output();
+	assert.deepEqual(expanded.match(/[!✓⋯] read \d+(?: \d+)?/g), ["! read 0 1"]);
+	assert.match(expanded, /independent failure[\s\S]*unfinished\.txt[\s\S]*Operation aborted/);
+});
+
+test("an independent tool error is evidence even on an aborted response", async t => {
+	const f = await setup(t);
+	const message = f.fauxAssistantMessage(readCall("actual.txt"), { timestamp: 1, stopReason: "aborted" });
+	const failure = { ...readResult("Operation aborted"), isError: true };
+	f.replay([entry("assistant", message), entry("result", failure)]);
+	f.state.setAllGlobalExpanded(true);
+	assert.match(f.output(), /read 0 1/);
+	const [group] = f.state.turnStates.values();
+	assert.equal(group.tools.get("repeat")?.hasResult, true);
+});
+
 test("a final cancellation still reaches the pending native diagnostic after a tool rename", async t => {
 	const f = await replacementFixture(t);
 	const draft = f.fauxAssistantMessage(readCall("interrupted"), { timestamp: 1, stopReason: "error" });

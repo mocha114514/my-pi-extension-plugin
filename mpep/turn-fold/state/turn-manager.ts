@@ -25,6 +25,7 @@ import type {
 	NotificationRecord,
 	ToolActivity,
 	ToolKey,
+	ToolRecord,
 	ToolView,
 	TurnState,
 } from "../extension-types.ts";
@@ -330,6 +331,15 @@ export function observeFinalAssistantText(
 	return state;
 }
 
+// Pi gives pending rows an error-shaped abort notice. Keep that presentation,
+// but distinguish it from an execution result on this exact call instance.
+const abortedCalls = new WeakSet<ToolRecord>();
+
+export function isAbortedWithoutResult(tool: ToolRecord): boolean {
+	// Replay can deliver the independent result after the assistant was finalized.
+	return !tool.hasResult && abortedCalls.has(tool);
+}
+
 function finalizeMessage(
 	state: MessageState,
 	message: AssistantMessage,
@@ -353,11 +363,14 @@ function finalizeMessage(
 	// The stop reason seen by our handler can itself be replaced. A synthesized
 	// failure is reversible; a real execution or result is never overwritten here.
 	for (const [index, slot] of state.blocks) {
-		if (slot === "text" || slot.type !== "tool" || slot.started) continue;
+		if (slot === "text" || slot.type !== "tool") continue;
 		const block = message.content[index];
 		const groupId = toolCallTurnMap.get(slot.key);
 		const tool = groupId === undefined ? undefined : turnStates.get(groupId)?.tools.get(slot.key);
 		if (block?.type !== "toolCall" || !tool || tool.hasResult) continue;
+		if (message.stopReason === "aborted") abortedCalls.add(tool);
+		else abortedCalls.delete(tool);
+		if (slot.started) continue;
 		tool.name = block.name;
 		tool.args = block.arguments;
 		tool.isError = hardStop || message.stopReason === "error";

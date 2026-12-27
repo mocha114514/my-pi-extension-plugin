@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ActivePreview, ToolRecord, TurnState } from "../extension-types.ts";
+import { isAbortedWithoutResult } from "../state/turn-manager.ts";
 
 export type DisplayTheme = Pick<Theme, "fg" | "bold" | "italic">;
 let latestTheme: DisplayTheme = { fg: (_key, text) => text, bold: (text) => text, italic: (text) => text };
@@ -98,14 +99,22 @@ interface SummaryContent {
 
 function buildSummaryContent(group: TurnState, theme: DisplayTheme): SummaryContent {
 	const stats = new Map<string, { successes: number; errors: number }>();
+	let pending = false;
+	let abnormal = false;
 	for (const tool of group.tools.values()) {
 		const name = toolLabel(tool.name);
 		const stat = stats.get(name) ?? { successes: 0, errors: 0 };
-		if (!tool.isPartial) {
-			if (tool.isError) stat.errors++;
-			else stat.successes++;
-		}
 		stats.set(name, stat);
+		if (isAbortedWithoutResult(tool)) {
+			// Keep the tool label and interrupted group status, not an execution count.
+			abnormal = true;
+			continue;
+		}
+		pending ||= tool.isPartial;
+		abnormal ||= tool.isError;
+		if (tool.isPartial) continue;
+		if (tool.isError) stat.errors++;
+		else stat.successes++;
 	}
 	const parts: string[] = [];
 	const thinkingCount = group.activities.filter((activity) => activity.type === "thinking").length;
@@ -128,10 +137,10 @@ function buildSummaryContent(group: TurnState, theme: DisplayTheme): SummaryCont
 	const lastWork = group.activities.findLast(
 		(activity) => activity.type !== "custom" && activity.type !== "customEntry" && activity.type !== "notification",
 	);
-	const running =
-		[...group.tools.values()].some((tool) => tool.isPartial) || (!group.sealed && lastWork?.type === "thinking");
-	const failed = errorCount > 0 || [...group.tools.values()].some((tool) => tool.isError);
-	const icon = running ? theme.fg("warning", "⋯ ") : failed ? theme.fg("error", "! ") : theme.fg("success", "✓ ");
+	const running = pending || (!group.sealed && lastWork?.type === "thinking");
+	const icon = running
+		? theme.fg("warning", "⋯ ")
+		: abnormal || errorCount > 0 ? theme.fg("error", "! ") : theme.fg("success", "✓ ");
 	return { icon, parts };
 }
 
