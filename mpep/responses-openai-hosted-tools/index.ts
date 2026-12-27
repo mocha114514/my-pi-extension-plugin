@@ -1,9 +1,13 @@
 import { join } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
     getAgentDir,
     type ExtensionAPI,
     type ExtensionContext,
+    type SessionEntry,
+    type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import { registerCitationSource } from "../shared/citation-source.ts";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { getCacheDir } from "../shared/paths.ts";
@@ -22,6 +26,35 @@ import { installDisplayProjection } from "./display-projection.ts";
 import { installHostedToolsRouting, type HostedVideoBridge } from "./request-routing.ts";
 import { installVideoTools } from "./video-tools.ts";
 
+type CitationReceipt = (entry: SessionEntry, slot: number, metadata: object) => boolean;
+
+// Pi copies message_end replacements onto the original assistant in place.
+// Only newly repaired blocks can earn a receipt, and only at their real commit.
+function stageCitations(before: AssistantMessage, after: AssistantMessage, signal: AbortSignal | undefined) {
+    const { api, provider, model, responseId, timestamp, content } = after;
+    if (!signal || !responseId || api !== "openai-responses" || after.stopReason !== "stop") return;
+    const issued = content.flatMap((block, slot) => {
+        if (block === before.content[slot] || block.type !== "text") return [];
+        const metadata = Object.getOwnPropertyDescriptor(block, "mpepWebSearch")?.value;
+        return metadata?.version === 2 ? [{ block, slot, metadata }] : [];
+    });
+    return (event: TurnEndEvent, ctx: ExtensionContext, receipts: WeakMap<object, CitationReceipt>) => {
+        const message = event.message;
+        if (ctx.signal !== signal || signal.aborted || event.outcome !== "completed" || event.toolResults.length ||
+            message.role !== "assistant" || message.content !== content) return;
+        const entry = ctx.sessionManager.getEntry(event.messageEntryId);
+        if (entry?.type !== "message" || entry.message !== message) return;
+        const { id, parentId } = entry;
+        for (const item of issued) {
+            if (content[item.slot] !== item.block) continue;
+            receipts.set(item.block, (row, slot, metadata) => row === entry && row.id === id && row.parentId === parentId &&
+                entry.message === message && message.content === content && slot === item.slot && metadata === item.metadata &&
+                message.responseId === responseId && message.timestamp === timestamp && message.stopReason === "stop" &&
+                message.api === api && message.provider === provider && message.model === model);
+        }
+    };
+}
+
 export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionAPI): Promise<void> {
     if (!isPluginEnabled("responses-openai-hosted-tools")) {
         onResponsesSession(pi);
@@ -39,6 +72,9 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     let generation = 0;
     let sameSession: ((next: ExtensionContext) => boolean) | undefined;
     const collectors = new Map<string, CitationCollector>();
+    let receipts = new WeakMap<object, CitationReceipt>();
+    let pendingCitation: ReturnType<typeof stageCitations>;
+    let unbindCitations: (() => void) | undefined;
     const images = new ImageGenerationCollector();
     const imageFeedback = new ImageFeedback();
     type Installed = Extract<ReturnType<typeof installHostedToolsRouting>, { status: "installed" }>;
@@ -47,6 +83,7 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     const videoTools = installVideoTools(pi, () => rules);
 
     const clearPendingResults = () => {
+        pendingCitation = undefined;
         for (const collector of collectors.values()) collector.clear();
         collectors.clear();
         images.clear();
@@ -54,10 +91,13 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
 
     const clearSessionResults = () => {
         clearPendingResults();
+        receipts = new WeakMap();
         imageFeedback.clear();
     };
 
     const reset = () => {
+        unbindCitations?.();
+        unbindCitations = undefined;
         unbindVideoRules?.();
         unbindVideoRules = undefined;
         videoTools.resetSession();
@@ -116,7 +156,11 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         videoTools.bindSession(registry);
         // An in-place reset can reuse both the ID and file. Only reuse a
         // successfully initialized binding with a concrete session header.
-        if (header) sameSession = matches;
+        if (header) {
+            sameSession = matches;
+            unbindCitations = registerCitationSource(registry, (owner, entry, slot, block, metadata) =>
+                owner === manager && matches(ctx) && receipts.get(block)?.(entry, slot, metadata) === true);
+        }
     }, () => {
         reset();
         video?.dispose();
@@ -182,9 +226,11 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
         if (message.role !== "assistant") return;
         const flags = rules.forModel({ api: message.api, provider: message.provider, id: message.model });
         let current = message;
+        pendingCitation = undefined;
         if (flags.web_search) {
             const collector = collectors.get(collectorKey(message.provider, message.model));
             current = collector?.apply(current) ?? current;
+            if (current !== message && sameSession?.(ctx)) pendingCitation = stageCitations(message, current, ctx.signal);
         }
         if (flags.image_generation) {
             // Append successful images to the repaired message, including when some
@@ -204,7 +250,12 @@ export default async function responsesOpenAIHostedToolsExtension(pi: ExtensionA
     });
 
     // Commit only after Pi has appended the assistant and all real tool results.
-    pi.on("turn_end", (event, ctx) => imageFeedback.finish(event, ctx));
+    pi.on("turn_end", (event, ctx) => {
+        const confirm = pendingCitation;
+        pendingCitation = undefined;
+        if (confirm && sameSession?.(ctx)) confirm(event, ctx, receipts);
+        return imageFeedback.finish(event, ctx);
+    });
     pi.on("agent_end", (_event, ctx) => {
         clearPendingResults();
         imageFeedback.endRun(ctx);

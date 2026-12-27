@@ -4,16 +4,18 @@ import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { getCurrentTools, type Api, type Model, type Tool } from "@earendil-works/pi-ai";
+import { getCurrentTools, type Api, type AssistantMessage, type Model, type Tool } from "@earendil-works/pi-ai";
 import {
     createToolSearchExtension, getPackageDir,
     type ExtensionAPI, type ExtensionContext, type ToolDefinition, type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { resolve as resolveImport } from "import-meta-resolve";
 import { createMediaTool, getMediaDeclaration } from "../../media-reader/tool/definition.ts";
+import { verifiedCitationSource, type MpepWebSearchTextContent } from "../../responses-openai-hosted-tools/citations.ts";
+import { isCommittedCitation } from "../../shared/citation-source.ts";
 import { usesNativeVideo } from "../../shared/media/access.ts";
 import { responsesSource } from "../responses-source.ts";
-import { copyData, fingerprint, project, requireEvidence, type Projection } from "./transcript.ts";
+import { copyData, fingerprint, omittedReply, project, requireEvidence, type Projection } from "./transcript.ts";
 
 type Manager = Pick<ExtensionContext["sessionManager"],
     "getHeader" | "getSessionId" | "getSessionFile" | "getLeafId" | "getLeafEntry" | "buildSessionProjection">;
@@ -30,17 +32,64 @@ type Branch = ReturnType<Manager["buildSessionProjection"]>;
 const hostedPath = fileURLToPath(new URL("../../responses-openai-hosted-tools/index.ts", import.meta.url));
 const readerPath = fileURLToPath(new URL("../../media-reader/index.ts", import.meta.url));
 
+// Only the persisted branch needs presentation repair. The main hook, physical
+// context, POST and current reply must independently pass their normal checks.
+function citationHistory(
+    scope: SnapshotScope, row: Branch["entries"][number]["sourceEntry"],
+    message: AssistantMessage, marks: [number, string][],
+): AssistantMessage {
+    const blocks = Object.getOwnPropertyDescriptor(message, "content")?.value;
+    if (!Array.isArray(blocks) || omittedReply(message)) return message;
+    let content: typeof message.content | undefined;
+    for (let slot = 0; slot < blocks.length; slot++) {
+        const block = Object.getOwnPropertyDescriptor(blocks, slot)?.value;
+        if (!block || !Object.hasOwn(block, "mpepWebSearch")) continue;
+        const metadata = Object.getOwnPropertyDescriptor(block, "mpepWebSearch")?.value;
+        requireEvidence(row.type === "message" && row.message === message && metadata &&
+            isCommittedCitation(scope.registry, scope.manager, row, slot, block, metadata));
+        const fields = Object.getOwnPropertyDescriptors(block);
+        requireEvidence(Object.getPrototypeOf(block) === Object.prototype && Reflect.ownKeys(fields).length === 4 &&
+            fields.type?.value === "text" && typeof fields.text?.value === "string" &&
+            typeof fields.textSignature?.value === "string");
+        const cited = block as MpepWebSearchTextContent;
+        const text = verifiedCitationSource(cited);
+        requireEvidence(text !== undefined && typeof metadata.displayDigest === "string");
+        // Pin the display even when an already-linked answer has identical wire text.
+        marks.push([slot, metadata.displayDigest]);
+        // Do not invoke getters on neighboring blocks, even while copying the array.
+        content ??= Array.from({ length: blocks.length }, (_, i) => Object.getOwnPropertyDescriptor(blocks, i)?.value);
+        content[slot] = { type: "text", text, textSignature: cited.textSignature };
+    }
+    if (!content) return message;
+    // Preserve descriptors: spreading the source could invoke an unrelated getter.
+    return Object.create(Object.getPrototypeOf(message), {
+        ...Object.getOwnPropertyDescriptors(message), content: { value: content, enumerable: true },
+    }) as typeof message;
+}
+
 /** Source IDs and roles are not recoverable from provider text. Pin them before
  * Pi converts summaries or a hook has a chance to substitute an equivalent user. */
-function provenance(branch: Branch) {
+function provenance(scope: SnapshotScope, branch: Branch) {
     let cursor = 0;
+    let lastCitation = -1;
+    let lastUser = -1;
+    let history: Branch["messages"] | undefined;
     const sources = branch.entries.map(({ sourceEntry, messages }) => {
+        const marks: [number, string][] = [];
         for (const message of messages) {
             requireEvidence(branch.messages[cursor++] === message);
             switch (sourceEntry.type) {
                 case "message":
                     requireEvidence(message.role === sourceEntry.message.role &&
                         ["system", "user", "assistant", "toolResult"].includes(message.role));
+                    if (message.role === "user" && message === sourceEntry.message) lastUser = cursor - 1;
+                    if (message.role === "assistant") {
+                        const original = citationHistory(scope, sourceEntry, message, marks);
+                        if (original !== message) {
+                            lastCitation = cursor - 1;
+                            (history ??= branch.messages.slice())[lastCitation] = original;
+                        }
+                    }
                     break;
                 case "custom_message":
                     requireEvidence(message.role === "custom" && message.customType === sourceEntry.customType);
@@ -56,10 +105,16 @@ function provenance(branch: Branch) {
             }
         }
         const { id, parentId, type } = sourceEntry;
-        return [id, parentId, type, messages.map(message => message.role)];
+        return [id, parentId, type, messages.map(message => message.role), marks];
     });
     requireEvidence(cursor === branch.messages.length);
-    return sources;
+    const view = project(history ?? branch.messages, scope.model);
+    if (history) {
+        const user = view.messages[lastUser];
+        requireEvidence(lastUser > lastCitation && user.role === "user" && (typeof user.content === "string"
+            ? user.content.trim() : user.content.some(block => block.type === "text" && block.text.trim())));
+    }
+    return { sources, view };
 }
 
 /** Media extensions live in separate Jiti graphs. Package installs report
@@ -408,8 +463,7 @@ function checkSearchHistory(
  * supported. Never strip arbitrary tools by name or relax a system section.
  * These are expected projections for comparison, not a fallback request. */
 export function inspectBranch(scope: SnapshotScope, branch: Branch) {
-    const sources = provenance(branch);
-    const view = project(branch.messages, scope.model);
+    const { sources, view } = provenance(scope, branch);
     const activeNames = scope.api.getActiveTools();
     const active = new Set(activeNames);
     const catalog = scope.api.getAllTools();
