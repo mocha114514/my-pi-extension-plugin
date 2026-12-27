@@ -128,6 +128,7 @@ export interface ProcessFoldState {
 		anchorMessageId: number;
 		finalMessageId: number;
 		finalPartIndex: number;
+		failed: boolean;
 	};
 }
 

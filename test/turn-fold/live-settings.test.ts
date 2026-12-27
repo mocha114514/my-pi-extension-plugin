@@ -101,6 +101,7 @@ async function setup(t: TestContext, tools?: "native" | "regular" | "fullscreen"
 		editorContainer, pendingMessagesContainer, builtInHeader: new Container(), loadedResourcesContainer: new Container(),
 		editor, defaultEditor: editor, keybindings, outputPad: 1, toolOutputExpanded: false, hideThinkingBlock: false,
 		pendingTools: new Map(), entriesRenderedByBoundaryCompaction: new Set(),
+		pendingBashComponents: [], getAllQueuedMessages: () => ({ steering: [], followUp: [] }),
 		themeController: { getThemeSelection: () => "dark", getTerminalTheme: () => undefined },
 		footer: { invalidate() {} },
 		extensionDialogs: [],
@@ -513,6 +514,58 @@ test("a final error, independent status and diagnostic survive a display change"
 	f.settle();
 	assert.doesNotMatch(f.screen(), /Cooking process/);
 	assert.deepEqual(diagnostics(), expected);
+});
+
+test("a failed process folds on the next user message, not settlement or an extension notice", async t => {
+	const f = await setup(t);
+	await f.run();
+	const step = f.assistant([text("earlier-step"), call("notes.txt")], { timestamp: 2, stopReason: "toolUse" });
+	await f.start(step);
+	await f.send("message_end", { message: step });
+	await f.send("message_end", { message: result("notes") });
+	const failure = f.assistant([], { timestamp: 11, stopReason: "error", errorMessage: "provider-failure" });
+	await f.start(failure);
+	await f.send("message_end", { message: failure });
+	f.settle();
+
+	const rows = () => f.screen().match(/[▶▼] Cooking process(?: ❗)?|earlier-step|error 1|provider-failure|next-question|new-answer/g);
+	assert.deepEqual(rows(), ["earlier-step", "error 1"]);
+	await f.send("message_start", {
+		message: { role: "custom", customType: "notice", content: "status", display: true, timestamp: 12 },
+	});
+	await f.send("agent_start");
+	assert.deepEqual(rows(), ["earlier-step", "error 1"]);
+
+	const user = { role: "user", content: "next-question", timestamp: 13 };
+	await f.send("message_start", { message: user });
+	assert.deepEqual(rows(), ["▶ Cooking process ❗", "next-question"]);
+	await f.send("message_end", { message: user });
+	const answer = f.assistant([thought("new-work"), text("new-answer")], { timestamp: 14 });
+	await f.start(answer);
+	await f.send("message_end", { message: answer });
+	f.settle();
+
+	const expected = ["▶ Cooking process ❗", "next-question", "▶ Cooking process", "new-answer"];
+	assert.deepEqual(rows(), expected);
+	f.replay();
+	assert.deepEqual(rows(), expected);
+	f.click("Cooking process ❗", 2);
+	f.click("error 1", 2);
+	assert.deepEqual(rows(), [
+		"▼ Cooking process ❗", "earlier-step", "error 1", "provider-failure",
+		"next-question", "▶ Cooking process", "new-answer",
+	]);
+});
+
+test("replay keeps the latest failure visible after a failed continuation", async t => {
+	const f = await setup(t);
+	f.persist(f.assistant("first-attempt", { timestamp: 2, stopReason: "error", errorMessage: "timeout" }));
+	f.persist({ role: "user", content: "继续", timestamp: 3 });
+	f.persist(f.assistant("second-attempt", { timestamp: 4, stopReason: "error", errorMessage: "offline" }));
+	f.replay();
+	assert.deepEqual(f.screen().match(/[▶▼] Cooking process(?: ❗)?|\w+-attempt|继续|error 1/g), [
+		"▶ Cooking process ❗", "继续", "second-attempt", "error 1",
+	]);
 });
 
 test("a pending call and an executing row keep their identity, partial result and reused ID", async t => {

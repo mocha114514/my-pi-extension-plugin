@@ -25,7 +25,14 @@ export function createProcessFoldHeader(process: ProcessFoldState): Component {
 			render(width) {
 				const theme = getLatestTheme();
 				const label = `${process.expanded ? "\u25bc" : "\u25b6"} ${t("activity.cookingProcess")}`;
-				return [truncateToWidth(theme.fg("toolTitle", theme.bold(label)), Math.max(1, width), "")];
+				const title = theme.fg("toolTitle", theme.bold(label));
+				if (!process.fold?.failed) return [truncateToWidth(title, Math.max(1, width), "")];
+
+				// Reserve the failure marker even when the title has to be shortened.
+				const marker = theme.fg("error", " ❗");
+				const room = width - visibleWidth(marker);
+				if (room < 1) return [theme.fg("error", "!")];
+				return [truncateToWidth(title, room, "") + marker];
 			},
 			invalidate() {},
 		},

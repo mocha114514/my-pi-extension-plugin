@@ -73,31 +73,29 @@ function foldAnchor(process: ProcessFoldState, last: MessageState, finalPartInde
 }
 
 /**
- * Complete pending processes at a run or user boundary. A final failure keeps
- * its activity summaries exposed instead of hiding them in an outer disclosure.
+ * Only a new user message may hide a failed run. Keep it pending across
+ * settlement and other boundaries, but detach it from any subsequent work.
  * The compaction-kept tail is no longer tagged here; the whole region in front of
  * the compaction banner folds behind the "Retained content" header instead
  * (see ../compaction/retained-region.ts).
  */
-export function completeProcessFolds(): void {
+export function completeProcessFolds(onUserMessage = false): void {
 	separateProcessFold();
 	for (const [process, groups] of pending) {
-		if (process.fold) continue;
-		const last = process.messages.at(-1);
-		if (!last) continue;
+		const last = process.messages.at(-1)!;
 		last.finished = true;
-		// Keep the failed run's activity summary (including error N) accessible.
-		// An outer process disclosure would hide it behind a second fold.
-		if (last.message.stopReason === "error") continue;
+		const failed = last.message.stopReason === "error";
+		if (failed && !onUserMessage) continue;
+
+		pending.delete(process);
 		const finalPartIndex = trailingAnswerIndex(last, groups);
 		const anchor = foldAnchor(process, last, finalPartIndex);
 		// Direct answers with no preceding work do not need an empty disclosure.
 		if (!anchor) continue;
 		markFoldChange();
-		process.fold = { anchorMessageId: anchor.id, finalMessageId: last.id, finalPartIndex };
+		process.fold = { anchorMessageId: anchor.id, finalMessageId: last.id, finalPartIndex, failed };
 		refreshProcess(process);
 	}
-	pending.clear();
 }
 
 export function toggleProcessFold(process: ProcessFoldState): void {

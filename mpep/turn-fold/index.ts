@@ -48,7 +48,7 @@ export default function (pi: ExtensionAPI): void {
 			sealActiveGroup();
 			// Steering / follow-ups close the previous disclosure immediately, not at agent_end.
 			// System messages carry internal prompt/tool state changes and must not split turns.
-			completeProcessFolds();
+			completeProcessFolds(event.message.role === "user");
 		}
 	});
 	pi.on("message_update", (event) => {

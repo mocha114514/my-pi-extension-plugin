@@ -599,7 +599,7 @@ export function syncFromSessionHistory(
 			continue;
 		} else {
 			sealActiveGroup();
-			completeProcessFolds();
+			completeProcessFolds(entry.message.role === "user");
 		}
 	}
 	if (!isRunning) endLiveCollection();
