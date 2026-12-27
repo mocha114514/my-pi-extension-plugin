@@ -15,6 +15,12 @@ export interface LiveReport {
 	wake(): void;
 }
 
+/** Single synchronous collection attempt. Never carried over to recovery. */
+export interface DeliveryCheck {
+	readonly reportId: string;
+	warn: boolean;
+}
+
 export interface ReportDispatchOwner extends ReportOwner {
 	inbox: ReportInbox;
 	receiveReport?(identity: ReportIdentity, boundary: TerminalReport["boundary"]): LiveReport | undefined;
@@ -293,7 +299,7 @@ export class ReportDispatch {
 	/** The authenticated take of B precedes the follow-up boundary for A.
 	 * Keep only those two original identities, never select by a hint from
 	 * stdout. Older, unconfirmed registrations stay with the original inbox. */
-	collect(cursor: "previous" | "settled"): LiveReport | undefined {
+	collect(cursor: "previous" | "settled", delivery?: DeliveryCheck): LiveReport | undefined {
 		const target = cursor === "previous" ? this.#previous : this.#active && {
 			identity: this.#active, boundary: "settled" as const,
 		};
@@ -312,6 +318,19 @@ export class ReportDispatch {
 				}
 				this.#previous = undefined;
 				if (cursor === "settled") this.#active = undefined;
+			} else if (cursor === "settled" && delivery?.reportId === target.identity.reportId) {
+				// Never run on a thrown receive, a previous ticket or a recovery probe.
+				// An RPC hint selects nothing: the original active cursor must agree.
+				// The same registration may already own a wait, answer attempt,
+				// retry or compaction, even if the transient activity flags have reset.
+				const origin = this.#origin;
+				if (this.supportsHandoff && this.#active === target.identity && origin?.witness &&
+					!origin.settled && !origin.witness.boundary && origin.reportId === delivery.reportId &&
+					this.#task === delivery.reportId && origin.parkedAsk === undefined &&
+					!this.#pending.size && !this.#starting && !this.#waiting &&
+					this.owner.attached?.() && origin.branch()) {
+					delivery.warn = this.owner.inbox.claimDeliveryWarning(target.identity);
+				}
 			}
 			return report;
 		} catch {

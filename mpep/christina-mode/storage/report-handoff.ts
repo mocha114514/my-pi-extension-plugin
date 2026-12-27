@@ -54,7 +54,13 @@ function ticket({ version, identity, slotPin, filePin }: ReportGrant): Ticket {
 	return { version, identity, slotPin, filePin };
 }
 
-type Outcome = { id: string; filePin: string; slotPin: string; boundary?: TerminalReport["boundary"] };
+type Outcome = {
+	id: string;
+	filePin: string;
+	slotPin: string;
+	boundary?: TerminalReport["boundary"];
+	deliveryWarned?: boolean;
+};
 
 /** A pending observation has no grant, writer or result. The dispatch owns
  * its lifetime. A committed boundary can outlive ordinary receipt cleanup. */
@@ -344,6 +350,21 @@ export class ReportInbox {
 		const response = inspectReportCandidate(this.verify(grant), grant);
 		this.assertOwner();
 		return response;
+	}
+
+	/** A warning belongs to one live registration, not a task, slot or recovered
+	 * file. Reserve it before calling the wake hook, without touching the ticket. */
+	claimDeliveryWarning(identity: ReportIdentity): boolean {
+		const live = this.settlements.get(identity.reportId);
+		if (!live || live.deliveryWarned || live.boundary || live.id !== eventId(identity)) return false;
+		const saved = this.load(identity.reportId, identity);
+		if (saved?.record.state !== "waiting") return false;
+		const { grant } = saved.record;
+		if (grant.slotPin !== live.slotPin || grant.filePin !== live.filePin) return false;
+		if (!inspectReportCandidate(this.verify(grant), grant)) return false;
+		this.assertOwner();
+		live.deliveryWarned = true;
+		return true;
 	}
 
 	/** All crash cuts replay the same destination and unread ID. A lost pipe

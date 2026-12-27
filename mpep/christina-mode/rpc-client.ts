@@ -18,7 +18,7 @@ import { RadiusReceiver } from "../subagent/radius.ts";
 import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
-import { ReportDispatch, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
+import { ReportDispatch, type DeliveryCheck, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
 import { HANDOFF_COMMAND, reportLaunchKey, REPORT_ENV, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
 import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
 import { waitWithSignal } from "./worker/control/queue.ts";
@@ -768,8 +768,8 @@ export class ChristinaRpcClient {
 		this.reports?.excludeParkedAsk();
 	}
 
-	collectReport(cursor: "settled" | "previous") {
-		return this.reports?.collect(cursor);
+	collectReport(cursor: "settled" | "previous", delivery?: DeliveryCheck) {
+		return this.reports?.collect(cursor, delivery && !this.hasOutstandingRemoteCommands() ? delivery : undefined);
 	}
 
 	send(

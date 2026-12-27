@@ -7,7 +7,7 @@ import {
 import type { WorkerCompletionOutput } from "../../storage/output-store.ts";
 import { readChildAsk, type AskBridge } from "../../../shared/ask.ts";
 import { WorkerQuestions, type DispatchAnswer } from "./ask.ts";
-import type { LiveReport } from "../reports/dispatch.ts";
+import type { DeliveryCheck, LiveReport } from "../reports/dispatch.ts";
 import { readReportSignal } from "../reports/emission.ts";
 import { completionNotice, reportedTask } from "./completion.ts";
 import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./tasks.ts";
@@ -127,6 +127,7 @@ export class WorkerActivity {
 	retryAttempt: number | undefined;
 	retryReason: string | undefined;
 	sawAgentEnd = false;
+	private endedReport?: string;
 	abortRequested = false;
 	private receivedSettlement = false;
 	// A Pi run can settle while its user task is waiting for one requested
@@ -698,6 +699,7 @@ export class WorkerActivity {
 					this.rememberError(terminalStopError(event.messages));
 					this.tasks.agentEnded(event.messages);
 				}
+				this.endedReport = client.reportTask ?? undefined;
 				this.sawAgentEnd = true;
 				this.updateUsageFromMessages(event.messages);
 				this.closeDirectTurn();
@@ -736,16 +738,36 @@ export class WorkerActivity {
 				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				const canPark = this.sawAgentEnd && !this.receivedSettlement && !this.requested && !this.questionLoss &&
+				const canInspect = this.sawAgentEnd && !this.receivedSettlement && !this.requested && !this.questionLoss &&
 					!this.abortRequested && event.aborted === false && this.retryAttempt === undefined;
-				this.recordSettlement(client, typeof event.aborted === "boolean" ? event.aborted : undefined);
-				if (canPark && this.receivedSettlement && this.status === "waiting_answer" && this.questions) {
-					const hint = readReportSignal(event.report);
-					if (hint?.state === "waiting") this.questions.observeParkedAsk(hint.reportId);
+				const hint = canInspect ? readReportSignal(event.report) : undefined;
+				const delivery = hint?.state === "unconfirmed" && hint.reportId && hint.reportId === this.endedReport &&
+					this.status === "running" && this.runStartedAt !== undefined && !this.questions &&
+					!this.port.abortBlocked?.() && !this.port.approvalSize()
+					? { reportId: hint.reportId, warn: false } : undefined;
+				this.recordSettlement(client, {
+					reportedAborted: typeof event.aborted === "boolean" ? event.aborted : undefined,
+					delivery,
+				});
+				if (hint?.state === "waiting" && this.receivedSettlement && this.status === "waiting_answer") {
+					this.questions?.observeParkedAsk(hint.reportId);
 				}
+				if (delivery?.warn) this.warnUnconfirmedDelivery();
 				break;
 			}
 		}
+	}
+
+	/** A diagnostic only, after settlement bookkeeping. A failed wake must not
+	 * change the task outcome, consume the ticket or interrupt the RPC reader. */
+	private warnUnconfirmedDelivery(): void {
+		try {
+			this.port.hooks.onWakeup({
+				eventType: "worker_extension_error",
+				summary: "This worker report's delivery is unconfirmed.",
+				workerError: workerText("No confirmed receipt for this report."),
+			});
+		} catch { /* The original inbox can still collect a late confirmation. */ }
 	}
 
 	private rememberError(error: string | undefined): void {
@@ -848,7 +870,7 @@ export class WorkerActivity {
 		if (!request.settled) return;
 		this.requested = undefined;
 		const client = this.port.currentClient();
-		if (client) this.recordSettlement(client, undefined, phase);
+		if (client) this.recordSettlement(client, { stop: phase });
 	}
 
 	handleTaskBoundary(input: WorkerTaskBoundary): void {
@@ -929,21 +951,24 @@ export class WorkerActivity {
 	recoverReport(client: ChristinaRpcClient): boolean {
 		const report = client.collectReport("settled");
 		if (!report) return false;
-		this.recordSettlement(client, undefined, undefined, report);
+		this.recordSettlement(client, { recovered: report });
 		return true;
 	}
 
 	private recordSettlement(
 		client: ChristinaRpcClient,
-		reportedAborted: boolean | undefined,
-		stop?: "aborted" | "failed",
-		recovered?: LiveReport,
+		{ reportedAborted, stop, recovered, delivery }: {
+			reportedAborted?: boolean;
+			stop?: "aborted" | "failed";
+			recovered?: LiveReport;
+			delivery?: DeliveryCheck;
+		},
 	): void {
 		const protectedRun = client.reportTask !== undefined;
 		// A whole follow-up notification can be lost. Check the displaced
 		// ticket first so a later claim cannot replace the newer output.
 		if (protectedRun) this.collectPrevious(client);
-		const report = recovered ?? (protectedRun ? client.collectReport("settled") : undefined);
+		const report = recovered ?? (protectedRun ? client.collectReport("settled", delivery) : undefined);
 		if (this.receivedSettlement && !report) return;
 
 		const request = this.requested;
