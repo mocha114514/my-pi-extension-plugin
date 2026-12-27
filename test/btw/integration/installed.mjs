@@ -41,9 +41,12 @@ async function conversation(h, scenario) {
 	await h.shown("Ask a side question");
 	assert.equal(wire.calls.length, 1);
 	const before = mainState(h);
-	const finishSide = wire.plan("Side fragment", "Side final");
+	// HTTP completion must extend the visible delta. Keep the WS fixture unchanged.
+	const sideFragment = scenario === "http" ? "Side fin" : "Side fragment";
+	const finishSide = wire.plan(sideFragment, "Side final");
 	h.input("Side question\r");
-	await h.shown("Side fragment");
+	await h.shown(sideFragment);
+	if (scenario === "http") assert.doesNotMatch(h.screen(), /Side final/);
 	const [first, side] = wire.calls;
 	verifySide(first, side, manager.getSessionId());
 	assert.match(JSON.stringify(side.body.input.at(-2)), /Visible fragment/);

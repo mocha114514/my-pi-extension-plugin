@@ -119,9 +119,11 @@ export async function abortMain(h, via) {
 	await h.shown("Second main stream");
 	h.button("btw");
 	await h.shown("Fresh reply");
-	const finish = h.wire.plan("Still running", "Independent result");
+	const fragment = via === "http" ? "Independent res" : "Still running";
+	const finish = h.wire.plan(fragment, "Independent result");
 	h.input("Stay independent\r");
-	await h.shown("Still running");
+	await h.shown(fragment);
+	if (via === "http") assert.doesNotMatch(h.screen(), /Independent result/);
 	const side = h.wire.calls.at(-1);
 	assert.equal(side.via, via);
 	assert.doesNotMatch(JSON.stringify(side.body.input), /Second main stream|Reject altered output/);
