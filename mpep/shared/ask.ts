@@ -80,11 +80,16 @@ export interface ChildAsk {
 	deliver(answer: string, signal?: AbortSignal): Promise<AskReceipt>;
 }
 
+/** The original caller alone gets this receipt. Older providers can still return a plain cancel function. */
+export type ChildRegistration = (() => void) & {
+	pendingNotice?(): { customType: string; content: string; details: object } | undefined;
+};
+
 export interface AskBridge {
 	/** Retire this binding on shutdown/reload; a replacement must be discovered again. */
 	readonly signal: AbortSignal;
 	/** Synchronous. Returns a registration-specific cancel function, or undefined if rejected/duplicate. */
-	register(request: ChildAsk): (() => void) | undefined;
+	register(request: ChildAsk): ChildRegistration | undefined;
 }
 
 // v1 had no caller identity. Never probe or answer it, even during a mixed reload.

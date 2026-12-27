@@ -36,6 +36,7 @@ import { DELETE_APPROVAL_RELAY_PROMPT } from "./delete-approval/relay.ts";
 import { emptyUsage, InstancePool, runningStatus, type Instance, type InstanceMeta } from "./pool.ts";
 import { UnconfirmedPreflightStop } from "./preflight/run.ts";
 import { DiscoveryRetry } from "./storage/discovery-retry.ts";
+import { QuestionContext } from "./delivery/answer-wait.ts";
 import { installSubagentNotices } from "./delivery/notices.ts";
 import {
 	bindDispatchSource, createRunDispatcher, startUnconfirmedNotice, TOKEN_LIMIT_NOTICE,
@@ -148,10 +149,11 @@ export default function (pi: ExtensionAPI): void {
 	// Always use this runtime's own Ask provider, including inside a Christina worker.
 	// Deletion approval has a distinct foreground relay and is never an Ask route.
 	const askBridge = () => !closed && ctx && pi.events ? getAskBridge(pi, ctx) : undefined;
+	const questions = new QuestionContext(pi, () => closed ? undefined : pool);
 	// Classify at the actual producer, not by text or a shared delivery key.
 	// A terminal mailbox selects the protected path; it grants no authority.
 	const dispatcher = (instance: Instance) => createRunDispatcher({
-		askBridge,
+		askBridge, questions,
 		activePool: () => closed ? undefined : pool,
 		deleteApprovals, generations, needsReap, pendingPrompts,
 		queueNotice: (content, guard) => queueNotice(content, guard,
@@ -908,6 +910,7 @@ export default function (pi: ExtensionAPI): void {
 	);
 
 	function clearSessionNotices(): void {
+		questions.clear();
 		resetNoticeQueue();
 		pendingReminders.clear();
 		projectedRequest.clear();

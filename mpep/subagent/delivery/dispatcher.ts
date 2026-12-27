@@ -4,7 +4,7 @@ import {
 } from "../rpc/client.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import type { RecordSubagentSource } from "../../shared/subagent-continuation.ts";
-import { AnswerWait } from "./answer-wait.ts";
+import { AnswerWait, type QuestionContext } from "./answer-wait.ts";
 import { snapshotTerminal } from "./terminal-snapshot.ts";
 import { committedRunRef } from "../mailbox/run-ref.ts";
 import { COMMAND_WORK_EVENT } from "../rpc/command-work.ts";
@@ -32,6 +32,7 @@ type ProgressUpdate = (partial: {
 interface DeliveryControls {
 	activePool(): InstancePool | undefined;
 	askBridge?(): AskBridge | undefined;
+	questions?: QuestionContext;
 	deleteApprovals: DeleteApprovalBroker;
 	generations: WeakMap<Instance, number>;
 	needsReap: WeakSet<RpcSubprocess>;
@@ -288,7 +289,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			const answers = new AnswerWait({
 				client, promptId, source: instance.meta.id, taskId: hooks.taskId,
 				signal: hooks.dispatchSignal, isCurrent: hooks.isCurrent, ownership: hooks.ownership,
-				lookup: controls.askBridge, display: hooks.setWaiting,
+				lookup: controls.askBridge, questions: controls.questions, display: hooks.setWaiting,
 				interrupted: reason => { askError ??= reason; },
 				mismatch: error => retire(error),
 				turn: () => turn,

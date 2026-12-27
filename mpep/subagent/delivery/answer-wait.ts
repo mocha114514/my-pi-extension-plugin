@@ -1,5 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ContextEvent, ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { InstancePool } from "../pool.ts";
-import { readChildAsk, type AskBridge, type AskCard, type AskReceipt } from "../../shared/ask.ts";
+import { committedRunRef } from "../mailbox/run-ref.ts";
+import {
+	getAskBridge, readChildAsk, type AskBridge, type AskCard, type AskReceipt, type ChildRegistration,
+} from "../../shared/ask.ts";
 import { RpcSessionMismatchError, type AskReplyState, type RpcEvent, type RpcSubprocess } from "../rpc/client.ts";
 
 interface PromptScope {
@@ -9,6 +14,7 @@ interface PromptScope {
 	taskId: string | undefined;
 	signal: AbortSignal;
 	lookup?: () => AskBridge | undefined;
+	questions?: QuestionContext;
 	isCurrent(): boolean;
 	ownership(): ReturnType<InstancePool["ownershipState"]>;
 	display(waiting: boolean): void;
@@ -153,7 +159,12 @@ export class AnswerWait {
 			cancel();
 			return;
 		}
+		// A write with an unknown or late positive receipt still owns the answer.
+		// Only a definite rejection permits presenting the question as unanswered again.
+		const unanswered = () => !sending && (!attempt || attempt.state.outcome === "rejected");
+		const release = this.scope.questions?.track(this.scope, card, bridge, cancel, unanswered);
 		this.pending.set(id, revoke => {
+			release?.();
 			bridge.signal.removeEventListener("abort", onLost);
 			if (revoke) cancel();
 		});
@@ -201,4 +212,118 @@ export class AnswerWait {
 		this.deferred.clear();
 		this.active();
 	}
+}
+
+type Messages = ContextEvent["messages"];
+
+interface QuestionProof {
+	bridge: AskBridge;
+	customType: string;
+	content: string;
+	payload: AskCard & { source: string; taskId: string };
+	state(): "ready" | "skip" | "expired";
+}
+
+/** One parent runtime, not a second inbox. The identity key is the exact details
+ * object sent by Ask, which Pi 1.11 retains in the formal custom_message entry.
+ * Only the request is cloned; neither a copied envelope nor ordinary text proves delivery. */
+export class QuestionContext {
+	private readonly pending = new Map<object, QuestionProof>();
+
+	constructor(pi: ExtensionAPI, private readonly pool: () => InstancePool | undefined) {
+		pi.on("session_tree", ({ oldLeafId, newLeafId }) => {
+			if (oldLeafId !== newLeafId) this.clear();
+		});
+		// Run after conversation transforms, including Ask's own first-delivery path.
+		pi.on("context_with_system", ({ messages }, ctx) => {
+			if (!this.pending.size) return;
+			const bridge = getAskBridge(pi, ctx);
+			if (!bridge) return;
+			const ready = new Map<object, QuestionProof>();
+			for (const [ticket, proof] of this.pending) {
+				const state = proof.state();
+				if (state === "expired" || bridge !== proof.bridge) this.pending.delete(ticket);
+				else if (state === "ready") ready.set(ticket, proof);
+			}
+			if (!ready.size || !messages.some(message => message.role === "compactionSummary")) return;
+			const branch = ctx.sessionManager.getBranch();
+			if (branch.at(-1)?.id !== ctx.sessionManager.getLeafId()) return;
+			return projectQuestions(branch, messages, ready);
+		});
+	}
+
+	track(
+		scope: PromptScope, card: AskCard, bridge: AskBridge, registration: ChildRegistration, unanswered: () => boolean,
+	): (() => void) | undefined {
+		const { source, taskId, client } = scope;
+		const notice = registration.pendingNotice?.();
+		const pool = this.pool();
+		const instance = pool?.get(source);
+		if (!notice || !pool || !instance || !taskId || instance.meta.dispatchId !== taskId || instance.client !== client) return;
+
+		// Pin this holding once. A later lookup by instance name could select a
+		// replacement lease even if the IDs still match. Never disturb normal delivery.
+		let verify: () => void;
+		try {
+			verify = pool.runs.require(instance, committedRunRef(pool.sessionKey, instance.meta));
+		} catch {
+			return;
+		}
+		const { details: ticket, customType, content } = notice;
+		const payload = { source, taskId, ...card, options: [...card.options] };
+		this.pending.set(ticket, {
+			bridge, customType, content, payload,
+			state: () => {
+				if (this.pool() !== pool || !scope.isCurrent() || !client.alive || scope.signal.aborted ||
+					bridge.signal.aborted || instance.client !== client || instance.meta.status !== "running") return "expired";
+				if (!unanswered() || registration.pendingNotice?.() !== notice) return "skip";
+				const ownership = scope.ownership();
+				if (ownership !== "owned") return ownership === "retry" ? "skip" : "expired";
+				try { verify(); } catch { return "expired"; }
+				return "ready";
+			},
+		});
+		return () => { this.pending.delete(ticket); };
+	}
+
+	clear(): void {
+		this.pending.clear();
+	}
+}
+
+function projectQuestions(branch: SessionEntry[], messages: Messages, ready: Map<object, QuestionProof>) {
+	// The event's summary text is not a unique key. Use the latest checkpoint
+	// on the actual leaf path. Its own ID is Pi's sentinel for an empty kept tail.
+	const cut = branch.findLastIndex(entry => entry.type === "compaction");
+	const checkpoint = branch[cut];
+	if (checkpoint?.type !== "compaction") return;
+	const kept = branch.findIndex(entry => entry.id === checkpoint.firstKeptEntryId);
+	if (kept < 1 || kept > cut || !messages.some(message => message.role === "compactionSummary" &&
+		message.timestamp === Date.parse(checkpoint.timestamp) && message.summary === checkpoint.summary &&
+		message.tokensBefore === checkpoint.tokensBefore)) return;
+
+	// Edits are branch-local and may themselves have been summarized. Never
+	// regenerate a deleted or replaced source, even if its replacement was identical.
+	const edits = new Set<string>();
+	for (const entry of branch) {
+		if (entry.type === "context_edit") edits.add(entry.targetId);
+	}
+	const additions: Messages = [];
+	for (let index = 0; index < kept; index++) {
+		const entry = branch[index];
+		if (entry.type !== "custom_message" || !entry.details || typeof entry.details !== "object") continue;
+		const proof = ready.get(entry.details);
+		if (!proof) continue;
+		ready.delete(entry.details);
+		const { customType, content, payload } = proof;
+		if (edits.has(entry.id) || entry.display !== false || entry.customType !== customType ||
+			entry.content !== content || !isDeepStrictEqual(entry.details, payload)) continue;
+		if (messages.some(message => message.role === "custom" && message.customType === customType &&
+			(message.content === content || (message.details as Partial<AskCard> | undefined)?.questionId === payload.questionId))) continue;
+		additions.push({
+			role: "custom", customType, content, display: false,
+			details: structuredClone(payload), timestamp: Date.parse(entry.timestamp),
+		});
+	}
+	if (additions.length) return { messages: messages.concat(additions) };
 }
