@@ -86,7 +86,7 @@ export class BtwHost {
 		this.mount = mount;
 		ui.setWidget(WIDGET_KEY, tui => {
 			if (this.mount !== mount) return { render: () => [], invalidate() {} };
-			const dock = mount.dock = new BtwDock(tui, this.panel);
+			const dock = mount.dock = new BtwDock(tui, this.panel, ui);
 			if (resume) void dock.toggle();
 			return {
 				render: () => dock.render(),

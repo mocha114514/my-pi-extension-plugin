@@ -17,8 +17,14 @@ function fixture(t: TestContext, first = false, locale = "en") {
 for (const first of [true, false]) {
 	test(`BTW host: actual border switches keep all three views exclusive, BTW first=${first}`, async t => {
 		const h = fixture(t, first);
+		function assertBtwColor(color: "muted" | "accent") {
+			const { y } = h.point("── btw");
+			const border = h.renderer.getScreenLines()[y];
+			assert.ok(border.includes(h.ctx.ui.theme.fg(color, "btw")), `Expected ${color} BTW label`);
+		}
 		h.add(card("one"));
 		assert.match(await h.settle(), /─ btw ── ask 1 ── list ──/);
+		assertBtwColor("muted");
 		h.input(f6, ..."east", "\x1b[D");
 		assert.match(h.frame(), /east/);
 		h.button("btw");
@@ -26,6 +32,7 @@ for (const first of [true, false]) {
 		assert.match(open, /Ask a side question/);
 		assert.doesNotMatch(open, /Question one|Checklist|east/);
 		assert.match(open, /─ btw ── ask 1 ── list ──/);
+		assertBtwColor("accent");
 		h.input(..."side", "\r", ..."draft");
 		const { request } = h.calls[0];
 		request.onDelta("live answer");
@@ -43,14 +50,17 @@ for (const first of [true, false]) {
 		const reading = h.frame().match(/Step-\d+/g);
 		assert.ok(reading?.length && !reading.includes("Step-01"));
 		request.onDelta(" hidden");
+		assertBtwColor("muted");
 		h.button("btw");
 		assert.match(h.frame(), /live answer hidden/);
+		assertBtwColor("accent");
 		assert.doesNotMatch(h.frame(), /Checklist|Question one/);
 		assert.equal(request.signal.aborted, false);
 		assert.equal(h.host.state.draft, "draft!");
 		h.button("ask");
 		assert.match(h.frame(), /east/);
 		assert.doesNotMatch(h.frame(), /live answer|Checklist/);
+		assertBtwColor("muted");
 		assert.ok(h.editor.focused);
 		h.button("list");
 		assert.deepEqual(h.frame().match(/Step-\d+/g), reading);
@@ -63,6 +73,7 @@ for (const first of [true, false]) {
 		assert.match(h.frame(), /Question two/);
 		h.button("btw");
 		h.click("[ Hide ]");
+		assertBtwColor("muted");
 		assert.ok(h.editor.focused);
 		assert.match(h.frame(), /Question two/);
 		assert.equal(request.signal.aborted, false);

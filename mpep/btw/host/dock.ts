@@ -1,3 +1,4 @@
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type {
 	Component, Focusable, OverlayHandle, OverlayOptions, TUI, TuiMouseEvent, TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
@@ -18,12 +19,12 @@ export class BtwDock {
 	private scheduled = false;
 	private disposed = false;
 
-	constructor(readonly tui: TUI, private readonly panel: BtwPanel) {
+	constructor(readonly tui: TUI, private readonly panel: BtwPanel, ui: Pick<ExtensionUIContext, "theme">) {
 		this.border = createEditorBorder(tui, {
 			position: "right",
 			order: -2,
 			priority: -1,
-			label: () => "btw",
+			label: () => ui.theme.fg(this.surface ? "accent" : "muted", "btw"),
 			onClick: () => { void this.toggle(); },
 		});
 		this.unbind = bindBtw(tui, ask => {
