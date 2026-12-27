@@ -56,10 +56,28 @@ const read = () => fs.readFileSync(file, "utf8");
 
 let command!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 register({ registerCommand(_name, options) { command = options.handler; } } as ExtensionAPI);
+
+// TUI errors can contain paths or configuration text. Only send known categories over IPC.
+function failureCategory(error: unknown): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (message.includes("EBUSY: cannot confirm exclusive write access")) return "claim-busy";
+  const code = /\b(EACCES|EBUSY|EEXIST|EIO|EMFILE|ENFILE|ENOENT|ENOSPC|EPERM|EROFS):/.exec(message);
+  if (code) return code[1];
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof SyntaxError) return "SyntaxError";
+  return "other";
+}
+
 async function invoke(args: string) {
   const notices: string[] = [];
   await command(args, {
-    ui: { notify: (_text: string, kind: string) => notices.push(kind) },
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      notify(text: string, kind: string) {
+        notices.push(worker && kind === "error" ? `error:${failureCategory(text)}` : kind);
+      },
+    },
   } as unknown as ExtensionCommandContext);
   return notices;
 }
@@ -78,17 +96,32 @@ async function openWindow(t: TestContext) {
     if (child.connected) child.disconnect();
     await exited;
   });
-  const receive = async () => (await once(child, "message", { signal: closed.signal }))[0];
-  assert.equal(await receive(), "ready");
-  return async (args: string) => {
-    const result = receive();
+  const receive = async (step: string) => {
+    try {
+      return (await once(child, "message", { signal: closed.signal }))[0];
+    } catch (error) {
+      if (!closed.signal.aborted) throw error;
+      const status = child.signalCode ?? child.exitCode;
+      throw new Error(`${step}: worker exited (${status}) before replying; cause unknown`, { cause: error });
+    }
+  };
+  assert.equal(await receive("startup"), "ready");
+  return async (phase: string, args: string) => {
+    const step = `${phase}: ${args}`;
+    const result = receive(step);
     child.send(args);
-    assert.deepEqual(await result, ["info"]);
+    const reply = await result;
+    if (!Array.isArray(reply)) assert.fail(`${step}: command threw (${reply.exception})`);
+    assert.deepEqual(reply, ["info"], `${step}: notifications ${JSON.stringify(reply)}`);
   };
 }
 
 if (worker) {
-  process.on("message", async (args: string) => process.send!(await invoke(args)));
+  process.on("message", async (args: string) => {
+    // A rejected command must fail the parent assertion, not just close its IPC channel.
+    const reply = await invoke(args).catch((error: unknown) => ({ exception: failureCategory(error) }));
+    process.send!(reply);
+  });
   process.send!("ready");
 } else {
   fs.mkdirSync(cache);
@@ -122,19 +155,20 @@ if (worker) {
     const [a, b] = await Promise.all([openWindow(t), openWindow(t)]);
     const expected = { ...initial, enabled: { ...initial.enabled, tps: false, statusline: false } };
     fs.writeFileSync(file, JSON.stringify(initial));
-    await a("disable tps");
-    await b("disable statusline");
+    await a("sequential", "disable tps");
+    await b("sequential", "disable statusline");
     assert.deepEqual(JSON.parse(read()), expected);
 
     // Only dispatch the requests together. Never pause or patch either writer's I/O.
     for (let round = 0; round < 4; round++) {
       fs.writeFileSync(file, JSON.stringify(initial));
-      await Promise.all([a("disable tps"), b("disable statusline")]);
-      assert.deepEqual(JSON.parse(read()), expected);
+      const phase = `concurrent round ${round + 1}/4`;
+      await Promise.all([a(phase, "disable tps"), b(phase, "disable statusline")]);
+      assert.deepEqual(JSON.parse(read()), expected, `${phase}: merged preferences`);
     }
-    await a("enable tps");
+    await a("same key", "enable tps");
     assert.equal(JSON.parse(read()).enabled.tps, true);
-    await b("disable tps");
+    await b("same key", "disable tps");
     assert.deepEqual(JSON.parse(read()), expected);
     assert.deepEqual(fs.readdirSync(cache), ["plugins.json"]);
   });
