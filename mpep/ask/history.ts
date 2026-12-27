@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	buildContextEntries, type ExtensionAPI, type ExtensionContext, type MessageEndEvent, type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import type { AskCard } from "../shared/ask.ts";
 
 export const ANSWERS = "mpep-ask-answers";
@@ -17,6 +19,17 @@ export interface AnswerBatch {
 	// two branches answering the same ancestor have distinct confirmations.
 	confirmationId: string;
 	answers: Answer[];
+}
+
+interface ProjectionSource {
+	id: string;
+	confirmations: string[];
+	fingerprint: string;
+}
+
+interface ProjectionSlot extends ProjectionSource {
+	reply: Extract<SessionEntry, { type: "message" }>;
+	retained: boolean;
 }
 
 interface Question {
@@ -83,7 +96,11 @@ function fingerprint(message: MessageEndEvent["message"]): string | undefined {
 export class AskHistory {
 	readonly waiting = new Map<string, Question>();
 	readonly undelivered = new Map<string, AnswerBatch>();
-	private readonly questions = new Set<string>();
+	private readonly questions = new Map<string, string>(); // Question ID -> original tool result (or nested parent).
+	private readonly formal = new Set<string>();
+	private readonly edited = new Set<string>();
+	private readonly slots = new Map<string, ProjectionSlot>();
+	private source?: ProjectionSource;
 	// Positions in the raw path, not timestamps: parallel results and forked
 	// entries can share timestamps. An earlier reply cannot acknowledge a later batch.
 	private readonly batches = new Map<string, { position: number; batch: AnswerBatch }>();
@@ -104,6 +121,10 @@ export class AskHistory {
 		this.waiting.clear();
 		this.undelivered.clear();
 		this.questions.clear();
+		this.formal.clear();
+		this.edited.clear();
+		this.slots.clear();
+		this.source = undefined;
 		this.batches.clear();
 		this.messages.clear();
 	}
@@ -112,38 +133,56 @@ export class AskHistory {
 		this.clear();
 		const path = this.manager.getBranch();
 		this.applyPath(path);
-		if (this.undelivered.size) this.recoverProjections(path);
+		// A fork can end at the reply, before its receipt. Even an already
+		// summarized delivery is not new mail. Live turns still wait for settlement.
+		for (const [id, slot] of this.slots) {
+			if (this.edited.has(id)) continue;
+			for (const confirmation of slot.confirmations) this.undelivered.delete(confirmation);
+		}
 		this.leaf = this.manager.getLeafId();
 	}
 
-	/** A tree selection or fork can end at the reply, before its normal receipt.
-	 * Only replay needs this fallback. Live delivery still waits for turn_end
-	 * and settlement; a source alone is never a delivery acknowledgement. */
-	private recoverProjections(path: SessionEntry[]): void {
-		const invalid = new Set<string>();
-		let next: Extract<SessionEntry, { type: "message" }> | undefined;
-		for (let i = path.length - 1; i >= 0 && this.undelivered.size; i--) {
-			const entry = path[i];
-			if (entry.type === "context_edit") {
-				invalid.add(entry.targetId);
-			} else if (entry.type === "message") {
-				// Even an omitted, failed or unrelated message occupies the slot.
-				// Never search ahead for a different reply with the same digest.
-				next = !invalid.has(entry.id) && entry.message.role === "assistant" ? entry : undefined;
-			} else if (entry.type === "custom_message" || entry.type === "compaction" || entry.type === "branch_summary") {
-				next = undefined;
-			} else if (entry.type === "custom" && entry.customType === CANCELLED) {
-				if (record(entry.data) && text(entry.data.assistantId)) invalid.add(entry.data.assistantId);
-			} else if (entry.type === "custom" && entry.customType === SOURCE) {
-				const reply = next;
-				next = undefined;
-				const data = entry.data;
-				if (!reply || !record(data) || !text(data.fingerprint) || !Array.isArray(data.confirmations)) continue;
-				const ids = data.confirmations.filter(id =>
-					text(id) && this.undelivered.has(id) && this.successfulReply(reply.id, id),
-				);
-				if (!ids.length || fingerprint(reply.message) !== data.fingerprint) continue;
-				for (const id of ids) this.undelivered.delete(id);
+	/** Pair each verified request with its first raw reply. An omitted message
+	 * also occupies the slot; never look ahead for a different successful attempt. */
+	private trackProjection(entry: SessionEntry): void {
+		if (entry.type === "context_edit") {
+			this.edited.add(entry.targetId);
+		} else if (entry.type === "custom" && entry.customType === CANCELLED) {
+			if (record(entry.data) && text(entry.data.assistantId)) this.slots.delete(entry.data.assistantId);
+		} else if (entry.type === "custom" && entry.customType === SOURCE) {
+			this.source = undefined;
+			const data = entry.data;
+			if (!record(data) || !text(data.fingerprint) || !Array.isArray(data.confirmations)) return;
+			const confirmations = data.confirmations.filter(id => text(id) && this.undelivered.has(id));
+			if (confirmations.length) this.source = { id: entry.id, confirmations, fingerprint: data.fingerprint };
+		} else if (entry.type === "message") {
+			const source = this.source;
+			this.source = undefined;
+			if (source && fingerprint(entry.message) === source.fingerprint) {
+				this.slots.set(entry.id, { ...source, reply: entry, retained: true });
+			}
+		} else if (entry.type === "custom_message" || entry.type === "compaction" || entry.type === "branch_summary") {
+			this.source = undefined;
+			if (entry.type === "custom_message" && entry.customType === ANSWERS) {
+				const id = confirmationId(entry.details);
+				if (id) this.formal.add(id);
+			}
+		}
+	}
+
+	/** Only references are indexed. The current branch's surviving confirmations
+	 * are the sole source of answer text, never an acknowledgement or the FIFO. */
+	*answerSlots() {
+		const used = new Set<string>();
+		for (const [id, slot] of this.slots) {
+			if (this.edited.has(id)) continue;
+			for (const confirmation of slot.confirmations) {
+				if (used.has(confirmation) || this.formal.has(confirmation)) continue;
+				used.add(confirmation);
+				const batch = this.batches.get(confirmation)?.batch;
+				if (!slot.retained || !batch) continue;
+				const answers = batch.answers.filter(row => !this.edited.has(this.questions.get(row.questionId)!));
+				if (answers.length) yield { reply: slot.reply, batch: { confirmationId: confirmation, answers } };
 			}
 		}
 	}
@@ -190,10 +229,18 @@ export class AskHistory {
 			}
 		}
 		for (const entry of path) {
+			this.trackProjection(entry);
 			const revoked = withdrawn.get(entry.id);
 			// Hiding a formal answer from context cannot make it unsent.
 			const receipt = entry.type === "custom_message" && entry.customType === ANSWERS && confirmationId(entry.details);
 			if ((edits.get(entry.id) ?? -1) < 0 || revoked || receipt) this.apply(entry, revoked);
+		}
+		// The source, not a later receipt, owns the position. Check the retained
+		// range only when a cut arrives, never rescan the branch per request.
+		if (this.slots.size && path.some(entry => entry.type === "compaction")) {
+			const kept = this.active ? this.manager.buildContextEntries() : buildContextEntries(path);
+			const ids = new Set(kept.map(entry => entry.id));
+			for (const slot of this.slots.values()) slot.retained = ids.has(slot.id);
 		}
 	}
 
@@ -232,7 +279,7 @@ export class AskHistory {
 			for (const item of [...joining.earlier, ...later]) this.waiting.set(item.card.questionId, item);
 			this.joining = undefined;
 		}
-		this.questions.add(card.questionId);
+		this.questions.set(card.questionId, receiptId);
 		const position = this.messages.get(receiptId) ?? this.messages.size;
 		this.waiting.set(card.questionId, { card, sourceId, callId, position, withdrawn: !!revoked });
 		if (receiptId !== sourceId) {
@@ -287,7 +334,10 @@ export class AskHistory {
 			this.undelivered.set(entry.id, batch);
 		} else if (entry.customType === PROJECTED && text(data.assistantId) && Array.isArray(data.confirmations)) {
 			for (const id of data.confirmations) {
-				if (this.successfulReply(data.assistantId, id)) this.undelivered.delete(id);
+				// Hiding a previously acknowledged reply suppresses its history slot,
+				// not its delivery. An omission before settlement is still a retry.
+				const delivered = !this.edited.has(data.assistantId) && this.slots.get(data.assistantId)?.confirmations.includes(id);
+				if (delivered || this.successfulReply(data.assistantId, id)) this.undelivered.delete(id);
 			}
 		}
 	}
@@ -311,7 +361,7 @@ export class AskHistory {
 	/** Compaction can follow an edit before the next ordinary context sync.
 	 * Replay the full path Pi used for the cut, not either summary slice.
 	 * Keep pending questions, delivery receipts and the live cursor untouched. */
-	answerEvidence(path: SessionEntry[]): Pick<AskHistory, "match"> {
+	answerEvidence(path: SessionEntry[]): Pick<AskHistory, "match" | "answerSlots"> {
 		if (this.leaf === path.at(-1)?.id) return this;
 		const snapshot = new AskHistory(this.pi, this.manager);
 		snapshot.applyPath(path);

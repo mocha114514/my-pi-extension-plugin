@@ -43,6 +43,56 @@ function checkedAnswer<T extends { content: unknown; details?: unknown }>(histor
 	};
 }
 
+/** Pi clones normal requests; summaries instead supply two independent slices.
+ * Use only a unique, unchanged reply in the supplied ranges. A missing anchor
+ * means the slot is outside this request, not permission to append at the end. */
+function withAnswerHistory(
+	history: Pick<AskHistory, "answerSlots">,
+	ranges: Message[][],
+	compaction?: SessionBeforeCompactEvent,
+): Message[][] {
+	const slots = [...history.answerSlots()];
+	if (!slots.length) return ranges;
+
+	// An identical reply in the summarized head cannot stand in for a reply
+	// in the retained tail. Check the actual cut before matching cloned messages.
+	let summarized: Set<string> | undefined;
+	if (compaction) {
+		const { branchEntries, preparation } = compaction;
+		const cut = branchEntries.findIndex(entry => entry.id === preparation.firstKeptEntryId);
+		if (cut < 0) return ranges;
+		summarized = new Set(branchEntries.slice(0, cut).map(entry => entry.id));
+	}
+	const present = new Set<string>();
+	const replies = new Map<number, Message[]>();
+	for (const messages of ranges) {
+		for (const message of messages) {
+			if (isLocalAnswer(message)) {
+				const id = confirmationId(message.details);
+				if (id) present.add(id);
+			} else if (message.role === "assistant") {
+				const group = replies.get(message.timestamp) ?? [];
+				group.push(message);
+				replies.set(message.timestamp, group);
+			}
+		}
+	}
+
+	const before = new Map<Message, Message[]>();
+	for (const { reply, batch } of slots) {
+		if (present.has(batch.confirmationId) || (summarized && !summarized.has(reply.id))) continue;
+		const { timestamp } = reply.message;
+		const matches = replies.get(timestamp)?.filter(message => isDeepStrictEqual(message, reply.message));
+		if (matches?.length !== 1) continue;
+		const notices = before.get(matches[0]) ?? [];
+		notices.push({ ...answerNotice(batch), role: "custom", timestamp });
+		before.set(matches[0], notices);
+	}
+	return ranges.map(messages => messages.some(message => before.has(message))
+		? messages.flatMap(message => before.has(message) ? [...before.get(message)!, message] : [message])
+		: messages);
+}
+
 /** Only validate messages already present. A summary must never recover mail,
  * acknowledge a projection or advance the delivery state of a normal turn. */
 function filterAnswers(
@@ -206,14 +256,15 @@ export class AskDelivery {
 
 	beforeTree(): void { this.navigating = true; }
 
-	beforeCompact({ preparation, branchEntries }: SessionBeforeCompactEvent): void {
+	beforeCompact(event: SessionBeforeCompactEvent): void {
 		this.compacting = true;
+		const { preparation, branchEntries } = event;
 		if (!preparation || !this.history.active) return;
 		const { messagesToSummarize, turnPrefixMessages } = preparation;
-		if (!messagesToSummarize.some(isLocalAnswer) && !turnPrefixMessages.some(isLocalAnswer)) return;
 		const evidence = this.history.answerEvidence(branchEntries);
-		preparation.messagesToSummarize = filterAnswers(messagesToSummarize, evidence).messages;
-		preparation.turnPrefixMessages = filterAnswers(turnPrefixMessages, evidence).messages;
+		const [history, prefix] = withAnswerHistory(evidence, [messagesToSummarize, turnPrefixMessages], event);
+		preparation.messagesToSummarize = filterAnswers(history, evidence).messages;
+		preparation.turnPrefixMessages = filterAnswers(prefix, evidence).messages;
 	}
 
 	treeReady(): void {
@@ -447,8 +498,9 @@ export class AskDelivery {
 		this.projectedRun = undefined;
 		this.syncLocal();
 		this.settleProjection();
+		const [withHistory] = withAnswerHistory(this.history, [messages]);
 		const { messages: visible, present } = filterAnswers(
-			messages,
+			withHistory,
 			this.history.active ? this.history : undefined,
 			message => message.role === "custom" && (message.customType === DISCARDED || this.isWithdrawn(message)),
 		);
