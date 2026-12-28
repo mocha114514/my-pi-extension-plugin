@@ -45,17 +45,24 @@ export interface HeaderCell {
 	y: number;
 	width: number;
 }
+/** A wrapped name has several mouse cells but only one keyboard stop. */
+export interface ModelStop {
+	target: ModelTarget;
+	y: number;
+}
 export interface ReportView {
 	headers: string[];
 	body: string[];
 	total: readonly string[];
 	cells: HeaderCell[];
 	models: ModelCell[];
+	stops: ModelStop[];
 	status: string;
 	footers: string[];
 }
 
 export interface ModelCell extends ModelTarget {
+	stopIndex: number;
 	x: number;
 	y: number;
 	width: number;
@@ -163,6 +170,7 @@ export function buildReport(
 	sort?: SortOrder,
 	hovered?: SortColumn,
 	hoveredModel?: string,
+	focusedColumn?: SortColumn,
 ): ReportView {
 	const { state } = source;
 	const rows = modelRows(
@@ -197,7 +205,9 @@ export function buildReport(
 		const text = `${column.label}${arrow}`;
 		return theme.fg(
 			hovered === column.key || sort?.column === column.key ? "accent" : "text",
-			theme.bold(text),
+			// Reverse video distinguishes focus from the sort arrow and mouse hover
+			// without shifting the column boundaries or wrapping the header.
+			theme.bold(focusedColumn === column.key ? `\x1b[7m${text}\x1b[27m` : text),
 		);
 	};
 	const headers: string[] = [];
@@ -277,17 +287,20 @@ export function buildReport(
 			: theme.fg("dim", source.complete ? t("usage.phase.done") : phases[state.phase]);
 	const body: string[] = [];
 	const models: ModelCell[] = [];
+	const stops: ModelStop[] = [];
 	for (const [index, row] of rows.entries()) {
 		// A pending merge can turn a direct chat row into a mixed-source row.
 		// Do not publish clickable cells for provisional or failed results.
 		const target = source.complete && source.error === undefined ? row.target : undefined;
 		if (target) {
+			stops.push({ target, y: body.length });
 			const names = wide
 				? [truncateToWidth(data[index][0], sizes[0], "\u2026")]
 				: new Text(theme.bold(data[index][0]), 0, 0).render(width);
 			for (const [line, name] of names.entries())
 				models.push({
 					...target,
+					stopIndex: stops.length - 1,
 					x: 0,
 					y: body.length + line,
 					width: visibleWidth(name.trimEnd()),
@@ -315,6 +328,7 @@ export function buildReport(
 		total: rows.length ? renderRow(data[data.length - 1], true) : [],
 		cells,
 		models,
+		stops,
 		status,
 		footers: [
 			t("usage.scan", { scanned: state.scanned, removed: state.removed }) + (state.swept ? t("usage.fullAudit") : ""),

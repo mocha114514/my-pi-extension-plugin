@@ -709,13 +709,13 @@ export function setAllGlobalExpanded(expanded: boolean): void {
 	setAllProcessFoldsExpanded(expanded);
 }
 
-export function toggleToolExpanded(toolCallId: ToolKey): void {
+export function toggleToolExpanded(toolCallId: ToolKey, previous?: boolean): void {
 	const id = toolCallTurnMap.get(toolCallId);
 	const group = id === undefined ? undefined : turnStates.get(id);
 	const tool = group?.tools.get(toolCallId);
 	if (!tool) return;
 	markFoldChange();
-	tool.isExpanded = !tool.isExpanded;
+	tool.isExpanded = !(previous ?? tool.isExpanded);
 	toolViews.get(toolCallId)?.setExpanded(tool.isExpanded);
 	group?.refresh?.();
 }

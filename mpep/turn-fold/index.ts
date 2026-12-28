@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { installReadingProvider } from "./reading/provider.ts";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { registerBuiltInToolRenderers } from "./builtin-tools-override.ts";
 import { installEntryCapture, releaseUnboundEntryViews } from "./capture/entry.ts";
@@ -24,6 +25,7 @@ import {
 export default function (pi: ExtensionAPI): void {
 	if (!isPluginEnabled("turn-fold")) return;
 	const disposePatches = applyPatches();
+	const disposeReading = installReadingProvider(pi);
 	const disposeNotifyCapture = installNotifyCapture();
 	const disposeErrorCapture = installErrorCapture();
 	const disposeEntryCapture = installEntryCapture();
@@ -81,11 +83,11 @@ export default function (pi: ExtensionAPI): void {
 		// Pi dispatches the UI settlement event (and requests a fresh paint) next.
 	});
 	pi.on("session_shutdown", () => {
+		disposeReading();
 		// The entry hook wraps the error hook on the same native handleEvent method.
 		disposeEntryCapture();
 		disposeErrorCapture();
 		disposeNotifyCapture();
-		disposePatches();
-		resetTurnState();
+		if (disposePatches()) resetTurnState();
 	});
 }

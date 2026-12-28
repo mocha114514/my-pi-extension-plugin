@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, KeybindingsManager as AppKeys, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { editorTheme, MemoryTerminal } from "../path-links/terminal.ts";
 import {
 	stripTerminalSequences, TuiAltScreen, visibleWidth,
-	type Component, type OverlayOptions, type Terminal, type TUI, type TuiMouseEvent,
+	type Component, type OverlayOptions, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
 import {
@@ -18,6 +19,7 @@ import {
 process.env.PI_CODING_AGENT_DIR = join(tmpdir(), `subagent-ui-test-${randomUUID()}`);
 process.env.LC_ALL = "en_US.UTF-8";
 process.env.LANGUAGE = "en";
+const { CustomEditor } = await import("@earendil-works/pi-coding-agent");
 const { installSubagentWidget } = await import("../../mpep/subagent/ui/widget.ts");
 
 const theme = { fg: (_color: ThemeColor, text: string) => text, bold: (text: string) => text };
@@ -109,20 +111,11 @@ test("indicator and overlay display pool transitions ahead of committed status",
 	} as InstancePool;
 
 	let indicator: Component | undefined;
-	let overlay: Component | undefined;
-	let renders = 0;
-	const tui = {
-		terminal: { columns: 30, rows: 24 },
-		requestRender: () => { renders++; },
-		showOverlay: (component: Component, options: { width: number }) => {
-			assert.ok(options.width <= 30, "do not ask for a panel wider than the terminal");
-			overlay = component;
-			return { hide: () => { overlay = undefined; } };
-		},
-	} as unknown as TUI;
+	const tui = statusScreen(30);
 	const ctx = {
 		mode: "tui", hasUI: true, ui: {
 			theme,
+			onTerminalInput: tui.addInputListener.bind(tui),
 			setWidget: (_key: string, create?: (tui: TUI) => Component) => { indicator = create?.(tui); },
 		},
 	} as unknown as ExtensionContext;
@@ -130,17 +123,20 @@ test("indicator and overlay display pool transitions ahead of committed status",
 	const widget = installSubagentWidget(ctx, pool);
 	try {
 		assert.match(indicator?.render(80)[0] ?? "", /3 subagents.*deleting/);
-		const click = indicator?.handleMouse?.({
+		const click: TuiMouseEvent = {
 			type: "click", button: "left", x: 2, y: 0, screenX: 2, screenY: 15,
 			width: 80, height: 1, shift: false, alt: false, ctrl: false,
-		});
-		assert.ok(click?.handled);
-		const rows = overlay?.render(42) ?? [];
+		};
+		indicator?.handleMouse?.({ ...click, type: "press" });
+		assert.ok(indicator?.handleMouse?.(click)?.handled);
+		const overlay = tui.statusPanel;
+		assert.ok(overlay);
+		const rows = overlay.render(42);
 		assert.match(rows[1], /warming-up.*starting/);
 		assert.match(rows[2], /removing.*deleting/);
 		assert.match(rows[3], /working.*running/);
 		for (const width of [28, 12, 10, 8, 3, 1, 0]) {
-			const narrow = overlay!.render(width);
+			const narrow: readonly string[] = overlay.render(width);
 			assert.ok(narrow.every(line => visibleWidth(line) <= width), `overflows ${width} cells`);
 			for (const status of ["deleting", "starting", "running"]) {
 				assert.ok(narrow.some(line => stripTerminalSequences(line).includes(status.slice(0, width))));
@@ -148,14 +144,15 @@ test("indicator and overlay display pool transitions ahead of committed status",
 		}
 
 		transitions.delete(deleting);
+		const renders = tui.renders;
 		widget.refresh();
-		assert.ok(renders > 0);
+		assert.ok(tui.renders > renders);
 		assert.match(indicator?.render(80)[0] ?? "", /starting/);
-		assert.match(overlay?.render(42)[2] ?? "", /removing.*running/);
+		assert.match(overlay.render(42)[2], /removing.*running/);
 		items = [];
 		poolChange?.();
 		assert.deepEqual(indicator?.render(80), []);
-		assert.equal(overlay, undefined);
+		assert.equal(tui.hasOverlay(), false);
 	} finally {
 		widget.dispose();
 	}
@@ -165,10 +162,15 @@ test("indicator and overlay display pool transitions ahead of committed status",
 class OverlayScreen extends TuiAltScreen {
 	statusPanel?: Component;
 
-	override requestRender(): void {}
+	renders = 0;
+
+	override requestRender(): void { this.renders++; }
 
 	override showOverlay(component: Component, options?: OverlayOptions) {
-		if (options?.nonCapturing) this.statusPanel = component;
+		if (options?.nonCapturing) {
+			assert.ok(Number(options.width) <= this.terminal.columns, "do not ask for a panel wider than the terminal");
+			this.statusPanel = component;
+		}
 		return super.showOverlay(component, options);
 	}
 
@@ -178,14 +180,22 @@ class OverlayScreen extends TuiAltScreen {
 	}
 }
 
+function statusScreen(columns: number) {
+	const tui = new OverlayScreen(new MemoryTerminal(columns, 24));
+	const editor = new CustomEditor(tui, editorTheme, { matches: () => false } as unknown as AppKeys);
+	tui.addChild(editor);
+	tui.setFocus(editor);
+	return tui;
+}
+
 test("pool refresh preserves dialog visibility, panel anchoring and scroll position", () => {
-	const terminal: Partial<Terminal> = { columns: 80, rows: 24, hideCursor() {}, write() {} };
-	const tui = new OverlayScreen(terminal as Terminal);
+	const tui = statusScreen(80);
 	const originalFocus = tui.getFocusedComponent();
 	let indicator!: Component;
 	const ctx = {
 		mode: "tui", hasUI: true, ui: {
 			theme,
+			onTerminalInput: tui.addInputListener.bind(tui),
 			setWidget(_key: string, create?: (host: TUI) => Component) {
 				if (create) indicator = create(tui);
 			},
@@ -211,6 +221,7 @@ test("pool refresh preserves dialog visibility, panel anchoring and scroll posit
 	const widget = installSubagentWidget(ctx, pool);
 	try {
 		indicator.render(80);
+		indicator.handleMouse?.({ ...click, type: "press" });
 		assert.ok(indicator.handleMouse?.(click)?.handled);
 		assert.match(tui.frame()[16], /worker-0.*running/);
 		assert.equal(tui.getFocusedComponent(), originalFocus);
@@ -246,6 +257,7 @@ test("pool refresh preserves dialog visibility, panel anchoring and scroll posit
 		assert.match(smaller[15], /worker-0.*kept/);
 		assert.match(smaller[16], /worker-1/);
 		assert.equal(smaller[18].trim(), "");
+		indicator.handleMouse?.({ ...click, type: "press" });
 		indicator.handleMouse?.(click);
 		assert.equal(tui.hasOverlay(), false);
 	} finally {

@@ -1,3 +1,6 @@
+import {
+	assistants, cards, forgetPaint, nativeTools, recordGroup, sources, type AssistantBinding,
+} from "../reading/bindings.ts";
 import { t } from "../../shared/i18n/index.ts";
 import { wrapMethod } from "../../shared/method-wrappers.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -21,7 +24,7 @@ import {
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { createProcessFoldBody, createProcessFoldHeader, createProcessFoldSeparator } from "./process-fold-components.ts";
-import type { MessageState, ThinkingRecord } from "../extension-types.ts";
+import type { Activity, MessageState, ThinkingRecord, TurnState } from "../extension-types.ts";
 import { bindRenderer } from "../state/tool-instances.ts";
 import { exposeRows, identifyRows } from "../selection/painted-range.ts";
 import { disclosureHit } from "../selection/gestures.ts";
@@ -65,6 +68,24 @@ class FixedLines implements Component {
 // the metadata and current streaming flag of its source, not the group's first host.
 const thinkingOwners = new WeakMap<ThinkingRecord, { owner: AssistantInternals; index: number }>();
 let paintingMainScreen: TuiMainScreen | undefined;
+
+/** Reading requires a mounted source with an explicitly displayable block.
+ * A stale group, hidden source or redacted replacement cannot authorize it. */
+export function readableThought(activity: ThinkingRecord): AssistantInternals | undefined {
+	const source = thinkingOwners.get(activity);
+	if (!source || source.owner.hideThinkingBlock !== false) return;
+	const binding = assistants.get(source.owner);
+	if (!binding?.current() || binding.state.blocks.get(source.index) !== activity) return;
+	const block = source.owner.lastMessage?.content[source.index];
+	if (block?.type !== "thinking" || (block.redacted !== undefined && block.redacted !== false)) return;
+	if (block.thinking === activity.output) return source.owner;
+}
+
+export function toggleThought(group: TurnState, activity: ThinkingRecord): void {
+	activity.isExpanded = !activity.isExpanded;
+	markFoldChange();
+	group.refresh?.();
+}
 
 function expandedThinkingOwner(activity: ThinkingRecord, host: AssistantInternals): AssistantInternals | undefined {
 	const source = thinkingOwners.get(activity);
@@ -119,7 +140,26 @@ function thinkingMarkdown(
 		}
 		return cached.markdown;
 	}
-	const markdown = new Markdown(
+	const markdown = createThought(activity, owner, displayTheme);
+	thinkingCache.set(activity, {
+		owner,
+		output: activity.output,
+		streaming: owner.isStreaming,
+		theme: owner.markdownTheme,
+		displayTheme,
+		render,
+		inline,
+		markdown,
+	});
+	return markdown;
+}
+
+export function createThought(
+	activity: ThinkingRecord,
+	owner: AssistantInternals,
+	displayTheme = getLatestTheme(),
+): Markdown {
+	return new Markdown(
 		activity.output.trim(),
 		0,
 		0,
@@ -135,17 +175,6 @@ function thinkingMarkdown(
 			}),
 		},
 	);
-	thinkingCache.set(activity, {
-		owner,
-		output: activity.output,
-		streaming: owner.isStreaming,
-		theme: owner.markdownTheme,
-		displayTheme,
-		render,
-		inline,
-		markdown,
-	});
-	return markdown;
 }
 
 // The preview is a rolling tail, not the full tool/thought. Even unchanged
@@ -193,6 +222,7 @@ class ActivityGroupComponent extends Container {
 		const group = turnStates.get(this.groupId);
 		if (!group) return [];
 		const theme = getLatestTheme();
+		const items = new Map<Component, Activity>();
 		const summary = createSummaryMouseRegion(new FixedLines(renderSummaryLines(group, theme, width)), group.id);
 		this.addChild(identifyRows(summary, group));
 		if (!group.expanded) {
@@ -216,6 +246,7 @@ class ActivityGroupComponent extends Container {
 			}
 		} else {
 			for (const activity of group.activities) {
+				const before = this.children.length;
 				if (activity.type === "tool") {
 					const view = toolViews.get(activity.key);
 					const tool = group.tools.get(activity.key);
@@ -248,17 +279,17 @@ class ActivityGroupComponent extends Container {
 						if (event.button !== "left" || event.type !== "click") return;
 						const blank = handleBlankTurnClick(event, line, group.id);
 						if (blank) return blank;
-						activity.isExpanded = !activity.isExpanded;
-						markFoldChange();
-						group.refresh?.();
+						toggleThought(group, activity);
 						return disclosureHit();
 					});
 					// A placeholder is not the thought, even if its label happens to match.
 					this.addChild(identifyRows(region, owner ? activity : content));
 				}
+				if (this.children.length > before) items.set(this.children.at(-1)!, activity);
 			}
 		}
 		this.lastLines = super.render(width);
+		recordGroup(this, group, items, width, this.lastLines);
 		return this.lastLines;
 	}
 
@@ -292,6 +323,13 @@ interface AssistantInternals extends Component {
 	timestamp?: string;
 	lastMessage?: AssistantMessage;
 	isStreaming: boolean;
+}
+
+function createSlice(owner: AssistantInternals): AssistantMessageComponent {
+	return new AssistantMessageComponent(
+		undefined, true, owner.markdownTheme, owner.hiddenThinkingLabel, owner.outputPad,
+		owner.markdownTransformers, owner.messageId, owner.timestamp,
+	);
 }
 
 interface AssistantSlice {
@@ -336,7 +374,7 @@ export function installActivityComponents(): () => void {
 	const previousExpanded = Object.getOwnPropertyDescriptor(assistantPrototype, "setExpanded");
 	const sliceCaches = new WeakMap<AssistantMessageComponent, AssistantSliceCache>();
 	const refreshes = new WeakMap<AssistantMessageComponent, () => void>();
-	const mountedTools = new WeakSet<ToolExecutionComponent>();
+	const mountedTools = new WeakMap<ToolExecutionComponent, Component>();
 
 	// Pi can remount the same assistant tree on a different screen without replay.
 	// Only the main screen's synchronous render pass may use global disclosure.
@@ -371,6 +409,7 @@ export function installActivityComponents(): () => void {
 	const update = function (this: AssistantMessageComponent, message: AssistantMessage, streaming?: boolean): void {
 		const state = getMessageState(message);
 		if (!state) {
+			assistants.delete(this);
 			sliceCaches.delete(this);
 			originalUpdate.call(this, message, streaming);
 			return;
@@ -422,15 +461,35 @@ export function installActivityComponents(): () => void {
 			refreshes.set(this, refresh);
 		}
 		state.refresh = refresh;
+		const binding: AssistantBinding = {
+			component: this, state, content: internals.contentContainer, parts: new Map(),
+			diagnostics: state.error ? [] : diagnostics,
+			current: () => assistants.get(this) === binding && sources.get(state) === binding &&
+				this.children.includes(binding.content) && state.refresh === refresh &&
+				internals.lastMessage === message && getMessageState(message) === state,
+			text(index, width) {
+				const block = message.content[index];
+				if (state.blocks.get(index) !== "text" || block?.type !== "text") return [];
+				// Use Pi's original single-block renderer on a fresh, detached slice.
+				const slice = createSlice(internals);
+				originalUpdate.call(slice, { ...message, content: [block], stopReason: "stop" }, isStreaming);
+				return slice.render(width);
+			},
+		};
+		assistants.set(this, binding);
+		sources.set(state, binding);
 		const process = state.process;
 		const fold = process?.fold;
 		if (process && fold?.anchorMessageId === state.id) {
 			internals.contentContainer.addChild(new Spacer(1));
-			internals.contentContainer.addChild(createProcessFoldHeader(process));
+			binding.header = createProcessFoldHeader(process);
+			internals.contentContainer.addChild(binding.header);
 		}
 		const body = new Container();
 		if (process && fold && process.expanded) {
-			internals.contentContainer.addChild(exposeRows(createProcessFoldBody(body, process), body));
+			binding.body = body;
+			binding.wrapper = exposeRows(createProcessFoldBody(body, process), body);
+			internals.contentContainer.addChild(binding.wrapper);
 		}
 		for (let index = 0; index < state.parts.length; index++) {
 			const part = state.parts[index];
@@ -446,29 +505,23 @@ export function installActivityComponents(): () => void {
 			const container = fold && !isFinal ? body : internals.contentContainer;
 			if (fold?.finalMessageId === state.id && index === fold.finalPartIndex) {
 				container.addChild(new Spacer(1));
-				container.addChild(createProcessFoldSeparator());
+				binding.separator = createProcessFoldSeparator();
+				container.addChild(binding.separator);
 			}
 			if (part.type === "group") {
 				const group = turnStates.get(part.groupId);
 				if (!group) continue;
 				group.refresh = refresh;
 				container.addChild(new Spacer(1));
-				container.addChild(new ActivityGroupComponent(group.id, internals));
+				const view = new ActivityGroupComponent(group.id, internals);
+				binding.parts.set(part, view);
+				container.addChild(view);
 			} else {
 				const block = message.content[part.index];
 				if (block?.type !== "text") continue;
 				let slice = previous;
 				if (!slice) {
-					const component = new AssistantMessageComponent(
-						undefined,
-						true,
-						internals.markdownTheme,
-						internals.hiddenThinkingLabel,
-						internals.outputPad,
-						internals.markdownTransformers,
-						internals.messageId,
-						internals.timestamp,
-					);
+					const component = createSlice(internals);
 					slice = {
 						component,
 						content: (component as unknown as AssistantInternals).contentContainer,
@@ -486,6 +539,7 @@ export function installActivityComponents(): () => void {
 				}
 				slice.attached = true;
 				slices.set(part.index, slice);
+				binding.parts.set(part, slice.content);
 				container.addChild(slice.content);
 			}
 		}
@@ -514,7 +568,11 @@ export function installActivityComponents(): () => void {
 	const display = function (this: ToolExecutionComponent): void {
 		// Publish each component only on its first binding. A replayed component
 		// or a retired empty-id placeholder may still receive a late invalidation.
-		if (mountedTools.has(this)) return originalDisplay.call(this);
+		if (mountedTools.has(this)) {
+			const view = mountedTools.get(this)!;
+			forgetPaint(view);
+			return originalDisplay.call(this);
+		}
 		const { rendererState, toolCallId } = this as unknown as ToolInternals;
 		// Bind before Pi invokes renderCall/renderResult with this rendererState.
 		const id = bindRenderer(rendererState, toolCallId);
@@ -529,8 +587,10 @@ export function installActivityComponents(): () => void {
 		}, (event, line) => handleBlankTurnClick(event, line, toolCallTurnMap.get(id) ?? turnId));
 		// Native mouse dispatch runs first and retains its exact target/box
 		// coordinates. The fallback covers padding outside the child regions.
-		mountedTools.add(this);
-		toolViews.set(id, Object.assign(region, { setExpanded: (value: boolean) => originalExpanded.call(this, value) }));
+		const view = Object.assign(region, { setExpanded: (value: boolean) => originalExpanded.call(this, value) });
+		mountedTools.set(this, view);
+		nativeTools.set(view, this);
+		toolViews.set(id, view);
 	};
 	toolInternals.updateDisplay = display;
 	const render = function (this: ToolExecutionComponent, width: number): readonly string[] {
@@ -557,9 +617,13 @@ export function installActivityComponents(): () => void {
 			invalidate: () => component.invalidate(),
 			setExpanded: (value) => originalCustomSetExpanded.call(component, value),
 		};
+		cards.set(record.view, component);
 	};
 
 	const customRebuild = function (this: CustomMessageComponent): void {
+		const { message, messageId } = this as unknown as CustomInternals;
+		const view = message && customClaims.get(messageId ?? message)?.view;
+		if (view && cards.get(view) === this) forgetPaint(view);
 		originalCustomRebuild.call(this);
 		captureCustomView(this);
 	};

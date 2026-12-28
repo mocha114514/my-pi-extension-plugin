@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { BtwHost, card, f6, screen, transport } from "./fixture.ts";
+import { BtwHost, card, f1, f2, screen, transport } from "./fixture.ts";
 
 function fixture(t: TestContext) {
 	const h = screen(t);
@@ -59,11 +59,11 @@ test("BTW host: participating buttons and panels leave an unrelated modal focuse
 	}
 	h.click("[ Send ]");
 	h.click("× ╮");
-	h.input(f6, "k");
+	h.input(f1, f2, "k");
 	h.list.toggle();
 	await h.host.toggle();
 	modal.check();
-	assert.deepEqual(modal.keys, [f6, "k"]);
+	assert.deepEqual(modal.keys, [f1, f2, "k"]);
 	assert.equal(h.host.state.draft, "d");
 	assert.equal(h.host.state.open, true);
 	assert.equal(h.calls.length, 1);
@@ -87,6 +87,8 @@ test("BTW host: the editor receives its own mouse input with a foreign overlay",
 	const modal = h.modal();
 	h.click("main-draft");
 	assert.equal(h.renderer.getFocusedComponent(), h.editor);
+	h.input(f1);
+	assert.equal(h.captures(), 0);
 	assert.deepEqual(modal.actions, []);
 	modal.close();
 });
@@ -130,7 +132,7 @@ test("BTW host: uncovered Ask choices and confirm cannot take focus or finish ac
 	h.click("A. North");
 	h.click("[ Confirm ]");
 	h.button("btw");
-	h.input(f6);
+	h.input(f2);
 	next.check();
 	next.close();
 	assert.match(h.frame(), /● B\. South/);

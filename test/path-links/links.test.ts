@@ -185,6 +185,22 @@ test("path-links: a reused Pi block cannot transfer literal rendering to a handw
 	assert.equal(transformPathMarkdown(transformPathMarkdown(url)), manual);
 });
 
+test("path-links: regular wraps the full address and keeps the target on every row", t => {
+	t.after(installMarkdownLinkColor({ fullscreen: () => false }));
+	const url = "https://example.invalid/docs/__guide__/[id].tsx?lang=en&next=a%2Fb#section-2";
+	for (const show of [false, true]) {
+		const rows = render(url, show, "regular").render(24);
+		assert.ok(rows.length > 1);
+		assert.equal(rows.map(row => stripTerminalSequences(row).trimEnd()).join(""), url);
+		for (const row of rows) assert.equal(getOsc8LinkAtColumn(row, 0), url);
+	}
+
+	const www = "www.example.invalid/docs/guide?q=1#start";
+	const line = render(www, false, "regular").render(80)[0]!;
+	assert.equal(stripTerminalSequences(line).trim(), www);
+	assert.equal(getOsc8LinkAtColumn(line, 0), `https://${www}`);
+});
+
 test("path-links: removing the renderer leaves plain Markdown and no literal-label metadata", t => {
 	const url = "https://example.invalid/docs/[id].tsx?q=1";
 	const md = syntheticMarkdown(url);
@@ -196,7 +212,7 @@ test("path-links: removing the renderer leaves plain Markdown and no literal-lab
 
 	// Without a label hook, Pi gets the original safe fallback, not a new
 	// escape sequence, a private title, or an unparsed link destination.
-	assert.equal(transformPathMarkdown(url, "regular"), `[id.tsx](<${url}>)`);
+	assert.equal(transformPathMarkdown(url, "fullscreen"), `[id.tsx](<${url}>)`);
 	const line = md.render(100)[0]!;
 	assert.equal(stripTerminalSequences(line).trim(), "id.tsx");
 	assert.equal(getOsc8LinkAtColumn(line, 0), url);

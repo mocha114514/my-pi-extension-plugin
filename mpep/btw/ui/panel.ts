@@ -75,9 +75,15 @@ export class BtwPanel implements Component, Focusable {
 		if (this.composer) this.composer.focused = value && !this.tab && !this.decision && !this.picker;
 	}
 
-	private fits(): boolean {
+	// The dock owns keyboard focus, but these nested interactions own input.
+	// Protect the last painted confirmation until its replacement is visible.
+	get acceptsShortcut(): boolean {
+		return !this.decision && !this.paintedDecision && !this.picker && !this.composer?.isInPaste;
+	}
+
+	fits(availableRows?: number): boolean {
 		const { columns, rows } = this.options.tui.terminal;
-		return columns >= 32 && rows >= 13;
+		return columns >= 32 && (availableRows ?? rows) >= 13;
 	}
 
 	private tooSmall(): void {

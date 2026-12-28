@@ -1,7 +1,9 @@
+import { getMainEditor } from "../shared/editor/border.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
-import { readTranscriptLayout } from "../shared/rendered-child-layout.ts";
+import { readRenderedChildLayout, readTranscriptLayout } from "../shared/rendered-child-layout.ts";
 import { t } from "../shared/i18n/index.ts";
-import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { ReadingContentSource } from "./reading-content.ts";
+import type { Reader, ReadingView } from "./reader.ts";
 import {
 	type Component,
 	HStack,
@@ -16,7 +18,7 @@ import {
 import { NavigationPanel, type NavigatorTheme, PromptPreview } from "./navigation-panel.ts";
 import { previewContent } from "./preview-content.ts";
 import { readingLayout, type ReadingPosition, type TranscriptFrame } from "./reading-position.ts";
-import { activeTurn, NAVIGATOR_COLUMNS, type TurnAnchor } from "./turn-index.ts";
+import { activeTurn, NAVIGATOR_COLUMNS, type TurnAnchor, TurnIndex } from "./turn-index.ts";
 
 const MIN_RAIL_WIDTH = 20;
 const MIN_RAIL_ROWS = 3; // Both arrows and at least one turn marker.
@@ -59,6 +61,7 @@ interface RootInternals {
 export interface NavigatorOptions {
 	theme(): NavigatorTheme;
 	error(message: string): void;
+	availabilityChanged?(): void;
 }
 
 function findBox(box: LayoutBox, component: Component): LayoutBox | undefined {
@@ -86,8 +89,14 @@ class ViewportAttachment {
 	private readonly panel: NavigationPanel;
 	private readonly options: NavigatorOptions;
 	private readonly restorers: Array<() => void> = [];
-	private readonly keys = new WeakMap<Component, number>();
-	private nextKey = 0;
+	private readonly index = new TurnIndex();
+	private reader?: Reader;
+	private awaitingFoldPaint = false;
+	private source?: ReadingContentSource;
+	private keyboardPreview?: OverlayHandle;
+	private usingMouse = false;
+	private missingPreview = false;
+	private ready = false;
 	private anchors: readonly TurnAnchor[] = [];
 	private indexedOutput: TranscriptFrame | undefined;
 	private previousPosition: ReadingPosition | undefined;
@@ -112,8 +121,14 @@ class ViewportAttachment {
 		this.options = options;
 		this.panel = new NavigationPanel({
 			theme: options.theme,
-			jump: (index) => this.jump(index),
-			swapPosition: () => this.swapPosition(),
+			jump: index => {
+				this.reader?.body();
+				this.jump(index);
+			},
+			swapPosition: () => {
+				this.reader?.body();
+				this.swapPosition();
+			},
 			preview: (index, row) => this.showPreview(index, row),
 			redraw: () => this.redrawPanel(),
 		});
@@ -147,6 +162,7 @@ class ViewportAttachment {
 			if (this.selection && this.selection.top !== this.scrollView.scrollTop) this.selection = undefined;
 			syncScrollbar();
 			next();
+			this.awaitingFoldPaint = false;
 			if (!this.disposed) this.sync();
 		}));
 		const unwrapInput = wrapMethod<TuiAltScreen, [data: string], ReturnType<FullscreenInternals["handleViewportInput"]>>(
@@ -180,29 +196,18 @@ class ViewportAttachment {
 	}
 
 	private indexTurns(document: Component, width: number, lines: readonly string[]): TurnAnchor[] {
-		const anchors: TurnAnchor[] = [];
 		const leaves = readTranscriptLayout(document, width, lines) ?? [];
 		const saved = this.previousPosition;
 		if (saved && (saved.document !== document || !leaves.some(leaf => leaf.component === saved.anchor.component))) {
 			this.previousPosition = undefined;
 		}
-		// OSC 133 starts also belong to assistant messages; only trust painted components.
-		for (const leaf of leaves) {
-			const { component } = leaf;
-			if (component instanceof SkillInvocationMessageComponent) {
-				// Paired skills have a separate user component. Never turn skill data into preview text.
-				const skill = Reflect.get(component, "skillBlock");
-				if (!skill || skill.userMessage) continue;
-			} else if (!(component instanceof UserMessageComponent)) continue;
+		return this.index.collect(leaves);
+	}
 
-			let key = this.keys.get(component);
-			if (key === undefined) {
-				key = this.nextKey++;
-				this.keys.set(component, key);
-			}
-			anchors.push({ ...leaf, key });
-		}
-		return anchors;
+	private setReady(ready: boolean): void {
+		if (ready === this.ready) return;
+		this.ready = ready;
+		this.options.availabilityChanged?.();
 	}
 
 	private sync(): void {
@@ -226,6 +231,8 @@ class ViewportAttachment {
 		if (!panelBox?.clip.width || !railHasRoom) {
 			if (this.selection && this.selection.top !== scrollTop) this.selection = undefined;
 			this.panelRect = undefined;
+			this.setReady(false);
+			this.reader?.close();
 			this.panel.leave();
 			this.hidePreview();
 			return;
@@ -273,16 +280,141 @@ class ViewportAttachment {
 		const active =
 			this.selection?.index ??
 			(scrollTop >= maxTop ? this.anchors.length - 1 : activeTurn(this.anchors, scrollTop, viewportHeight));
-		if (this.panel.update(this.anchors, active, panelBox.clip.height)) {
+		this.setReady(active >= 0);
+		if (this.reader && !this.updateReader(active)) this.reader.close();
+		if (this.panel.update(this.anchors, active, panelBox.clip.height,
+			this.reader?.selectedIndex, this.reader?.targetRow)) {
 			this.hidePreview();
 			this.redrawPanel();
 		}
 		const band = this.panel.markerBand;
 		this.panelRect = { ...panelBox.clip, y: panelBox.clip.y + band.top, height: band.height };
+		this.syncKeyboardPreview();
+		// Overlay composition precedes sync. A rewrapped or newly masked
+		// prompt can reject its old paint even when all marker rows agree.
+		if (this.missingPreview && previous !== this.indexedOutput && this.keyboardPreview) {
+			this.internals.requestViewRender();
+		}
 		if (this.internals.isOverlayFocused()) {
 			this.panel.leave();
 			this.hidePreview();
 		}
+	}
+
+	private prompt(frame: TranscriptFrame, anchor: TurnAnchor) {
+		if (Reflect.get(frame.document, "childLines")?.joined !== frame.lines) return;
+		const document = frame.document;
+		return previewContent(document, anchor, () => this.scrollView.children[0] === document);
+	}
+
+	/** The focused component is the actual rail. The only overlay used on
+	 * this screen is a passive preview; the document remains Pi's ScrollView. */
+	reading(reference: TUI): ReadingView | undefined {
+		if (this.disposed || !this.panelRect || !this.anchors.length || !this.indexedOutput) return;
+		return {
+			panel: this.panel,
+			start: reader => {
+				this.panel.leave();
+				this.hidePreview();
+				this.source = new ReadingContentSource(reference);
+				this.reader = reader;
+				this.usingMouse = false;
+				this.panel.handleInput = data => {
+					if (this.reader !== reader || !this.panel.focused) return;
+					this.usingMouse = false;
+					reader.input(data);
+					if (this.reader === reader && !this.awaitingFoldPaint) this.sync();
+				};
+				this.sync();
+				return this.reader === reader && reader.selectedIndex !== undefined;
+			},
+			stop: () => {
+				this.panel.handleInput = undefined;
+				this.panel.onRetiredFocus = () => {
+					const renderer = reference.valueOf();
+					if (this.reader || !this.panel.focused || Reflect.get(renderer, "getFocusedComponent")?.call(renderer) !== this.panel) return;
+					reference.setFocus(getMainEditor(reference) ?? null);
+					reference.requestRender();
+				};
+				this.reader = this.source = undefined;
+				this.awaitingFoldPaint = false;
+				this.syncKeyboardPreview();
+				if (!this.disposed) this.redrawPanel();
+			},
+			jump: index => this.jump(index),
+			scroll: top => {
+				this.scrollView.scrollTo(top, { disableFollow: true });
+				this.internals.requestViewRender();
+			},
+			changed: () => {
+				// A toggle rebuilds live children before Pi replaces the painted
+				// layout. Retire the old actions immediately, but reconcile the
+				// selected identity only against the next committed frame.
+				this.awaitingFoldPaint = true;
+				this.source?.invalidate();
+				this.tui.requestRender();
+			},
+		};
+	}
+
+	private updateReader(active: number): boolean {
+		const frame = this.indexedOutput;
+		if (!frame || !this.reader || !this.source) return false;
+		const { columns, rows } = this.tui.terminal;
+		const { document, width, lines } = frame;
+		const content = this.source.read(document, width);
+		return this.reader.update({
+			anchors: this.anchors,
+			active,
+			top: this.scrollView.scrollTop,
+			height: this.scrollView.viewportHeight,
+			length: lines.length,
+			targets: content?.targets ?? [],
+			current: () => this.indexedOutput === frame && this.scrollView.children[0] === document &&
+				this.tui.terminal.columns === columns && this.tui.terminal.rows === rows &&
+				Reflect.get(document, "childLines")?.joined === lines && content?.current() !== false &&
+				!!readRenderedChildLayout(document, width, lines.length),
+			preview: anchor => this.prompt(frame, anchor),
+		});
+	}
+
+	private syncKeyboardPreview(): void {
+		const reader = this.reader;
+		if (!reader?.hasPreview || this.usingMouse || !this.panelRect || this.internals.isOverlayFocused()) {
+			this.keyboardPreview?.hide();
+			this.keyboardPreview = undefined;
+			return;
+		}
+		if (this.keyboardPreview) return;
+		const owner = this;
+		const height = () => Math.min(10, this.scrollView.viewportHeight);
+		this.keyboardPreview = this.tui.showOverlay({
+			invalidate() {},
+			render: width => {
+				if (!this.panel.focused) return [];
+				const rows = reader.renderPreview(width, height());
+				this.missingPreview = !rows.length;
+				return rows;
+			},
+			handleMouse: event => {
+				if (event.type !== "press") return;
+				// Like the hover preview, own this first press. Never pass its
+				// release through to a tool or link behind the preview.
+				this.usingMouse = true;
+				this.syncKeyboardPreview();
+				return { handled: true };
+			},
+		}, {
+			nonCapturing: true,
+			anchor: "top-right",
+			width: 58,
+			margin: { right: NAVIGATOR_COLUMNS },
+			get row() {
+				const marker = owner.panel.markerRow(reader.selectedIndex ?? -1) ?? reader.targetRow ?? 0;
+				const start = (owner.panelRect?.y ?? 0) - owner.panel.markerBand.top;
+				return start + Math.max(0, Math.min(marker, owner.scrollView.viewportHeight - height()));
+			},
+		});
 	}
 
 	private readingPlace() {
@@ -348,7 +480,7 @@ class ViewportAttachment {
 			const maxHeight = Math.min(10, this.tui.terminal.rows);
 			const frame = this.indexedOutput;
 			if (!frame) return;
-			const content = previewContent(this.scrollView, frame, anchor);
+			const content = this.prompt(frame, anchor);
 			if (!content) return;
 			const component = new PromptPreview(content, index, maxHeight, this.options.theme, () => {
 				this.hidePreview();
@@ -386,6 +518,10 @@ class ViewportAttachment {
 		const button = Number(mouse[1]);
 		const x = Number(mouse[2]) - 1;
 		const y = Number(mouse[3]) - 1;
+		if (this.reader && (button & 64 || (button & 32 && contains(this.panelRect, x, y)))) {
+			this.usingMouse = true;
+			this.syncKeyboardPreview();
+		}
 		const bounds = this.preview?.handle.getBounds();
 		const insidePreview =
 			bounds !== undefined &&
@@ -406,6 +542,7 @@ class ViewportAttachment {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.reader?.close();
 		this.previousPosition = undefined;
 		this.hidePreview();
 		for (const restore of this.restorers.reverse()) restore();
@@ -418,7 +555,13 @@ class ViewportAttachment {
 	}
 }
 
-export function installNavigator(options: NavigatorOptions): { attach(tui: TUI): boolean; dispose(): void } {
+export interface NavigatorMount {
+	attach(tui: TUI): boolean;
+	reading(tui: TUI): ReadingView | undefined;
+	dispose(): void;
+}
+
+export function installNavigator(options: NavigatorOptions): NavigatorMount {
 	const attachments = new Map<TuiAltScreen, ViewportAttachment>();
 	let disposed = false;
 	let reported = false;
@@ -459,6 +602,10 @@ export function installNavigator(options: NavigatorOptions): { attach(tui: TUI):
 	);
 	return {
 		attach,
+		reading(reference) {
+			const renderer = reference.valueOf();
+			if (renderer instanceof TuiAltScreen) return attachments.get(renderer)?.reading(reference);
+		},
 		dispose() {
 			if (disposed) return;
 			disposed = true;

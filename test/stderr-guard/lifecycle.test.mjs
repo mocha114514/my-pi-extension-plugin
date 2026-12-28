@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import * as decoder from "node:string_decoder";
 import test from "node:test";
 import { createContext, Script } from "node:vm";
@@ -59,21 +59,29 @@ function fixture({ sdkCleanup = true } = {}) {
 		["node:string_decoder", decoder],
 		["@earendil-works/pi-ai", resources],
 		["@earendil-works/pi-tui", tuiLib],
-		["@earendil-works/pi-coding-agent", { copyToClipboard: assert.fail }],
+		["@earendil-works/pi-coding-agent", { CustomEditor: pi.CustomEditor, copyToClipboard: assert.fail }],
 		["../manager/preferences.ts", { isPluginEnabled: () => enabled }],
 		["../shared/i18n/index.ts", { t: key => key, getLocale: () => "en-US" }],
 	]);
-	function load(id) {
+	// Resolve relative imports from the requesting module, so the bridge and the
+	// tests exercise the same isolated popup registry, hint setting and router.
+	function load(id, directory = "stderr-guard") {
 		if (modules.has(id)) return modules.get(id);
-		assert.match(id, /^(?:\.\/[a-z-]+|\.\.\/shared\/panel-frame)\.ts$/);
-		if (!scripts.has(id)) {
-			const source = readFileSync(new URL(`../../mpep/stderr-guard/${id}`, import.meta.url), "utf8");
-			const code = jiti.transform({ source, filename: id, ts: true });
-			scripts.set(id, new Script(`(function (exports, require) {${code}\n})`, { filename: id }));
+		const file = posix.join(directory, id);
+		if (modules.has(file)) return modules.get(file);
+		if (file.startsWith("shared/")) {
+			assert.match(file, /^shared\/(?:editor\/border|exclusive-popup|interaction\/[a-z-]+|panel-frame|rendered-child-layout)\.ts$/);
+		} else {
+			assert.match(file, /^stderr-guard\/[a-z-]+\.ts$/);
+		}
+		if (!scripts.has(file)) {
+			const source = readFileSync(new URL(`../../mpep/${file}`, import.meta.url), "utf8");
+			const code = jiti.transform({ source, filename: file, ts: true });
+			scripts.set(file, new Script(`(function (exports, require) {${code}\n})`, { filename: file }));
 		}
 		const exports = {};
-		modules.set(id, exports);
-		scripts.get(id).runInContext(context)(exports, load);
+		modules.set(file, exports);
+		scripts.get(file).runInContext(context)(exports, child => load(child, posix.dirname(file)));
 		return exports;
 	}
 	const register = load("./index.ts").default;
@@ -87,7 +95,12 @@ function fixture({ sdkCleanup = true } = {}) {
 		});
 		return { path: "<synthetic>", handlers, commands, tools: new Map(), flags: new Map(), shortcuts: new Map() };
 	}
-	return { factory, stderr, original, forwarded, timers, cleanups };
+	return {
+		factory, stderr, original, forwarded, timers, cleanups,
+		popups: load("../shared/exclusive-popup.ts"),
+		hints: load("../shared/interaction/hints.ts"),
+		shortcuts: load("../shared/interaction/shortcuts.ts"),
+	};
 }
 
 // Exercise Pi's widget replacement and disposal without starting a terminal.
@@ -106,14 +119,23 @@ function screen(reference) {
 		},
 	};
 	const widgets = { ui: tui, extensionWidgetsAbove: new Map(), extensionWidgetsBelow: new Map(), renderWidgets() {} };
+	const listeners = new Set();
 	const ui = {
 		theme: { fg: (_, text) => text },
+		onTerminalInput(listener) {
+			listeners.add(listener);
+			const off = tui.addInputListener?.(listener);
+			return () => {
+				listeners.delete(listener);
+				off?.();
+			};
+		},
 		notify: text => calls.push(text),
 		setWidget: (...args) => pi.InteractiveMode.prototype.setExtensionWidget.apply(widgets, args),
 	};
 	const find = anchor => [...visible].find(([, position]) => position === anchor)?.[0];
 	return {
-		ui, tui, calls,
+		ui, tui, calls, listeners,
 		toast: () => find("top-right"),
 		modal: () => find("center"),
 		widget: () => widgets.extensionWidgetsBelow.values().next().value,
@@ -179,7 +201,13 @@ function renderer(fullscreen) {
 	tui.requestRender = () => {};
 	tui.requestImmediateRender = () => {};
 	const keys = [];
-	const editor = { render: () => ["draft"], invalidate() {}, handleInput: key => keys.push(key) };
+	const makeEditor = () => {
+		const editor = new pi.CustomEditor(tui, { borderColor: text => text }, { matches: () => false });
+		editor.setText("draft");
+		editor.handleInput = key => keys.push(key);
+		return editor;
+	};
+	const editor = makeEditor();
 	tui.addChild(editor);
 	tui.setFocus(editor);
 	function paint() {
@@ -187,11 +215,170 @@ function renderer(fullscreen) {
 		tui.compositeOverlays(Array(rows).fill(" ".repeat(columns)), columns, rows);
 		return tui.renderedOverlayLayouts.map(layout => layout.height);
 	}
-	return { tui, editor, keys, paint };
+	return { tui, editor, makeEditor, keys, paint };
 }
+
+const F7 = "\x1b[18~";
+const ESC = "\x1b";
+const click = { type: "click", button: "left", x: 1, y: 0 };
 
 for (const fullscreen of [false, true]) {
 	const mode = fullscreen ? "fullscreen" : "regular";
+
+	test(`${mode}: F7 works before a write and after toast expiry, with one focused log reader`, async t => {
+		const { factory, stderr, timers, popups } = fixture();
+		const { tui, editor, makeEditor, keys, paint } = renderer(fullscreen);
+		tui.ownsTerminal = true;
+		const view = screen(tui);
+		const active = await start(t, factory(), view);
+		const send = key => tui.handleTerminalInput(key);
+		assert.equal(view.widget().render(84).length, 0);
+		assert.equal(view.listeners.size, 1);
+		send(F7);
+		assert.match(tui.getFocusedComponent().render(80).join("\n"), /No stderr output/);
+		send(ESC);
+		assert.equal(tui.getFocusedComponent(), editor);
+		assert.equal(popups.hasPopup(tui), false);
+
+		stderr.write(Array.from({ length: 36 }, (_, i) => `row-${i + 1}\n`).join(""));
+		assert.deepEqual(paint(), [1]);
+		const [timer] = timers;
+		for (let second = 0; second < 10; second++) timer.callback();
+		assert.deepEqual(paint(), []);
+		assert.equal(timers.size, 0);
+		send(F7);
+		assert.deepEqual(paint(), [14]);
+		const modal = tui.getFocusedComponent();
+		assert.ok(popups.isPopupRoot(tui, modal));
+		const first = () => Number(modal.render(80).join("\n").match(/row-(\d+)/)[1]);
+		assert.equal(first(), 26);
+		for (const [key, row] of [
+			["\x1b[A", 25], ["\x1b[B", 26], ["\x1b[5~", 15],
+			["\x1b[H", 1], ["\x1b[6~", 12], ["\x1b[F", 26],
+		]) {
+			send(key);
+			assert.equal(first(), row);
+		}
+		const wheel = tui.dispatchMouseToOverlay({ type: "wheel", screenX: 40, screenY: 9, wheelDelta: -3 });
+		assert.ok(wheel.result?.handled);
+		assert.equal(first(), 23);
+		tui.setFocus(editor);
+		send(F7);
+		assert.equal(tui.getFocusedComponent(), modal);
+		assert.equal(first(), 23);
+
+		const replacement = makeEditor();
+		tui.removeChild(editor);
+		tui.addChild(replacement);
+		send(F7);
+		assert.equal(tui.getFocusedComponent(), replacement);
+		assert.deepEqual(paint(), []);
+		assert.deepEqual(keys, []);
+		send(F7);
+		assert.ok(popups.isPopupRoot(tui, tui.getFocusedComponent()));
+		await active.close();
+		assert.equal(tui.getFocusedComponent(), replacement);
+		assert.equal(view.listeners.size, 0);
+		assert.equal(popups.hasPopup(tui), false);
+		send(F7);
+		assert.deepEqual(keys, [F7]);
+	});
+
+	test(`${mode}: the live badge follows preference and availability without changing its click target`, async t => {
+		const { factory, stderr, hints, popups } = fixture();
+		const { tui, editor, paint } = renderer(fullscreen);
+		tui.ownsTerminal = true;
+		await start(t, factory(), screen(tui));
+		stderr.write("badge\n");
+		const badge = show => {
+			assert.deepEqual(paint(), [1]);
+			const [{ entry, width }] = tui.renderedOverlayLayouts;
+			const text = entry.component.render(84)[0];
+			assert.equal(text.includes("F7"), show);
+			assert.equal(tuiLib.visibleWidth(text), width);
+			return entry.component;
+		};
+		const toast = badge(!fullscreen);
+		hints.setShortcutHintMode("never");
+		assert.equal(badge(false), toast);
+		hints.setShortcutHintMode("always");
+		assert.equal(badge(true), toast);
+		editor.isShowingAutocomplete = () => true;
+		tui.handleTerminalInput(F7);
+		assert.equal(badge(false), toast);
+		editor.isShowingAutocomplete = () => false;
+		hints.setShortcutHintMode("auto");
+		assert.equal(badge(!fullscreen), toast);
+
+		const hit = (layout, offset) => tui.dispatchMouseToOverlay({
+			type: "click", button: "left", screenX: layout.col + offset, screenY: layout.row,
+		});
+		const [label] = tui.renderedOverlayLayouts;
+		assert.equal(hit(label, label.width).hit, false);
+		assert.ok(hit(label, label.width - 1).result?.handled);
+		assert.deepEqual(paint(), [14]);
+		assert.ok(popups.isPopupRoot(tui, tui.getFocusedComponent()));
+		const [panel] = tui.renderedOverlayLayouts;
+		assert.ok(hit(panel, panel.width - 2).result?.handled);
+		assert.equal(tui.getFocusedComponent(), editor);
+		assert.equal(popups.hasPopup(tui), false);
+	});
+
+	test(`${mode}: F7 and a delayed toast click leave approvals and nested input alone`, async t => {
+		const { factory, stderr, popups, hints, shortcuts } = fixture();
+		const { tui, editor, paint } = renderer(fullscreen);
+		tui.ownsTerminal = true;
+		const view = screen(tui);
+		const active = await start(t, factory(), view);
+		hints.setShortcutHintMode("always");
+		stderr.write("unread\n");
+		paint();
+		const toast = tui.renderedOverlayLayouts[0].entry.component;
+		const received = [];
+		const input = { render: () => ["dialog"], invalidate() {}, handleInput: key => received.push(key) };
+		toast.handleMouse({ ...click, type: "press" });
+		const approval = tui.showOverlay(input);
+		tui.handleTerminalInput(F7);
+		assert.doesNotMatch(toast.render(84)[0], /F7/);
+		tui.setFocus(editor);
+		await active.open();
+		assert.doesNotMatch(toast.render(84)[0], /F7/);
+		approval.hide();
+		toast.handleMouse({ ...click, type: "release" });
+		assert.deepEqual(paint(), [1]);
+
+		const root = { render: () => ["peer"], invalidate() {} };
+		const visit = popups.claimPopup(tui, root, () => {
+			handle.hide();
+			visit.release();
+		});
+		const handle = tui.showOverlay(root);
+		const peer = shortcuts.registerInteraction(tui, view.ui, "list", {
+			getEditor: () => editor,
+			getPanel: () => root,
+			allowSwitch: () => true,
+			onKey: () => false,
+		});
+		t.after(() => peer.dispose());
+		assert.equal(view.listeners.size, 1);
+		visit.include(input);
+		const child = tui.showOverlay(input);
+		tui.handleTerminalInput(F7);
+		toast.handleMouse({ ...click, type: "press" });
+		toast.handleMouse(click);
+		assert.equal(tui.getFocusedComponent(), input);
+		assert.deepEqual(received, [F7, F7]);
+		child.hide();
+		tui.handleTerminalInput(F7);
+		assert.deepEqual(paint(), [14]);
+		assert.ok(popups.isPopupRoot(tui, tui.getFocusedComponent()));
+		peer.dispose();
+		view.clear();
+		assert.equal(view.listeners.size, 0);
+		assert.equal(popups.hasPopup(tui), false);
+		assert.equal(tui.getFocusedComponent(), editor);
+	});
+
 	for (const via of ["command", "click"]) {
 		test(`${mode}: opening logs by ${via} retires the badge and starts a fresh count after clear`, async t => {
 			const { factory, stderr, timers } = fixture();
@@ -259,8 +446,11 @@ for (const fullscreen of [false, true]) {
 			tui.handleTerminalInput("y");
 			assert.deepEqual(keys, ["z", "y"]);
 			assert.equal(tui.overlayStack.length, 0);
-			await active.open();
+			assert.equal(view.listeners.size, 1);
+			tui.handleTerminalInput(F7);
+			assert.deepEqual(paint(), [14]);
 			await active.close();
+			assert.equal(view.listeners.size, 0);
 			assert.equal(tui.overlayStack.length, 0);
 			assert.equal(tui.getFocusedComponent(), editor);
 			assert.equal(stderr.write, original);
@@ -301,6 +491,42 @@ for (const fullscreen of [false, true]) {
 	});
 }
 
+test("F7 declines a conflict or failed mount without losing the badge, focus or the next attempt", async t => {
+	const { factory, stderr, popups, timers } = fixture();
+	const { tui, editor, keys, paint } = renderer(false);
+	tui.ownsTerminal = true;
+	const view = screen(tui);
+	const active = await start(t, factory(), view);
+	stderr.write("pending\n");
+	const before = tuiLib.getKeybindings();
+	const bindings = new tuiLib.KeybindingsManager(tuiLib.TUI_KEYBINDINGS);
+	tuiLib.setKeybindings(bindings);
+	t.after(() => tuiLib.setKeybindings(before));
+	bindings.setUserBindings({ "tui.select.down": "f7" });
+	assert.deepEqual(paint(), [1]);
+	const toast = tui.renderedOverlayLayouts[0].entry.component;
+	assert.doesNotMatch(toast.render(84)[0], /F7/);
+	tui.handleTerminalInput(F7);
+	bindings.setUserBindings({});
+	assert.match(toast.render(84)[0], /F7/);
+
+	const show = tui.showOverlay;
+	tui.showOverlay = () => { throw new Error("mount failed"); };
+	tui.handleTerminalInput(F7);
+	tui.showOverlay = show;
+	assert.deepEqual(keys, [F7, F7]);
+	assert.equal(popups.hasPopup(tui), false);
+	assert.equal(tui.getFocusedComponent(), editor);
+	assert.deepEqual(paint(), [1]);
+	assert.equal(timers.size, 1);
+	tui.handleTerminalInput(F7);
+	assert.deepEqual(paint(), [14]);
+	assert.equal(timers.size, 0);
+	active.direct();
+	assert.equal(view.listeners.size, 0);
+	assert.equal(popups.hasPopup(tui), false);
+});
+
 test("a shared Pi reference is not proof of renderer identity", async t => {
 	const { factory } = fixture();
 	const first = renderer(false);
@@ -325,7 +551,6 @@ test("a shared Pi reference is not proof of renderer identity", async t => {
 	await c.close();
 });
 
-const click = { type: "click", button: "left", x: 1, y: 0 };
 const content = view => view.modal().render(80).join("\n");
 
 for (const shared of [false, true]) {

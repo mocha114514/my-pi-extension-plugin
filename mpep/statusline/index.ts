@@ -7,9 +7,9 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../shared/i18n/index.ts";
-import { canUsePopup, popupPress } from "../shared/exclusive-popup.ts";
 import { setEditorStatusSlot } from "../shared/editor/status-row.ts";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { mountGitBrowser } from "./git/mount.ts";
 import { showGitPreview } from "./git/preview.ts";
 import { installRadiusBilling } from "./billing.ts";
 import { createModelStatusCache, formatModelStatus } from "./model-status.ts";
@@ -129,9 +129,6 @@ export function registerStatusline(
 		ui.setFooter((tui, _theme, footerData) => {
 			// Geometry of the git area in the last render, shared by refresh and preview clicks.
 			let gitRegion: { start: number; end: number } | null = null;
-			let closePreview: (() => void) | undefined;
-			let previewRequested: (() => boolean) | undefined;
-			let press: (() => boolean) | undefined;
 
 			let disposed = false;
 			let markerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -144,7 +141,7 @@ export function registerStatusline(
 				onUpdate() {
 					if (disposed) return;
 					// A gesture can finish without changing any visible counter.
-					tryOpenPreview();
+					browser.updated();
 					// Probes return a new object even when all visible counters are unchanged.
 					const next = JSON.stringify([tracker.getProjectRoot(ctx.cwd), tracker.getSnapshot()]);
 					const refreshedAt = tracker.getLastManualRefreshAt();
@@ -163,23 +160,7 @@ export function registerStatusline(
 				},
 			});
 
-			// The second click can arrive on either side of the manual probe's
-			// completion. Consume the request once, never on a later recovery.
-			function tryOpenPreview(): void {
-				if (disposed || !previewRequested || closePreview) return;
-				const root = tracker.getPreviewRoot();
-				if (root === undefined) return;
-				const stillRequested = previewRequested;
-				previewRequested = undefined;
-				if (!root || !stillRequested()) return;
-				closePreview = openPreview({
-					tui,
-					theme: () => ui.theme,
-					root,
-					onClose: () => { closePreview = undefined; },
-				});
-			}
-
+			const browser = mountGitBrowser(tui, ui, tracker, openPreview);
 			const modelSlot = setEditorStatusSlot(
 				ui,
 				"right",
@@ -238,7 +219,7 @@ export function registerStatusline(
 				unregister();
 				clearInterval(checkTimer);
 				clearTimeout(markerTimer);
-				closePreview?.();
+				browser.dispose();
 				tracker.stop();
 				if (active?.tracker === tracker) active = undefined;
 				unsubBranch();
@@ -309,11 +290,13 @@ export function registerStatusline(
 						: `${GREEN}${tracker.getProjectRoot(ctx.cwd)}${RESET}`;
 					const snapshot = tracker.getSnapshot();
 					const markerVisible = markerTimer !== undefined;
-					const gitText = buildGitText(
+					const gitStatus = buildGitText(
 						snapshot ? formatGitStatus(snapshot, t("status.gitDetached")) : null,
 						snapshot ? buildDivergenceTokens(snapshot) : [],
 						markerVisible ? t("status.gitRefreshed") : null,
 					);
+					const labeled = browser.label(gitStatus);
+					const gitText = visibleWidth(labeled) <= width ? labeled : gitStatus;
 					// The git area is right-aligned, so recording its column span here is enough
 					// for a later double click to be hit-tested against it.
 					gitRegion =
@@ -352,23 +335,8 @@ export function registerStatusline(
 					if (disposed || event.y !== 0 || event.button !== "left") return undefined;
 					if (event.type !== "press" && event.type !== "click") return undefined;
 					if (gitRegion === null || event.x < gitRegion.start || event.x >= gitRegion.end) return undefined;
-					if (event.type === "press") {
-						press = popupPress(tui);
-						return { handled: true };
-					}
-					const valid = press;
-					press = undefined;
-					if (!(valid?.() ?? canUsePopup(tui))) return { handled: true };
-					if ((event.clickCount ?? 1) === 1) {
-						previewRequested = undefined;
-						tracker.refresh({ manual: true });
-					} else if (event.clickCount === 2) {
-						if (closePreview) closePreview();
-						else {
-							previewRequested = popupPress(tui);
-							tryOpenPreview();
-						}
-					}
+					if (event.type === "press") browser.press();
+					else browser.click(event.clickCount ?? 1);
 					return { handled: true };
 				},
 			};

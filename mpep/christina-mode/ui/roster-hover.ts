@@ -9,7 +9,7 @@ import {
 import { readFullscreenLines } from "../../shared/fullscreen-lines.ts";
 import { t } from "../../shared/i18n/index.ts";
 import { findChristinaEditorFrame, type LayoutBox, type Rect } from "./editor-layout.ts";
-import { formatChristinaRosterRow, type ChristinaRosterTheme } from "./roster-format.ts";
+import { activeRoster, formatChristinaRosterRow, type ChristinaRosterTheme } from "./roster-format.ts";
 import type { ChristinaRosterRow } from "../roster/types.ts";
 
 interface FullscreenInternals {
@@ -90,7 +90,7 @@ function locateBadge(tui: TUI, options: HoverOptions): BadgeHit | undefined {
 	if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
 	const row = y + count + 1; // content starts below the top border, before autocomplete
 	const end = x + width - 3; // trailing " ──" in the shared border
-	const start = end - visibleWidth(options.label);
+	const start = end - visibleWidth(options.label());
 	if (row < clip.y || row >= clip.y + clip.height || row < 0 || row >= rows ||
 		start < clip.x || end > clip.x + clip.width || start < 1 || end + 3 > columns) return undefined;
 
@@ -114,7 +114,7 @@ function containsCell(rect: Rect | undefined, x: number, y: number): boolean {
 }
 
 interface HoverOptions {
-	label: string;
+	label(): string;
 	isActive(): boolean;
 	isPanelOpen(): boolean;
 	isCurrentRenderer?(): boolean;
@@ -135,7 +135,7 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 	let shownAt: BadgeHit | undefined;
 	let scheduled = false;
 	let disposed = false;
-	const readActiveRoster = () => options.readRoster().filter((row) => row.state !== "released");
+	const readActiveRoster = () => activeRoster(options.readRoster());
 	const isCurrent = () => options.isCurrentRenderer?.() ?? true;
 	const allowed = () => !disposed && isCurrent() && options.isActive() && !options.isPanelOpen() && !host.isOverlayFocused?.();
 	const hide = (repaint: boolean) => {
@@ -163,7 +163,7 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 		const onBadge = y === hit.row && x >= hit.start && x < hit.end;
 		const sameAnchor = shownAt && sameHit(shownAt, hit);
 		const onPreview = sameAnchor && containsCell(previewBounds, x, y);
-		if ((!onBadge && !onPreview) || !isBadgePainted(tui, hit, options.label)) {
+		if ((!onBadge && !onPreview) || !isBadgePainted(tui, hit, options.label())) {
 			hide(true);
 			return;
 		}
@@ -216,7 +216,7 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 				scheduled = false;
 				if (!shownAt) return;
 				const hit = allowed() && locateBadge(tui, options);
-				if (!hit || !sameHit(shownAt, hit) || !isBadgePainted(tui, hit, options.label)) hide(true);
+				if (!hit || !sameHit(shownAt, hit) || !isBadgePainted(tui, hit, options.label())) hide(true);
 			});
 		},
 		dispose(redraw = true) {

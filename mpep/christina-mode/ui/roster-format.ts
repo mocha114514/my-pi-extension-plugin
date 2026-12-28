@@ -61,6 +61,11 @@ function workerStatus(row: ChristinaRosterRow, now: number): [Parameters<Theme["
 	}
 }
 
+/** Both preview paths omit archived slots. The settings list keeps them. */
+export function activeRoster(rows: readonly ChristinaRosterRow[]): ChristinaRosterRow[] {
+	return rows.filter(row => row.state !== "released");
+}
+
 /** Shared presentation of a roster row for both the hover and the modal. */
 export function formatChristinaRosterRow(row: ChristinaRosterRow, theme: ChristinaRosterTheme, now = Date.now()): string {
 	const [color, status] = workerStatus(row, now);

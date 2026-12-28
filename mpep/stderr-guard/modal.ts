@@ -2,14 +2,17 @@
 
 import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
 import {
+	type Component,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
-	matchesKey,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { getMainEditor } from "../shared/editor/border.ts";
+import { canUsePopup, claimPopup, isPopupRoot, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { getLocale } from "../shared/i18n/index.ts";
+import { readPanelNavigation } from "../shared/interaction/navigation.ts";
 import { panelFrame as box } from "../shared/panel-frame.ts";
 import type { StderrLogBuffer } from "./buffer.ts";
 import { type OverlayOwner, standalone, StderrOverlay } from "./overlay.ts";
@@ -25,6 +28,8 @@ export interface StderrModalOptions {
 }
 
 export class StderrModalComponent extends StderrOverlay {
+	focused = false;
+
 	private readonly buffer: StderrLogBuffer;
 	private readonly getTheme: () => Theme;
 	private readonly onClose: () => void;
@@ -155,13 +160,8 @@ export class StderrModalComponent extends StderrOverlay {
 	handleInput(data: string): boolean {
 		if (!this.active) return false;
 
-		// Close triggers
-		if (
-			matchesKey(data, "escape") ||
-			data === "q" ||
-			data === "Q" ||
-			matchesKey(data, "enter")
-		) {
+		const navigation = readPanelNavigation(data);
+		if (navigation === "cancel" || navigation === "confirm" || data === "q" || data === "Q") {
 			this.dispose();
 			return true;
 		}
@@ -182,17 +182,17 @@ export class StderrModalComponent extends StderrOverlay {
 			return true;
 		}
 
-		if (matchesKey(data, "up") || data === "k") {
+		if (navigation === "up" || data === "k") {
 			this.scrollBy(-1);
-		} else if (matchesKey(data, "down") || data === "j") {
+		} else if (navigation === "down" || data === "j") {
 			this.scrollBy(1);
-		} else if (matchesKey(data, "pageUp") || data === "\x1b[5~") {
+		} else if (navigation === "pageUp") {
 			this.scrollBy(-this.viewportHeight);
-		} else if (matchesKey(data, "pageDown") || data === "\x1b[6~") {
+		} else if (navigation === "pageDown") {
 			this.scrollBy(this.viewportHeight);
-		} else if (matchesKey(data, "home") || data === "\x1b[H" || data === "\x1b[1~") {
+		} else if (navigation === "home") {
 			this.scrollBy(-this.buffer.getCount());
-		} else if (matchesKey(data, "end") || data === "\x1b[F" || data === "\x1b[4~") {
+		} else if (navigation === "end") {
 			this.scrollBy(this.buffer.getCount());
 		}
 
@@ -226,6 +226,7 @@ export class StderrModalComponent extends StderrOverlay {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
 		if (!this.active) return { handled: false };
+		if (!canUseStderr(this.tui, "mouse")) return { handled: true };
 
 		if (event.type === "wheel" && event.wheelDelta) {
 			this.scrollBy(event.wheelDelta);
@@ -250,34 +251,73 @@ export class StderrModalComponent extends StderrOverlay {
 	}
 }
 
+// Only shortcuts pass through the shared input router. Mouse and command entry
+// must also respect a covering dialog, even after a click back into the editor.
+export function canUseStderr(tui: TUI, source: "mouse" | "command"): boolean {
+	const host = tui as TUI & {
+		getFocusedComponent?(): Component | null;
+		getTopmostVisibleOverlay?(): { component: Component } | undefined;
+	};
+	const focused = host.getFocusedComponent?.();
+	const top = host.getTopmostVisibleOverlay?.()?.component;
+	// Independent runners can share a renderer but have separate command targets.
+	if (source === "command" && focused instanceof StderrModalComponent && top === focused) return true;
+	if (!canUsePopup(tui) || (top && !isPopupRoot(tui, top))) return false;
+	return !focused || focused === getMainEditor(tui) || isPopupRoot(tui, focused);
+}
+
 export function showStderrModal(
 	tui: TUI,
 	buffer: StderrLogBuffer,
 	getTheme: () => Theme,
 	owner: OverlayOwner = standalone,
-): void {
-	if (!owner.ensureCurrent() || owner.modal) return;
+	source: "mouse" | "command" | "shortcut" = "mouse",
+): boolean {
+	if (!owner.ensureCurrent() || owner.modal) return false;
+	if (source !== "shortcut" && !canUseStderr(tui, source)) return false;
 
+	// An independent runner's command may be stacked over another log reader.
+	// In that case let Pi restore the underlying overlay through its focus chain.
+	const restoreEditor = source !== "command" || canUsePopup(tui);
+	let visit: PopupVisit | undefined;
 	const modal = new StderrModalComponent({
 		owner,
 		buffer,
 		tui,
 		getTheme,
-		onClose: () => {
+		onClose() {
+			visit?.release();
 			if (owner.modal === modal) owner.modal = undefined;
+			// Pi's preFocus may be an editor that was replaced during this visit.
+			// Never redirect focus away from a dialog now covering the panel.
+			if (restoreEditor && modal.focused && owner.isRunnerActive()) {
+				const editor = getMainEditor(tui);
+				if (editor) tui.setFocus(editor);
+			}
 		},
 	});
-	owner.modal = modal;
-	modal.mount({
-		anchor: "center",
-		width: "85%",
-		minWidth: 40,
-		maxHeight: "100%",
-	});
+	try {
+		visit = claimPopup(tui, modal, () => modal.dispose());
+		owner.modal = modal;
+		modal.mount({
+			anchor: "center",
+			width: "85%",
+			minWidth: 40,
+			maxHeight: "100%",
+		});
+	} catch {
+		modal.dispose();
+		return false;
+	}
 
-	// A failed or synchronously closed mount clears owner.modal. Only retire
-	// this owner's unread toast once the panel has actually opened.
-	if (owner.modal === modal) owner.toast?.dispose();
+	// A failed or synchronously closed mount must not consume F7 or retire the toast.
+	if (owner.modal !== modal) return false;
+	if (source === "shortcut" && !modal.focused) {
+		modal.dispose();
+		return false;
+	}
+	owner.toast?.dispose();
+	return true;
 }
 
 export function dismissStderrModal(): void {

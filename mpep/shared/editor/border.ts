@@ -89,6 +89,11 @@ function findEditor(components: readonly Component[]): CustomEditor | undefined 
 	return undefined;
 }
 
+/** Query on each use: Pi can replace the editor or temporarily mount a dialog instead. */
+export function getMainEditor(tui: TUI): CustomEditor | undefined {
+	return findEditor(tui.children ?? []);
+}
+
 function restoreMethod(
 	editor: CustomEditor,
 	name: "renderTopBorder" | "renderBottomBorder" | "handleMouse",
@@ -146,7 +151,7 @@ export function centeredPopup(tui: TUI, width: number | `${number}%`, percent: n
 		const root = layoutRoot(tui);
 		if (root !== measured) {
 			measured = root;
-			const editor = root && findEditor(tui.children);
+			const editor = root && getMainEditor(tui);
 			const anchor = root && editor && findTopBorder(root, editor);
 			dockRows = root && anchor ? root.rect.height - anchor.row : 0;
 		}
@@ -372,7 +377,7 @@ export function createEditorBorder(
 	return {
 		sync() {
 			if (disposed) return false;
-			const found = findEditor(tui.children ?? []);
+			const found = getMainEditor(tui);
 			const next = contribution.position === "idle-left" && !found?.embedWorkingStatus ? undefined : found;
 			if (next === current) return current !== undefined;
 			mount?.remove(token);

@@ -2,14 +2,18 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type {
 	Component, Focusable, OverlayHandle, OverlayOptions, TUI,
 } from "@earendil-works/pi-tui";
-import { canUsePopup, claimPopup, popupPress } from "../../shared/exclusive-popup.ts";
+import { canUsePopup, claimPopup, hasPopup, popupPress } from "../../shared/exclusive-popup.ts";
 import { createEditorBorder, type EditorBorderHandle } from "../../shared/editor/border.ts";
+import {
+	registerInteraction, type InteractionBinding, type InteractionSource,
+} from "../../shared/interaction/shortcuts.ts";
 import type { BtwPanel } from "../ui/panel.ts";
 
 /** Pi keeps its TUI reference stable, but can replace the editor inside it.
  * A dock owns one widget installation, not the lifetime of the conversation. */
 export class BtwDock {
 	private readonly border: EditorBorderHandle;
+	private readonly binding: InteractionBinding;
 	private editor?: ReturnType<EditorBorderHandle["getEditor"]>;
 	private branch = 0;
 	private surface?: Component;
@@ -17,12 +21,16 @@ export class BtwDock {
 	private scheduled = false;
 	private disposed = false;
 
-	constructor(readonly tui: TUI, private readonly panel: BtwPanel, ui: Pick<ExtensionUIContext, "theme">) {
+	constructor(
+		readonly tui: TUI,
+		private readonly panel: BtwPanel,
+		ui: Pick<ExtensionUIContext, "theme" | "onTerminalInput">,
+	) {
 		this.border = createEditorBorder(tui, {
 			position: "right",
 			order: -2,
 			priority: -1,
-			label: () => ui.theme.fg(this.surface ? "accent" : "muted", "btw"),
+			label: () => ui.theme.fg(this.surface ? "accent" : "muted", this.binding.label("btw")),
 			captureClick: () => {
 				const branch = this.branch;
 				const valid = popupPress(tui);
@@ -30,7 +38,33 @@ export class BtwDock {
 			},
 			onClick: () => { void this.toggle(); },
 		});
+		this.binding = registerInteraction(tui, ui, "btw", {
+			getEditor: this.border.getEditor,
+			getPanel: () => this.surface,
+			allowSwitch: () => true,
+			canHandle: source => {
+				if (!this.border.getEditor()) return false;
+				if (this.surface) return source === "editor" || this.panel.acceptsShortcut;
+				return this.panel.fits(this.availableRows(this.measure()));
+			},
+			onKey: source => this.onKey(source),
+		});
 		this.sync();
+	}
+
+	private onKey(source: InteractionSource): boolean {
+		// A click in the main editor can leave the same visit visible. Return
+		// to it without dismissing a pending confirmation or losing its draft.
+		if (source === "editor" && this.surface) {
+			this.tui.setFocus(this.surface);
+			return this.focus() === this.surface;
+		}
+
+		// Opening publishes the loading view before awaiting capture. Only a
+		// synchronous transition consumes the key, never the promise itself.
+		const previous = this.surface;
+		void this.toggle();
+		return this.surface !== previous;
 	}
 
 	private focus(): Component | null | undefined {
@@ -56,8 +90,15 @@ export class BtwDock {
 
 	/** The panel's height budget leaves one row for Pi's top-right flash
 	 * and two below for the editor. Account for any deeper dock here. */
-	get rows(): number {
-		return this.tui.terminal.rows - Math.max(0, this.bottom - 2);
+	private availableRows(bottom: number): number {
+		return this.tui.terminal.rows - Math.max(0, bottom - 2);
+	}
+
+	get rows(): number { return this.availableRows(this.bottom); }
+
+	/** An automatic rebind is not an explicit request to switch popups. */
+	resume(): void {
+		if (this.editor?.focused && !hasPopup(this.tui) && !this.tui.hasOverlay()) void this.toggle();
 	}
 
 	async toggle(): Promise<void> {
@@ -124,6 +165,7 @@ export class BtwDock {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.binding.dispose();
 		this.panel.collapse();
 		this.border.dispose();
 		this.editor = undefined;

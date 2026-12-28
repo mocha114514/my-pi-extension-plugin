@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type TUI, TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { installReadingHost } from "./reading-host.ts";
 import { installNavigator } from "./viewport-adapter.ts";
 
 const BRIDGE = "turn-navigator-bridge";
@@ -28,15 +29,23 @@ export default function turnNavigator(pi: ExtensionAPI): void {
 		if (current?.runner === runner) current.dispose();
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 
-		// Pi mounts widgets synchronously. A retained factory can only write
-		// this local, never attach to or take down a later session.
+		// Only a synchronous mount may take ownership. A retained factory
+		// cannot install hooks or retire another renderer later.
 		const ui = ctx.ui;
 		let reference: TUI | undefined;
+		let reading: ReturnType<typeof installReadingHost> | undefined;
+		let retire: (() => void) | undefined;
 		ui.setWidget(BRIDGE, tui => {
 			reference = tui;
-			return { render: () => [], invalidate() {} };
+			return {
+				render() {
+					reading?.sync();
+					return [];
+				},
+				invalidate() {},
+				dispose() { retire?.(); },
+			};
 		});
-		ui.setWidget(BRIDGE, undefined);
 		const tui = reference;
 		const renderer = tui?.valueOf();
 		if (!tui || !(renderer instanceof TuiAltScreen || renderer instanceof TuiMainScreen)) return;
@@ -45,18 +54,29 @@ export default function turnNavigator(pi: ExtensionAPI): void {
 		const navigator = installNavigator({
 			theme: () => ui.theme,
 			error: message => ui.notify(message, "warning"),
+			// The dock may have painted before the rail had a usable index.
+			availabilityChanged: () => { if (reading) tui.requestRender(); },
 		});
 		const mount: Mount = {
 			runner, ui, tui, terminal: renderer.terminal,
 			dispose() {
 				if (shared[SLOT] !== mount) return;
-				delete shared[SLOT];
-				current = undefined;
-				navigator.dispose();
+				retire?.();
+				ui.setWidget(BRIDGE, undefined);
 			},
+		};
+		retire = () => {
+			if (shared[SLOT] !== mount) return;
+			delete shared[SLOT];
+			current = undefined;
+			reading?.dispose();
+			reading = undefined;
+			navigator.dispose();
 		};
 		current = shared[SLOT] = mount;
 		navigator.attach(tui);
+		// Minimal renderer-only SDK hosts can still use the mouse rail.
+		if (typeof ui.onTerminalInput === "function") reading = installReadingHost(tui, ui, navigator);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {

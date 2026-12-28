@@ -20,7 +20,7 @@ export const PATH_HREF_PREFIX = "mpep-path:";
 
 const IS_WINDOWS = process.platform === "win32";
 // Pi's OSC 8 renderer does not link destinations longer than this.
-const MAX_HREF_LENGTH = 8192;
+export const MAX_HREF_LENGTH = 8192;
 
 const INLINE_MARKER = /`+|\$\$|\\(?:\(|\[)|\$/g;
 const PENDING_MATH = /\\[A-Za-z]+|[_^=+*/<>()[\]|±≤≥≠≈∈→⇒∞∫∑√-]/;
@@ -29,7 +29,7 @@ const ANGLE_AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*>/g;
 const REFERENCE_LINK = /!?\[[^\[\]]*\]\[[^\[\]]*\]/g;
 const OSC8 = /\x1b\]8;([^;]*);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 
-export type PathMarkdownMode = "regular" | "fullscreen";
+export type PathMarkdownMode = "regular" | "fullscreen" | "fallback";
 
 export function resolveOpenTarget(path: string): string {
 	if (path.startsWith("~/") || path.startsWith("~\\")) return `${homedir()}${path.slice(1)}`;
@@ -110,7 +110,7 @@ function markdownDestination(href: string): string {
 // Pi runs its source transformers synchronously inside Markdown.render. Only
 // that call can register generated labels; an unmounted renderer gets ordinary
 // Markdown, with no private title, control characters or other metadata.
-type LabelWriter = (link: string, literal: string) => string;
+type LabelWriter = (link: string, literal?: string, positionedPath?: string) => string;
 let writeLabel: LabelWriter | undefined;
 
 export function withLabelWriter<T>(writer: LabelWriter, render: () => T): T {
@@ -129,7 +129,12 @@ function automaticLink(name: string, destination: string, original: string): str
 	const fallback = name.replace(/[\[\]]/g, "");
 	if (!fallback) return `[${original}](${destination})`;
 	const link = `[${fallback}](${destination})`;
-	return writeLabel && /[\[\]_*~`$]/.test(name) ? writeLabel(link, name) : link;
+	// A regular native file URL omits the position. Keep the spelling in
+	// the existing run metadata, never in the URL or a guessed title suffix.
+	const positionedPath = destination.startsWith("<file:") && LINE_SUFFIX.test(original) && !/^file:/i.test(original);
+	const literal = /[\[\]_*~`$]/.test(name) ? name : undefined;
+	if (writeLabel && (positionedPath || literal)) return writeLabel(link, literal, positionedPath ? original : undefined);
+	return link;
 }
 
 export function toMarkdownLink(path: string, mode: PathMarkdownMode = "fullscreen"): string {
@@ -137,9 +142,14 @@ export function toMarkdownLink(path: string, mode: PathMarkdownMode = "fullscree
 	return href ? automaticLink(displayName(path), markdownDestination(href), path) : path;
 }
 
-export function toWebMarkdownLink(url: string): string {
+export function toWebMarkdownLink(url: string, mode: PathMarkdownMode = "fullscreen"): string {
 	const href = normalizeWebUrl(url);
 	if (href.length > MAX_HREF_LENGTH || /[<>\x00-\x1f\x7f]/.test(href)) return url;
+	if (mode === "regular" && /^https?:\/\//i.test(href)) {
+		// Angle autolinks keep the address literal, even with Markdown punctuation.
+		// A bare www address needs a separate label to keep https:// off screen.
+		return url === href ? `<${href}>` : automaticLink(url, `<${href}>`, href);
+	}
 	return automaticLink(displayNameForUrl(href), `<${href}>`, href);
 }
 
@@ -362,7 +372,7 @@ export function collapseLineVisual(
 }
 
 function replacementFor(token: CollapsibleToken, mode: PathMarkdownMode): string {
-	if (token.kind === "url") return /^ftp:/i.test(token.text) ? token.text : toWebMarkdownLink(token.text);
+	if (token.kind === "url") return /^ftp:/i.test(token.text) ? token.text : toWebMarkdownLink(token.text, mode);
 	return toMarkdownLink(token.text, mode);
 }
 
@@ -684,7 +694,7 @@ interface CopyTarget {
 	display: string;
 }
 
-function copyTarget(params: string, href: string): CopyTarget | undefined {
+export function copyTarget(params: string, href: string): CopyTarget | undefined {
 	const path = decodePathHref(href);
 	if (path && href.startsWith(PATH_HREF_PREFIX)) return { copy: path, display: path };
 	if (path) {
@@ -700,7 +710,7 @@ function copyTarget(params: string, href: string): CopyTarget | undefined {
 
 // Match only an entire target printed by Pi. A terminal fold can replace a
 // space or split a word, with arbitrary padding on either side of the newline.
-function printedTargetLength(text: string, display: string): number {
+export function printedTargetLength(text: string, display: string): number {
 	const exact = " (" + display + ")";
 	if (text.startsWith(exact)) return exact.length;
 	const open = /^[ \t\n]+\(/.exec(text);

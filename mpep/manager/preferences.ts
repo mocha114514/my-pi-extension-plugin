@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { t } from "../shared/i18n/index.ts";
+import type { ShortcutHintMode } from "../shared/interaction/hints.ts";
 import { getCacheDir } from "../shared/paths.ts";
 import { tryWriteClaim } from "../shared/write-claim.ts";
 
@@ -16,6 +17,7 @@ export interface RegistryItem {
 interface Preferences extends Record<string, unknown> {
 	version: 1;
 	enabled: Record<string, boolean>;
+	shortcutHintMode?: ShortcutHintMode;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -48,13 +50,16 @@ const MAX_ATTEMPTS = 10;
 const PLUGINS_FILE = "plugins.json";
 const STAGE = `${PLUGINS_FILE}.pending`;
 
-function tryPluginWrite(directory: string, changes: Record<string, boolean>): boolean {
+type PreferenceUpdate = (preferences: Preferences) => void;
+
+function tryPreferenceWrite(directory: string, update: PreferenceUpdate): boolean {
 	const file = join(directory, PLUGINS_FILE);
 	const claim = tryWriteClaim(directory, STAGE);
 	if (!claim) return false;
 	try {
-		const previous = readPreferences(file) ?? { version: 1, enabled: {} };
-		const next = { ...previous, enabled: { ...previous.enabled, ...changes } };
+		// Apply only the requested change to the latest snapshot under the same claim.
+		const next: Preferences = readPreferences(file) ?? { version: 1, enabled: {} };
+		update(next);
 		writeFileSync(claim.fd, `${JSON.stringify(next, null, 2)}\n`, "utf8");
 		claim.publish(file);
 		return true;
@@ -63,21 +68,47 @@ function tryPluginWrite(directory: string, changes: Record<string, boolean>): bo
 	}
 }
 
-export function writePluginStates(changes: Record<string, boolean>): void {
+function updatePreferences(update: PreferenceUpdate): void {
 	const directory = getCacheDir();
 	mkdirSync(directory, { recursive: true });
 	const deadline = performance.now() + SAVE_WAIT_MS;
 	const pause = new Int32Array(new SharedArrayBuffer(4));
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-		if (tryPluginWrite(directory, changes)) return;
+		if (tryPreferenceWrite(directory, update)) return;
 
-		// Both contenders may have withdrawn. Jitter only after releasing our
-		// own file, and bound the synchronous panel wait even under contention.
 		const remaining = deadline - performance.now();
 		if (remaining <= 0 || attempt === MAX_ATTEMPTS) break;
-		Atomics.wait(pause, 0, 0, Math.min(remaining, randomInt(1, 10)));
+
+		// Sleep first so an active writer can finish. Coarse timers can wake
+		// both contenders together even when their requested delays differ.
+		if (attempt % 3 === 1) {
+			Atomics.wait(pause, 0, 0, Math.min(remaining, randomInt(1, 10)));
+			continue;
+		}
+
+		// After another collision, stagger up to two retries off the timer tick.
+		// Each spin is under 1 ms, outside the claim and within the same budget.
+		const retryAt = Math.min(deadline, performance.now() + randomInt(1000) / 1000);
+		while (performance.now() < retryAt) { /* Sub-millisecond jitter. */ }
 	}
 	throw new Error(`EBUSY: cannot confirm exclusive write access to ${join(directory, PLUGINS_FILE)}`);
+}
+
+export function writePluginStates(changes: Record<string, boolean>): void {
+	updatePreferences(preferences => {
+		preferences.enabled = { ...preferences.enabled, ...changes };
+	});
+}
+
+export function readShortcutHintMode(): ShortcutHintMode {
+	const mode = readPreferences(join(getCacheDir(), PLUGINS_FILE))?.shortcutHintMode;
+	return mode === "always" || mode === "never" ? mode : "auto";
+}
+
+export function writeShortcutHintMode(mode: ShortcutHintMode): void {
+	updatePreferences(preferences => {
+		preferences.shortcutHintMode = mode;
+	});
 }
 
 export function loadRegistry(): RegistryItem[] {

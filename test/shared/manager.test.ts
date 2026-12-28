@@ -20,10 +20,12 @@ function panel(rows = 10) {
 		items: Array.from({ length: 12 }, (_, index) => ({
 			id: `item-${index}`, name: `Plugin-${index}`, desc: "test", enabled: false,
 		})),
+		tui: { mode: "regular" },
 		theme: { fg: (_color, value) => value, bold: value => value },
 		rows: () => rows,
 		matches: (data, action) => data === action,
 		change: update => changes.push(update),
+		changeHintMode: () => assert.fail("Plugin actions must not change the hint mode"),
 		close: () => closed++,
 	});
 	const render = () => component.render(70);
@@ -47,7 +49,7 @@ test("clicking Done never takes keyboard focus back from the restored editor", (
 });
 
 test("wheel scroll keeps confirmation on a visible item in both directions", () => {
-	const p = panel();
+	const p = panel(11); // Four visible plugins above the fixed footer.
 	p.render();
 	p.send({ type: "wheel", wheelDelta: 6 });
 	assert.match(p.render().join("\n"), /→ .*Plugin-6/);
@@ -56,6 +58,18 @@ test("wheel scroll keeps confirmation on a visible item in both directions", () 
 	assert.match(p.render().join("\n"), /→ .*Plugin-3/);
 	p.component.handleInput(" ");
 	assert.deepEqual(p.changes, [{ "item-6": true }, { "item-3": true }]);
+});
+
+test("a double-click on a hint choice cannot toggle plugins when the footer collapses", () => {
+	const p = panel(20);
+	const header = t("manager.shortcutHints", { mode: t("manager.hints.auto") });
+	p.send({ y: p.render().findIndex(line => line.includes(header)) });
+	const y = p.render().findIndex(line => line.includes(`[✓] ${t("manager.hints.auto")}`));
+	assert.ok(y >= 0);
+	p.send({ y });
+	assert.ok(p.render()[y].includes(t("manager.enableAll")));
+	p.send({ y, clickCount: 2 });
+	assert.deepEqual(p.changes, []);
 });
 
 test("footer actions stay selected only while visible", () => {
@@ -80,7 +94,10 @@ test("footer actions stay selected only while visible", () => {
 
 test("manager list uses subagent translations and both locales support the Pi 1.11 placeholders", async () => {
 	let list!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-	register({ registerCommand(_name, command) { list = command.handler; } } as ExtensionAPI);
+	register({
+		on() {},
+		registerCommand(_name: string, command: { handler: typeof list }) { list = command.handler; },
+	} as unknown as ExtensionAPI);
 	for (const [locale, dictionary] of [["en", en], ["zh-CN", zhCN]] as const) {
 		process.env.LC_ALL = locale;
 		process.env.LANGUAGE = locale;

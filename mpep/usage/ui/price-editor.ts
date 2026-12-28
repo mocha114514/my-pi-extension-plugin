@@ -30,6 +30,8 @@ type PriceKey =
 	| "tui.input.tab"
 	| "tui.select.up"
 	| "tui.select.down"
+	| "tui.select.pageUp"
+	| "tui.select.pageDown"
 	| "tui.input.submit";
 interface EditorOptions {
 	target: ModelTarget;
@@ -56,6 +58,8 @@ export class PriceEditor implements Component, Focusable {
 	private pending: Promise<void>;
 	private scrollOffset = 0;
 	private maxScroll = 0;
+	private pageHeight = 1;
+	private fieldStart = -1;
 	private revealField = true;
 
 	constructor(options: EditorOptions) {
@@ -131,6 +135,12 @@ export class PriceEditor implements Component, Focusable {
 			});
 	}
 
+	private scrollBy(lines: number): void {
+		this.scrollOffset = Math.max(0, Math.min(this.maxScroll, this.scrollOffset + lines));
+		this.revealField = false;
+		this.options.redraw();
+	}
+
 	handleInput(data: string): void {
 		// A save may already have replaced the file. Let it settle before
 		// accepting another action; cancellation only discards an unsaved draft.
@@ -140,7 +150,16 @@ export class PriceEditor implements Component, Focusable {
 			this.options.close();
 			return;
 		}
-		if (!this.draft) return;
+		if (match("tui.select.pageUp")) return this.scrollBy(-this.pageHeight);
+		if (match("tui.select.pageDown")) return this.scrollBy(this.pageHeight);
+		if (!this.draft) {
+			// Receipts and load errors have no input to own the cursor keys.
+			if (match("tui.select.up")) this.scrollBy(-1);
+			else if (match("tui.select.down")) this.scrollBy(1);
+			else if (matchesKey(data, Key.home)) this.scrollBy(-this.maxScroll);
+			else if (matchesKey(data, Key.end)) this.scrollBy(this.maxScroll);
+			return;
+		}
 		if (matchesKey(data, Key.ctrl("s"))) {
 			this.commit(this.draft);
 			return;
@@ -151,7 +170,7 @@ export class PriceEditor implements Component, Focusable {
 			match("tui.input.submit")
 		)
 			this.active = (this.active + 1) % this.inputs.length;
-		else if (match("tui.select.up"))
+		else if (match("tui.select.up") || matchesKey(data, Key.shift("tab")))
 			this.active = (this.active + this.inputs.length - 1) % this.inputs.length;
 		else this.inputs[this.active].handleInput(data);
 		this.focused = this.isFocused;
@@ -161,11 +180,7 @@ export class PriceEditor implements Component, Focusable {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
 		if (event.type === "wheel") {
-			this.scrollOffset = Math.max(
-				0,
-				Math.min(this.maxScroll, this.scrollOffset + (event.wheelDelta ?? 0)),
-			);
-			this.revealField = false;
+			this.scrollBy(event.wheelDelta ?? 0);
 			return { handled: true, render: true };
 		}
 		if (!this.draft || this.saving) return { handled: true };
@@ -200,6 +215,8 @@ export class PriceEditor implements Component, Focusable {
 		};
 		const rows = this.options.rows();
 		const available = Math.max(1, Math.min(Math.floor(rows * 0.9), rows - 2) - 2);
+		if (available !== this.pageHeight) this.revealField = true;
+		this.pageHeight = available;
 		const panel = (content: readonly string[]) => [
 			border(box.top(title + box.line(width - 2 - visibleWidth(title)))),
 			...content.slice(this.scrollOffset, this.scrollOffset + available).map(frame),
@@ -254,7 +271,9 @@ export class PriceEditor implements Component, Focusable {
 			);
 		this.maxScroll = Math.max(0, content.length - available);
 		this.scrollOffset = Math.min(this.scrollOffset, this.maxScroll);
-		if (this.revealField) {
+		// Wrapping the model name or replacing the loading message shifts every input.
+		if (this.revealField || fieldStart !== this.fieldStart) {
+			this.fieldStart = fieldStart;
 			const activeRow = fieldStart + this.active;
 			if (activeRow < this.scrollOffset) this.scrollOffset = activeRow;
 			if (activeRow >= this.scrollOffset + available)

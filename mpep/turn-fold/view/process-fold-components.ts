@@ -19,12 +19,12 @@ function doubleClick(process: ProcessFoldState, event: TuiMouseEvent, area: "hea
 	return twice;
 }
 
-export function createProcessFoldHeader(process: ProcessFoldState): Component {
+export function createProcessFoldHeader(process: ProcessFoldState, expanded?: boolean): Component {
 	return new MouseRegion(
 		{
 			render(width) {
 				const theme = getLatestTheme();
-				const label = `${process.expanded ? "\u25bc" : "\u25b6"} ${t("activity.cookingProcess")}`;
+				const label = `${(expanded ?? process.expanded) ? "\u25bc" : "\u25b6"} ${t("activity.cookingProcess")}`;
 				const title = theme.fg("toolTitle", theme.bold(label));
 				if (!process.fold?.failed) return [truncateToWidth(title, Math.max(1, width), "")];
 

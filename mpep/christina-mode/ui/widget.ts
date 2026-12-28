@@ -2,6 +2,8 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { createEditorBorder, type EditorBorderHandle } from "../../shared/editor/border.ts";
 import { hasPopup, popupPress } from "../../shared/exclusive-popup.ts";
+import { registerInteraction, type InteractionBinding } from "../../shared/interaction/shortcuts.ts";
+import type { ChristinaModePanel } from "./panel.ts";
 import { createChristinaRosterHover } from "./roster-hover.ts";
 import type { ChristinaRosterRow } from "../roster/types.ts";
 
@@ -90,7 +92,10 @@ export interface ChristinaBorderBadgeOptions {
 	isActive(): boolean;
 	isPanelOpen(): boolean;
 	readRoster(): readonly ChristinaRosterRow[];
-	onClick(): void;
+	getPanel?(): ChristinaModePanel | undefined;
+	canToggle?(): boolean;
+	togglePanel(): boolean;
+	onUnmount?(): void;
 }
 
 export interface ChristinaBorderBadgeHandle {
@@ -112,6 +117,8 @@ export function createChristinaBorderBadge(
 
 	let tui: TUI | undefined;
 	let border: EditorBorderHandle | undefined;
+	let binding: InteractionBinding | undefined;
+	let paintedLabel = LABEL_TEXT;
 	let hover: ReturnType<typeof createChristinaRosterHover>;
 	let hoverRenderer: TUI | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -143,10 +150,12 @@ export function createChristinaBorderBadge(
 	};
 
 	const renderLabel = (): string => {
-		if (options.isActive()) {
-			return breather.render(LABEL_TEXT);
-		}
-		return ctx.ui.theme.fg(options.isPanelOpen() ? "accent" : "muted", LABEL_TEXT);
+		// Hover must hit the same cells as the last painted border, including
+		// the optional suffix. Focus or hint settings can change between frames.
+		paintedLabel = binding?.label(LABEL_TEXT) ?? LABEL_TEXT;
+		return options.isActive()
+			? breather.render(paintedLabel)
+			: ctx.ui.theme.fg(options.isPanelOpen() ? "accent" : "muted", paintedLabel);
 	};
 
 	const syncHover = (host: TUI) => {
@@ -158,7 +167,7 @@ export function createChristinaBorderBadge(
 			hover?.dispose(false);
 			hoverRenderer = renderer;
 			hover = createChristinaRosterHover(renderer, {
-				label: LABEL_TEXT,
+				label: () => paintedLabel,
 				isActive: () => options.isActive(),
 				isPanelOpen: () => options.isPanelOpen() || hasPopup(host),
 				isCurrentRenderer: () => tui === host && host.valueOf() === renderer,
@@ -169,7 +178,21 @@ export function createChristinaBorderBadge(
 		hover?.sync();
 	};
 
-	ctx.ui.setWidget(BORDER_WIDGET_KEY, (host) => {
+	const cleanup = () => {
+		if (disposed) return;
+		disposed = true;
+		stopTimer();
+		binding?.dispose();
+		border?.dispose();
+		// A painted preview belongs to its concrete renderer, not the current facade.
+		hover?.dispose();
+		tui = undefined;
+		options.onUnmount?.();
+	};
+
+	const mount = (host: TUI) => {
+		if (disposed) return { render: () => [], invalidate() {} };
+		binding?.dispose();
 		hover?.dispose(false);
 		hover = undefined;
 		hoverRenderer = undefined;
@@ -180,22 +203,44 @@ export function createChristinaBorderBadge(
 			label: renderLabel,
 			captureClick: () => popupPress(host),
 			onClick: () => {
-				if (!disposed) options.onClick();
+				if (!disposed && border === mountedBorder) options.togglePanel();
 			},
 		});
 		border = mountedBorder;
+		binding = registerInteraction(host, ctx.ui, "christina", {
+			getEditor: mountedBorder.getEditor,
+			getPanel: options.getPanel,
+			allowSwitch: () => options.getPanel?.()?.acceptsShortcut === true,
+			canHandle: source => !disposed && border === mountedBorder &&
+				(source === "panel" || !!mountedBorder.getEditor()) &&
+				options.getPanel?.()?.acceptsShortcut !== false && options.canToggle?.() !== false,
+			onKey: () => options.togglePanel(),
+		});
 		mountedBorder.sync();
 		syncHover(host);
 		syncTimer();
 		return {
 			render: () => {
+				if (disposed || border !== mountedBorder) return [];
 				mountedBorder.sync();
 				syncHover(host);
 				return [];
 			},
 			invalidate() {},
+			dispose() {
+				if (border === mountedBorder) cleanup();
+			},
 		};
-	});
+	};
+
+	try {
+		ctx.ui.setWidget(BORDER_WIDGET_KEY, mount);
+	} catch (error) {
+		// A host can fail after running the factory but before retaining its
+		// disposable. Do not strand a listener or remove a replacement widget.
+		cleanup();
+		throw error;
+	}
 
 	return {
 		sync() {
@@ -207,17 +252,8 @@ export function createChristinaBorderBadge(
 		},
 		dispose() {
 			if (disposed) return;
-			disposed = true;
-			stopTimer();
-			border?.dispose();
-			border = undefined;
+			cleanup();
 			ctx.ui.setWidget(BORDER_WIDGET_KEY, undefined);
-			// Clear a painted preview immediately on the renderer it belongs to.
-			// If the facade switched, the old renderer must not touch the screen.
-			hover?.dispose();
-			hover = undefined;
-			hoverRenderer = undefined;
-			tui = undefined;
 		},
 	};
 }

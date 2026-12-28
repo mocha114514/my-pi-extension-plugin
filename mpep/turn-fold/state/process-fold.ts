@@ -56,6 +56,12 @@ function trailingAnswerIndex(last: MessageState, groups: Groups): number {
 	return first;
 }
 
+/** Select the same answer/notice ordering without swapping the live message's parts. */
+export function processParts(message: MessageState, expanded: boolean): readonly MessagePart[] {
+	const layout = answerLayouts.get(message);
+	return layout ? (expanded ? layout.expanded : layout.collapsed) : message.parts;
+}
+
 function refreshProcess(process: ProcessFoldState): void {
 	const last = process.messages.at(-1)!;
 	const layout = answerLayouts.get(last);

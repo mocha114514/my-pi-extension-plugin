@@ -50,3 +50,17 @@ export function wrapPath(path: string, width: number): string[] {
 	if (line || rows.length === 0) rows.push(line);
 	return rows;
 }
+
+/** Keep the existing range and pan offset visible. On narrow screens drop
+ * whole actions rather than displaying a partial key or a dangling separator. */
+export function previewHint(width: number, hint: string, position: string, compact?: string): string {
+	const room = width - 4 - visibleWidth(position);
+	const actions = compact && visibleWidth(hint) > room ? compact : hint;
+	let label = "";
+	for (const action of actions.split(" · ")) {
+		const next = label ? `${label} · ${action}` : action;
+		if (visibleWidth(next) <= room) label = next;
+	}
+	if (!label) return ` ${position.replace(/^ (?:· )?/, "")} `;
+	return ` ${label}${position} `;
+}

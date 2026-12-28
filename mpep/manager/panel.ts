@@ -6,10 +6,12 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 	type Component,
+	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { t } from "../shared/i18n/index.ts";
+import { getShortcutHintMode, showShortcutHints, type ShortcutHintMode } from "../shared/interaction/hints.ts";
 import { panelFrame as box } from "../shared/panel-frame.ts";
 
 export interface ManagerItem {
@@ -29,13 +31,20 @@ type PanelKey =
 	| "tui.altScreen.top"
 	| "tui.altScreen.bottom";
 
+const leadingActions = ["enableAll", "disableAll", "shortcutHints"] as const;
+const defaultActions = [...leadingActions, "done"] as const;
+const expandedActions = [...leadingActions, "auto", "always", "never", "done"] as const;
+type PanelAction = (typeof expandedActions)[number];
+
 interface PanelOptions {
 	items: ManagerItem[];
+	tui: Pick<TUI, "mode">;
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	matches(data: string, action: PanelKey): boolean;
 	// The controller persists changes and updates items only after a successful write.
 	change(changes: Record<string, boolean>): void;
+	changeHintMode(mode: ShortcutHintMode): void;
 	close(): void;
 }
 
@@ -46,6 +55,8 @@ interface ContentRow {
 
 /** A bounded, modal settings list. Wrapped lines retain their owning item for hit testing. */
 export class ManagerPanel implements Component {
+	private choosingHints = false;
+	private fixedActions = false;
 	private selectedIndex = 0;
 	private scrollOffset = 0;
 	private bodyRows: ContentRow[] = [];
@@ -57,11 +68,15 @@ export class ManagerPanel implements Component {
 	private contentRight = 0;
 	private revealSelection = true;
 	private closed = false;
-	private lastClickedIndex: number | undefined;
+	private lastClick: number | "reflow" | undefined;
 	private readonly options: PanelOptions;
 
 	constructor(options: PanelOptions) {
 		this.options = options;
+	}
+
+	private get actions(): readonly PanelAction[] {
+		return this.choosingHints ? expandedActions : defaultActions;
 	}
 
 	invalidate(): void {}
@@ -70,7 +85,8 @@ export class ManagerPanel implements Component {
 		if (this.closed) return;
 		const matches = (action: PanelKey) => this.options.matches(data, action);
 		if (matches("tui.select.cancel")) {
-			this.close();
+			if (this.choosingHints) this.toggleHintChoices();
+			else this.close();
 		} else if (matches("tui.altScreen.top") || matchesKey(data, Key.home)) {
 			this.select(0);
 			this.scrollOffset = 0;
@@ -93,6 +109,7 @@ export class ManagerPanel implements Component {
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (this.closed) return { handled: true, render: false };
 		if (event.type === "wheel") {
+			if (this.lastClick === "reflow") this.lastClick = undefined;
 			const delta = Math.trunc(event.wheelDelta ?? 0);
 			this.scrollBy(delta * (event.shift ? this.bodyHeight : 1));
 			return { handled: true, render: true };
@@ -107,12 +124,12 @@ export class ManagerPanel implements Component {
 			return { handled: true, focus: true, render: false };
 		}
 		if (event.type === "click") {
-			// TUI click counts survive wheel events at the same screen cell. Only suppress
-			// repeated clicks on the same item, not a new item scrolled under the pointer.
-			if ((event.clickCount ?? 1) > 1 && this.lastClickedIndex === index) {
+			// A double-click must not hit a bulk action moved under a collapsing choice.
+			// Wheel scrolling, in contrast, can intentionally bring a new item to this cell.
+			if ((event.clickCount ?? 1) > 1 && (this.lastClick === index || this.lastClick === "reflow")) {
 				return { handled: true, render: false };
 			}
-			this.lastClickedIndex = index;
+			this.lastClick = index;
 			this.selectedIndex = index;
 			this.revealSelection = false;
 			this.activate();
@@ -131,17 +148,19 @@ export class ManagerPanel implements Component {
 		this.renderedWidth = width;
 		this.heightBudget = budget;
 		const framed = width >= 8 && budget >= 7;
-		const fixedActions = budget >= 5;
 		const showTitle = budget >= 2;
-		const hints = budget >= 14
+		const hints = budget >= 14 && showShortcutHints(this.options.tui)
 			? [t("manager.navigationHint"), t("manager.scrollHint")]
 			: [];
 		const innerWidth = Math.max(1, width - (framed ? 4 : 0));
 		this.contentLeft = framed ? 1 : 0;
 		this.contentRight = width - (framed ? 1 : 0);
-		this.bodyRows = this.buildRows(innerWidth, !fixedActions);
-		const chrome = Number(showTitle) + (framed ? 2 : 0) + (fixedActions ? 3 : 0) + hints.length;
-		this.bodyHeight = Math.max(1, Math.min(this.bodyRows.length, budget - chrome));
+		// Keep at least one body row. When the choices do not fit, scroll them with the list.
+		const available = budget - Number(showTitle) - (framed ? 2 : 0) - hints.length;
+		this.fixedActions = available > this.actions.length;
+		this.bodyRows = this.buildRows(innerWidth, !this.fixedActions);
+		const bodyBudget = available - (this.fixedActions ? this.actions.length : 0);
+		this.bodyHeight = Math.max(1, Math.min(this.bodyRows.length, bodyBudget));
 		this.scrollOffset = Math.min(this.scrollOffset, this.maxScroll());
 		if (resized || this.revealSelection) this.ensureVisible();
 		this.revealSelection = false;
@@ -167,9 +186,9 @@ export class ManagerPanel implements Component {
 		const visible = this.bodyRows.slice(this.scrollOffset, this.scrollOffset + this.bodyHeight);
 		if (showTitle) {
 			const start = (visible[0]?.index ?? 0) + 1;
-			const end = (visible.at(-1)?.index ?? 0) + 1;
-			const total = items.length + (fixedActions ? 0 : 3);
-			const title = ` ${t("manager.title")}  ${start}–${end}/${total} `;
+			const end = Math.min(items.length, (visible.at(-1)?.index ?? 0) + 1);
+			const range = start <= end ? `  ${start}–${end}/${items.length}` : "";
+			const title = ` ${t("manager.title")}${range} `;
 			const label = truncateToWidth(title, width - (framed ? 2 : 0), "…");
 			lines.push(framed
 				? border(box.top(label + box.line(width - 2 - visibleWidth(label))))
@@ -192,8 +211,8 @@ export class ManagerPanel implements Component {
 		}
 
 		if (framed) lines.push(divider);
-		if (fixedActions) {
-			for (let action = 0; action < 3; action++) {
+		if (this.fixedActions) {
+			for (let action = 0; action < this.actions.length; action++) {
 				const index = items.length + action;
 				this.hitRows.set(lines.length, index);
 				lines.push(frame(theme.fg(
@@ -234,21 +253,30 @@ export class ManagerPanel implements Component {
 		}
 		// Extremely short terminals share one viewport for settings and actions instead of overflowing.
 		if (includeActions) {
-			for (let action = 0; action < 3; action++) {
+			for (let action = 0; action < this.actions.length; action++) {
 				rows.push({ text: this.actionLabel(action), index: this.options.items.length + action });
 			}
 		}
 		return rows;
 	}
 
-	private actionLabel(action: number): string {
-		const keys = ["manager.enableAll", "manager.disableAll", "manager.done"] as const;
-		const prefix = this.selectedIndex === this.options.items.length + action ? "→ " : "  ";
-		return `${prefix}${t(keys[action])}`;
+	private actionLabel(offset: number): string {
+		const action = this.actions[offset];
+		const prefix = this.selectedIndex === this.options.items.length + offset ? "→ " : "  ";
+		if (action === "enableAll" || action === "disableAll" || action === "done") {
+			return prefix + t(`manager.${action}`);
+		}
+
+		const mode = getShortcutHintMode();
+		if (action === "shortcutHints") {
+			const label = t("manager.shortcutHints", { mode: t(`manager.hints.${mode}`) });
+			return `${prefix}${this.choosingHints ? "▾" : "▸"} ${label}`;
+		}
+		return `${prefix}  [${action === mode ? "✓" : " "}] ${t(`manager.hints.${action}`)}`;
 	}
 
 	private select(index: number): void {
-		this.selectedIndex = Math.max(0, Math.min(this.options.items.length + 2, index));
+		this.selectedIndex = Math.max(0, Math.min(this.options.items.length + this.actions.length - 1, index));
 		this.revealSelection = true;
 	}
 
@@ -258,7 +286,7 @@ export class ManagerPanel implements Component {
 
 		// Rows can wrap, so clamp to item indices, not row numbers. Fixed actions
 		// remain visible outside the viewport; on short screens they scroll with it.
-		if (this.heightBudget >= 5 && this.selectedIndex >= this.options.items.length) return;
+		if (this.fixedActions && this.selectedIndex >= this.options.items.length) return;
 		const first = this.bodyRows[this.scrollOffset];
 		const last = this.bodyRows[this.scrollOffset + this.bodyHeight - 1];
 		if (first && last) {
@@ -287,15 +315,31 @@ export class ManagerPanel implements Component {
 		this.scrollOffset = Math.min(this.scrollOffset, this.maxScroll());
 	}
 
+	private toggleHintChoices(): void {
+		this.lastClick = "reflow";
+		this.choosingHints = !this.choosingHints;
+		const target = this.choosingHints ? getShortcutHintMode() : "shortcutHints";
+		this.select(this.options.items.length + this.actions.indexOf(target));
+	}
+
 	private activate(): void {
 		const { items } = this.options;
 		const item = items[this.selectedIndex];
 		if (item) {
 			this.options.change({ [item.id]: !item.enabled });
+			return;
+		}
+
+		const action = this.actions[this.selectedIndex - items.length];
+		if (action === "done") {
+			this.close();
+		} else if (action === "enableAll" || action === "disableAll") {
+			this.options.change(Object.fromEntries(items.map(item => [item.id, action === "enableAll"])));
 		} else {
-			const action = this.selectedIndex - items.length;
-			if (action === 2) this.close();
-			else this.options.change(Object.fromEntries(items.map(item => [item.id, action === 0])));
+			this.toggleHintChoices();
+			if (action !== "shortcutHints" && action !== getShortcutHintMode()) {
+				this.options.changeHintMode(action);
+			}
 		}
 	}
 

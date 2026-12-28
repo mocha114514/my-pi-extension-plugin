@@ -81,7 +81,7 @@ export default function listExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(t("list.requiresUI"), "warning");
 				return;
 			}
-			widget?.toggle();
+			widget?.toggle("keyboard");
 		},
 	});
 

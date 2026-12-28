@@ -1,17 +1,60 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
-import { canUsePopup, claimPopup, popupPress, type PopupVisit } from "../shared/exclusive-popup.ts";
+import type { Component, OverlayHandle, OverlayOptions, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { canUsePopup, claimPopup, isPopupRoot, popupPress, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
+import { showShortcutHints } from "../shared/interaction/hints.ts";
+import { registerInteraction, type InteractionBinding, type InteractionSource } from "../shared/interaction/shortcuts.ts";
 import type { ListState } from "./model.ts";
 import { ListPanel, PANEL_WIDTH } from "./panel.ts";
 
 const WIDGET_KEY = "mpep-list-bridge";
 
+interface PanelBounds {
+	width: number;
+	height: number;
+	col: number;
+}
+
 export interface ListWidget {
 	changed(): void;
-	toggle(): void;
+	/** Direct fullscreen previews stay passive; the slash command requests keyboard focus. */
+	toggle(source?: "keyboard" | "mouse"): void;
 	dispose(): void;
+}
+
+// A click outside an approval can leave it visible but no longer focused.
+// The shared router checks this for F3; command and mouse entry need it too.
+function available(tui: TUI, editor?: Component): boolean {
+	if (!canUsePopup(tui)) return false;
+	const host = tui as TUI & {
+		getFocusedComponent?(): Component | null;
+		getTopmostVisibleOverlay?(): { component: Component } | undefined;
+	};
+	const focused = host.getFocusedComponent?.();
+	if (editor && focused !== editor && !(focused && isPopupRoot(tui, focused))) return false;
+	const top = host.getTopmostVisibleOverlay?.()?.component;
+	return !top || isPopupRoot(tui, top);
+}
+
+/** Pi may deliver a mouse-up after a dialog or a different visit has intervened. */
+class MountedPanel extends ListPanel {
+	private press?: () => boolean;
+
+	constructor(private readonly tui: TUI, ...args: ConstructorParameters<typeof ListPanel>) {
+		super(...args);
+	}
+
+	override handleMouse(event: TuiMouseEvent) {
+		if (!isPopupRoot(this.tui, this) || !available(this.tui)) return { handled: true };
+		if (event.type === "press") this.press = popupPress(this.tui);
+		if (event.type === "click") {
+			const valid = this.press;
+			this.press = undefined;
+			if (!valid?.()) return { handled: true };
+		}
+		return super.handleMouse(event);
+	}
 }
 
 /** Capture the TUI without replacing the editor, footer, or another plugin's widget. */
@@ -23,125 +66,181 @@ export function installListWidget(
 	if (!ctx.hasUI || ctx.mode !== "tui") {
 		return { changed() {}, toggle() {}, dispose() {} };
 	}
+	const ui = ctx.ui;
 	let tui: TUI | undefined;
 	let border: EditorBorderHandle | undefined;
-	let panel: ListPanel | undefined;
+	let interaction: InteractionBinding | undefined;
+	let panel: MountedPanel | undefined;
 	let overlay: OverlayHandle | undefined;
+	let placement: OverlayOptions | undefined;
 	let visit: PopupVisit | undefined;
-	let options: OverlayOptions | undefined;
-	let clickAnchor: EditorAnchor | undefined;
 	let disposed = false;
 	let scheduled = false;
 
-	const close = () => {
-		overlay?.hide();
+	function close(): void {
+		if (!visit) return;
+		const editor = border?.getEditor();
+		if (overlay) {
+			// The original preFocus may be an editor Pi has since replaced.
+			// Never redirect input away from a dialog covering this panel.
+			if (overlay.isFocused() && editor) overlay.unfocus({ target: editor });
+			overlay.hide();
+		} else if (panel?.focused) {
+			tui?.setFocus(editor ?? null);
+		}
 		overlay = undefined;
-		options = undefined;
-		visit?.release();
+		placement = undefined;
+		visit.release();
 		visit = undefined;
-	};
+		tui?.requestRender();
+	}
 
-	// Only explicit dismissal (badge or ×) resets the list. Switching to a
-	// different popup preserves the user's reading position.
-	const dismiss = () => {
+	// Explicit dismissal resets the view. A switch to a peer only releases
+	// the visit, preserving the scroll position, folds and history selection.
+	function dismiss(): void {
 		close();
 		panel?.resetNavigation();
-	};
+	}
 
-	const position = (): boolean => {
-		if (!tui || !panel || !options || tui.mode !== "fullscreen") return false;
-		const anchor = border?.getAnchor() ?? clickAnchor;
-		if (!anchor) return false;
-		const rows = Math.max(0, Math.min(anchor.row, tui.terminal.rows));
-		const width = Math.min(PANEL_WIDTH, anchor.width, tui.terminal.columns);
-		if (rows < 3 || width < 8) return false;
-		const height = panel.configure(width, rows);
-		const col = Math.max(0, Math.min(anchor.col + anchor.width - width, tui.terminal.columns - width));
-		const row = rows - height;
-		const changed = options.row !== row || options.col !== col || options.width !== width || options.maxHeight !== rows;
-		// showOverlay retains the options object. Updating it preserves the panel
-		// component, its scroll position, and keyboard focus across dock resizes.
-		options.row = row;
-		options.col = col;
-		options.width = width;
-		options.maxHeight = rows;
-		if (changed) tui.requestRender();
-		return true;
-	};
-
-	const toggle = () => {
-		if (disposed || !tui || !panel || !canUsePopup(tui)) return;
-		if (tui.mode !== "fullscreen") {
-			ctx.ui.notify(t("list.fullscreenRequired"), "warning");
+	function bounds(click?: EditorAnchor, inlineWidth?: number): PanelBounds | undefined {
+		if (!tui || !border?.getEditor()) return;
+		const { columns, rows } = tui.terminal;
+		if (tui.mode === "regular") {
+			const width = Math.min(columns, inlineWidth ?? columns);
+			const height = Math.floor(rows / 2);
+			if (width >= 8 && height >= 3) return { width, height, col: 0 };
 			return;
 		}
-		if (overlay) return dismiss();
-		options = { margin: 0, minWidth: 1, nonCapturing: true };
-		if (!position()) {
-			options = undefined;
-			ctx.ui.notify(t("list.noRoom"), "warning");
-			return;
+		const anchor = border.getAnchor() ?? click;
+		if (!anchor) return;
+		const width = Math.min(PANEL_WIDTH, anchor.width, columns);
+		const height = Math.min(rows, anchor.row);
+		if (width < 8 || height < 3) return;
+		const col = Math.max(0, Math.min(anchor.col + anchor.width, columns) - width);
+		return { width, height, col };
+	}
+
+	function canHandle(source: InteractionSource): boolean {
+		return !disposed && (source === "panel" ? !!visit : !!bounds());
+	}
+
+	function position({ width, height, col }: PanelBounds): void {
+		if (!tui || !panel) return;
+		const bottom = tui.terminal.rows - height;
+		if (placement?.width === width && placement.col === col && placement.maxHeight === height &&
+			typeof placement.margin === "object" && placement.margin.bottom === bottom) return;
+
+		// Pi keeps this options object. A bottom anchor follows folds without
+		// removing the focused overlay or remeasuring its content to place it.
+		panel.configure(width, height);
+		placement ??= { anchor: "bottom-right", nonCapturing: true };
+		placement.width = width;
+		placement.maxHeight = height;
+		placement.col = col;
+		placement.margin = { bottom };
+		if (!overlay) overlay = tui.showOverlay(panel, placement);
+		else tui.requestRender();
+	}
+
+	function activate(source: "shortcut" | "keyboard" | "mouse", click?: EditorAnchor): boolean {
+		if (disposed || !tui || !panel || !available(tui, border?.getEditor())) return false;
+		// F3 takes over an existing mouse preview instead of closing it.
+		if (visit && (source !== "shortcut" || panel.focused)) {
+			dismiss();
+			return true;
 		}
-		const current = panel;
-		const placement = options;
-		let press: (() => boolean) | undefined;
-		const surface: Component = {
-			render: width => current.render(width),
-			invalidate: () => current.invalidate(),
-			handleMouse(event) {
-				if (!tui || placement !== options || !canUsePopup(tui)) return { handled: true };
-				if (event.type === "press") press = popupPress(tui);
-				if (event.type === "click" && !press?.()) return { handled: true };
-				return current.handleMouse(event);
-			},
-		};
-		visit = claimPopup(tui, surface, close);
-		overlay = tui.showOverlay(surface, options);
-	};
+		const room = bounds(click);
+		if (!room) {
+			if (source !== "shortcut") ui.notify(t("list.noRoom"), "warning");
+			return false;
+		}
 
-	const onResize = () => {
-		// Fullscreen uses live layout; inline mode only has the last click's
-		// coordinates, so discard those rather than cover a moved input border.
-		clickAnchor = undefined;
-		if (overlay && !border?.getAnchor()) close();
-	};
-	process.stdout.on("resize", onResize);
+		const wasOpen = !!visit;
+		visit ??= claimPopup(tui, panel, close);
+		try {
+			if (tui.mode === "fullscreen") {
+				position(room);
+				if (source === "mouse") return !!overlay;
+				overlay?.focus();
+			} else {
+				panel.configure(room.width, room.height);
+				tui.setFocus(panel);
+				tui.requestRender();
+			}
+			if (!panel.focused && !wasOpen) close();
+			return panel.focused;
+		} catch (error) {
+			close();
+			throw error;
+		}
+	}
 
-	// Pi can replace the named widget directly, before the old owner disposes it.
+	function afterLayout(host: TUI): void {
+		const checkHint = showShortcutHints(host);
+		if (scheduled || (!visit && !checkHint)) return;
+		scheduled = true;
+		const hadRoom = checkHint && !!bounds();
+		// Dock measurement precedes the final layout. Even a closed panel may
+		// gain or lose its F3 label after the first paint or an editor resize.
+		queueMicrotask(() => {
+			scheduled = false;
+			if (disposed || host.mode !== "fullscreen") return;
+			const room = bounds();
+			if (visit) {
+				if (room) position(room);
+				else close();
+			}
+			if (checkHint && hadRoom !== !!room) host.requestRender();
+		});
+	}
+
+	// Pi can replace the named widget before the old owner disposes it.
 	function cleanup(): void {
 		if (disposed) return;
 		disposed = true;
-		process.stdout.off("resize", onResize);
+		interaction?.dispose();
 		close();
 		border?.dispose();
 		tui = undefined;
 	}
 
-	ctx.ui.setWidget(WIDGET_KEY, (host) => {
+	ui.setWidget(WIDGET_KEY, host => {
 		tui = host;
-		panel = new ListPanel(readState, () => ctx.ui.theme, readCount, dismiss);
+		panel = new MountedPanel(host, readState, () => ui.theme, readCount, dismiss);
 		border = createEditorBorder(host, {
 			position: "right",
-			label: () => host.mode === "fullscreen" ? ctx.ui.theme.fg(overlay ? "accent" : "muted", "list") : "",
+			label: () => ui.theme.fg(visit ? "accent" : "muted", interaction?.label("list") ?? "list"),
 			captureClick: () => popupPress(host),
 			onClick(event) {
-				clickAnchor = { row: event.screenY, col: event.screenX - event.x, width: event.width };
-				toggle();
+				activate("mouse", { row: event.screenY, col: event.screenX - event.x, width: event.width });
 			},
 		});
+		interaction = registerInteraction(host, ui, "list", {
+			getEditor: border.getEditor,
+			getPanel: () => visit && panel,
+			allowSwitch: () => true,
+			canHandle,
+			onKey: () => activate("shortcut"),
+		});
+		border.sync();
 		return {
-			render() {
+			render(width) {
+				if (disposed || !panel) return [];
 				border?.sync();
-				if (overlay && !scheduled) {
-					scheduled = true;
-					// Widget measurement precedes final layout. Re-anchor only after the
-					// dock has its final bounds, including input-height/content changes.
-					queueMicrotask(() => {
-						scheduled = false;
-						if (!disposed && overlay && !position()) close();
-					});
+				if (host.mode === "fullscreen") {
+					afterLayout(host);
+					return [];
 				}
-				return [];
+				// Regular mode has no painted viewport anchor. Use the actual
+				// above-editor slot so a short transcript still leaves a prompt.
+				if (!visit) return [];
+				const room = bounds(undefined, width);
+				if (!room || overlay) {
+					close();
+					return [];
+				}
+				panel.configure(room.width, room.height);
+				return panel.render(room.width);
 			},
 			invalidate() { panel?.invalidate(); },
 			dispose: cleanup,
@@ -151,14 +250,13 @@ export function installListWidget(
 	return {
 		changed() {
 			panel?.invalidate();
-			if (overlay && !position()) close();
 			tui?.requestRender();
 		},
-		toggle,
+		toggle(source = "mouse") { activate(source); },
 		dispose() {
 			if (disposed) return;
 			cleanup();
-			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			ui.setWidget(WIDGET_KEY, undefined);
 		},
 	};
 }

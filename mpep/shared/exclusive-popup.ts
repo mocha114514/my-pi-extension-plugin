@@ -1,6 +1,7 @@
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
 interface Owner {
+	root: Component;
 	close(): void;
 	surfaces: WeakSet<Component>;
 }
@@ -37,7 +38,7 @@ export interface PopupVisit {
 export function claimPopup(tui: TUI, surface: Component, close: () => void): PopupVisit {
 	const slot = slotFor(tui);
 	const previous = slot.current;
-	const owner = { close, surfaces: new WeakSet([surface]) };
+	const owner = { root: surface, close, surfaces: new WeakSet([surface]) };
 	slot.current = owner;
 	slot.generation++;
 
@@ -59,6 +60,11 @@ export function claimPopup(tui: TUI, surface: Component, close: () => void): Pop
 
 export function hasPopup(tui: TUI): boolean {
 	return !!slots.get(tui)?.current;
+}
+
+/** A nested view shares mouse ownership, but not the root's keyboard shortcuts. */
+export function isPopupRoot(tui: TUI, component: Component): boolean {
+	return slots.get(tui)?.current?.root === component;
 }
 
 /** Only participants consult this gate. Never hook the editor or redirect

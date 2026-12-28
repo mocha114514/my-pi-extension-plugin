@@ -32,7 +32,7 @@ function fixture(t: TestContext, locale: string, regular = false) {
 	const editor = makeEditor();
 	tui.addChild(editor);
 	const clicks: string[] = [];
-	const ask = { text: regular ? "ask F6" : "ask" };
+	const ask = { text: regular ? "ask F2" : "ask" };
 	const label = (text: string) => `\x1b[36m${text}\x1b[39m`;
 	// Deliberately register out of display order. Ask and List keep their old options.
 	const borders = [
@@ -74,19 +74,19 @@ function column(line: string, text: string) {
 test("a 40-cell regular border keeps the full Chinese warning and restores labels on timeout", t => {
 	const f = fixture(t, "zh-CN", true);
 	f.editor.setText("preserve this input");
-	assert.match(f.top(40), /─ btw ── ask F6 ──$/);
+	assert.match(f.top(40), /─ btw ── ask F2 ──$/);
 	f.warn();
 	const full = translate("editor.exitBorder", { key: "Ctrl+C" }).trim();
 	assert.ok(f.top(40).includes(full));
 	assert.doesNotMatch(f.top(40), /ask|btw/);
-	assert.match(f.top(90), /退出.*ESC.* btw ── ask F6 ──$/);
+	assert.match(f.top(90), /退出.*ESC.* btw ── ask F2 ──$/);
 	assert.ok(f.top(40).includes(full));
 	t.mock.timers.tick(2999);
 	assert.ok(f.top(40).includes(full));
 	const requests = f.repaint.mock.callCount();
 	t.mock.timers.tick(1);
 	assert.ok(f.repaint.mock.callCount() > requests);
-	assert.match(f.top(40), /─ btw ── ask F6 ──$/);
+	assert.match(f.top(40), /─ btw ── ask F2 ──$/);
 	assert.equal(f.editor.getText(), "preserve this input");
 });
 

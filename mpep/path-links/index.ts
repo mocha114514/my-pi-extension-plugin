@@ -6,6 +6,7 @@ import { installEditorPathChips } from "./editor.ts";
 import { installPathLinkInteraction } from "./interaction.ts";
 import { installMarkdownLinkColor } from "./link-color.ts";
 import { transformPathMarkdown } from "./paths.ts";
+import { installPathReading } from "./reading.ts";
 
 const PLUGIN_ID = "path-links";
 const BRIDGE = "path-links-bridge";
@@ -30,8 +31,12 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	pi.registerMarkdownTransformer((markdown, context) => {
 		if (!active || context.messageType === "assistant-thinking") return markdown;
 		if (!getCapabilities().hyperlinks) return markdown;
-		// Headless and regular renderers must not emit private links.
-		return transformPathMarkdown(markdown, current?.fullscreen() ? "fullscreen" : "regular");
+		// Only a live main screen needs full addresses. Headless and unattached
+		// renderers keep compact labels without enabling private file links.
+		if (current?.tui.mode === "regular" && current.tui.terminal === current.terminal) {
+			return transformPathMarkdown(markdown, "regular");
+		}
+		return transformPathMarkdown(markdown, current?.fullscreen() ? "fullscreen" : "fallback");
 	});
 
 	pi.on("session_start", (_event, ctx) => {
@@ -60,11 +65,13 @@ export default function pathLinks(pi: ExtensionAPI): void {
 		const terminal = renderer.terminal;
 		const session = ctx.sessionManager;
 		const theme = () => ui.theme;
-		const interaction = installPathLinkInteraction({ theme, cwd: () => session.getCwd() });
+		const cwd = () => session.getCwd();
+		const interaction = installPathLinkInteraction({ theme, cwd });
 		const fullscreen = () => tui.terminal === terminal && interaction.attach(tui);
 		const disposeCopy = patchSelectionCopy();
 		const disposeEditor = installEditorPathChips(theme);
 		const disposeLinkColor = installMarkdownLinkColor({ fullscreen });
+		const disposeReading = installPathReading(tui, { cwd });
 		const mount: Mount = {
 			runner, ui, tui, terminal, fullscreen,
 			dispose() {
@@ -72,6 +79,7 @@ export default function pathLinks(pi: ExtensionAPI): void {
 				delete shared[SLOT];
 				current = undefined;
 				active = false;
+				disposeReading();
 				interaction.dispose();
 				disposeEditor();
 				disposeCopy();

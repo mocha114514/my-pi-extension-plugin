@@ -1,6 +1,5 @@
 import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
-import { type Component, Container, Markdown, type ScrollView, stripTerminalSequences } from "@earendil-works/pi-tui";
-import type { TranscriptFrame } from "./reading-position.ts";
+import { type Component, Container, Markdown, stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { TurnAnchor } from "./turn-index.ts";
 
 export interface PreviewContent {
@@ -38,7 +37,7 @@ function paintedRows(root: Component, path: readonly number[], owner: Component)
 
 // Stripping SGR 8 would *reveal* concealed text. Process conceal/reset
 // before dropping the remaining styles, ignoring numbers inside RGB colors.
-function visible(line: string): string {
+export function visible(line: string): string {
 	let plain = "";
 	let start = 0;
 	let hidden = false;
@@ -105,16 +104,31 @@ function skillHeader(rows: readonly string[], expanded: boolean): string | undef
 	return name ? `[skill] ${name}` : label;
 }
 
-export function previewContent(view: ScrollView, frame: TranscriptFrame, anchor: TurnAnchor): PreviewContent | undefined {
-	const { document } = frame;
+/** A reader-only expansion has no corresponding row in Pi's main chat.
+ * Use only its authorized display paint, never the live Markdown cache or
+ * original message. An invocation can contribute its header, not its body. */
+export function projectedPrompt(component: Component, lines: readonly string[]): string | undefined {
+	if (component instanceof SkillInvocationMessageComponent) return skillHeader(lines, false);
+	if (!(component instanceof UserMessageComponent)) return;
+	const text = lines.map(visible).join("\n").trim();
+	return text || undefined;
+}
+
+/** Regular nests the chat in the main screen's ChildLines without joining it.
+ * The caller validates membership in the active frame rather than measuring it. */
+export function previewContent(
+	document: Component,
+	anchor: TurnAnchor,
+	mounted: () => boolean,
+): PreviewContent | undefined {
 	const { component } = anchor;
 	const layout = Reflect.get(document, "childLines") as ChildLines | undefined;
-	if (!layout || layout.joined !== frame.lines) return;
+	if (!layout || !mounted()) return;
 	const place = layout.anchorAt?.(anchor.row);
 	if (!place || place.component !== component) return;
 	const rows = paintedRows(document, place.path, component);
 	if (!rows || rows.length !== anchor.height) return;
-	const attached = () => view.children[0] === document && paintedRows(document, place.path, component) === rows;
+	const attached = () => mounted() && paintedRows(document, place.path, component) === rows;
 
 	if (component instanceof SkillInvocationMessageComponent) {
 		const current = () => attached() && Reflect.get(component, "cache")?.lines === rows;

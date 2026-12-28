@@ -4,7 +4,9 @@
 import * as ai from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
+import { getMainEditor } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
+import { registerInteraction } from "../shared/interaction/shortcuts.ts";
 import { StderrLogBuffer } from "./buffer.ts";
 import { installStderrInterceptor } from "./interceptor.ts";
 import { showStderrModal } from "./modal.ts";
@@ -63,6 +65,8 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 			if (!binding.release) return;
 			binding.release = undefined;
 			binding.open = undefined;
+			owner.interaction?.dispose();
+			owner.interaction = undefined;
 			unregisterCleanup?.();
 			uninstall?.();
 			owner.modal?.dispose();
@@ -76,7 +80,32 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 			if (!pending || !owner.ensureCurrent()) return empty;
 			pending = false;
 			const getTheme = () => ui.theme;
-			binding.open = () => showStderrModal(tui, buffer, getTheme, owner);
+			binding.open = () => showStderrModal(tui, buffer, getTheme, owner, "command");
+
+			// The zero-row bridge outlives every toast, including an empty log.
+			owner.interaction = registerInteraction(tui, ui, "stderr", {
+				getEditor: () => getMainEditor(tui),
+				getPanel: () => owner.modal,
+				allowSwitch: () => true,
+				// The router already verified the editor for a direct press.
+				canHandle: source => source !== "peer" || !!getMainEditor(tui),
+				onKey(source) {
+					if (!owner.ensureCurrent()) return false;
+					const modal = owner.modal;
+					if (source === "panel") {
+						if (!modal) return false;
+						modal.dispose();
+						return true;
+					}
+					if (modal) {
+						// Clicking back into the editor need not reset the reader's position.
+						tui.setFocus(modal);
+						return modal.focused;
+					}
+					return showStderrModal(tui, buffer, getTheme, owner, "shortcut");
+				},
+			});
+
 			uninstall = installStderrInterceptor(() => tui, buffer, getTheme, undefined, owner);
 			// Direct SDK disposal skips session_shutdown. Pi invalidates the runner
 			// before broadcasting the manager's current ID, which live runners can share.

@@ -1,3 +1,5 @@
+import { wrapMethod } from "../../shared/method-wrappers.ts";
+import { forgetPaint, rememberPaint } from "../reading/bindings.ts";
 import { markFoldChange } from "../state/fold-change.ts";
 import { disclosureHit } from "../selection/gestures.ts";
 import { CompactionSummaryMessageComponent } from "@earendil-works/pi-coding-agent";
@@ -18,11 +20,38 @@ import { getLatestTheme } from "../view/summary-preview-renderer.ts";
  * for both painting and clicks.
  */
 
-interface RegionState {
+export interface RegionState {
 	expanded: boolean;
 }
 
-const gated = new WeakMap<Component, { region: RegionState; render: Component["render"] }>();
+interface Gate {
+	region: RegionState;
+	render: Component["render"];
+	wrapper: Component["render"];
+	release?(): void;
+}
+
+const gated = new WeakMap<Component, Gate>();
+const headers = new WeakMap<Component, { region: RegionState; container: Container; banner: Component }>();
+
+export function retainedGate(component: Component): Gate | undefined {
+	const gate = gated.get(component);
+	if (gate && component.render === gate.wrapper) return gate;
+}
+
+export function retainedInterval(header: Component) {
+	const binding = headers.get(header);
+	if (!binding) return;
+	const { region, container, banner } = binding;
+	const children = container.children;
+	const start = children.indexOf(header);
+	if (start < 0 || regions.get(banner) !== region) return;
+	let end = start + 1;
+	while (end < children.length && retainedGate(children[end])?.region === region) end++;
+	const cut = children[end]?.constructor?.name === "Spacer" ? end + 1 : end;
+	if (children[cut] !== banner || end === start + 1) return;
+	return { region, container, members: children.slice(start + 1, end) };
+}
 const regions = new WeakMap<Component, RegionState>();
 /** Marks our header so re-installs can remove a stale copy before re-adding. */
 const headerMarker = Symbol("mpep.turn-fold.retained-region-header");
@@ -35,12 +64,30 @@ function isRegionHeader(component: Component): boolean {
 function gateChild(child: Component, region: RegionState): void {
 	const existing = gated.get(child);
 	if (existing) {
+		if (existing.region !== region) forgetPaint(child);
 		existing.region = region;
 		return;
 	}
-	const original = { region, render: child.render };
-	gated.set(child, original);
-	child.render = (width) => (original.region.expanded ? original.render.call(child, width) : []);
+	const gate: Gate = {
+		region,
+		render: child.render,
+		wrapper(width) {
+			if (!gate.region.expanded) return [];
+			const lines = gate.render.call(child, width);
+			rememberPaint(child, child, width, lines);
+			return lines;
+		},
+	};
+	// A renderer may update private state without rebuilding its children.
+	// Its invalidation retires the display snapshot, even while gated shut.
+	if (typeof child.invalidate === "function") {
+		gate.release = wrapMethod(child, "invalidate", next => {
+			forgetPaint(child);
+			next();
+		});
+	}
+	gated.set(child, gate);
+	child.render = gate.wrapper;
 }
 
 /** A notice inserted by a live settings change belongs to the same retained interval as its source. */
@@ -50,17 +97,19 @@ export function inheritRetainedRegion(source: Component, children: readonly Comp
 	for (const child of children) gateChild(child, region);
 }
 
+export function retainedTitle(expanded: boolean, width: number): string[] {
+	const theme = getLatestTheme();
+	const label = `${expanded ? "▼" : "▶"} ${t("activity.retainedContent")}`;
+	const hint = theme.fg("muted", t("activity.expandHint"));
+	return [truncateToWidth(theme.fg("toolTitle", theme.bold(label)) + hint, Math.max(1, width), "")];
+}
+
 function createRegionHeader(region: RegionState, refresh: () => void): Component & { setExpanded: (expanded: boolean) => void } {
 	// Same double-click cadence as process fold headers (see ../view/process-fold-components.ts).
 	let lastClick = 0;
 	const body = new MouseRegion(
 		{
-			render(width) {
-				const theme = getLatestTheme();
-				const label = `${region.expanded ? "▼" : "▶"} ${t("activity.retainedContent")}`;
-				const hint = theme.fg("muted", t("activity.expandHint"));
-				return [truncateToWidth(theme.fg("toolTitle", theme.bold(label)) + hint, Math.max(1, width), "")];
-			},
+			render: width => retainedTitle(region.expanded, width),
 			invalidate() {},
 		},
 		(event: TuiMouseEvent) => {
@@ -135,6 +184,8 @@ export function installRetainedRegion(
 		if (index >= retainedStart && index < regionEnd) continue;
 		const previous = gated.get(child);
 		if (!previous) continue;
+		previous.release?.();
+		forgetPaint(child);
 		child.render = previous.render;
 		gated.delete(child);
 	}
@@ -149,5 +200,7 @@ export function installRetainedRegion(
 		container.invalidate();
 		host.ui?.requestRender?.();
 	};
-	children.splice(retainedStart, 0, createRegionHeader(state, refresh));
+	const header = createRegionHeader(state, refresh);
+	headers.set(header, { region: state, container, banner });
+	children.splice(retainedStart, 0, header);
 }

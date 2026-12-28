@@ -1,4 +1,5 @@
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import type { InteractionBinding } from "../shared/interaction/shortcuts.ts";
 import type { StderrModalComponent } from "./modal.ts";
 import type { StderrToastComponent } from "./toast.ts";
 
@@ -7,6 +8,7 @@ export interface OverlayOwner {
 	// Probe before any UI access and release a stale binding on first use.
 	ensureCurrent(): boolean;
 	isRunnerActive(): boolean;
+	interaction?: InteractionBinding;
 	modal?: StderrModalComponent;
 	toast?: StderrToastComponent;
 }
@@ -48,7 +50,7 @@ export function reclaimStaleOverlays(tui: TUI, current: OverlayOwner): void {
 
 export abstract class StderrOverlay implements Component {
 	protected readonly tui: TUI;
-	private readonly owner: OverlayOwner;
+	protected readonly owner: OverlayOwner;
 	private handle?: OverlayHandle;
 	private mounts?: MountedHandles;
 	private disposed = false;

@@ -6,7 +6,7 @@ import type { TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import type { ExtensionContext, KeybindingsManager as AppKeys } from "@earendil-works/pi-coding-agent";
 import {
-	Container, stripTerminalSequences, TuiAltScreen, visibleWidth,
+	Container, stripTerminalSequences, TuiAltScreen, TuiMainScreen, visibleWidth,
 	type Component, type TUI, type TuiInputListener,
 } from "@earendil-works/pi-tui";
 import type { BtwRequest, BtwResult } from "../../../mpep/btw/core/contracts.ts";
@@ -29,7 +29,8 @@ const { reloadLanguageSettings } = await import("../../../mpep/shared/i18n/index
 export const { BtwHost } = await import("../../../mpep/btw/host/host.ts");
 initTheme("dark");
 
-export const f6 = "\x1b[17~";
+export const f1 = "\x1bOP";
+export const f2 = "\x1bOQ";
 export const session = () => SessionManager.inMemory(root, { id: "fixture" });
 export const card = (id: string): AskCard => ({ questionId: id, question: `Question ${id}`, options: [] });
 
@@ -59,18 +60,20 @@ type Widget = Component & { dispose?(): void };
 
 /** Only the extension registration calls are synthetic. Pi paints the actual
  * dock, routes SGR mouse sequences and keys, and owns all focus transitions. */
-export function screen(t: TestContext, manager = session(), locale = "en") {
+export function screen(t: TestContext, manager = session(), locale = "en", mode: TUI["mode"] = "fullscreen") {
 	process.env.LANGUAGE = process.env.LC_ALL = locale;
 	reloadLanguageSettings();
 	const terminal = new MemoryTerminal(92, 28);
 	const escaped: string[] = [];
-	const renderer = new TuiAltScreen(terminal, false, undefined, {
-		copyOnSelect: false,
-		wheelScrollLines: 6,
-		copySelection: async () => { escaped.push("host copy"); return false; },
-		openUrl: () => escaped.push("open"),
-		onRightClickPaste: () => escaped.push("paste"),
-	});
+	const renderer = mode === "regular"
+		? new TuiMainScreen(terminal)
+		: new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			wheelScrollLines: 6,
+			copySelection: async () => { escaped.push("host copy"); return false; },
+			openUrl: () => escaped.push("open"),
+			onRightClickPaste: () => escaped.push("paste"),
+		});
 	const tui = createInteractiveTuiReference(() => renderer);
 	const keys = {
 		getKeys: (name: string) => name === "app.clear" ? ["ctrl+c"] : [],
@@ -83,14 +86,20 @@ export function screen(t: TestContext, manager = session(), locale = "en") {
 	slot.addChild(editor);
 	const widgets = new Container();
 	const mounted = new Map<string, Widget>();
-	const viewport = createChatViewport({
-		document: new Container(), pendingMessages: new Container(), status: new Container(),
-		widgetsAbove: widgets, editor: slot, footer: { render: () => ["footer"], invalidate() {} },
-	});
-	tui.addChild(viewport.root);
-	renderer.setLayoutRoot(viewport.root);
+	if (renderer instanceof TuiAltScreen) {
+		const viewport = createChatViewport({
+			document: new Container(), pendingMessages: new Container(), status: new Container(),
+			widgetsAbove: widgets, editor: slot, footer: { render: () => ["footer"], invalidate() {} },
+		});
+		tui.addChild(viewport.root);
+		renderer.setLayoutRoot(viewport.root);
+	} else {
+		tui.addChild(widgets);
+		tui.addChild(slot);
+	}
 	tui.setFocus(editor);
 	const notices: string[] = [];
+	let subscriptions = 0;
 	const ui = {
 		theme,
 		setWidget(key: string, factory?: (tui: TUI) => Widget) {
@@ -101,7 +110,14 @@ export function screen(t: TestContext, manager = session(), locale = "en") {
 			for (const widget of mounted.values()) widgets.addChild(widget);
 			tui.requestRender();
 		},
-		onTerminalInput: (listener: TuiInputListener) => tui.addInputListener(listener),
+		onTerminalInput(listener: TuiInputListener) {
+			const off = tui.addInputListener(listener);
+			subscriptions++;
+			return () => {
+				subscriptions--;
+				off();
+			};
+		},
 		notify: (message: string) => notices.push(message),
 	};
 	const ctx = { mode: "tui", hasUI: true, sessionManager: manager, ui } as unknown as ExtensionContext;
@@ -125,9 +141,14 @@ export function screen(t: TestContext, manager = session(), locale = "en") {
 		pending.push(...cards);
 		ask?.changed();
 	}
+	function rawLines() {
+		return renderer instanceof TuiAltScreen
+			? renderer.getScreenLines()
+			: renderer.captureRenderState().previousLines;
+	}
 	function lines() {
 		tui.renderNow();
-		return renderer.getScreenLines().map(stripTerminalSequences);
+		return rawLines().map(stripTerminalSequences);
 	}
 	function frame() { return lines().join("\n"); }
 	function point(text: string, dx = 0) {
@@ -169,6 +190,7 @@ export function screen(t: TestContext, manager = session(), locale = "en") {
 	});
 	return {
 		tui, renderer, ctx, editor, slot, mounted, terminal, notices, answers, pending,
-		peers, add, frame, lines, point, input, press, click, button, wheel, settle, resize,
+		peers, add, frame, rawLines, lines, point, input, press, click, button, wheel, settle, resize,
+		subscriptions: () => subscriptions,
 	};
 }

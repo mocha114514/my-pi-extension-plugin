@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { resolve } from "import-meta-resolve";
 import { theme } from "../shared/transcript-fixture.ts";
+import { readingProvider } from "../../mpep/shared/reading/targets.ts";
 import { MemoryTerminal } from "./terminal.ts";
 
 // Initialize Pi only after the transcript fixture has isolated its profile.
@@ -102,9 +103,9 @@ function screen(t: TestContext) {
 		setCapabilities(capabilities);
 	});
 
-	function bridge() {
+	function bridge(reference = createInteractiveTuiReference(() => renderer)) {
 		const host = {
-			ui: createInteractiveTuiReference(() => renderer),
+			ui: reference,
 			extensionWidgetsAbove: new Map(),
 			extensionWidgetsBelow: new Map(),
 			renderWidgets() {},
@@ -155,6 +156,7 @@ function screen(t: TestContext) {
 	}
 	return {
 		bridge, unchanged, attached, interact,
+		reference: (): TUI => createInteractiveTuiReference(() => renderer),
 		invokeLate(factory: (tui: TUI) => void) { factory(renderer); },
 		released() { unchanged(original); },
 		regular() {
@@ -254,18 +256,60 @@ test("a regular-mode mount follows its terminal through repeated fullscreen swit
 	view.regular();
 	const live = await sdk(t);
 	await live.start(view.bridge());
+	const message = new UserMessageComponent(`${url} [Guide](${url})`, undefined, 0, [
+		text => live.markdown(text, "user"),
+	]);
+	function visible() {
+		// Pi reuses the message tree and invalidates it on renderer changes.
+		message.invalidate();
+		return message.render(72).map(stripTerminalSequences).join("").trim();
+	}
 	assert.equal(live.markdown(), source);
+	assert.equal(visible(), `${url} Guide`);
 	view.fullscreen();
 	view.attached();
+	assert.equal(visible(), "lifecycle Guide");
 	await live.start(view.bridge());
 	view.attached();
 	view.regular();
 	assert.equal(live.markdown(), source);
+	assert.equal(visible(), `${url} Guide`);
 	view.fullscreen();
 	view.attached();
+	assert.equal(visible(), "lifecycle Guide");
 	await view.interact();
 	await live.close();
 	view.released();
+});
+
+test("reading provider belongs to the stable widget reference, not a retired renderer or runner", async t => {
+	const view = screen(t);
+	const tui = view.reference();
+	const live = await sdk(t);
+	await live.start(view.bridge(tui));
+	const provider = readingProvider(tui, "path-links");
+	assert.ok(provider);
+	assert.equal(readingProvider(tui.valueOf() as TUI, "path-links"), undefined);
+	const block = {
+		component: new Text("guide"), document: new Container(), visit: {}, width: 71,
+		lines: [hyperlink("Guide", url)],
+	};
+	const old = provider({ ...block, mode: "fullscreen" })?.targets?.[0];
+	assert.ok(old && old.current());
+	view.regular();
+	assert.equal(old.current(), false);
+	assert.equal(readingProvider(tui, "path-links"), provider);
+	const regular = provider({ ...block, mode: "regular" })?.targets?.[0];
+	assert.ok(regular && regular.current());
+	const next = await sdk(t);
+	await next.start(view.bridge(tui), "reload");
+	const replacement = readingProvider(tui, "path-links");
+	assert.ok(replacement && replacement !== provider);
+	assert.equal(regular.current(), false);
+	await live.close("reload");
+	assert.equal(readingProvider(tui, "path-links"), replacement);
+	await next.close();
+	assert.equal(readingProvider(tui, "path-links"), undefined);
 });
 
 test("headless first, ordinary rebind, renderer switch and orderly reload", async t => {

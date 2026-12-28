@@ -51,7 +51,7 @@ pi update git:github.com/mocha114514/my-pi-extension-plugin
 
 **Delegate work.** Pi can hand off a specific task to a subagent with its own context. In **Christina Mode**, you talk to a foreground assistant that coordinates multiple background workers.
 
-`Alt+R` opens the Christina Mode panel. The mode is off by default. Once enabled, it stays on for the rest of that session.
+`F4` opens the Christina Mode panel. The mode is off by default. Once enabled, it stays on for the rest of that session.
 
 <details>
 <summary>Watch: checking background worker status in Christina Mode</summary>

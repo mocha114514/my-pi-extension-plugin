@@ -1,5 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { t } from "../../shared/i18n/index.ts";
+import { readPanelNavigation } from "../../shared/interaction/navigation.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import type {
 	Component,
@@ -7,6 +8,10 @@ import type {
 	TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import {
+	isKeyRelease,
+	isKeyRepeat,
+	Key,
+	matchesKey,
 	ScrollView,
 	truncateToWidth,
 	visibleWidth,
@@ -14,22 +19,16 @@ import {
 import type { ModelTarget } from "../pricing/prices.ts";
 import {
 	buildReport,
+	columns,
 	type HeaderCell,
 	type ModelCell,
+	type ModelStop,
 	type ReportSource,
 	type SortColumn,
 	type SortOrder,
 } from "./table.ts";
 
-type PanelKey =
-	| "tui.select.cancel"
-	| "tui.select.confirm"
-	| "tui.select.up"
-	| "tui.select.down"
-	| "tui.select.pageUp"
-	| "tui.select.pageDown"
-	| "tui.altScreen.top"
-	| "tui.altScreen.bottom";
+type PanelKey = "tui.input.tab" | "tui.altScreen.top" | "tui.altScreen.bottom";
 
 export interface PanelOptions {
 	source: ReportSource;
@@ -50,6 +49,11 @@ export class UsagePanel implements Component {
 	private cells: HeaderCell[] = [];
 	private models: ModelCell[] = [];
 	private sort: SortOrder | undefined;
+	private columnIndex = 0;
+	private bodyFocused = false;
+	private stops: ModelStop[] = [];
+	private modelIndex = -1;
+	private layoutDirty = false;
 	private hovered: SortColumn | undefined;
 	private hoveredModel: string | undefined;
 	private renderedWidth = 0;
@@ -64,21 +68,115 @@ export class UsagePanel implements Component {
 		);
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		this.layoutDirty = true;
+	}
 
 	handleInput(data: string): void {
-		this.hoveredModel = undefined;
+		if (isKeyRelease(data) || data.includes("\x1b[200~")) return;
+		const key = readPanelNavigation(data);
+		if (key === "cancel") return this.options.close();
 		const matches = (action: PanelKey) => this.options.matches(data, action);
-		if (matches("tui.select.cancel") || matches("tui.select.confirm"))
-			this.options.close();
-		else if (matches("tui.select.up")) this.scroll.scrollBy(-1);
-		else if (matches("tui.select.down")) this.scroll.scrollBy(1);
-		else if (matches("tui.select.pageUp"))
-			this.scroll.scrollBy(-this.scroll.viewportHeight);
-		else if (matches("tui.select.pageDown"))
-			this.scroll.scrollBy(this.scroll.viewportHeight);
-		else if (matches("tui.altScreen.top")) this.scroll.scrollToStart();
-		else if (matches("tui.altScreen.bottom")) this.scroll.scrollToEnd();
+		const tab = matches("tui.input.tab") || matchesKey(data, Key.shift("tab"));
+		const top = matches("tui.altScreen.top");
+		const bottom = matches("tui.altScreen.bottom");
+		if (!key && !top && !bottom && (!tab || isKeyRepeat(data))) return;
+
+		// A sort or a completed scan can change every target before the next paint.
+		if (this.layoutDirty && this.renderedWidth) this.render(this.renderedWidth);
+		this.hovered = undefined;
+		this.hoveredModel = undefined;
+		if (key === "confirm") {
+			if (!this.bodyFocused) this.sortBy(columns[this.columnIndex].key);
+			else {
+				const stop = this.stops[this.modelIndex];
+				if (stop) this.options.editPrice?.(stop.target);
+			}
+		} else if (key === "left" || key === "right") {
+			this.bodyFocused = false;
+			const step = key === "left" ? -1 : 1;
+			this.columnIndex = (this.columnIndex + step + columns.length) % columns.length;
+		} else if (key === "up" || key === "down") {
+			this.moveModel(key === "up" ? -1 : 1);
+		} else if (key === "pageUp" || key === "pageDown") {
+			this.bodyFocused = true;
+			this.scrollBy((key === "pageUp" ? -1 : 1) * this.bodyCount);
+		} else if (key === "home" || key === "end" || top || bottom) {
+			const start = key === "home" || top;
+			this.bodyFocused = true;
+			if (start) this.scroll.scrollToStart();
+			else this.scroll.scrollToEnd();
+			this.modelIndex = start ? 0 : this.stops.length - 1;
+			// Pi's viewport shortcuts also reach trailing diagnostics beyond the last model.
+			if (top || bottom) this.selectVisible();
+		} else if (tab) {
+			if (this.bodyFocused) this.bodyFocused = false;
+			else this.focusModels();
+		}
+		this.revealModel();
+		this.options.redraw();
+	}
+
+	private sortBy(column: SortColumn): void {
+		this.columnIndex = columns.findIndex((item) => item.key === column);
+		this.sort = {
+			column,
+			descending: this.sort?.column !== column || !this.sort.descending,
+		};
+		this.bodyFocused = false;
+		this.modelIndex = -1;
+		this.hoveredModel = undefined;
+		this.scroll.scrollToStart();
+		this.invalidate();
+	}
+
+	private selectVisible(): void {
+		const top = this.scroll.scrollTop;
+		const visible = (stop: ModelStop) => stop.y >= top && stop.y < top + this.bodyCount;
+		const current = this.stops[this.modelIndex];
+		if (!current || !visible(current)) this.modelIndex = this.stops.findIndex(visible);
+	}
+
+	private scrollBy(lines: number): void {
+		this.scroll.scrollBy(lines);
+		// Paging and the wheel can land entirely inside a wrapped row or warning.
+		// Never leave Enter bound to a model whose name has scrolled offscreen.
+		this.selectVisible();
+	}
+
+	private focusModels(): void {
+		this.bodyFocused = true;
+		this.selectVisible();
+		if (this.modelIndex < 0) {
+			this.modelIndex = this.stops.findIndex((stop) => stop.y >= this.scroll.scrollTop);
+			if (this.modelIndex < 0) this.modelIndex = this.stops.length - 1;
+		}
+	}
+
+	private moveModel(step: -1 | 1): void {
+		if (!this.stops.length) {
+			this.bodyFocused = true;
+			this.scrollBy(step);
+		} else if (!this.bodyFocused) {
+			if (step > 0) this.focusModels();
+			else this.scrollBy(-1);
+		} else if (this.modelIndex < 0) {
+			this.scrollBy(step);
+		} else if (this.modelIndex + step < 0) {
+			this.bodyFocused = false;
+		} else if (this.modelIndex + step >= this.stops.length) {
+			this.scrollBy(1);
+		} else {
+			this.modelIndex += step;
+		}
+	}
+
+	private revealModel(): void {
+		const stop = this.stops[this.modelIndex];
+		if (!this.bodyFocused || !stop || !this.bodyCount) return;
+		if (stop.y < this.scroll.scrollTop) this.scroll.scrollTo(stop.y);
+		else if (stop.y >= this.scroll.scrollTop + this.bodyCount)
+			this.scroll.scrollTo(stop.y - this.bodyCount + 1);
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -91,7 +189,7 @@ export class UsagePanel implements Component {
 			return undefined;
 		if (event.type === "wheel") {
 			this.hoveredModel = undefined;
-			this.scroll.scrollBy(event.wheelDelta ?? 0);
+			this.scrollBy(event.wheelDelta ?? 0);
 			return { handled: true, render: true };
 		}
 		const cell = this.cells.find(
@@ -115,33 +213,28 @@ export class UsagePanel implements Component {
 			return { handled: true, render: true };
 		}
 		if (event.type === "click" && event.button === "left" && cell) {
-			this.hoveredModel = undefined;
-			this.sort = {
-				column: cell.column,
-				descending:
-					this.sort?.column === cell.column ? !this.sort.descending : true,
-			};
-			this.scroll.scrollToStart();
+			this.sortBy(cell.column);
 			this.options.redraw();
 			return { handled: true, render: true };
 		}
-		if (event.type === "click" && event.button === "left") {
-			if (model)
-				this.options.editPrice?.({
-					provider: model.provider,
-					model: model.model,
-					chatApi: model.chatApi,
-				});
+		if (event.type === "click" && event.button === "left" && model) {
+			this.modelIndex = model.stopIndex;
+			this.bodyFocused = true;
+			this.options.editPrice?.(this.stops[this.modelIndex].target);
 		}
 		return { handled: true };
 	}
 
 	render(width: number): string[] {
 		if (width !== this.renderedWidth) this.hoveredModel = undefined;
+		this.layoutDirty = false;
 		this.renderedWidth = width;
 		this.cells = [];
 		this.models = [];
-		if (width < 6) return [" ".repeat(Math.max(0, width))];
+		if (width < 6) {
+			this.stops = [];
+			return [" ".repeat(Math.max(0, width))];
+		}
 		const { source, days, theme, modelOrder } = this.options;
 		const inner = width - 4;
 		const view = buildReport(
@@ -153,14 +246,19 @@ export class UsagePanel implements Component {
 			this.sort,
 			this.hovered,
 			this.hoveredModel,
+			this.bodyFocused ? undefined : columns[this.columnIndex].key,
 		);
 		const maxHeight = Math.max(
 			3,
 			Math.min(Math.floor(this.options.rows() * 0.8), this.options.rows() - 2),
 		);
-		const headers = view.headers.slice(0, Math.max(0, maxHeight - 4));
+		// Keep the chosen column in the header window even on short, narrow screens.
+		const showDivider = maxHeight >= 5;
+		const headerCount = maxHeight === 3 && this.bodyFocused ? 0 : Math.max(1, maxHeight - 4);
+		const headerStart = Math.max(0, view.cells[this.columnIndex].y + 1 - headerCount);
+		const headers = view.headers.slice(headerStart, headerStart + headerCount);
 		const status = maxHeight >= headers.length + 7 ? [view.status] : [];
-		const topCount = 1 + status.length + headers.length + 1;
+		const topCount = 1 + status.length + headers.length + Number(showDivider);
 		const remaining = maxHeight - topCount - 1;
 		const total = remaining >= view.total.length + 3 ? view.total : [];
 		const footer =
@@ -177,6 +275,10 @@ export class UsagePanel implements Component {
 		this.scroll.updateLayout(this.body.length, this.bodyCount, () =>
 			this.options.redraw(),
 		);
+		const firstResults = !this.stops.length && view.stops.length > 0;
+		this.stops = view.stops;
+		if (this.bodyFocused && firstResults) this.selectVisible();
+		this.revealModel();
 		this.models = view.models
 			.filter(
 				(cell) =>
@@ -189,11 +291,11 @@ export class UsagePanel implements Component {
 				y: cell.y - this.scroll.scrollTop + topCount,
 			}));
 		this.cells = view.cells
-			.filter((cell) => cell.y < headers.length)
+			.filter((cell) => cell.y >= headerStart && cell.y < headerStart + headers.length)
 			.map((cell) => ({
 				...cell,
 				x: cell.x + 2,
-				y: cell.y + 1 + status.length,
+				y: cell.y - headerStart + 1 + status.length,
 			}));
 		// Short panels omit the status row. Keep the warning pinned without moving click targets.
 		const title = !status.length && source.state.incomplete && source.error === undefined
@@ -210,9 +312,10 @@ export class UsagePanel implements Component {
 		const rule = box.line(width - 2);
 		const divider = border(box.divider(rule));
 		const bottom = border(box.bottom(rule));
-		const frame = (line: string, right = side) => {
+		const frame = (line: string, right = side, selected = false) => {
 			const text = truncateToWidth(line, inner, "\u2026");
-			return `${side} ${text}${" ".repeat(inner - visibleWidth(text))} ${right}`;
+			const marker = selected ? theme.fg("accent", "❯") : " ";
+			return `${side}${marker}${text}${" ".repeat(inner - visibleWidth(text))} ${right}`;
 		};
 		const visible = this.scroll
 			.render(inner)
@@ -232,13 +335,14 @@ export class UsagePanel implements Component {
 			top,
 			...status.map((line) => frame(line)),
 			...headers.map((line) => frame(line)),
-			divider,
+			...(showDivider ? [divider] : []),
 			...visible.map((line, index) =>
 				frame(
 					line,
 					maxScroll > 0 && index >= thumbTop && index < thumbTop + thumbSize
 						? theme.fg("accent", "\u2503")
 						: undefined,
+					this.bodyFocused && this.stops[this.modelIndex]?.y === this.scroll.scrollTop + index,
 				),
 			),
 			...(total.length ? [divider, ...total.map((line) => frame(line))] : []),

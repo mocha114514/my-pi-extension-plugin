@@ -1,7 +1,38 @@
+import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
 import type { RenderedLeaf } from "../shared/rendered-child-layout.ts";
 
 export interface TurnAnchor extends RenderedLeaf {
 	readonly key: number;
+}
+
+export function isUserTurn(component: Component): boolean {
+	if (!(component instanceof SkillInvocationMessageComponent)) return component instanceof UserMessageComponent;
+	// A paired invocation already has a separate user component.
+	const skill = Reflect.get(component, "skillBlock");
+	return !!skill && !skill.userMessage;
+}
+
+/** Both presentations follow mounted components, never text or session IDs. */
+export class TurnIndex {
+	private readonly keys = new WeakMap<Component, number>();
+	private nextKey = 0;
+
+	collect(leaves: readonly RenderedLeaf[]): TurnAnchor[] {
+		const anchors: TurnAnchor[] = [];
+		for (const leaf of leaves) {
+			const { component } = leaf;
+			if (!isUserTurn(component)) continue;
+
+			let key = this.keys.get(component);
+			if (key === undefined) {
+				key = this.nextKey++;
+				this.keys.set(component, key);
+			}
+			anchors.push({ ...leaf, key });
+		}
+		return anchors;
+	}
 }
 
 /** Columns occupied by the right-side turn rail. Matches the single-cell ─ / ═ markers. */

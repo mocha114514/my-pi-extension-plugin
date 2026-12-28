@@ -6,6 +6,8 @@ import {
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
+	isKeyRelease,
+	isKeyRepeat,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -20,15 +22,18 @@ import {
 import { getLocale, t, type MessageKey } from "../../shared/i18n/index.ts";
 import { type GitFileSource, readGitFileDiff } from "../../shared/git/file-diff.ts";
 import { type GitCommit, type GitHistoryPage, readCommitChanges, readGitHistory } from "../../shared/git/history.ts";
-import { centeredPopup } from "../../shared/editor/border.ts";
-import { claimPopup } from "../../shared/exclusive-popup.ts";
+import { centeredPopup, getMainEditor } from "../../shared/editor/border.ts";
+import { claimPopup, popupPress } from "../../shared/exclusive-popup.ts";
+import { showShortcutHints } from "../../shared/interaction/hints.ts";
+import { readPanelNavigation } from "../../shared/interaction/navigation.ts";
 import { hitsPopupClose, panelFrame as box, popupBorder, popupCloseStart } from "../../shared/panel-frame.ts";
 import { showGitCodePreview } from "./code-preview.ts";
 import { captureDraft } from "./draft.ts";
 import { HistorySearch } from "./history-search.ts";
-import { commitLabel, wrapPath } from "./preview-format.ts";
+import { BrowserCursor, sameItem, type PreviewRow, type PreviewSection } from "./navigation.ts";
+import { commitLabel, previewHint, wrapPath } from "./preview-format.ts";
 
-type PreviewTheme = Pick<Theme, "fg">;
+type PreviewTheme = Pick<Theme, "fg"> & Partial<Pick<Theme, "bg">>;
 
 const CATEGORY_LABELS = {
 	modified: "gitPreview.modified",
@@ -41,16 +46,6 @@ const CATEGORY_LABELS = {
 	conflicted: "gitPreview.conflicted",
 } as const satisfies Record<GitChangeCategory, MessageKey>;
 
-interface PreviewSection {
-	id: string;
-	source: GitFileSource;
-	expanded: boolean;
-	categories: Set<GitChangeCategory>;
-	files?: GitChangeFile[];
-	loading?: boolean;
-	failed?: boolean;
-}
-
 const HISTORY_PAGE_SIZE = 10;
 
 interface History {
@@ -60,18 +55,6 @@ interface History {
 	hasMore: boolean;
 	failed: boolean;
 	pending?: AbortController;
-}
-
-interface PreviewRow {
-	key: string;
-	text: string;
-	section?: PreviewSection;
-	category?: GitChangeCategory;
-	file?: GitChangeFile;
-	history?: boolean;
-	/** Content-relative hit range: statistics are not part of the file link. */
-	pathStart?: number;
-	pathEnd?: number;
 }
 
 interface ReviewGroup {
@@ -88,6 +71,10 @@ export interface GitPreviewPanelOptions {
 	maxHeight: () => number;
 	requestRender: () => void;
 	onClose: () => void;
+	onRefresh?: () => void;
+	showHints?: () => boolean;
+	isActive?: () => boolean;
+	press?: () => () => boolean;
 	onOpen: (file: GitChangeFile, source: GitFileSource, review: ReviewGroup) => Promise<void>;
 	loadHistory: (options: {
 		anchor?: string;
@@ -101,6 +88,9 @@ export interface GitPreviewPanelOptions {
 /** Rendering and hit-testing share the same wrapped rows, including after scrolling. */
 export class GitPreviewPanel implements Component {
 	private readonly options: GitPreviewPanelOptions;
+	private readonly cursor = new BrowserCursor();
+	private validPress?: () => boolean;
+	private rootState: "loading" | "failed" | "ready" = "ready";
 	private readonly workspace: PreviewSection = {
 		id: "workspace",
 		source: { kind: "workspace" },
@@ -127,8 +117,31 @@ export class GitPreviewPanel implements Component {
 		this.options = options;
 	}
 
+	get acceptsShortcut(): boolean {
+		return !this.disposed && !this.search;
+	}
+
 	start(): void {
-		void this.loadMore();
+		this.rootState = "ready";
+		void this.loadMore(true);
+	}
+
+	/** A manual refresh starts a new snapshot, not a page of the old HEAD. */
+	reset(): void {
+		this.history.pending?.abort();
+		this.history = { commits: [], hasMore: true, failed: false };
+		this.rootState = "loading";
+		this.workspace.files = undefined;
+		this.workspace.failed = false;
+		this.workspace.expanded = true;
+		this.cursor.key = "workspace:header:0";
+		this.reviewTarget = undefined;
+		this.scrollAnchor = undefined;
+		this.initialPosition = true;
+		this.notice = undefined;
+		this.validPress = undefined;
+		this.invalidate();
+		this.options.requestRender();
 	}
 
 	dispose(): void {
@@ -144,6 +157,10 @@ export class GitPreviewPanel implements Component {
 	}
 
 	setFailed(): void {
+		if (this.rootState === "loading") {
+			this.rootState = "failed";
+			this.history.failed = true;
+		}
 		this.workspace.failed = true;
 		this.invalidate();
 	}
@@ -186,13 +203,21 @@ export class GitPreviewPanel implements Component {
 		this.revealReviewedFile(rows);
 		const top = this.top();
 		if (height === 1) return [top];
-		const visible = rows.slice(this.scrollOffset, this.scrollOffset + this.viewport).map(row => row.text);
-		while (visible.length < this.viewport) visible.push("");
-		return [top, ...visible.map(line => this.frameRow(line)), this.bottom(rows.length)];
+		const index = this.cursor.locate(rows);
+		if (this.viewport > 0) {
+			if (index < this.scrollOffset) this.scrollOffset = index;
+			else if (index >= this.scrollOffset + this.viewport) this.scrollOffset = index - this.viewport + 1;
+		}
+		const visible = rows.slice(this.scrollOffset, this.scrollOffset + this.viewport)
+			.map(row => this.frameRow(row.text, sameItem(row, rows[index])));
+		while (visible.length < this.viewport) visible.push(this.frameRow(""));
+		return [top, ...visible, this.bottom(rows.length)];
 	}
 
 	handleInput(data: string): void {
+		if (this.disposed || this.options.isActive?.() === false || isKeyRelease(data)) return;
 		if (this.search) {
+			// The picker owns printable keys (including r and /), paste and caret motion.
 			if (matchesKey(data, "escape")) this.finishSearch(false);
 			else if (matchesKey(data, "enter") || data === "\n") this.finishSearch(true);
 			else if (matchesKey(data, "pageUp")) void this.loadMore();
@@ -200,30 +225,51 @@ export class GitPreviewPanel implements Component {
 			this.options.requestRender();
 			return;
 		}
-		if (matchesKey(data, "/")) {
+		if (data.includes("\x1b[200~")) return;
+		const key = readPanelNavigation(data);
+		if (key === "cancel") return this.options.onClose();
+		if (!key && !isKeyRepeat(data) && matchesKey(data, "r")) return this.options.onRefresh?.();
+		if (!key && !isKeyRepeat(data) && matchesKey(data, "/")) {
 			this.rememberPosition();
 			this.search = { view: new HistorySearch(this.history.commits) };
 			this.options.requestRender();
 			return;
 		}
-		if (matchesKey(data, "escape")) {
-			this.options.onClose();
-			return;
+		if (!key) return;
+		const rows = this.body();
+		this.applyScrollAnchor(rows);
+		this.revealReviewedFile(rows);
+		this.initialPosition = false;
+		const row = rows[this.cursor.locate(rows)];
+		if (key === "confirm") {
+			this.activate(row);
+		} else if (key === "left" || key === "right") {
+			if (!row.section) return;
+			const expanded = row.category ? row.section.categories.has(row.category) : row.section.expanded;
+			if (key === "left" && (row.file || !expanded)) this.cursor.parent(row);
+			else if (!row.file && expanded !== (key === "right")) this.activate(row);
+		} else {
+			this.cursor.move(key, rows, this.viewport);
+			if (key === "pageUp" || key === "pageDown") {
+				this.scrollOffset += (key === "pageUp" ? -1 : 1) * Math.max(1, this.viewport - 1);
+				this.clampScroll(rows.length);
+			}
+			this.scrollOffset = this.cursor.follow(rows, this.scrollOffset, this.viewport);
+			// Home retains the original scroll-to-top history gesture. Arrow
+			// navigation can instead select the pager and activate it with Enter.
+			if (key === "home" || (key === "pageUp" && !this.scrollOffset)) void this.loadMore();
 		}
-		const page = Math.max(1, this.viewport - 1);
-		let delta: number;
-		if (matchesKey(data, "up")) delta = -1;
-		else if (matchesKey(data, "down")) delta = 1;
-		else if (matchesKey(data, "pageUp")) delta = -page;
-		else if (matchesKey(data, "pageDown")) delta = page;
-		else if (matchesKey(data, "home")) delta = -this.body().length;
-		else if (matchesKey(data, "end")) delta = this.body().length;
-		else return;
-		this.scroll(delta);
 		this.options.requestRender();
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.disposed || this.options.isActive?.() === false) return { handled: true };
+		if (event.type === "press") this.validPress = this.options.press?.();
+		if (event.type === "click" && this.options.press) {
+			const valid = this.validPress;
+			this.validPress = undefined;
+			if (!valid?.()) return { handled: true };
+		}
 		const closeButton = hitsPopupClose(this.width, event);
 		if (this.search && (!closeButton || event.type === "wheel")) {
 			if (this.search.view.mouse(event)) void this.loadMore();
@@ -246,28 +292,28 @@ export class GitPreviewPanel implements Component {
 		const inBody = event.y > 0 && event.y <= this.viewport && event.x > 0 && event.x < this.width - 1;
 		if (!inBody) return { handled: true };
 		const row = this.body()[this.scrollOffset + event.y - 1];
-		if (row?.history) {
-			if (clicks === 1) void this.loadMore();
-			return { handled: true, render: true };
-		}
-		if (row?.section && !row.category && !row.file) {
-			if (clicks === 2) this.toggle(row.section);
-			return { handled: true, render: clicks === 2 };
-		}
-		if (row?.section && row.category && !row.file && clicks === 1) {
-			const expanded = row.section.categories;
-			if (expanded.has(row.category)) expanded.delete(row.category);
-			else expanded.add(row.category);
+		if (!row || !(row.history || row.section)) return { handled: true };
+		const contentX = event.x - 2;
+		if (row.file && (contentX < row.pathStart! || contentX >= row.pathEnd!)) return { handled: true };
+		this.cursor.key = row.key;
+		if (clicks === (row.section && !row.category ? 2 : 1)) this.activate(row);
+		return { handled: true, render: true };
+	}
+
+	private activate(row: PreviewRow): void {
+		const { section, category, file } = row;
+		if (row.history) {
+			void this.loadMore();
+		} else if (section && !category) {
+			this.toggle(section);
+		} else if (section && category && file) {
+			void this.open(section, category, file);
+		} else if (section && category) {
+			if (section.categories.has(category)) section.categories.delete(category);
+			else section.categories.add(category);
 			this.notice = undefined;
 			this.invalidate();
-			return { handled: true, render: true };
 		}
-		const contentX = event.x - 2;
-		if (clicks === 1 && row?.file && row.section && row.category &&
-			contentX >= row.pathStart! && contentX < row.pathEnd!) {
-			void this.open(row.section, row.category, row.file);
-		}
-		return { handled: true };
 	}
 
 	private applyScrollAnchor(rows: PreviewRow[]): void {
@@ -287,6 +333,7 @@ export class GitPreviewPanel implements Component {
 		this.scrollAnchor = undefined;
 		this.scrollOffset += delta;
 		this.clampScroll(this.body().length);
+		this.cursor.align(this.body(), this.scrollOffset, this.viewport);
 		if (delta < 0 && this.scrollOffset === 0) void this.loadMore();
 	}
 
@@ -312,17 +359,22 @@ export class GitPreviewPanel implements Component {
 		this.reviewTarget = undefined;
 		this.initialPosition = false;
 		this.notice = undefined;
-		this.scrollAnchor = { key: `${target.id}:header:0`, offset: 0 };
+		this.cursor.key = `${target.id}:header:0`;
+		this.scrollAnchor = { key: this.cursor.key, offset: 0 };
 		this.invalidate();
 		if (!target.expanded) this.toggle(target);
 	}
 
-	private async loadMore(): Promise<void> {
+	private async loadMore(initial = false): Promise<void> {
 		let history = this.search?.pages ?? this.history;
-		if (this.disposed || history.pending || !history.hasMore) return;
+		if (this.disposed || this.rootState === "loading" || history.pending || !history.hasMore) return;
+		if (this.rootState === "failed") {
+			if (!this.search) this.options.onRefresh?.();
+			return;
+		}
 		// Fork lazily, never while the initial list page is still arriving.
 		// Esc can discard a search without reconstructing scroll or expansion state.
-		if (this.search && !this.search.pages) {
+		if (!initial && this.search && !this.search.pages) {
 			history = { ...history, commits: history.commits.slice() };
 			this.search.pages = history;
 		}
@@ -388,16 +440,18 @@ export class GitPreviewPanel implements Component {
 		section.failed = false;
 		this.invalidate();
 		this.options.requestRender();
+		// A refresh can retire this section while the panel remains mounted.
+		const current = () => !this.disposed && this.history.commits.includes(section);
 		try {
 			const files = await this.options.loadCommit(section.source.commit);
-			if (this.disposed) return;
+			if (!current()) return;
 			this.rememberPosition();
 			section.files = files;
 		} catch {
-			if (this.disposed) return;
+			if (!current()) return;
 			section.failed = true;
 		} finally {
-			if (!this.disposed) {
+			if (current()) {
 				section.loading = false;
 				this.invalidate();
 				this.options.requestRender();
@@ -441,11 +495,8 @@ export class GitPreviewPanel implements Component {
 			row.section === target.section && row.category === target.category && row.file === target.file;
 		const first = rows.findIndex(matches);
 		if (first < 0) return;
-		// Fit the wrapped path if possible, prioritizing its start on very small screens.
-		let end = first + 1;
-		while (end < rows.length && end - first < this.viewport && matches(rows[end])) end++;
-		if (first < this.scrollOffset) this.scrollOffset = first;
-		else if (end > this.scrollOffset + this.viewport) this.scrollOffset = end - this.viewport;
+		this.cursor.key = rows[first].key;
+		this.scrollOffset = this.cursor.follow(rows, this.scrollOffset, this.viewport);
 	}
 
 	private clampScroll(total: number): void {
@@ -459,7 +510,7 @@ export class GitPreviewPanel implements Component {
 		if (this.bodyCache?.width === width && this.bodyCache.theme === theme && this.bodyCache.locale === locale) {
 			return this.bodyCache.rows;
 		}
-		const key = this.history.pending
+		const key = this.rootState === "loading" || this.history.pending
 			? "gitPreview.historyLoading"
 			: this.history.failed ? "gitPreview.historyFailed"
 				: this.history.hasMore ? "gitPreview.historyMore" : "gitPreview.historyEnd";
@@ -572,13 +623,16 @@ export class GitPreviewPanel implements Component {
 		return rows;
 	}
 
-	private frameRow(text: string): string {
+	private frameRow(text: string, selected = false): string {
 		const theme = this.options.theme();
 		const inner = Math.max(0, this.width - 2);
 		const padding = Math.min(1, Math.floor(inner / 2));
 		const fitted = truncateToWidth(text, Math.max(0, inner - padding * 2), "");
-		return theme.fg(box.color, box.side) + " ".repeat(padding) + fitted +
-			" ".repeat(Math.max(0, inner - padding - visibleWidth(fitted))) + theme.fg(box.color, box.side);
+		const content = " ".repeat(padding) + fitted + " ".repeat(Math.max(0, inner - padding - visibleWidth(fitted)));
+		const side = theme.fg(box.color, box.side);
+		if (!selected) return side + content + side;
+		if (!theme.bg) return theme.fg("accent", "›") + content + side;
+		return side + theme.bg("selectedBg", content) + side;
 	}
 
 	private top(): string {
@@ -593,12 +647,12 @@ export class GitPreviewPanel implements Component {
 		const position = total !== undefined && (total > this.viewport || this.scrollOffset > 0)
 			? ` ${this.scrollOffset + 1}–${Math.min(total, this.scrollOffset + this.viewport)}/${total}`
 			: "";
-		const hint = this.search
-			? ` ${this.search.view.footer()} `
-			: ` ${this.notice ?? t("gitPreview.hint")}${position} `;
-		return popupBorder(theme, this.width, "bottom", hint, {
-			color: !this.search && this.notice ? "warning" : box.labelColor,
-		});
+		if (this.search) return popupBorder(theme, this.width, "bottom", ` ${this.search.view.footer()} `);
+		if (this.notice) return popupBorder(theme, this.width, "bottom", ` ${this.notice}${position} `, { color: "warning" });
+		const hint = this.options.showHints?.()
+			? previewHint(this.width, t("gitPreview.keyHint"), position, t("gitPreview.keyHintShort"))
+			: previewHint(this.width, t("gitPreview.hint"), position);
+		return popupBorder(theme, this.width, "bottom", hint);
 	}
 }
 
@@ -612,13 +666,16 @@ const defaultReaders = {
 export function showGitPreview(options: {
 	tui: TUI;
 	theme: () => Pick<Theme, "fg" | "bg" | "getBgAnsi">;
-	root: string;
+	/** A double click already has a verified root. F6 starts in the loading view. */
+	root?: string;
+	requestRoot?: (ready: (root: string | null) => void) => void;
+	onMount?: (panel: GitPreviewPanel) => void;
 	onClose: () => void;
 	readers?: typeof defaultReaders;
 }): () => void {
-	const { tui, root, readers = defaultReaders } = options;
-	const controller = new AbortController();
-	const { signal } = controller;
+	const { tui, readers = defaultReaders } = options;
+	let root = options.root;
+	let controller = new AbortController();
 	let closed = false;
 	let handle: OverlayHandle | undefined;
 	let closeFile: (() => void) | undefined;
@@ -628,6 +685,12 @@ export function showGitPreview(options: {
 		panel.dispose();
 		controller.abort();
 		closeFile?.();
+		// Pi may have swapped editors while this visit was open. Never
+		// redirect a selector or approval that now owns the focus.
+		if (handle?.isFocused?.()) {
+			const target = getMainEditor(tui);
+			if (editor || target) handle.unfocus({ target: target ?? null });
+		}
 		handle?.hide();
 		visit.release();
 		options.onClose();
@@ -638,11 +701,15 @@ export function showGitPreview(options: {
 		maxHeight: () => layout.maxHeight,
 		requestRender: () => { if (!closed) tui.requestRender(); },
 		onClose: close,
-		loadHistory: page => readers.history(root, page),
-		loadCommit: commit => readers.commit(root, commit, signal),
+		onRefresh: refresh,
+		showHints: () => showShortcutHints(tui),
+		isActive: () => !closed && !!handle?.isFocused() && !closeFile,
+		press: () => popupPress(tui),
+		// The panel only starts reads after load() has published a verified root.
+		loadHistory: page => readers.history(root!, page),
+		loadCommit: commit => readers.commit(root!, commit, controller.signal),
 		onOpen: async (file, source, review) => {
-			if (closed) return;
-			closeFile?.();
+			if (closed || !root || closeFile) return;
 			closeFile = showGitCodePreview({
 				tui,
 				parent: visit,
@@ -652,8 +719,9 @@ export function showGitPreview(options: {
 				source,
 				group: review.files,
 				readDiff: readers.diff,
+				canReference: () => !!append && editor === getMainEditor(tui),
 				onReference: reference => {
-					if (!closed && append?.(reference)) close();
+					if (!closed && editor === getMainEditor(tui) && append?.(reference)) close();
 				},
 				onClose: current => {
 					closeFile = undefined;
@@ -665,17 +733,46 @@ export function showGitPreview(options: {
 	// A focused peer may own a draft of its own. Close it before capturing
 	// the main editor, and keep nested file views in this same visit.
 	const visit = claimPopup(tui, panel, close);
-	const append = captureDraft(tui);
-	handle = tui.showOverlay(panel, layout);
-	panel.start();
-	void readers.workspace(root, signal).then(files => {
-		if (closed) return;
-		panel.setFiles(files);
-		tui.requestRender();
-	}).catch(() => {
-		if (closed) return;
-		panel.setFailed();
-		tui.requestRender();
-	});
+	const editor = getMainEditor(tui);
+	const append = editor?.focused ? captureDraft(tui) : undefined;
+	try {
+		handle = tui.showOverlay(panel, layout);
+		options.onMount?.(panel);
+		if (root) load(root, controller.signal);
+		else refresh();
+	} catch (error) {
+		close();
+		throw error;
+	}
 	return close;
+
+	function refresh(): void {
+		controller.abort();
+		controller = new AbortController();
+		const { signal } = controller;
+		panel.reset();
+		root = undefined;
+		if (options.requestRoot) options.requestRoot(next => load(next, signal));
+		else load(options.root ?? null, signal);
+	}
+
+	function load(next: string | null, signal: AbortSignal): void {
+		if (signal.aborted) return;
+		if (!next) {
+			panel.setFailed();
+			tui.requestRender();
+			return;
+		}
+		root = next;
+		panel.start();
+		void readers.workspace(next, signal).then(files => {
+			if (signal.aborted) return;
+			panel.setFiles(files);
+			tui.requestRender();
+		}).catch(() => {
+			if (signal.aborted) return;
+			panel.setFailed();
+			tui.requestRender();
+		});
+	}
 }

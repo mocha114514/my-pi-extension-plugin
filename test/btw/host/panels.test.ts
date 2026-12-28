@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { BtwHost, card, f6, screen, transport } from "./fixture.ts";
+import { BtwHost, card, f2, screen, transport } from "./fixture.ts";
 
 function fixture(t: TestContext, first = false, locale = "en") {
 	const h = screen(t, undefined, locale);
@@ -19,13 +19,13 @@ for (const first of [true, false]) {
 		const h = fixture(t, first);
 		function assertBtwColor(color: "muted" | "accent") {
 			const { y } = h.point("── btw");
-			const border = h.renderer.getScreenLines()[y];
+			const border = h.rawLines()[y];
 			assert.ok(border.includes(h.ctx.ui.theme.fg(color, "btw")), `Expected ${color} BTW label`);
 		}
 		h.add(card("one"));
 		assert.match(await h.settle(), /─ btw ── ask 1 ── list ──/);
 		assertBtwColor("muted");
-		h.input(f6, ..."east", "\x1b[D");
+		h.input(f2, ..."east", "\x1b[D");
 		assert.match(h.frame(), /east/);
 		h.button("btw");
 		const open = await h.settle();
@@ -69,7 +69,7 @@ for (const first of [true, false]) {
 		assert.equal(h.tui.hasOverlay(), false, "closing List must not restore Ask or BTW");
 		assert.ok(h.editor.focused);
 		assert.deepEqual(h.answers, []);
-		h.input(f6, "X", "\r");
+		h.input(f2, "X", "\r");
 		assert.deepEqual(h.answers, [["one", "easXt"]]);
 		assert.match(h.frame(), /Question two/);
 		h.button("btw");
@@ -118,7 +118,7 @@ test("BTW host: a new batch behind BTW updates the counter but never auto-opens 
 	assert.ok(h.editor.focused);
 	assert.equal(h.host.state.draft, "d");
 	h.button("btw");
-	h.input(f6, "a");
+	h.input(f2, "a");
 	assert.match(h.frame(), /Question first/);
 	assert.equal(h.host.state.open, false);
 	assert.deepEqual(h.answers, []);
@@ -130,7 +130,7 @@ test("BTW host: a scrolled Ask draft stays at the reading position through both 
 	h.add(card("long"));
 	await h.settle();
 	const draft = Array.from({ length: 240 }, (_, i) => "part-" + String(i).padStart(3, "0")).join(" ");
-	h.input(f6, "\x1b[200~" + draft + "\x1b[201~");
+	h.input(f2, "\x1b[200~" + draft + "\x1b[201~");
 	assert.match(h.frame(), /part-239/);
 	h.wheel("part-239", false);
 	const before = h.frame().match(/part-\d{3}/g);
@@ -141,7 +141,7 @@ test("BTW host: a scrolled Ask draft stays at the reading position through both 
 	h.button("ask");
 	assert.deepEqual(h.frame().match(/part-\d{3}/g), before);
 	assert.deepEqual(h.answers, []);
-	h.input(f6, "\r");
+	h.input(f2, "\r");
 	assert.deepEqual(h.answers, [["long", draft]]);
 });
 

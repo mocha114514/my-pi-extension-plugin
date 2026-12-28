@@ -36,10 +36,28 @@ export class NavigationPanel implements Component {
 	private height = 0;
 	private band = navigationBand(0);
 	private active = -1;
+	private selected?: number;
+	private targetRow?: number;
+	private hasFocus = false;
 	private start = 0;
 	private hovered: number | undefined;
 	private entries: readonly NavigationMarker[] = [];
 	private markers = new Map<number, NavigationMarker>();
+
+	readonly capturesViewportInput = true;
+	handleInput?: (data: string) => void;
+	onRetiredFocus?: () => void;
+
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		// A modal opened above the inline rail may restore its old focus after
+		// this visit ended. Let Pi finish the focus change before redirecting.
+		if (value && !this.handleInput && this.onRetiredFocus) queueMicrotask(this.onRetiredFocus);
+	}
 
 	constructor(actions: PanelActions) {
 		this.actions = actions;
@@ -49,8 +67,15 @@ export class NavigationPanel implements Component {
 		return this.band;
 	}
 
-	update(anchors: readonly TurnAnchor[], active: number, height: number): boolean {
-		if (height === this.height && active === this.active && sameAnchors(this.anchors, anchors)) {
+	markerRow(index: number): number | undefined {
+		for (const [row, value] of this.markers) if (value === index) return row + this.band.top;
+	}
+
+	update(anchors: readonly TurnAnchor[], active: number, height: number, selected?: number, targetRow?: number): boolean {
+		const moved = selected !== this.selected || targetRow !== this.targetRow;
+		this.selected = selected;
+		this.targetRow = targetRow;
+		if (!moved && height === this.height && active === this.active && sameAnchors(this.anchors, anchors)) {
 			// Changed reply text can leave every anchor in place. Retain the new
 			// index so subsequent scroll frames compare by identity, not by value.
 			this.anchors = anchors;
@@ -63,7 +88,7 @@ export class NavigationPanel implements Component {
 		this.active = active;
 		this.height = Math.max(0, height);
 		const capacity = Math.max(0, this.band.height - 2);
-		const activeRow = this.entries.indexOf(active);
+		const activeRow = this.entries.indexOf(selected ?? active);
 		this.start = Math.max(0, Math.min(activeRow - Math.floor(capacity / 2), this.entries.length - capacity));
 		this.markers = markerRows(this.entries, this.band.height, this.start);
 		this.leave();
@@ -82,8 +107,9 @@ export class NavigationPanel implements Component {
 	render(width: number): string[] {
 		const theme = this.actions.theme();
 		return Array.from({ length: this.height }, (_, screenRow) => {
+			const target = screenRow === this.targetRow && width > 0;
 			const row = screenRow - this.band.top;
-			if (row < 0 || row >= this.band.height) return " ".repeat(width);
+			if (row < 0 || row >= this.band.height) return target ? theme.fg("accent", "◀") : " ".repeat(width);
 			const marker = this.markers.get(row);
 			const index = typeof marker === "number" ? marker : undefined;
 			let glyph = "";
@@ -97,16 +123,17 @@ export class NavigationPanel implements Component {
 			} else if (typeof marker === "string") {
 				glyph = marker;
 			} else if (index !== undefined) {
-				glyph = index === this.active ? "\u2550" : "\u2500";
+				glyph = index === (this.selected ?? this.active) ? "\u2550" : "\u2500";
 				enabled = true;
 			}
+			if (target && !glyph) glyph = "◀";
 			glyph = truncateToWidth(glyph, width, "");
 			const pad = " ".repeat(Math.max(0, width - visibleWidth(glyph)));
 			if (!glyph) return pad;
 			const painted =
-				this.hovered === row && enabled
+				target || (this.hovered === row && enabled) || (index !== undefined && index === this.selected)
 					? theme.bg("selectedBg", theme.fg("accent", glyph))
-					: theme.fg(index === this.active && index !== undefined ? "accent" : enabled ? "muted" : "dim", glyph);
+					: theme.fg(index === (this.selected ?? this.active) && index !== undefined ? "accent" : enabled ? "muted" : "dim", glyph);
 			return pad + painted;
 		});
 	}
@@ -160,6 +187,13 @@ export class NavigationPanel implements Component {
 	}
 }
 
+export interface PreviewScroll {
+	top: number;
+	limit: number;
+	page: number;
+	focused: boolean;
+}
+
 export class PromptPreview implements Component {
 	private readonly text: string;
 	private readonly current: () => boolean;
@@ -170,10 +204,11 @@ export class PromptPreview implements Component {
 
 	constructor(
 		content: PreviewContent,
-		index: number,
+		index: number | string,
 		maxHeight: number,
 		theme: () => NavigatorTheme,
 		private readonly dismiss: () => void,
+		private readonly scroll?: PreviewScroll,
 	) {
 		this.current = content.current;
 		this.text = stripTerminalSequences(content.text)
@@ -182,7 +217,7 @@ export class PromptPreview implements Component {
 			.split("\n")
 			.map(replaceControlCharacters)
 			.join("\n");
-		this.label = ` ${index + 1} `;
+		this.label = ` ${typeof index === "number" ? index + 1 : index} `;
 		this.maxHeight = Math.max(3, maxHeight);
 		this.theme = theme;
 	}
@@ -202,20 +237,30 @@ export class PromptPreview implements Component {
 		const theme = this.theme();
 		const inner = width - 4;
 		// Sizing and every streaming frame share this immutable display snapshot.
-		// Retain just the visible rows, not another copy of the transcript layout.
+		// Only a keyboard preview needs rows past the first page.
 		if (this.wrapped?.width !== inner) {
 			const body = wrapTextWithAnsi(this.text, Math.max(1, inner));
 			const limit = this.maxHeight - 2;
-			const lines = body.slice(0, limit);
-			if (body.length > limit) lines[limit - 1] = truncateToWidth(lines[limit - 1] + "...", inner, "...");
+			const lines = this.scroll ? body : body.slice(0, limit);
+			if (!this.scroll && body.length > limit) lines[limit - 1] = truncateToWidth(lines[limit - 1] + "...", inner, "...");
 			this.wrapped = { width: inner, lines };
 		}
-		const label = truncateToWidth(this.label, width - 2, "");
-		const border = (text: string) => theme.fg(box.color, text);
+		let lines = this.wrapped.lines;
+		let labelText = this.label;
+		const scroll = this.scroll;
+		if (scroll) {
+			scroll.page = this.maxHeight - 2;
+			scroll.limit = Math.max(0, lines.length - scroll.page);
+			scroll.top = Math.max(0, Math.min(scroll.top, scroll.limit));
+			lines = lines.slice(scroll.top, scroll.top + scroll.page);
+			if (scroll.limit) labelText += (scroll.top ? "↑" : "") + (scroll.top < scroll.limit ? "↓" : "");
+		}
+		const label = truncateToWidth(labelText, width - 2, "");
+		const border = (text: string) => theme.fg(scroll?.focused ? "accent" : box.color, text);
 		const fill = box.line(Math.max(0, width - 2 - visibleWidth(label)));
 		return [
 			border(box.top(label + fill)),
-			...this.wrapped.lines.map((line) => {
+			...lines.map((line) => {
 				const text = truncateToWidth(line, inner, "");
 				return (
 					border(box.side + " ") +

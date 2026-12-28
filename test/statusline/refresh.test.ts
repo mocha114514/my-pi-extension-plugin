@@ -39,6 +39,7 @@ async function setup(t: TestContext) {
 	const ctx = {
 		cwd: "/fixture/nested",
 		ui: {
+			onTerminalInput: () => () => {},
 			setFooter(factory: (target: object, theme: object, provider: object) => Footer) {
 				footer = factory(tui, {}, data);
 			},
@@ -75,6 +76,7 @@ async function setup(t: TestContext) {
 		resolveRoot,
 		readStatus,
 	}, ({ root, onClose }) => {
+		assert.ok(root, "double-clicks wait for a verified root");
 		opened.push(root);
 		close = onClose;
 		return hide;

@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Script } from "node:vm";
-import type { ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ShortcutHintMode } from "../../mpep/shared/interaction/hints.ts";
 import { resolve } from "import-meta-resolve";
 import { createJiti } from "jiti";
 
@@ -15,6 +16,7 @@ const sdk = await import("@earendil-works/pi-coding-agent");
 const ai = await import("@earendil-works/pi-ai");
 const i18n = await import("../../mpep/shared/i18n/index.ts");
 const panel = await import("../../mpep/manager/panel.ts");
+const hints = await import("../../mpep/shared/interaction/hints.ts");
 const { t: translate } = i18n;
 const entry = resolve("@earendil-works/pi-coding-agent", import.meta.url);
 const { loadExtensionFromFactory } = await import(new URL("./core/extensions/loader.js", entry).href);
@@ -27,8 +29,16 @@ const script = new Script(`(function (exports, require) {${code}\n})`);
 const privateDetail = "/synthetic/private/plugins.json: secret configuration fragment";
 
 function manager() {
-	const store = { enabled: true, fail: "", writes: 0 };
+	const store = { enabled: true, fail: "", writes: 0, hintMode: "auto" as ShortcutHintMode, hintReads: 0 };
 	const preferences = {
+		readShortcutHintMode() {
+			store.hintReads++;
+			return store.hintMode;
+		},
+		writeShortcutHintMode(mode: ShortcutHintMode) {
+			if (store.fail === "write") throw new Error(privateDetail);
+			store.hintMode = mode;
+		},
 		loadRegistry() {
 			if (store.fail === "read") throw new SyntaxError(privateDetail);
 			return [{ id: "tps", name: "fixture", desc: "fixture", enabled: store.enabled }];
@@ -45,12 +55,94 @@ function manager() {
 		if (id === "./preferences.ts") return preferences;
 		if (id === "./panel.ts") return panel;
 		if (id === "../shared/i18n/index.ts") return i18n;
+		if (id === "../shared/interaction/hints.ts") return hints;
 		assert.fail(`Unexpected manager import: ${id}`);
 	});
 	return { store, factory: exports.default };
 }
 
 type Mode = "rpc" | "print" | "json" | "tui";
+
+test("manager restores TUI hints and publishes only saved keyboard and mouse choices without a reload", async t => {
+	const previous = hints.getShortcutHintMode();
+	t.after(() => hints.setShortcutHintMode(previous));
+	const { store, factory } = manager();
+	let start!: (event: object, ctx: { mode: Mode; hasUI: boolean }) => void;
+	let run!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+	factory({
+		on(event: string, listener: typeof start) {
+			if (event === "session_start") start = listener;
+		},
+		registerCommand(_name: string, command: { handler: typeof run }) { run = command.handler; },
+	} as unknown as ExtensionAPI);
+
+	store.hintMode = "never";
+	start({}, { mode: "rpc", hasUI: true });
+	start({}, { mode: "tui", hasUI: false });
+	assert.equal(store.hintReads, 0);
+	start({}, { mode: "tui", hasUI: true });
+	assert.equal(hints.getShortcutHintMode(), "never");
+
+	const renders: ShortcutHintMode[] = [];
+	const notices: [string, string][] = [];
+	const tui = {
+		mode: "regular", terminal: { rows: 20 },
+		requestRender: () => renders.push(hints.getShortcutHintMode()),
+	};
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+	const keys = { matches: (data: string, action: string) => data === action };
+	let active!: InstanceType<typeof panel.ManagerPanel>;
+	type BuildPanel = (host: typeof tui, colors: typeof theme, bindings: typeof keys, done: () => void) => typeof active;
+	const ui = {
+		custom: (build: BuildPanel) => new Promise<void>(done => { active = build(tui, theme, keys, done); }),
+		notify: (text: string, level: string) => notices.push([level, text]),
+	};
+	const pending = run("", { mode: "tui", hasUI: true, ui } as unknown as ExtensionCommandContext);
+	const view = () => active.render(90).join("\n");
+	const visible = () => view().includes(translate("manager.navigationHint"));
+	const click = (label: string) => {
+		const y = active.render(90).findIndex(line => line.includes(label));
+		assert.ok(y >= 0, label);
+		active.handleMouse({
+			type: "click", button: "left", x: 3, y, screenX: 3, screenY: y,
+			width: 90, height: 20, shift: false, alt: false, ctrl: false,
+		});
+	};
+
+	assert.equal(visible(), false);
+	for (const key of ["tui.altScreen.bottom", "j", "j", "j", "tui.select.confirm"]) active.handleInput(key);
+	assert.ok(view().includes(`[✓] ${translate("manager.hints.never")}`));
+	active.handleInput("k");
+	active.handleInput("k");
+	assert.equal(store.hintMode, "never");
+	active.handleInput(" ");
+	assert.equal(store.hintMode, "auto");
+	assert.equal(visible(), true);
+	tui.mode = "fullscreen";
+	assert.equal(visible(), false);
+
+	click(translate("manager.shortcutHints", { mode: translate("manager.hints.auto") }));
+	click(`[ ] ${translate("manager.hints.always")}`);
+	assert.equal(store.hintMode, "always");
+	assert.equal(visible(), true);
+	store.fail = "write";
+	const current = translate("manager.shortcutHints", { mode: translate("manager.hints.always") });
+	click(current);
+	click(`[ ] ${translate("manager.hints.never")}`);
+	assert.equal(store.hintMode, "always");
+	assert.ok(view().includes(current));
+	assert.equal(visible(), true);
+	assert.deepEqual(renders, ["auto", "always"]);
+	assert.equal(store.hintReads, 1);
+	assert.equal(store.writes, 0);
+	active.handleInput("tui.select.cancel");
+	await pending;
+	assert.deepEqual(notices, [["error", translate("manager.saveFailed", { error: privateDetail })]]);
+
+	store.hintMode = "auto";
+	start({ reason: "resume" }, { mode: "tui", hasUI: true });
+	assert.equal(hints.getShortcutHintMode(), "auto");
+});
 
 async function host(t: TestContext, mode: Mode) {
 	const { store, factory } = manager();

@@ -73,20 +73,21 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 
 	// Provenance belongs to this synchronous render, never the URL or the
 	// cached tokens. Nested Markdown components get independent scopes.
-	let painting: { owner: MarkdownInternals; labels: Map<string, string> } | undefined;
+	type Generated = { name?: string; positionedPath?: string };
+	let painting: { owner: MarkdownInternals; labels: Map<string, Generated> } | undefined;
 	const unwrapRender = wrapMethod<MarkdownInternals, [number], string[]>(
 		Markdown.prototype,
 		"render",
 		function (next, width) {
 			const previous = painting;
-			const labels = new Map<string, string>();
+			const labels = new Map<string, Generated>();
 			let padding: string | undefined;
 			painting = { owner: this, labels };
 			try {
-				return withLabelWriter((link, name) => {
+				return withLabelWriter((link, name, positionedPath) => {
 					padding ??= destinationPadding(this.text);
 					const raw = link.replace("](", "](" + padding);
-					labels.set(raw, name);
+					labels.set(raw, { name, positionedPath });
 					return raw;
 				}, () => next(width));
 			} finally {
@@ -131,14 +132,17 @@ export function installMarkdownLinkColor(scope?: LinkScope): () => void {
 				}
 				const url = resolved.get(href);
 				if (!url) continue;
-				if (fullscreen) {
+				const generated = token.raw ? literals?.get(token.raw) : undefined;
+				// Both readers need occurrence IDs across soft wraps. Only tag
+				// links Pi already emits; regular still has no private protocol.
+				if (scope) {
 					const id = runIds.get(token) ?? ++nextRunId;
 					runIds.set(token, id);
 					const entries = runs.get(url) ?? [];
-					entries.push({ id, href });
+					entries.push({ id, href: generated?.positionedPath ?? href });
 					runs.set(url, entries);
 				}
-				if (token.tokens) labels.set(token.tokens, token.raw ? literals?.get(token.raw) : undefined);
+				if (token.tokens) labels.set(token.tokens, generated?.name);
 			}
 			// Pi recursively enters this instance for the original label array. Supply
 			// its style *before* the prototype chain can split math runs or clone <br>

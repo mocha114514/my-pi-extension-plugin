@@ -1,10 +1,5 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
-	getKeybindings,
-	isKeyRelease,
-	isKeyRepeat,
-	Key,
-	matchesKey,
 	mixColors,
 	rgbColor,
 	type OverlayHandle,
@@ -16,19 +11,17 @@ import type { AskCard } from "../shared/ask.ts";
 import { canUsePopup, claimPopup, hasPopup, popupPress, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { createEditorBorder, type EditorAnchor, type EditorBorderHandle } from "../shared/editor/border.ts";
 import { t } from "../shared/i18n/index.ts";
+import { showShortcutHints } from "../shared/interaction/hints.ts";
+import {
+	registerInteraction,
+	type InteractionBinding,
+	type InteractionSource,
+} from "../shared/interaction/shortcuts.ts";
 import { AskPanel } from "./panel.ts";
 
 const WIDGET_KEY = "mpep-ask-bridge";
 const PANEL_WIDTH = 68;
 const PULSE_MS = 2400;
-
-// Never reserve a command or replace the main editor. Prefer a function key not
-// assigned to a Pi action; printable input always goes to the actual focus owner.
-function answerKey() {
-	const used = new Set(Object.values(getKeybindings().getResolvedBindings()).flat());
-	const candidates = [Key.f6, Key.f7, Key.f8, Key.f9, Key.f4] as const;
-	return candidates.find(key => !used.has(key));
-}
 
 function pendingLabel(theme: Theme, count: number, elapsed: number): string {
 	const text = `ask ${count}`;
@@ -79,12 +72,11 @@ export function installAskWidget(
 	if (ctx.mode !== "tui" || !ctx.hasUI) return { changed() {}, dispose() {} };
 
 	const ui = ctx.ui;
-	const key = answerKey();
 	let tui: TUI | undefined;
 	let border: EditorBorderHandle | undefined;
 	let overlay: OverlayHandle | undefined;
 	let placement: OverlayOptions | undefined;
-	let unsubscribe: (() => void) | undefined;
+	let interaction: InteractionBinding | undefined;
 	let visit: PopupVisit | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let started = 0;
@@ -96,7 +88,7 @@ export function installAskWidget(
 
 	const panel = new WidgetPanel({
 		theme: () => ui.theme,
-		key: key?.toUpperCase(),
+		focusHint: () => interaction?.hint() ?? "",
 		close: collapse,
 		confirm(id, answer) {
 			// A click may have been dispatched from the previous frame. Do not
@@ -114,9 +106,14 @@ export function installAskWidget(
 	}, () => visit && !disposed ? tui : undefined);
 
 	function releasePanel(): void {
-		// Only remove our handle, even if another extension has a dialog above it.
-		if (overlay) overlay.hide();
-		else if (panel.focused && tui) tui.setFocus(border?.getEditor() ?? null);
+		// A preview may outlive its original editor. Only redirect our own
+		// focus, never a dialog that has since opened above the card.
+		if (panel.focused) {
+			const editor = border?.getEditor() ?? null;
+			if (overlay) overlay.unfocus({ target: editor });
+			else tui?.setFocus(editor);
+		}
+		overlay?.hide();
 		overlay = undefined;
 		placement = undefined;
 		panel.detach();
@@ -134,19 +131,35 @@ export function installAskWidget(
 		tui?.requestRender();
 	}
 
+	function usableAnchor(click?: EditorAnchor): EditorAnchor | undefined {
+		const anchor = border?.getAnchor() ?? click;
+		if (!anchor || !tui) return;
+		const { columns, rows } = tui.terminal;
+		if (Math.min(anchor.width, columns) < 10 || Math.min(anchor.row, rows) < 3) return;
+		return anchor;
+	}
+
+	function canHandle(source: InteractionSource): boolean {
+		if (disposed || !tui) return false;
+		if (source === "panel") return !!visit;
+		if (!border?.getEditor()) return false;
+		if (tui.mode === "fullscreen") return !!usableAnchor();
+		return tui.terminal.columns >= 10 && tui.terminal.rows >= 6;
+	}
+
 	function position(click?: EditorAnchor): void {
 		if (disposed || !visit || !tui || tui.mode !== "fullscreen") return;
-		const anchor = border?.getAnchor() ?? click;
-		const { columns, rows } = tui.terminal;
-		if (!anchor || Math.min(anchor.width, columns) < 10 || Math.min(anchor.row, rows) < 3) {
+		const anchor = usableAnchor(click);
+		if (!anchor) {
 			// Preserve expansion intent through transient dialog mounts and tiny
 			// terminal sizes, but never leave an invisible keyboard target behind.
-			if (overlay) releasePanel();
+			if (overlay || panel.focused) releasePanel();
 			return;
 		}
-		// Defer mounting while another dialog owns the keyboard. An overlay remembers
-		// its initial focus target; a temporary dialog is not a safe return target.
-		if (!overlay && !border?.getEditor()?.focused) return;
+		// A renderer switch can carry the focused inline panel into fullscreen.
+		// Otherwise wait for the editor, not a temporary dialog, to own focus.
+		if (!overlay && !panel.focused && !border?.getEditor()?.focused) return;
+		const { columns, rows } = tui.terminal;
 		const width = Math.min(PANEL_WIDTH, columns, anchor.width);
 		const height = Math.min(rows, anchor.row);
 		const col = Math.max(0, Math.min(columns, anchor.col + anchor.width) - width);
@@ -174,24 +187,25 @@ export function installAskWidget(
 		tui?.requestRender();
 	}
 
-	function onKey(data: string) {
-		if (disposed || !tui || !key || !matchesKey(data, key)) return;
-		if (isKeyRelease(data) || isKeyRepeat(data) || !canInteract()) return;
-		if (panel.focused) {
+	function onKey(source: InteractionSource): boolean {
+		if (!tui) return false;
+		if (source === "panel") {
 			collapse();
-			return { consume: true };
+			return true;
 		}
-		// Do not steal focus from a selector, an approval dialog or another overlay.
-		if (!border?.getEditor()?.focused && !hasPopup(tui)) return;
+
+		// A visible preview still belongs to the editor until explicitly focused.
+		// Claiming a new visit first lets a yielding peer restore the editor.
+		const wasOpen = !!visit;
 		expand();
 		if (tui.mode === "fullscreen") {
 			position();
 			overlay?.focus();
-		} else if (tui.terminal.columns >= 10 && tui.terminal.rows >= 6) {
+		} else if (border?.getEditor()?.focused) {
 			tui.setFocus(panel);
 		}
-		tui.requestRender();
-		return { consume: true };
+		if (!panel.focused && !wasOpen) collapse();
+		return panel.focused;
 	}
 
 	function changed(): void {
@@ -223,7 +237,7 @@ export function installAskWidget(
 		if (disposed) return;
 		disposed = true;
 		clearInterval(timer);
-		unsubscribe?.();
+		interaction?.dispose();
 		collapse();
 		panel.update(undefined, 0);
 		border?.dispose();
@@ -238,19 +252,28 @@ export function installAskWidget(
 			label() {
 				const label = count ? pendingLabel(ui.theme, count, Date.now() - started)
 					: ui.theme.fg(visit ? "accent" : "muted", "ask");
-				return host.mode === "regular" && key ? `${label} ${key.toUpperCase()}` : label;
+				return interaction?.label(label) ?? label;
 			},
 			captureClick: () => popupPress(host),
 			onClick(event) {
 				toggle({ row: event.screenY, col: event.screenX - event.x, width: event.width });
 			},
 		});
+		interaction = registerInteraction(host, ui, "ask", {
+			getEditor: border.getEditor,
+			getPanel: () => visit && panel,
+			// A peer can close this visit without discarding the current draft.
+			allowSwitch: () => true,
+			canHandle,
+			onKey,
+		});
 		border.sync();
 		return {
 			render(width) {
 				if (disposed) return [];
 				border?.sync();
-				if (!visit) return [];
+				const checkHint = host.mode === "fullscreen" && showShortcutHints(host);
+				if (!visit && !checkHint) return [];
 				// Regular terminals have no mouse viewport. Render directly above
 				// the editor so even a short transcript leaves the prompt visible.
 				if (host.mode === "regular") {
@@ -259,13 +282,16 @@ export function installAskWidget(
 				}
 				if (!scheduled) {
 					scheduled = true;
-					// Widget measurement comes before the final dock layout. Re-anchor
-					// after it settles, including editor growth and renderer changes.
+					// Layout settles after measurement. On first paint or a dock resize,
+					// even a closed Ask may need to gain or lose its fullscreen hint.
+					const hadRoom = checkHint && !!usableAnchor();
 					queueMicrotask(() => {
 						scheduled = false;
-						if (disposed || !visit) return;
-						if (host.mode === "fullscreen") position();
-						else if (panel.focused) releasePanel();
+						if (disposed) return;
+						if (host.mode === "fullscreen") {
+							if (visit) position();
+							if (checkHint && hadRoom !== !!usableAnchor()) host.requestRender();
+						} else if (panel.focused) releasePanel();
 					});
 				}
 				return [];
@@ -274,7 +300,6 @@ export function installAskWidget(
 			dispose: cleanup,
 		};
 	});
-	if (key) unsubscribe = ui.onTerminalInput(onKey);
 	changed();
 	return {
 		changed,

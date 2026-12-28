@@ -19,7 +19,11 @@ Object.assign(process.env, {
 });
 const { getCacheDir } = await import("../../mpep/shared/paths.ts");
 const { default: register } = await import("../../mpep/manager/index.ts");
-const { writePluginStates } = await import("../../mpep/manager/preferences.ts");
+const {
+  readShortcutHintMode,
+  writePluginStates,
+  writeShortcutHintMode,
+} = await import("../../mpep/manager/preferences.ts");
 const cache = join(root, "mpep-cache");
 assert.equal(getCacheDir(), cache);
 const file = join(cache, "plugins.json");
@@ -55,7 +59,10 @@ const initial = { version: 1, enabled: { tps: true, statusline: true, future: fa
 const read = () => fs.readFileSync(file, "utf8");
 
 let command!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-register({ registerCommand(_name, options) { command = options.handler; } } as ExtensionAPI);
+register({
+  on() {},
+  registerCommand(_name: string, options: { handler: typeof command }) { command = options.handler; },
+} as unknown as ExtensionAPI);
 
 // TUI errors can contain paths or configuration text. Only send known categories over IPC.
 function failureCategory(error: unknown): string {
@@ -149,6 +156,27 @@ if (worker) {
     assert.notEqual(claims[0][0], claims[1][0]);
     assert.deepEqual(markers(), []);
     assert.deepEqual(JSON.parse(read()), { version: 1, enabled: { tps: false, statusline: false } });
+  });
+
+  test("shortcut hints round-trip independently of plugin switches under the same write claim", t => {
+    fs.writeFileSync(file, JSON.stringify(initial));
+    assert.equal(readShortcutHintMode(), "auto");
+    writeShortcutHintMode("never");
+    assert.deepEqual(JSON.parse(read()), { ...initial, shortcutHintMode: "never" });
+
+    writePluginStates({ tps: false });
+    assert.equal(readShortcutHintMode(), "never");
+    writeShortcutHintMode("always");
+    assert.equal(readShortcutHintMode(), "always");
+    assert.deepEqual(JSON.parse(read()), {
+      ...initial, enabled: { ...initial.enabled, tps: false }, shortcutHintMode: "always",
+    });
+
+    const before = read();
+    const peer = stagePeer(t, peerPid, "other writer");
+    assert.throws(() => writeShortcutHintMode("auto"), /EBUSY/);
+    assert.equal(read(), before);
+    assert.deepEqual(markers(), [peer.name]);
   });
 
   test("two independent manager windows preserve both changes, sequentially and concurrently", async t => {
@@ -254,6 +282,7 @@ if (worker) {
     const invalid = '{"version":1,"enabled":{"tps":"false"}}';
     fs.writeFileSync(file, invalid);
     assert.throws(() => writePluginStates({ tps: false }));
+    assert.throws(() => writeShortcutHintMode("never"));
     assert.equal(read(), invalid);
     assert.deepEqual(markers(), []);
 

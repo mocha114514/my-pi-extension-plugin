@@ -22,6 +22,7 @@ import {
 	type OverlayOptions,
 	type Terminal,
 	type TUI,
+	type TuiInputListener,
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 
@@ -36,6 +37,8 @@ const { createChatViewport } = await import(new URL(
 	resolveModule("@earendil-works/pi-coding-agent", import.meta.url),
 ).href);
 assert.equal(getAgentDir(), isolatedAgentDir);
+const { claimPopup } = await import("../../mpep/shared/exclusive-popup.ts");
+const { getShortcutHintMode, setShortcutHintMode } = await import("../../mpep/shared/interaction/hints.ts");
 const { createEditorBorder } = await import("../../mpep/shared/editor/border.ts");
 const { findChristinaEditorFrame } = await import("../../mpep/christina-mode/ui/editor-layout.ts");
 const { ChristinaModePanel } = await import("../../mpep/christina-mode/ui/panel.ts");
@@ -112,10 +115,11 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 	const widgetContainer = new Container();
 	// The synthetic editor does not dispatch app-level keybindings.
 	const appKeys = { matches: () => false } as unknown as AppKeys;
-	const editor = new CustomEditor(tui, {
+	const makeEditor = () => new CustomEditor(tui, {
 		borderColor: (text) => `\x1b[90m${text}\x1b[39m`,
 		selectList: { selectedPrefix: identity, selectedText: identity, description: identity, scrollInfo: identity, noMatch: identity },
 	}, appKeys);
+	const editor = makeEditor();
 	let underlyingClicks = 0;
 	let dockMeasurements = 0;
 	let dockPrefixHeight = 1;
@@ -172,10 +176,13 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 		overlays.push({ options, handle });
 		return handle;
 	};
-	let widget: Component | undefined;
+	type Widget = Component & { dispose?(): void };
+	let widget: Widget | undefined;
 	const ctx = { hasUI: true, mode: "tui", ui: {
 		theme,
-		setWidget(_key: string, factory?: (tui: TUI) => Component) {
+		onTerminalInput: (listener: TuiInputListener) => tui.addInputListener(listener),
+		setWidget(_key: string, factory?: (tui: TUI) => Widget) {
+			widget?.dispose?.();
 			if (widget) widgetContainer.removeChild(widget);
 			widget = factory?.(tui);
 			if (widget) widgetContainer.addChild(widget);
@@ -189,12 +196,12 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 	};
 	const label = () => {
 		const lines = screen();
-		const y = lines.findIndex((line) => line.includes(" Christina Mode ──"));
+		const y = lines.findIndex((line) => / Christina Mode(?: F4)? ──/.test(line));
 		assert.ok(y >= 0, `badge is painted in this frame:\n${lines.join("\n")}`);
 		return { y, x: lines[y]!.indexOf("Christina Mode") };
 	};
 	return {
-		tui, terminal, editor, editorContainer, nested, ctx, overlays, screen, label,
+		tui, terminal, editor, makeEditor, editorContainer, nested, ctx, overlays, screen, label,
 		underlyingClicks: () => underlyingClicks,
 		dockMeasurements: () => dockMeasurements,
 		setDockPrefixHeight: (height: number) => { dockPrefixHeight = height; },
@@ -432,10 +439,128 @@ test("fullscreen suppresses the host search shortcut but leaves viewport paging 
 	}
 });
 
+for (const fullscreen of [false, true]) {
+	test(`Christina ${fullscreen ? "fullscreen" : "regular"}: keyboard preview is read-only and Esc unwinds focus`, t => {
+		const f = tuiFixture(fullscreen);
+		f.editor.setText("unchanged");
+		const roster: ChristinaRosterRow[] = [
+			{ workerId: "archived", state: "released" },
+			{ workerId: "active", state: "live", snapshot: snapshot("running", { activeTool: "read" }) },
+			...Array.from({ length: 24 }, (_, n) => ({ workerId: `w${n}`, state: "starting" as const })),
+		];
+		let close: (() => void) | undefined;
+		const panel = new ChristinaModePanel({
+			theme, rows: () => f.terminal.rows, readRoster: () => roster,
+			getSessionEnabled: () => true, getDefaultEnabled: () => false, isBusy: () => false,
+			onToggleSession: () => assert.fail("the active session is locked"),
+			onToggleDefault: () => assert.fail("preview input must not change the default"),
+			close: () => close?.(),
+		});
+		const badge = createChristinaBorderBadge(f.ctx, {
+			isActive: () => true, readRoster: () => roster,
+			isPanelOpen: () => !!close, getPanel: () => close && panel,
+			togglePanel() {
+				if (close) return assert.fail("F4 must not dismiss the child view");
+				const visit = claimPopup(f.tui, panel, () => close?.());
+				const handle = f.tui.showOverlay(panel, { width: 68 });
+				close = () => {
+					close = undefined;
+					visit.release();
+					handle.hide();
+				};
+				return true;
+			},
+		})!;
+		t.after(() => { close?.(); badge.dispose(); f.tui.stop(); });
+		const text = () => panel.render(68).join("\n");
+		const send = (data: string) => f.terminal.send(data);
+		send("\x1bOS");
+		assert.equal(f.tui.getFocusedComponent(), panel);
+		assert.match(text(), /→ Workers \(25\)/);
+		send("\x1b[A"); // Move from the default toggle to the locked session row.
+		send("\x1b[6~");
+		const settings = text();
+		assert.doesNotMatch(settings, /archived/);
+		send("\x1b[C");
+		assert.match(text(), /active — Running read/);
+		assert.doesNotMatch(text(), /archived|Auto-enable/);
+		send("\x1bOS");
+		send("\r");
+		send("\x1b[6~");
+		assert.match(text(), /w23 — Starting/);
+		send("\x1b");
+		assert.equal(text(), settings);
+		send("\r");
+		send("\x1b");
+		assert.equal(f.tui.getFocusedComponent(), f.editor);
+		assert.equal(f.editor.getText(), "unchanged");
+	});
+}
+
+test("Christina: F4 follows editor replacement, live key conflicts and host widget disposal", t => {
+	const f = tuiFixture(true);
+	const previous = getKeybindings();
+	const togglePanel = t.mock.fn(() => true);
+	const mount = () => createChristinaBorderBadge(f.ctx, {
+		isActive: () => false, isPanelOpen: () => false, readRoster: () => [], togglePanel,
+	})!;
+	const old = mount();
+	const current = mount();
+	old.dispose(); // Delayed teardown cannot remove the replacement's registration.
+	t.after(() => { setKeybindings(previous); current.dispose(); f.tui.stop(); });
+	const next = f.makeEditor();
+	f.nested.removeChild(f.editor);
+	f.nested.addChild(next);
+	f.tui.setFocus(next);
+	f.tui.renderNow();
+	const main = t.mock.method(next, "handleInput", () => {});
+	const press = () => f.terminal.send("\x1bOS");
+	press();
+	assert.equal(togglePanel.mock.callCount(), 1);
+	setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.pageDown": "f4" }));
+	press();
+	assert.equal(main.mock.callCount(), 1);
+	setKeybindings(previous);
+	current.dispose();
+	press();
+	assert.equal(main.mock.callCount(), 2);
+	assert.equal(togglePanel.mock.callCount(), 1);
+});
+
+test("fullscreen: the live F4 suffix belongs to the painted hover and click target", t => {
+	const previous = getShortcutHintMode();
+	setShortcutHintMode("always");
+	t.after(() => setShortcutHintMode(previous));
+	const f = tuiFixture(true);
+	const togglePanel = t.mock.fn(() => true);
+	const badge = createChristinaBorderBadge(f.ctx, {
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], togglePanel,
+	})!;
+	t.after(() => { badge.dispose(); f.tui.stop(); });
+	f.tui.renderNow();
+	const { x, y } = f.label();
+	const suffix = x + "Christina Mode ".length;
+	assert.equal(f.screen()[y].slice(suffix, suffix + 2), "F4");
+	f.terminal.mouse(35, suffix, y);
+	f.tui.renderNow();
+	assert.match(f.screen().join("\n"), /No active workers/);
+	f.terminal.mouse(0, suffix, y);
+	f.terminal.mouse(0, suffix, y, true);
+	assert.equal(togglePanel.mock.callCount(), 1);
+	assert.equal(f.tui.hasOverlay(), false);
+	setShortcutHintMode("never");
+	f.tui.renderNow();
+	assert.equal(f.label().x, x + 3);
+	f.terminal.mouse(35, x, y);
+	assert.equal(f.tui.hasOverlay(), false);
+	f.terminal.send("\x1bOS");
+	assert.equal(togglePanel.mock.callCount(), 2);
+});
+
 test("fullscreen hover uses the rendered dock cache without measuring or copying the screen", async t => {
 	const f = tuiFixture(true);
 	const badge = createChristinaBorderBadge(f.ctx, {
-		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], onClick() {},
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], togglePanel: () => false,
 	})!;
 	try {
 		f.setDockPrefixHeight(3);
@@ -477,7 +602,7 @@ test("fullscreen hover uses the rendered dock cache without measuring or copying
 test("fullscreen hover clips the rendered editor when the dock cannot fit its prefix", () => {
 	const f = tuiFixture(true);
 	const badge = createChristinaBorderBadge(f.ctx, {
-		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], onClick() {},
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], togglePanel: () => false,
 	})!;
 	try {
 		f.terminal.rows = 6;
@@ -505,7 +630,7 @@ test("regular mode shows task time in the compacting panel row and never mounts 
 		{ workerId: "worker-A", state: "live", snapshot: snapshot("compacting", { runStartedAt: 35_000 }) },
 	];
 	const badge = createChristinaBorderBadge(f.ctx, {
-		isActive: () => true, isPanelOpen: () => false, readRoster: () => roster, onClick() {},
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => roster, togglePanel: () => false,
 	});
 	try {
 		assert.equal(Reflect.get(f.tui, "handleTerminalInput"), nativeInput);
@@ -537,7 +662,7 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 	];
 	const badge = createChristinaBorderBadge(f.ctx, {
 		isActive: () => active, isPanelOpen: () => panelOpen, readRoster: () => roster,
-		onClick() { clicks++; panelOpen = true; badge?.sync(); },
+		togglePanel() { clicks++; panelOpen = true; badge?.sync(); return true; },
 	})!;
 	try {
 		f.tui.renderNow();
@@ -656,7 +781,7 @@ test("hover fills the usable height and yields to open settings without losing s
 	let roster: ChristinaRosterRow[] = [];
 	let settingsOpen = false;
 	const badge = createChristinaBorderBadge(f.ctx, {
-		isActive: () => true, isPanelOpen: () => settingsOpen, readRoster: () => roster, onClick() {},
+		isActive: () => true, isPanelOpen: () => settingsOpen, readRoster: () => roster, togglePanel: () => false,
 	})!;
 	try {
 		f.tui.renderNow();
@@ -729,7 +854,7 @@ test("hover follows the renderer facade when settings switches between regular a
 	} } as ExtensionContext;
 	const badge = createChristinaBorderBadge(ctx, {
 		isActive: () => true, isPanelOpen: () => false,
-		readRoster: () => [{ workerId: "moved", state: "starting" }], onClick() {},
+		readRoster: () => [{ workerId: "moved", state: "starting" }], togglePanel: () => false,
 	})!;
 	try {
 		first.tui.renderNow();
@@ -774,7 +899,7 @@ test("a throwing hover observer still dispatches the original terminal input wit
 	Reflect.set(f.tui, "handleTerminalInput", predecessor);
 	const failure = new Error("synthetic roster failure");
 	const badge = createChristinaBorderBadge(f.ctx, {
-		isActive: () => true, isPanelOpen: () => false, readRoster() { throw failure; }, onClick() {},
+		isActive: () => true, isPanelOpen: () => false, readRoster() { throw failure; }, togglePanel: () => false,
 	})!;
 	try {
 		f.tui.renderNow();
@@ -798,7 +923,7 @@ test("reload coexists with later terminal input hooks and another editor border 
 	const otherBorder = createEditorBorder(f.tui, { position: "right", label: () => "other" });
 	otherBorder.sync();
 	const mount = () => createChristinaBorderBadge(f.ctx, {
-		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], onClick() {},
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], togglePanel: () => false,
 	})!;
 	const first = mount();
 	const christinaInput = Reflect.get(f.tui, "handleTerminalInput") as (data: string) => void;

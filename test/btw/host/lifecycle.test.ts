@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BtwSnapshot } from "../../../mpep/btw/core/contracts.ts";
-import { BtwHost, card, f6, screen, session, transport } from "./fixture.ts";
+import { BtwHost, card, f1, f2, screen, session, transport } from "./fixture.ts";
 
 const key = "mpep-btw-bridge";
 
@@ -33,6 +33,7 @@ test("BTW host: ordinary rebind preserves the same session, draft, reading posit
 	second.frame();
 	host.bind(second.ctx, next.services);
 	assert.ok(first.editor.focused);
+	first.input(f1);
 	assert.doesNotMatch(first.frame(), / btw |\[ Send \]/);
 	assert.deepEqual((await second.settle()).match(/line-\d+/g), previous);
 	widget.dispose?.();
@@ -49,14 +50,39 @@ test("BTW host: ordinary rebind preserves the same session, draft, reading posit
 	assert.equal(api.captures(), 1);
 	assert.equal(next.captures(), 0);
 	assert.deepEqual(api.released, []);
-	second.button("btw");
+	second.input(f1);
+	assert.equal(host.state.open, false);
 	host.bind(first.ctx, next.services);
 	assert.ok(first.editor.focused);
 	assert.equal(host.state.open, false);
-	first.button("btw");
+	first.input(f1);
 	assert.match(first.frame(), /continued/);
 	assert.equal(host.state.draft, "drafXt");
 	assert.equal(next.captures(), 0);
+});
+
+test("BTW host: rebinding never claims an occupied dock until an explicit request", async t => {
+	const manager = session();
+	const first = screen(t, manager);
+	const next = screen(t, manager);
+	const host = new BtwHost();
+	const api = transport();
+	t.after(() => host.dispose());
+	host.bind(first.ctx, api.services);
+	first.input(f1);
+	await first.settle();
+	first.input("d");
+	next.peers();
+	next.button("list");
+	host.bind(next.ctx, api.services);
+	assert.match(next.frame(), /Checklist/);
+	assert.equal(first.subscriptions(), 0);
+	assert.equal(host.state.open, false);
+	next.button("list");
+	next.input(f1);
+	assert.equal(host.state.open, true);
+	assert.equal(host.state.draft, "d");
+	assert.equal(api.captures(), 1);
 });
 
 for (const boundary of ["tree", "same ID, new manager", "same ID, new header", "new session"] as const) {
@@ -177,10 +203,10 @@ test("BTW host: a hidden editor slot and delayed callbacks never receive the wro
 	h.tui.setFocus(dialog);
 	assert.match(h.frame(), /selector/);
 	api.calls[0].request.onDelta("waiting");
-	h.input(f6, "k");
+	h.input(f1, f2, "k");
 	assert.doesNotMatch(await h.settle(), /Question deferred|\[ Send \]| btw /);
 	assert.equal(h.renderer.getFocusedComponent(), dialog);
-	assert.deepEqual(inputs, [f6, "k"]);
+	assert.deepEqual(inputs, [f1, f2, "k"]);
 	assert.equal(api.calls[0].request.signal.aborted, false);
 	assert.equal(host.state.draft, "d");
 	h.slot.clear();
@@ -214,7 +240,7 @@ test("BTW host: no local UI is a no-op; unmounting leaves Ask/List usable", asyn
 	h.button("list");
 	assert.doesNotMatch(h.frame(), /Details-2| btw /);
 	h.add(card("only"));
-	h.input(f6, "y", "\r");
+	h.input(f2, "y", "\r");
 	assert.deepEqual(h.answers, [["only", "y"]]);
 	assert.ok(h.editor.focused);
 });

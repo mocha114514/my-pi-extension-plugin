@@ -1,3 +1,4 @@
+import { cards } from "../reading/bindings.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	InteractiveMode,
@@ -212,10 +213,12 @@ export function installEntryCapture(): () => void {
 			invalidate: () => component.invalidate(),
 			setExpanded: (value) => component.setExpanded(value),
 		};
+		cards.set(record.view, component);
 		component.render = () => [];
 		queueMicrotask(() => record.refresh?.());
 	});
 	const dispose = () => {
+		if (patches[patchSlot] !== dispose) return;
 		disposeAdd();
 		disposeMessage();
 		disposeEvent();

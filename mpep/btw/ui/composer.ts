@@ -21,6 +21,7 @@ export class Composer {
 	}
 
 	get text(): string { return this.editor.getExpandedText(); }
+	get isInPaste(): boolean { return Reflect.get(this.editor, "isInPaste") === true; }
 	set focused(value: boolean) { this.editor.focused = value; }
 	invalidate(): void { this.editor.invalidate(); }
 

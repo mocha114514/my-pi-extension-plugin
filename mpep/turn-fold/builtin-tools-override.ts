@@ -1,5 +1,6 @@
 import { type ExtensionAPI, type Theme, ToolExecutionComponent, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { type Component, isViewportTUI, Text, type TUI } from "@earendil-works/pi-tui";
+import { bindCall, bindResult } from "./reading/tools.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
 import { createToolMouseRegion } from "./view/mouse-interaction-handler.ts";
 import { sanitizeCommand, setLatestTheme, shortenPath } from "./view/summary-preview-renderer.ts";
@@ -102,7 +103,10 @@ export function registerBuiltInToolRenderers(pi: ExtensionAPI): void {
 				const native = renderCall(args, theme, { ...context, expanded, lastComponent });
 				nativeCalls.set(context.state, native);
 				if (!tool) return native;
-				return createToolMouseRegion(expanded ? native : compactCall(toolName, args, theme), tool.key, tool.turnId);
+				const compact = () => compactCall(toolName, args, theme);
+				const displayed = createToolMouseRegion(expanded ? native : compact(), tool.key, tool.turnId);
+				bindCall(toolName, renderCall, [args, theme, context], displayed, native, compact);
+				return displayed;
 			}),
 			renderResult: renderResult && ((result, options, theme, context) => {
 				setLatestTheme(theme);
@@ -115,7 +119,9 @@ export function registerBuiltInToolRenderers(pi: ExtensionAPI): void {
 				const native = renderResult(result, { ...options, expanded }, theme, { ...context, expanded, lastComponent });
 				nativeResults.set(context.state, native);
 				if (!tool) return native;
-				return expanded ? createToolMouseRegion(native, tool.key, tool.turnId) : new Text("", 0, 0);
+				const displayed = expanded ? createToolMouseRegion(native, tool.key, tool.turnId) : new Text("", 0, 0);
+				bindResult(renderResult, [result, options, theme, context], displayed, native);
+				return displayed;
 			}),
 		} satisfies ToolRenderers;
 	});

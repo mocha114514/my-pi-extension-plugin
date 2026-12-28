@@ -1,11 +1,4 @@
-// Floating checklist panel.
-//
-// The controller measures the free rows above the editor and calls configure
-// before showOverlay or a reposition. configure remembers that width and the
-// maximum frame height (the two borders count) and returns the height that
-// will actually be drawn. Short lists shrink to their content. Long lists use
-// the free space and scroll; nothing is dropped and there is no item cap.
-//
+// The regular widget and the fullscreen overlay share this checklist view.
 // Scroll is counted in rendered lines, not items, and it is remembered for
 // the displayed list id. Completing an item keeps the position (clamped if
 // the text got shorter). Opening the popup returns to the newest list;
@@ -15,6 +8,12 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
+	type Focusable,
+	getKeybindings,
+	isKeyRelease,
+	isKeyRepeat,
+	Key,
+	matchesKey,
 	stripTerminalSequences,
 	truncateToWidth,
 	type TuiMouseEvent,
@@ -23,9 +22,11 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../shared/i18n/index.ts";
+import { readPanelNavigation } from "../shared/interaction/navigation.ts";
 import { hitsPopupClose, panelFrame as box, popupBorder, popupCloseStart } from "../shared/panel-frame.ts";
 import { blockedBy, type ListItem, type ListState } from "./model.ts";
 import { itemsInDisplayOrder } from "./order.ts";
+import { type ListSection, ListViewport } from "./viewport.ts";
 
 /** Preferred frame width. The controller still clamps it to the screen. */
 export const PANEL_WIDTH = 64;
@@ -37,10 +38,6 @@ const STRIKE_ON = "\x1b[9m";
 const STRIKE_OFF = "\x1b[29m";
 
 type Ink = Parameters<Theme["fg"]>[0];
-
-type FoldTarget =
-	| { kind: "goal" }
-	| { kind: "item"; id: string };
 
 function columns(value: number): number {
 	if (!Number.isFinite(value)) return 0;
@@ -64,7 +61,10 @@ function wrapColumns(text: string, width: number): string[] {
 		.map(line => truncateToWidth(line, width, ""));
 }
 
-export class ListPanel implements Component {
+export class ListPanel implements Component, Focusable {
+	focused = false;
+	private historyFocused = false;
+	private readonly view = new ListViewport();
 	private readonly readState: (listNumber?: number) => ListState | undefined;
 	private readonly theme: () => Theme;
 	private readonly readCount: () => number;
@@ -76,13 +76,9 @@ export class ListPanel implements Component {
 	private maxHeight = 0;
 	private configured = false;
 	private width = PANEL_WIDTH;
-	private scrollOffset = 0;
 	private listId: string | undefined;
 	private goalExpanded = false;
 	private readonly expandedItems = new Set<string>();
-	// Body-relative title rows share the wrapped-line cache. Mouse coordinates
-	// are translated through scrollOffset, so wrapped and scrolled titles work.
-	private readonly titleRows = new Map<number, FoldTarget>();
 	// Building the body is the expensive part: every item is cleaned, wrapped,
 	// and painted, and wheel events, renders, and repositioning all need the
 	// result. store.read() returns the same object until a commit replaces it,
@@ -110,7 +106,8 @@ export class ListPanel implements Component {
 		this.configured = true;
 		this.allocatedWidth = columns(width);
 		this.maxHeight = columns(maxHeight);
-		return this.layout(this.allocatedWidth).length;
+		this.width = this.allocatedWidth;
+		return this.measure().height;
 	}
 
 	invalidate(): void {
@@ -123,12 +120,13 @@ export class ListPanel implements Component {
 	resetView(): void {
 		this.goalExpanded = false;
 		this.expandedItems.clear();
-		this.scrollOffset = 0;
+		this.view.reset();
 		this.invalidate();
 	}
 
 	/** Start each popup visit at the newest checklist, fully folded. */
 	resetNavigation(): void {
+		this.historyFocused = false;
 		this.historyNumber = undefined;
 		this.resetView();
 	}
@@ -139,12 +137,59 @@ export class ListPanel implements Component {
 		return this.layout(used);
 	}
 
+	handleInput(data: string): void {
+		if (!this.focused || isKeyRelease(data) || data.includes("\x1b[200~")) return;
+		const key = readPanelNavigation(data);
+		if (key === "cancel") {
+			this.onClose?.();
+			return;
+		}
+		if (!key) {
+			const tab = getKeybindings().matches(data, "tui.input.tab") || matchesKey(data, Key.shift("tab"));
+			if (tab && !isKeyRepeat(data)) this.historyFocused = !this.historyFocused;
+			return;
+		}
+
+		// Keys can arrive together, before Pi paints a fold or history change.
+		this.measure();
+		if (this.historyFocused) {
+			if (key === "left") this.selectList(-1);
+			if (key === "right") this.selectList(1);
+			return;
+		}
+		switch (key) {
+			case "up": this.view.move(-1); break;
+			case "down": this.view.move(1); break;
+			case "home":
+			case "end": this.view.jump(key); break;
+			case "pageUp": this.view.page(-1); break;
+			case "pageDown": this.view.page(1); break;
+			case "left": this.fold(false); break;
+			case "right": this.fold(true); break;
+			case "confirm": this.fold(); break;
+		}
+	}
+
+	private fold(expand?: boolean): void {
+		const section = this.view.selected;
+		if (!section) return;
+		const { id } = section;
+		const expanded = id === undefined ? this.goalExpanded : this.expandedItems.has(id);
+		if (expand === expanded) return;
+		if (id === undefined) this.goalExpanded = !expanded;
+		else if (expanded) this.expandedItems.delete(id);
+		else this.expandedItems.add(id);
+		this.invalidate();
+		if (this.focused) {
+			this.measure();
+			this.view.reveal();
+		}
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type === "wheel") {
-			const state = this.readSelected();
-			const body = this.measure(state);
-			this.scrollOffset += Math.trunc(event.wheelDelta ?? 0);
-			this.clamp(body, this.frame(body).viewport);
+			this.measure();
+			this.view.scroll(Math.trunc(event.wheelDelta ?? 0));
 			// Non-modal: consume the wheel so the transcript behind the panel
 			// does not move, but do not take the editor's keyboard focus.
 			return { handled: true, focus: false, render: true };
@@ -157,9 +202,7 @@ export class ListPanel implements Component {
 					this.onClose?.();
 					return { handled: true, focus: false, render: false };
 				}
-				const state = this.readSelected();
-				const body = this.measure(state);
-				const { height, viewport } = this.frame(body);
+				const { height, viewport } = this.measure();
 				// Navigation stays on the bottom border as the panel grows or shrinks.
 				if (height >= 2 && event.y === height - 1) {
 					return { handled: true, focus: false, render: this.navigate(event.x) };
@@ -168,19 +211,11 @@ export class ListPanel implements Component {
 				if ((event.clickCount ?? 1) !== 1) {
 					return { handled: true, focus: false, render: false };
 				}
-				this.clamp(body, viewport);
 				const inside = event.x > 0 && event.x < this.width - 1 &&
 					event.y > 0 && event.y <= viewport;
-				const target = inside ? this.titleRows.get(this.scrollOffset + event.y - 1) : undefined;
-				if (target) {
-					if (target.kind === "goal") {
-						this.goalExpanded = !this.goalExpanded;
-					} else if (this.expandedItems.has(target.id)) {
-						this.expandedItems.delete(target.id);
-					} else {
-						this.expandedItems.add(target.id);
-					}
-					this.invalidate();
+				if (inside && this.view.selectHeading(event.y - 1)) {
+					this.historyFocused = false;
+					this.fold();
 					return { handled: true, focus: false, render: true };
 				}
 			}
@@ -232,7 +267,12 @@ export class ListPanel implements Component {
 		const direction = x >= previousStart && x < previousStart + buttonWidth
 			? -1
 			: x >= nextStart && x < nextStart + buttonWidth ? 1 : 0;
-		if (direction === 0) return false;
+		if (direction === 0 || !this.selectList(direction)) return false;
+		this.historyFocused = true;
+		return true;
+	}
+
+	private selectList(direction: -1 | 1): boolean {
 		const number = (this.historyNumber ?? this.listCount) + direction;
 		if (number < 1 || number > this.listCount) return false;
 		this.historyNumber = number === this.listCount ? undefined : number;
@@ -249,34 +289,27 @@ export class ListPanel implements Component {
 		return { height, viewport };
 	}
 
-	private clamp(bodyLength: number, viewport: number): void {
-		const max = Math.max(0, bodyLength - Math.max(0, viewport));
-		if (this.scrollOffset > max) this.scrollOffset = max;
-		if (this.scrollOffset < 0) this.scrollOffset = 0;
-	}
-
-	private measure(state: ListState | undefined): number {
-		if (this.width < 2) return 0;
-		return this.body(state, this.width - 2).length;
+	private measure() {
+		const state = this.readSelected();
+		const body = this.width > 2 ? this.body(state, this.width - 2) : [];
+		const frame = this.frame(body.length);
+		this.view.resize(body.length, frame.viewport, this.focused);
+		return { state, body, ...frame };
 	}
 
 	private layout(width: number): string[] {
 		this.width = width;
-		const state = this.readSelected();
-		if (width <= 0) return [];
-
-		const inner = width - 2;
-		const body = inner > 0 ? this.body(state, inner) : [];
-		const frame = this.frame(body.length);
-		this.clamp(body.length, frame.viewport);
+		const frame = this.measure();
+		const { state, body } = frame;
 		if (frame.height <= 0) return [];
 		if (frame.height === 1) return [this.seal(this.top(state, width), width, box.topRight)];
 
-		const visible = body.slice(this.scrollOffset, this.scrollOffset + frame.viewport);
+		const visible = body.slice(this.view.offset, this.view.offset + frame.viewport);
+		const marker = this.focused && !this.historyFocused ? this.view.marker : -1;
 		while (visible.length < frame.viewport) visible.push("");
 		const lines = [
 			this.top(state, width),
-			...visible.map(line => this.row(line, width)),
+			...visible.map((line, index) => this.row(line, width, index === marker)),
 			this.bottom(body.length, frame.viewport, width),
 		];
 		return lines.map((line, index) => {
@@ -298,13 +331,14 @@ export class ListPanel implements Component {
 		) {
 			return cached.lines;
 		}
-		const lines = this.bodyLines(state, width);
+		const sections: ListSection[] = [];
+		const lines = this.bodyLines(state, width, sections);
+		this.view.setSections(sections);
 		this.bodyCache = { state, width, theme, locale, lines };
 		return lines;
 	}
 
-	private bodyLines(state: ListState | undefined, inner: number): string[] {
-		this.titleRows.clear();
+	private bodyLines(state: ListState | undefined, inner: number, sections: ListSection[]): string[] {
 		if (!state) return this.wrapped(t("list.empty"), inner, "dim");
 
 		const lines: string[] = [];
@@ -317,9 +351,7 @@ export class ListPanel implements Component {
 			inner,
 			"accent",
 		);
-		for (let row = 0; row < goalTitle.length; row += 1) {
-			this.titleRows.set(lines.length + row, { kind: "goal" });
-		}
+		const start = lines.length;
 		lines.push(...goalTitle);
 		// Folding is presentation-only: expanding still wraps the complete goal.
 		if (this.goalExpanded) {
@@ -329,6 +361,7 @@ export class ListPanel implements Component {
 				state.goal === undefined ? "warning" : "muted",
 			));
 		}
+		sections.push({ start, titleEnd: start + goalTitle.length, end: lines.length });
 		lines.push("");
 		if (state.items.length === 0) {
 			lines.push(...this.wrapped(t("list.empty"), inner, "dim"));
@@ -339,7 +372,10 @@ export class ListPanel implements Component {
 		let index = 0;
 		for (const item of itemsInDisplayOrder(state.items)) {
 			if (index > 0) lines.push("");
-			lines.push(...this.itemLines(state, item, inner, completion, lines.length));
+			const start = lines.length;
+			const { lines: content, titleRows } = this.itemLines(state, item, inner, completion);
+			lines.push(...content);
+			sections.push({ id: item.id, start, titleEnd: start + titleRows, end: lines.length });
 			index += 1;
 		}
 		return lines;
@@ -354,8 +390,7 @@ export class ListPanel implements Component {
 		item: ListItem,
 		inner: number,
 		completion: ReadonlyMap<string, boolean>,
-		firstRow: number,
-	): string[] {
+	): { lines: string[]; titleRows: number } {
 		const expanded = this.expandedItems.has(item.id);
 		const disclosure = this.paint("dim", expanded ? "▾" : "▸");
 		const mark = item.done ? "[x]" : "[ ]";
@@ -369,10 +404,8 @@ export class ListPanel implements Component {
 				: this.paint("text", line),
 		);
 
-		for (let row = 0; row < lines.length; row += 1) {
-			this.titleRows.set(firstRow + row, { kind: "item", id: item.id });
-		}
-		if (!expanded) return lines;
+		const titleRows = lines.length;
+		if (!expanded) return { lines, titleRows };
 
 		// Completed descriptions stay in full. They are dimmed, not struck
 		// through, and blank paragraphs are real rows.
@@ -404,7 +437,7 @@ export class ListPanel implements Component {
 				line => this.paint("warning", line),
 			));
 		}
-		return lines;
+		return { lines, titleRows };
 	}
 
 	private hanging(
@@ -415,7 +448,11 @@ export class ListPanel implements Component {
 	): string[] {
 		if (inner <= 0) return [];
 		const gutter = visibleWidth(prefix);
-		if (gutter >= inner) return [truncateToWidth(prefix, inner, "")];
+		// Leave room for a double-width glyph even when the status prefix
+		// needs a line of its own on a narrow terminal.
+		if (inner - gutter < 2) {
+			return [truncateToWidth(prefix, inner, ""), ...wrapColumns(text, inner).map(paint)];
+		}
 		const wrapped = wrapColumns(text, inner - gutter);
 		const content = wrapped.length > 0 ? wrapped : [""];
 		const hang = " ".repeat(gutter);
@@ -428,9 +465,10 @@ export class ListPanel implements Component {
 		inner: number,
 		paint: (line: string) => string,
 	): string[] {
-		if (inner <= 0 || gutter >= inner) return [];
-		const hang = " ".repeat(gutter);
-		return wrapColumns(text, inner - gutter).map(line => hang + paint(line));
+		if (inner <= 0) return [];
+		const indent = inner - gutter < 2 ? 0 : gutter;
+		const hang = " ".repeat(indent);
+		return wrapColumns(text, inner - indent).map(line => hang + paint(line));
 	}
 
 	private top(state: ListState | undefined, width: number): string {
@@ -462,8 +500,8 @@ export class ListPanel implements Component {
 	private bottom(total: number, viewport: number, width: number): string {
 		const label = viewport > 0 && total > viewport
 			? ` ${t("list.scroll", {
-				start: this.scrollOffset + 1,
-				end: this.scrollOffset + viewport,
+				start: this.view.offset + 1,
+				end: this.view.offset + viewport,
 				total,
 			})} `
 			: "";
@@ -473,20 +511,23 @@ export class ListPanel implements Component {
 		const number = this.historyNumber ?? this.listCount;
 		const previous = buttonWidth === 3 ? "[‹]" : "‹";
 		const next = buttonWidth === 3 ? "[›]" : "›";
-		const controls = this.paint(number > 1 ? box.labelColor : "dim", previous) +
+		// Prefix the group without shifting either right-aligned hit target.
+		const marker = this.focused && this.historyFocused ? this.paint("accent", "❯") : "";
+		const controls = marker + this.paint(number > 1 ? box.labelColor : "dim", previous) +
 			this.paint(box.color, box.horizontal) +
 			this.paint(number < this.listCount ? box.labelColor : "dim", next);
 		return popupBorder(this.theme(), width, "bottom", label, { controls });
 	}
 
-	private row(content: string, width: number): string {
+	private row(content: string, width: number, selected: boolean): string {
 		if (width <= 0) return "";
 		const side = this.paint(box.color, box.side);
 		if (width === 1) return side;
 		const inner = width - 2;
 		const text = truncateToWidth(content, inner, "");
 		const pad = " ".repeat(Math.max(0, inner - visibleWidth(text)));
-		return side + text + pad + side;
+		const left = selected ? this.paint("accent", "❯") : side;
+		return left + text + pad + side;
 	}
 
 	// The right border is the last column even when the content was wider

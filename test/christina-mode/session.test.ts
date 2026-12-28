@@ -18,6 +18,8 @@ import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/storage/unr
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { type BeforeAgentStartUserEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Component, TUI, TuiInputListener } from "@earendil-works/pi-tui";
+import { editorTheme } from "../path-links/terminal.ts";
 import { runForegroundFixture } from "./helpers/foreground-fixture.ts";
 
 function parseWakeupBatch(raw: string): ChristinaWakeupBatchEnvelope {
@@ -66,6 +68,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 	const lifecycle = import("../../mpep/christina-mode/foreground/lifecycle.ts");
 	await runForegroundFixture(t, deadline, async waitForRetirement => {
 		const { getSharedLifecycle, releaseForeground } = await lifecycle;
+		const { CustomEditor } = await import("@earendil-works/pi-coding-agent");
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { ChristinaWorkerManager } = await import("../../mpep/christina-mode/worker/index.ts");
 		const { writePluginStates } = await import("../../mpep/manager/preferences.ts");
@@ -92,18 +95,28 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }> }>();
 			let active: string[] = [];
 			let failPreBind = false;
-			let panel: { handleInput(data: string): void; render(width: number): string[] } | undefined;
-			let shortcut: ((ctx: ExtensionContext) => void | Promise<void>) | undefined;
+			let panel: (Component & { handleInput(data: string): void }) | undefined;
+			let input: TuiInputListener | undefined;
+			let widget: (Component & { dispose?(): void }) | undefined;
 			let inputHostReads = 0;
 			const hostTui = {
-				get mode() { inputHostReads++; return "normal"; },
-				terminal: { rows: 30 }, requestRender() {},
+				get mode() { inputHostReads++; return "regular"; },
+				terminal: { columns: 92, rows: 30 }, requestRender() {},
+				children: [] as Component[],
+				getFocusedComponent: (): Component | undefined => panel ?? hostTui.children[0],
+				hasOverlay: () => !!panel,
+				getTopmostVisibleOverlay: () => panel && { component: panel },
 			};
+			const editor = new CustomEditor(hostTui as unknown as TUI, editorTheme, {
+				matches: () => false,
+			} as unknown as ConstructorParameters<typeof CustomEditor>[2]);
+			editor.focused = true;
+			hostTui.children.push(editor);
 			const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 			const sessionManager = options.independent ? newManager(ephemeral) : managers[Number(ephemeral)];
 			const api = {
 				on: (name: string, listener: (event: object, ctx: ExtensionContext) => Promise<void>) => events.set(name, listener),
-				registerShortcut: (_key: string, { handler }: { handler: NonNullable<typeof shortcut> }) => { shortcut = handler; },
+				registerShortcut() { assert.fail("the foreground must not install global shortcut aliases"); },
 				registerTool: (tool: { name: string; execute: (...args: unknown[]) => Promise<never> }) => tools.set(tool.name, tool),
 				getActiveTools: () => {
 					if (failPreBind) { failPreBind = false; throw new Error("test pre-bind failure"); }
@@ -123,7 +136,15 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 				get model() { return options.readModel?.(); },
 				ui: {
 					notify: (message: string) => warnings.push(message), theme,
-					setWidget() {},
+					setWidget(_key: string, factory?: (tui: typeof hostTui) => typeof widget) {
+						widget?.dispose?.();
+						widget = factory?.(hostTui);
+					},
+					onTerminalInput(listener: TuiInputListener) {
+						assert.equal(input, undefined);
+						input = listener;
+						return () => { if (input === listener) input = undefined; };
+					},
 					custom: (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => NonNullable<typeof panel>) =>
 						new Promise<void>(resolve => {
 							panel = factory(hostTui, theme, {
@@ -147,12 +168,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			};
 			if (!options.independent) closeHost = () => close("quit");
 			if (!options.deferStart) await start();
-			const pressShortcut = (onShortcutModelRead = () => {}) => {
-				const snapshot = Object.create(ctx, {
-					model: { get() { onShortcutModelRead(); return undefined; } },
-				}) as ExtensionContext;
-				return Promise.resolve(shortcut!(snapshot));
-			};
+			const pressF4 = () => input?.("\x1bOS")?.consume === true;
 			const usePanel = (input?: string) => {
 				assert.ok(panel);
 				const before = inputHostReads;
@@ -198,7 +214,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 				}));
 			};
 			return {
-				call, create, manage, roster, summary, close, identity, start, emit, unread, pressShortcut, usePanel,
+				call, create, manage, roster, summary, close, identity, start, emit, unread, pressF4, usePanel,
 				isPanelOpen: () => Boolean(panel),
 				activeTools: () => active,
 			};
@@ -410,7 +426,8 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 
 			await host.close("reload");
 			host = await open("reload", true, false, {
-				deferStart: true, expectInactive: true, expectWarning: /still stopping; use Alt\+R/,
+				deferStart: true, expectInactive: true,
+				expectWarning: /The previous Christina roster is still stopping; reopen the Christina Mode panel to retry, or reload again\./,
 			});
 			const deadline = new AbortController();
 			try {
@@ -473,11 +490,14 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 					return { provider: "test", id: liveModelId } as ExtensionContext["model"];
 				},
 			});
-			let shortcutModelReads = 0;
-			const opening = host.pressShortcut(() => { shortcutModelReads++; });
+			await host.start(); // A duplicate bind must keep exactly one usable F4 registration.
+			const beforePanel = sampledModels.length;
+			assert.ok(host.pressF4());
+			assert.equal(sampledModels.length, beforePanel, "opening the panel must not capture a launch model");
+			assert.equal(persisted.at(-1)?.data.enabled, false);
+			assert.deepEqual(host.activeTools(), []);
 			host.usePanel("\r");
 			host.usePanel("\x03");
-			await opening;
 			for (let n = 0; n < 50 && !persisted.at(-1)?.data.enabled; n++) await delay(30);
 			assert.equal(persisted.at(-1)?.data.enabled, true);
 			assert.deepEqual(await host.roster(), { aliveCount: 0, workers: [...releasedPair.workers, ["w3", "released"]] });
@@ -486,8 +506,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			liveModelId = "model-at-wake";
 			sampledModels.length = 0;
 			await host.manage("wake", "w1");
-			assert.equal(shortcutModelReads, 0, "explicit wake uses the live runner, not the shortcut snapshot");
-			assert.deepEqual(new Set(sampledModels), new Set(["model-at-wake"]));
+			assert.deepEqual(new Set(sampledModels), new Set(["model-at-wake"]), "wake samples the live runner");
 			assert.equal(starts.mock.callCount(), 1);
 			await host.close("quit");
 
@@ -522,11 +541,12 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		assert.equal((await host.roster()).aliveCount, 1, "explicit recovery remains available after launch failure");
 		await host.close("quit");
 
-		// A competing TUI that missed session_start can use Alt+R after the
+		// A competing TUI that missed session_start can use F4 after the
 		// abandoned watch expires; the timer does not auto-start that TUI.
 		persisted.push(stateEntry(false));
 		host = await open("startup", false, false, { expectInactive: true });
 		await host.close("reload");
+		assert.equal(host.pressF4(), false, "the old mount cannot retry after reload");
 		const abandoned = getSharedLifecycle().owner!;
 		abandoned.reloadWatch!.finish();
 		let now = 0;
@@ -534,15 +554,18 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const deferred = await open("startup", false, false, { independent: true, expectInactive: true });
 		closeDeferred = () => deferred.close("quit");
 		assert.equal(getSharedLifecycle().owner, abandoned);
+		assert.equal(deferred.pressF4(), false, "a fenced start cannot take the key");
+		assert.equal(deferred.isPanelOpen(), false);
 		now = 120_000;
 		abandoned.reloadWatch.expireIfDue();
 		assert.equal(getSharedLifecycle().owner, undefined);
-		const opening = deferred.pressShortcut();
-		for (let n = 0; n < 50 && !deferred.isPanelOpen(); n++) await delay(30);
+		assert.equal(deferred.isPanelOpen(), false, "watch expiry alone must not activate the TUI");
+		assert.ok(deferred.pressF4());
+		assert.ok(deferred.isPanelOpen());
 		assert.ok(getSharedLifecycle().owner?.runtime);
 		assert.deepEqual(deferred.activeTools(), ["christina_worker", "christina_send", "christina_status", "christina_control", "christina_approval"]);
 		deferred.usePanel("\x03");
-		await opening;
+		assert.equal(deferred.isPanelOpen(), false);
 	}, {
 		async shutdown() {
 			try { await closeDeferred?.(); }

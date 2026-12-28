@@ -51,7 +51,7 @@ pi update git:github.com/mocha114514/my-pi-extension-plugin
 
 **分派工作。** Pi 可以把单项任务交给拥有独立上下文的子代理。开启 **Christina 助手模式** 后，你与前台助手对话，由它协调多名后台员工。
 
-按 `Alt+R` 打开助手模式面板。该模式默认关闭，一旦开启，本次会话内就不能再关闭。
+按 `F4` 打开助手模式面板。该模式默认关闭，一旦开启，本次会话内就不能再关闭。
 
 <details>
 <summary>观看演示：在 Christina 助手模式下查看后台员工状态</summary>

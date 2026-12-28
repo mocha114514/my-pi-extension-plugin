@@ -26,7 +26,7 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { getAskBridge } from "../shared/ask.ts";
 import { hasPendingCompaction } from "../shared/compaction-request.ts";
 import { centeredPopup } from "../shared/editor/border.ts";
-import { canUsePopup, claimPopup, type PopupVisit } from "../shared/exclusive-popup.ts";
+import { canUsePopup, claimPopup, popupPress, type PopupVisit } from "../shared/exclusive-popup.ts";
 import { t } from "../shared/i18n/index.ts";
 import { SteerReceipts } from "../shared/steer-receipts.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
@@ -368,13 +368,19 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	const approvalRequired = isPluginEnabled("delete-guard");
 	let activeInSession = false;
 	let currentCtx: ExtensionContext | undefined;
-	let deferredStart: { ctx: ExtensionContext; key: string; reload: boolean } | undefined;
+	let deferredStart: {
+		ctx: ExtensionContext;
+		manager: ExtensionContext["sessionManager"];
+		key: string;
+		reload: boolean;
+	} | undefined;
 	let paused: { owner: ForegroundOwner; cancel: () => void } | undefined;
-	let mountedUi: ExtensionContext["ui"] | undefined;
+	let mountedUi: { ui: ExtensionContext["ui"]; matches(live: ExtensionContext): boolean } | undefined;
 	let currentConfig: ChristinaConfig | undefined;
 	let fleet: FleetSession | undefined;
 	let borderBadge: ChristinaBorderBadgeHandle | undefined;
 	let panelOpen = false;
+	let panelRoot: ChristinaModePanel | undefined;
 	let panelOpenSeq = 0;
 	let activePanelToken = 0;
 	let closeActivePanel: (() => void) | undefined;
@@ -711,20 +717,69 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	};
 
 	const attachForegroundUi = (ctx: ExtensionContext) => {
+		if (mountedUi?.matches(ctx)) return;
 		const ui = ctx.ui;
-		if (mountedUi === ui) return;
 		try { disposeBorderBadge(); }
 		catch { /* The old host may already have disposed its UI. */ }
+		// The breathing badge repaints ten times a second. Compare the live
+		// runner and raw file here, reserving filesystem identity checks for input.
+		const manager = ctx.sessionManager;
+		const sessionId = manager.getSessionId();
+		const file = manager.getSessionFile?.();
+		const mount = {
+			ui,
+			matches: (live: ExtensionContext) => live.ui === ui && live.sessionManager === manager &&
+				manager.getSessionId() === sessionId && manager.getSessionFile?.() === file,
+		};
+		const canToggle = (verifyArchive = false): boolean => {
+			if (mountedUi !== mount || owner !== getSharedLifecycle().owner) return false;
+			const live = currentCtx ?? deferredStart?.ctx;
+			try {
+				if (!live?.hasUI || live.mode !== "tui" || !mount.matches(live)) return false;
+				if (!verifyArchive) return true;
+				return currentCtx ? ownsContext(currentCtx) : foregroundStorageKey(manager) === deferredStart?.key;
+			} catch {
+				return false; // The SDK may have invalidated the runner between paints.
+			}
+		};
+
 		// Pin the UI facade: the SDK's ctx.ui getter follows later bindings.
 		borderBadge = createChristinaBorderBadge({ ui, hasUI: true, mode: "tui" } as ExtensionContext, {
 			isActive: () => activeInSession,
 			isPanelOpen: () => panelOpen,
 			readRoster: () => fleet?.roster.rows() ?? [],
-			onClick: () => {
-				if (currentCtx) void toggleChristinaModePanel(currentCtx);
+			getPanel: () => panelRoot,
+			canToggle,
+			togglePanel() {
+				if (!canToggle(true)) return false;
+				if (panelOpen) {
+					closeActivePanel?.();
+					return !panelOpen;
+				}
+				if (deferredStart) {
+					// Claim and UI attachment precede the first await. Never schedule
+					// an eventual popup over another dialog while startup completes.
+					void beginForegroundSession(deferredStart.ctx, deferredStart.reload).catch(error => {
+						if (mountedUi?.ui === ui) ui.notify(String(error), "error");
+					});
+					if (!canToggle(true)) return false;
+				}
+				if (!currentCtx) return false;
+				void openChristinaModePanel(currentCtx);
+				// Pi invokes the factory synchronously but mounts on a microtask.
+				// A rejected or delayed factory did not accept this key.
+				if (panelRoot) return true;
+				closeActivePanel?.();
+				return false;
+			},
+			onUnmount() {
+				if (mountedUi !== mount) return;
+				mountedUi = undefined;
+				borderBadge = undefined;
+				closeActivePanel?.();
 			},
 		});
-		mountedUi = ui;
+		mountedUi = mount;
 	};
 
 	const activateSessionChristina = async (
@@ -811,7 +866,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				if (!stillCurrent()) return false;
 				if (!released) {
 					stopTimedOut = true;
-					throw new Error("The previous Christina roster is still stopping; use Alt+R to retry enabling Christina Mode, or reload again.");
+					throw new Error("The previous Christina roster is still stopping; reopen the Christina Mode panel to retry, or reload again.");
 				}
 				// Pi may have changed the tool loadout while the old store was stopping.
 				requireChristinaTools();
@@ -911,18 +966,14 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		return true;
 	};
 
-	const toggleChristinaModePanel = async (ctx: ExtensionContext): Promise<void> => {
-		if (!ownsContext(ctx) || !ctx.hasUI || ctx.mode !== "tui") return;
-		if (panelOpen) {
-			closeActivePanel?.();
-			return;
-		}
+	const openChristinaModePanel = async (ctx: ExtensionContext): Promise<void> => {
+		const ui = ctx.ui;
 		const openToken = ++panelOpenSeq;
 		activePanelToken = openToken;
 		panelOpen = true;
 		const panelSessionSeq = sessionStartSeq;
 		const panelIsCurrent = () => activePanelToken === openToken && panelOpen &&
-			panelSessionSeq === sessionStartSeq && ownsContext(ctx);
+			panelSessionSeq === sessionStartSeq && mountedUi?.ui === ui && ownsContext(ctx) && ctx.ui === ui;
 		borderBadge?.sync();
 		let defaultEnabled = loadChristinaPreferences().defaultEnabled;
 		let panelTui: { requestRender(): void } | undefined;
@@ -997,7 +1048,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const cleanupPanelState = () => {
 			visit?.release();
 			visit = undefined;
-			if (activePanelToken !== openToken) return;
+			if (activePanelToken !== openToken || !panelOpen) return;
+			panelRoot = undefined;
 			if (closeActivePanel === closePanel) closeActivePanel = undefined;
 			panelDone = undefined;
 			panelOpen = false;
@@ -1016,7 +1068,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		};
 		closeActivePanel = closePanel;
 		try {
-			await ctx.ui.custom<void>(
+			await ui.custom<void>(
 				(hostTui, theme, keys, done) => {
 					overlayOptions = centeredPopup(hostTui, 68, 80, 0);
 					const panel = buildPanel(
@@ -1035,6 +1087,12 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 					panelTui = hostTui;
 					panelDone = done;
 					visit = claimPopup(hostTui, panel, closePanel);
+					panelRoot = panel;
+					// A capturing dialog can still appear before Pi mounts this overlay.
+					const valid = popupPress(hostTui);
+					queueMicrotask(() => {
+						if (!panelIsCurrent() || !valid()) closePanel();
+					});
 					return panel;
 				},
 				{
@@ -1043,7 +1101,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				},
 			);
 		} catch (error) {
-			ctx.ui.notify(
+			if (mountedUi?.ui === ui) ui.notify(
 				`Failed to open Christina Mode panel: ${error instanceof Error ? error.message : String(error)}`,
 				"error",
 			);
@@ -1051,30 +1109,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			cleanupPanelState();
 		}
 	};
-
-	// Keyboard fallback (Alt+R) for non-fullscreen / mouse-disabled terminals
-	// without registering any foreground slash commands.
-	pi.registerShortcut("alt+r", {
-		description: t("christina.panel.title"),
-		handler: async (ctx) => {
-			if (!ctx.hasUI || ctx.mode !== "tui") return;
-			const deferred = deferredStart;
-			if (!owner && deferred) {
-				let matching = false;
-				try {
-					matching = deferred.ctx.sessionManager === ctx.sessionManager &&
-						foregroundStorageKey(ctx.sessionManager) === deferred.key;
-				} catch { /* The deferred runner was itself replaced. */ }
-				// Retry a start fenced by the reload watch only on explicit input;
-				// expiry by itself must not start work in a possibly inactive TUI.
-				if (matching) await beginForegroundSession(deferred.ctx, deferred.reload);
-			}
-			if (!ownsContext(ctx)) return;
-			// Interactive Pi constructs shortcut contexts as snapshots. Use the
-			// live runner context for future worker launches and trust/model data.
-			if (currentCtx) return toggleChristinaModePanel(currentCtx);
-		},
-	});
 
 	const startForegroundSession = async (ctx: ExtensionContext, claimed: ForegroundOwner, isReloadStart: boolean, seq: number) => {
 		const shared = getSharedLifecycle();
@@ -1143,6 +1177,22 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}
 	};
 
+	const clearDeferredStart = () => {
+		if (!deferredStart) return;
+		deferredStart = undefined;
+		if (owner) return;
+		try { disposeBorderBadge(); }
+		catch { /* A deferred SDK runner may already have lost its UI. */ }
+	};
+
+	const deferForegroundStart = (ctx: ExtensionContext, key: string, reload: boolean) => {
+		const manager = ctx.sessionManager;
+		deferredStart = { ctx, manager, key, reload };
+		// The retry entry belongs to this TUI, not the outgoing owner's
+		// reload watch. It must stay inert until the slot is actually free.
+		attachForegroundUi(ctx);
+	};
+
 	const beginForegroundSession = async (ctx: ExtensionContext, isReload: boolean) => {
 		const manager = ctx.sessionManager;
 		const tui = ctx.hasUI && ctx.mode === "tui";
@@ -1153,7 +1203,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			void stopForegroundSession(previous, "exit");
 		}
 		if (!tui) {
-			deferredStart = undefined;
+			clearDeferredStart();
 			watchAtLoad?.identify(runtime, false);
 			const stopping = owner?.runtime === runtime && matchesForeground(owner, manager)
 				? stopForegroundSession(owner, "pause", ctx) : undefined;
@@ -1170,8 +1220,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const waitingForWatch = Boolean(getSharedLifecycle().owner?.reloadWatch);
 		const claimed = identify(ctx, isReload);
 		if (!claimed) {
-			if (waitingForWatch) deferredStart = { ctx, key: foregroundStorageKey(manager), reload: isReload };
-			if (!owner) hideChristinaTools();
+			if (!owner) {
+				hideChristinaTools();
+				if (waitingForWatch) deferForegroundStart(ctx, foregroundStorageKey(manager), isReload);
+				else clearDeferredStart();
+			}
 			return;
 		}
 		const resumed = paused?.owner;
@@ -1201,9 +1254,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		} catch (error) {
 			if (seq === sessionStartSeq && owner === claimed) {
 				// Roll back ownership even if initialization failed before a fleet
-				// was bound. The same SDK hook or Alt+R may try again.
+				// was bound. A later SDK bind or explicit panel request may retry.
 				void stopForegroundSession(claimed, "pause", ctx);
-				deferredStart = { ctx, key: claimed.storageKey!, reload: isReload };
+				try { deferForegroundStart(ctx, claimed.storageKey!, isReload); }
+				catch { /* The failed initialization may itself be a rejected UI mount. */ }
 				try { hideChristinaTools(); } catch { /* Keep the initialization error. */ }
 			}
 			throw error;
@@ -1555,7 +1609,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_shutdown", async (event, ctx) => {
-		deferredStart = undefined;
+		if (deferredStart?.manager === ctx.sessionManager) clearDeferredStart();
 		const claimed = owner;
 		if (claimed?.runtime === runtime && claimed.sessionManager === ctx.sessionManager) {
 			await stopForegroundSession(claimed, event.reason === "reload" ? "reload" : "exit");

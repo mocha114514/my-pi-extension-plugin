@@ -23,7 +23,7 @@ import { layoutDraft, pressDraft, type DraftLine } from "./input-layout.ts";
 
 interface PanelHost {
 	theme(): Theme;
-	key?: string;
+	focusHint?(): string;
 	close(): void;
 	confirm(questionId: string, answer: string): boolean;
 }
@@ -84,6 +84,12 @@ export class AskPanel implements Component, Focusable {
 		this.syncInputFocus();
 	}
 
+	// Pi focuses the popup root, but the child Input buffers bracketed paste.
+	// Expose its live state so a chunk that resembles a shortcut stays input.
+	get isInPaste(): boolean {
+		return this.custom && Reflect.get(this.input, "isInPaste") === true;
+	}
+
 	private get custom(): boolean {
 		return !!this.card && this.selected === this.card.options.length;
 	}
@@ -139,8 +145,15 @@ export class AskPanel implements Component, Focusable {
 		this.offset = Math.max(0, Math.min(this.offset + delta, this.rows.length - this.pageSize));
 	}
 
+	private editDraft(data: string): void {
+		this.reveal = true;
+		this.input.handleInput(data);
+		this.draftDirty = true;
+	}
+
 	handleInput(data: string): void {
 		if (!this.focused) return;
+		if (this.isInPaste) return this.editDraft(data);
 		const kb = getKeybindings();
 		if (kb.matches(data, "tui.select.cancel")) return this.host.close();
 		if (!this.card || this.submitted) return;
@@ -157,13 +170,7 @@ export class AskPanel implements Component, Focusable {
 			const start = this.selected < 0 && previous ? 0 : this.selected;
 			return this.select((start + (previous ? -1 : 1) + size) % size, true);
 		}
-		if (this.custom) {
-			// Letters, editing keys, IME commits and bracketed paste belong to the child input here.
-			this.reveal = true;
-			this.input.handleInput(data);
-			this.draftDirty = true;
-			return;
-		}
+		if (this.custom) return this.editDraft(data);
 		const key = decodePrintableKey(data) ?? data;
 		if (/^[a-z]$/i.test(key)) {
 			const index = key.toUpperCase().charCodeAt(0) - 65;
@@ -285,9 +292,12 @@ export class AskPanel implements Component, Focusable {
 			lines.push(side + fit(text) + side);
 		}
 
-		const hint = !this.focused && this.host.key
-			? t("ask.panel.focus", { key: this.host.key })
-			: t(this.card ? "ask.panel.keys" : "ask.panel.close");
+		// A passive preview cannot act on Enter or Esc. If its focus shortcut
+		// is unavailable or hidden, leave the footer to the mouse controls.
+		const key = !this.focused && this.card ? this.host.focusHint?.() : undefined;
+		const hint = this.focused
+			? t(this.card ? "ask.panel.keys" : "ask.panel.close")
+			: key ? t("ask.panel.focus", { key }) : "";
 		const button = this.card ? `[ ${t("ask.panel.confirm")} ]` : "";
 		const action = visibleWidth(button) <= inner ? button : "[↵]";
 		this.confirmStart = width - 1 - visibleWidth(action);

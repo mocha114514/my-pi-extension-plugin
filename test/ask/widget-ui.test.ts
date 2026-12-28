@@ -26,11 +26,17 @@ import {
 import type { AskCard } from "../../mpep/shared/ask.ts";
 
 // Keep translation lookup away from the user's actual settings. No directory is created.
-process.env.PI_CODING_AGENT_DIR = join(tmpdir(), `ask-ui-${randomUUID()}`);
+const isolated = join(tmpdir(), `ask-ui-${randomUUID()}`);
+Object.assign(process.env, { PI_CODING_AGENT_DIR: isolated, HOME: isolated, USERPROFILE: isolated, PI_OFFLINE: "1" });
 process.env.LANGUAGE = "en";
 process.env.LC_ALL = "en_US.UTF-8";
 const { CustomEditor } = await import("@earendil-works/pi-coding-agent");
+const { createInteractiveTuiReference } = await import(
+	"../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/tui-renderer.js"
+);
 const { createEditorBorder } = await import("../../mpep/shared/editor/border.ts");
+const { claimPopup, hasPopup } = await import("../../mpep/shared/exclusive-popup.ts");
+const { getShortcutHintMode, setShortcutHintMode } = await import("../../mpep/shared/interaction/hints.ts");
 const { AskPanel } = await import("../../mpep/ask/panel.ts");
 const { installAskWidget } = await import("../../mpep/ask/widget.ts");
 const { installListWidget } = await import("../../mpep/list/widget.ts");
@@ -43,7 +49,7 @@ const theme = {
 } as unknown as Theme;
 const first: AskCard = { questionId: "one", question: "Choose a path", options: ["North", "South"] };
 const second: AskCard = { questionId: "two", question: "What else?", options: [] };
-const F6 = "\x1b[17~";
+const F2 = "\x1bOQ";
 
 class MemoryTerminal implements Terminal {
 	columns = 76;
@@ -67,16 +73,24 @@ class MemoryTerminal implements Terminal {
 
 /** Use Pi's real focus and SGR mouse dispatch, but no process terminal or model. */
 function fixture(t: TestContext, regular = false) {
+	const previous = getShortcutHintMode();
+	setShortcutHintMode("auto");
+	t.after(() => setShortcutHintMode(previous));
 	const terminal = new MemoryTerminal();
-	const tui = regular ? new TuiMainScreen(terminal) : new TuiAltScreen(terminal, false, undefined, { copyOnSelect: false });
+	const screen = (inline: boolean) => inline
+		? new TuiMainScreen(terminal)
+		: new TuiAltScreen(terminal, false, undefined, { copyOnSelect: false });
+	let tui = screen(regular);
+	const host = createInteractiveTuiReference(() => tui);
 	const identity = (text: string) => text;
-	const editor = new CustomEditor(tui, {
+	const makeEditor = () => new CustomEditor(host, {
 		borderColor: identity,
 		selectList: {
 			selectedPrefix: identity, selectedText: identity, description: identity,
 			scrollInfo: identity, noMatch: identity,
 		},
 	}, { matches: () => false } as unknown as AppKeys, { embedWorkingStatus: true });
+	const editor = makeEditor();
 	const widgets = new Container();
 	const mounted = new Map<string, Component & { dispose?(): void }>();
 	// Pi's dock lays out the whole editor container as a single leaf, not the editor itself.
@@ -88,10 +102,27 @@ function fixture(t: TestContext, regular = false) {
 		{ component: widgets },
 		{ component: editorSlot, minSize: 3 },
 	]);
-	tui.addChild(root);
-	if (tui instanceof TuiAltScreen) tui.setLayoutRoot(root);
-	tui.setFocus(editor);
-	let listenerCount = 0;
+	const subscriptions = new Map<TuiInputListener, () => void>();
+	function start(focus: Component | null) {
+		tui.addChild(root);
+		if (tui instanceof TuiAltScreen) tui.setLayoutRoot(root);
+		tui.setFocus(focus);
+		tui.start();
+	}
+	function switchMode() {
+		// Pi keeps the widget tree and rebinds only extension input listeners.
+		assert.equal(tui.hasOverlay(), false);
+		const focus = tui.getFocusedComponent();
+		tui.stop();
+		tui.setFocus(null);
+		tui.clear();
+		tui = screen(tui.mode === "fullscreen");
+		start(focus);
+		for (const [listener, off] of subscriptions) {
+			off();
+			subscriptions.set(listener, tui.addInputListener(listener));
+		}
+	}
 	const errors: string[] = [];
 	const ctx = { mode: "tui", hasUI: true, ui: {
 		theme,
@@ -99,14 +130,16 @@ function fixture(t: TestContext, regular = false) {
 			// Like Pi, replace only the named widget and dispose it before remounting.
 			mounted.get(key)?.dispose?.();
 			mounted.delete(key);
-			if (factory) mounted.set(key, factory(tui));
+			if (factory) mounted.set(key, factory(host));
 			widgets.clear();
 			for (const component of mounted.values()) widgets.addChild(component);
 		},
 		onTerminalInput(listener: TuiInputListener) {
-			listenerCount++;
-			const off = tui.addInputListener(listener);
-			return () => { listenerCount--; off(); };
+			subscriptions.set(listener, tui.addInputListener(listener));
+			return () => {
+				subscriptions.get(listener)?.();
+				subscriptions.delete(listener);
+			};
 		},
 		notify(message: string) { errors.push(message); },
 	} } as unknown as ExtensionContext;
@@ -130,7 +163,7 @@ function fixture(t: TestContext, regular = false) {
 		list = installListWidget(ctx, () => state);
 		return list;
 	}
-	tui.start();
+	start(editor);
 	t.after(() => {
 		widget?.dispose();
 		list?.dispose();
@@ -155,10 +188,190 @@ function fixture(t: TestContext, regular = false) {
 		release();
 	}
 	return {
-		tui, terminal, editor, pending, answers, mount, mountList, frame, press, click, errors,
-		listeners: () => listenerCount,
+		get tui() { return tui; },
+		host, terminal, editor, editorSlot, makeEditor, switchMode,
+		pending, answers, mount, mountList, frame, press, click, errors,
+		listeners: () => subscriptions.size,
 	};
 }
+
+for (const regular of [true, false]) {
+	const mode = regular ? "regular" : "fullscreen";
+
+	test(`${mode}: F2 opens, focuses a preview and returns without losing a choice`, t => {
+		const f = fixture(t, regular);
+		const widget = f.mount();
+		const page = () => f.frame().join("\n");
+		assert.match(page(), regular ? /─ ask F2 ──/ : /─ ask ──/);
+		const repaint = t.mock.method(f.tui, "requestRender");
+		f.terminal.send(F2);
+		assert.ok(repaint.mock.callCount() > 0, "consumed input must request its own paint");
+		assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+		assert.match(page(), /No pending questions/);
+		f.terminal.send(F2);
+		assert.equal(f.tui.getFocusedComponent(), f.editor);
+		assert.equal(hasPopup(f.host), false);
+
+		f.pending.push(first, second);
+		widget.changed();
+		assert.equal(f.tui.getFocusedComponent(), f.editor);
+		const preview = page();
+		assert.match(preview, /Choose a path/);
+		assert.match(preview, regular ? /─ ask 2 F2 ──/ : /─ ask 2 ──/);
+		if (regular) assert.match(preview, /F2 to answer/);
+		else assert.doesNotMatch(preview, /F2/);
+
+		setShortcutHintMode("always");
+		const visible = page();
+		assert.match(visible, /─ ask 2 F2 ──/);
+		assert.match(visible, /F2 to answer/);
+		setShortcutHintMode("never");
+		assert.doesNotMatch(page(), /F\d|Enter|Esc/);
+		f.terminal.send(F2);
+		assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+		assert.match(page(), /Enter · Esc/);
+		f.terminal.send("b");
+		f.terminal.send("\x1b");
+		assert.equal(f.tui.getFocusedComponent(), f.editor);
+		assert.doesNotMatch(page(), /Choose a path/);
+		f.terminal.send(F2);
+		assert.match(page(), /● B\. South/);
+		f.terminal.send("\r");
+		assert.deepEqual(f.answers, [["one", "South"]]);
+		assert.match(page(), /What else/);
+		assert.equal(f.listeners(), 1);
+	});
+
+	test(`${mode}: no room or a busy editor leaves F2 to Pi without claiming a popup`, t => {
+		const f = fixture(t, regular);
+		f.mount();
+		f.frame();
+		const passed: string[] = [];
+		t.after(f.tui.addInputListener(data => {
+			passed.push(data);
+			return { consume: true };
+		}));
+		f.terminal.columns = 9;
+		f.terminal.send(F2);
+		assert.equal(hasPopup(f.host), false);
+		f.terminal.columns = 76;
+		const completion = t.mock.method(f.editor, "isShowingAutocomplete", () => true);
+		setShortcutHintMode("always");
+		assert.doesNotMatch(f.frame().join("\n"), /F2/);
+		f.terminal.send(F2);
+		completion.mock.restore();
+		const modal = f.tui.showOverlay({ render: () => ["Approval"], invalidate() {} });
+		f.tui.setFocus(f.editor);
+		f.terminal.send(F2);
+		modal.hide();
+		assert.deepEqual(passed, [F2, F2, F2]);
+		assert.equal(hasPopup(f.host), false);
+	});
+}
+
+test("a live F2 conflict removes both hints and never assigns a fallback key", t => {
+	const original = getKeybindings();
+	const keys = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.editor.undo": "f2" });
+	setKeybindings(keys);
+	t.after(() => setKeybindings(original));
+	const f = fixture(t, true);
+	f.pending.push(first);
+	f.mount();
+	const passed: string[] = [];
+	t.after(f.tui.addInputListener(data => { passed.push(data); }));
+	const preview = f.frame().join("\n");
+	assert.match(preview, /─ ask 1 ──/);
+	assert.doesNotMatch(preview, /F\d|to answer|Enter|Esc/);
+	// The former candidates (F6 through F9, then F4) must all pass through.
+	const oldKeys = ["\x1b[17~", "\x1b[18~", "\x1b[19~", "\x1b[20~", "\x1bOS"];
+	for (const data of [F2, ...oldKeys]) f.terminal.send(data);
+	assert.deepEqual(passed, [F2, ...oldKeys]);
+	assert.ok(f.editor.focused);
+
+	keys.setUserBindings({});
+	assert.match(f.frame().join("\n"), /F2 to answer/);
+	f.terminal.send(F2);
+	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+	keys.setUserBindings({ "tui.editor.undo": "f2" });
+	assert.doesNotMatch(f.frame().join("\n"), /F\d/);
+	f.terminal.send(F2);
+	assert.deepEqual(passed, [F2, ...oldKeys, F2]);
+	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+	keys.setUserBindings({});
+	f.terminal.send(F2);
+	assert.ok(f.editor.focused);
+});
+
+test("a focused foreign popup and a selector keep F2 even while a popup slot exists", t => {
+	const f = fixture(t, true);
+	f.mount();
+	const received: string[] = [];
+	const input = () => ({
+		render: () => ["Input"],
+		invalidate() {},
+		handleInput(data: string) { received.push(data); },
+	});
+	const owner = input();
+	const visit = claimPopup(f.host, owner, () => assert.fail("Ask displaced the owner"));
+	f.tui.setFocus(owner);
+	f.terminal.send(F2);
+	const selector = input();
+	f.tui.setFocus(selector);
+	assert.doesNotMatch(f.frame().join("\n"), /F2/);
+	f.terminal.send(F2);
+	assert.deepEqual(received, [F2, F2]);
+	assert.equal(f.tui.getFocusedComponent(), selector);
+	visit.release();
+});
+
+test("an inline draft follows the renderer switch and F2 returns to the live editor", async t => {
+	const f = fixture(t, true);
+	f.pending.push(second);
+	f.mount();
+	assert.match(f.frame().join("\n"), /ask 1 F2/);
+	f.terminal.send(F2);
+	f.terminal.send("east");
+	f.switchMode();
+	f.frame();
+	await Promise.resolve();
+	const full = f.frame().join("\n");
+	assert.match(full, /● > east/);
+	assert.doesNotMatch(full, /F2/);
+	f.terminal.send(F2);
+	assert.equal(f.tui.getFocusedComponent(), f.editor);
+	assert.equal(f.tui.hasOverlay(), false);
+
+	setShortcutHintMode("always");
+	f.click("ask 1 F2", 7);
+	assert.match(f.frame().join("\n"), /F2 to answer/);
+	const replacement = f.makeEditor();
+	f.editorSlot.removeChild(f.editor);
+	f.editorSlot.addChild(replacement);
+	f.tui.setFocus(replacement);
+	f.frame();
+	f.terminal.send(F2);
+	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+	f.terminal.send("\x1b");
+	assert.equal(f.tui.getFocusedComponent(), replacement);
+	setShortcutHintMode("auto");
+	f.switchMode();
+	assert.match(f.frame().join("\n"), /ask 1 F2/);
+	f.terminal.send(F2);
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["two", "east"]]);
+	assert.equal(f.tui.getFocusedComponent(), replacement);
+	assert.equal(f.listeners(), 1);
+});
+
+test("a split bracketed paste keeps F2 inside the active custom answer", t => {
+	const f = openDraft(t);
+	f.terminal.send("\x1b[200~left");
+	f.terminal.send(F2);
+	f.terminal.send("right\x1b[201~");
+	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
+	f.terminal.send("\r");
+	assert.deepEqual(f.answers, [["two", `left${F2}right`]]);
+});
 
 for (const listFirst of [false, true]) {
 	test(`C01: a narrow List cannot submit a covered choice (List mounted ${listFirst ? "first" : "last"})`, t => {
@@ -189,7 +402,7 @@ for (const listFirst of [false, true]) {
 		assert.ok(f.editor.focused);
 		f.terminal.send("\r");
 		assert.deepEqual(f.answers, []);
-		f.terminal.send(F6);
+		f.terminal.send(F2);
 		f.terminal.send("\r");
 		assert.deepEqual(f.answers, [["one", "South"]]);
 	});
@@ -243,7 +456,7 @@ test("C01: a Confirm press cannot cross a List switch and finish on a reopened c
 	assert.match(f.frame().join("\n"), /Checklist/);
 	list.toggle();
 	assert.equal(f.tui.hasOverlay(), false);
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	assert.match(f.frame().join("\n"), /● B\. South/);
 	release();
 	assert.deepEqual(f.answers, []);
@@ -259,7 +472,7 @@ test("C01: switching to List closes Ask but keeps the draft and caret for explic
 	f.frame();
 	f.pending.push(second);
 	ask.changed();
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	f.terminal.send("east");
 	f.terminal.send("\x1b[D");
 	f.frame();
@@ -276,7 +489,7 @@ test("C01: switching to List closes Ask but keeps the draft and caret for explic
 	assert.equal(f.tui.hasOverlay(), false);
 
 	list.toggle();
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	assert.ok(f.tui.getFocusedComponent() instanceof AskPanel);
 	assert.doesNotMatch(f.frame().join("\n"), /Checklist/);
 	assert.deepEqual(f.answers, []);
@@ -292,7 +505,7 @@ test("C01: List respects manual collapse, withdrawals and a new batch arriving w
 	f.frame();
 	f.pending.push(first);
 	ask.changed();
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	f.terminal.send("b");
 	f.terminal.send("\x1b");
 	list.toggle();
@@ -340,11 +553,11 @@ test("C01: an unrelated dialog keeps focus and rejects attempts to switch betwee
 	const dialog = { render: () => ["Dialog"], invalidate() {}, handleInput(key: string) { input.push(key); } };
 	const handle = f.tui.showOverlay(dialog);
 	list.toggle();
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	assert.equal(f.tui.getFocusedComponent(), dialog);
 	assert.doesNotMatch(f.frame().join("\n"), /Checklist/);
 	f.terminal.send("\r");
-	assert.deepEqual(input, [F6, "\r"]);
+	assert.deepEqual(input, [F2, "\r"]);
 	assert.equal(f.tui.getFocusedComponent(), dialog);
 	handle.hide();
 	f.frame();
@@ -357,6 +570,7 @@ test("C01: an unrelated dialog keeps focus and rejects attempts to switch betwee
 test("C01: independent TUIs, late mount, widget replacement and teardown release only their own bindings", t => {
 	const f = fixture(t);
 	const oldList = f.mountList();
+	const listListeners = f.listeners();
 	f.frame();
 	oldList.toggle();
 	assert.match(f.frame().join("\n"), /Checklist/);
@@ -389,7 +603,10 @@ test("C01: independent TUIs, late mount, widget replacement and teardown release
 	next.toggle();
 	ask.dispose();
 	next.toggle();
+	f.terminal.send(F2);
 	assert.equal(f.tui.hasOverlay(), false);
+	assert.equal(f.listeners(), listListeners);
+	next.dispose();
 	assert.equal(f.listeners(), 0);
 	assert.deepEqual(f.answers, []);
 	other.terminal.send("\r");
@@ -423,7 +640,7 @@ test("auto-open leaves the prompt alone; clicks select, confirm advances, zero r
 	f.click("─ ask 1 ──", 2);
 	f.terminal.send("y");
 	f.click("─ ask 1 ──", 2);
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	f.terminal.send("!");
 	f.terminal.send("\r");
 	assert.deepEqual(f.answers, [["one", "South"], ["two", "自填!z"]]);
@@ -465,19 +682,13 @@ test("focus returns on a tiny resize; re-expansion keeps the custom draft above 
 	assert.equal(f.editor.getText(), "first line\nsecond line");
 });
 
-test("regular terminals open by keyboard, skip remapped keys and keep a draft on failed confirmation", t => {
-	const original = getKeybindings();
-	setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.editor.undo": "f6" }));
-	t.after(() => setKeybindings(original));
+test("regular terminals keep the draft and selection on failed confirmation", t => {
 	const f = fixture(t, true);
 	let reject = true;
 	f.pending.push(first, second);
 	f.mount(() => { if (reject) throw new Error("rejected"); });
-	assert.match(f.frame().join("\n"), /F7/);
-	f.terminal.send(F6);
-	assert.ok(f.editor.focused);
-	const f7 = "\x1b[18~";
-	f.terminal.send(f7);
+	assert.match(f.frame().join("\n"), /ask 2 F2/);
+	f.terminal.send(F2);
 	f.terminal.send("\r");
 	assert.equal(f.answers.length, 0);
 	f.terminal.send("a");
@@ -491,7 +702,7 @@ test("regular terminals open by keyboard, skip remapped keys and keep a draft on
 	f.terminal.send("\x1b");
 	assert.ok(f.editor.focused);
 	assert.doesNotMatch(f.frame().join("\n"), /What else/);
-	f.terminal.send(f7);
+	f.terminal.send(F2);
 	f.terminal.send("\r");
 	assert.deepEqual(f.answers, [["one", "North"], ["two", "A"]]);
 	assert.ok(f.editor.focused);
@@ -570,7 +781,7 @@ test("one breathing timer per live batch; cleanup releases focus, listener, over
 	assert.equal(renders, stopped);
 	f.pending.push(second);
 	widget.changed();
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	assert.equal(f.editor.focused, false);
 	widget.dispose();
 	widget.dispose();
@@ -600,7 +811,7 @@ function openDraft(t: TestContext, card = second, columns = 22, rows = 20, regul
 	f.frame();
 	f.pending.push(card);
 	widget.changed();
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	if (card.options.length) f.terminal.send("\x1b[A");
 	assert.ok(!f.editor.focused);
 	return { ...f, widget };
@@ -718,9 +929,9 @@ test("wrapped drafts survive option navigation, focus changes and editing after 
 	f.terminal.send("\x1b[B");
 	assert.match(f.frame().join(""), /● A\. North/);
 	f.click("second line", 6);
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	assert.ok(f.editor.focused);
-	f.terminal.send(F6);
+	f.terminal.send(F2);
 	f.terminal.send("!");
 	f.terminal.send("\r");
 	assert.deepEqual(f.answers, [["one", "abcdefghijklmnopsecond! line"]]);

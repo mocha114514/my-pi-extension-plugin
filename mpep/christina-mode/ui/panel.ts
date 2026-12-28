@@ -1,8 +1,7 @@
 /**
  * Centered interactive modal panel for controlling christina-mode.
  *
- * Triggered by clicking the `Christina Mode` indicator on the right side of the
- * editor bottom border. Supports both keyboard and mouse interaction and keeps
+ * Opened from the editor badge or its shared interaction shortcut. Keeps
  * two controls:
  *   1. Current session christina mode (one-way latch: once enabled in a session,
  *      it stays locked on and cannot be turned off to preserve prompt cache
@@ -15,6 +14,8 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	getKeybindings,
+	isKeyRelease,
+	isKeyRepeat,
 	Key,
 	matchesKey,
 	truncateToWidth,
@@ -27,8 +28,9 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { getLocale, t } from "../../shared/i18n/index.ts";
+import { readPanelNavigation } from "../../shared/interaction/navigation.ts";
 import { hitsPopupClose, panelFrame as box, popupBorder } from "../../shared/panel-frame.ts";
-import { formatChristinaRosterRow } from "./roster-format.ts";
+import { activeRoster, formatChristinaRosterRow } from "./roster-format.ts";
 import type { ChristinaRosterRow } from "../roster/types.ts";
 
 // This order governs both dispatch and which action gets to advertise a key.
@@ -62,7 +64,7 @@ const DEFAULT_KEYS = {
 	"tui.select.confirm": Key.enter,
 	"tui.select.cancel": Key.escape,
 } satisfies Record<PanelKey, KeyId>;
-const CLOSE_KEYS = [Key.alt("r"), Key.ctrl("c")] as const;
+const CLOSE_KEYS = [Key.ctrl("c")] as const;
 const MODIFIERS = ["ctrl", "shift", "alt", "super"] as const;
 const SHORT_KEYS: Record<string, string> = { up: "↑", down: "↓", pageup: "PgUp", pagedown: "PgDn", escape: "Esc" };
 
@@ -94,6 +96,9 @@ export class ChristinaModePanel implements Component {
 	private titleWidth = 0;
 	private contentLeft = 0;
 	private contentRight = 0;
+	// A preview is read-only. Save the settings scroll position independently
+	// so returning never moves the selected toggle or its accompanying list.
+	private settingsOffset?: number;
 	private rosterOffset = 0;
 	private rosterMaxOffset = 0;
 	private rosterPage = 1;
@@ -113,7 +118,11 @@ export class ChristinaModePanel implements Component {
 	invalidate(): void {}
 
 	handleInput(data: string): void {
-		if (this.closed) return;
+		if (this.closed || isKeyRelease(data) || data.includes("\x1b[200~")) return;
+		if (this.settingsOffset !== undefined) {
+			this.handlePreviewInput(data, this.settingsOffset);
+			return;
+		}
 		const matches = (action: PanelKey): boolean => {
 			if (this.options.matches) return this.options.matches(data, action);
 			try {
@@ -128,6 +137,9 @@ export class ChristinaModePanel implements Component {
 		const action = CLOSE_KEYS.some(key => matchesKey(data, key))
 			? "cancel"
 			: PANEL_ACTIONS.find(key => matches(`tui.select.${key}`));
+		if (isKeyRepeat(data) && (action === "cancel" || action === "confirm" || (!action && matchesKey(data, Key.space)))) {
+			return;
+		}
 		switch (action) {
 			case "cancel":
 				this.close();
@@ -150,6 +162,9 @@ export class ChristinaModePanel implements Component {
 		}
 		if (matchesKey(data, Key.space) || data === "\n") {
 			this.activate();
+		} else if (matchesKey(data, Key.right) && this.options.getSessionEnabled() && this.options.readRoster) {
+			this.settingsOffset = this.rosterOffset;
+			this.rosterOffset = 0;
 		} else if (matchesKey(data, Key.home)) {
 			this.selectedIndex = 0;
 		} else if (matchesKey(data, Key.end)) {
@@ -163,6 +178,27 @@ export class ChristinaModePanel implements Component {
 		}
 	}
 
+	/** The preview shares the popup root but does not yield focus to shortcuts. */
+	get acceptsShortcut(): boolean {
+		return !this.closed && this.settingsOffset === undefined;
+	}
+
+	private handlePreviewInput(data: string, returnOffset: number): void {
+		const nav = readPanelNavigation(data);
+		const cancel = matchesKey(data, Key.ctrl("c")) || (!nav && (data === "q" || data === "Q"));
+		if (nav === "cancel" || nav === "left" || cancel) {
+			this.rosterOffset = returnOffset;
+			this.settingsOffset = undefined;
+			return;
+		}
+		if (nav === "up" || (!nav && data === "k")) this.scrollRoster(-1);
+		else if (nav === "down" || (!nav && data === "j")) this.scrollRoster(1);
+		else if (nav === "pageUp") this.scrollRoster(-this.rosterPage);
+		else if (nav === "pageDown") this.scrollRoster(this.rosterPage);
+		else if (nav === "home") this.rosterOffset = 0;
+		else if (nav === "end") this.rosterOffset = this.rosterMaxOffset;
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (this.closed) return { handled: true, render: false };
 		if (event.type === "wheel" && this.rosterMaxOffset > 0 && !event.shift && !event.alt && !event.ctrl) {
@@ -173,6 +209,8 @@ export class ChristinaModePanel implements Component {
 			if (event.type === "click") this.close();
 			return { handled: true, focus: false, render: false };
 		}
+		// A click from the previous settings frame must not activate a hidden row.
+		if (this.settingsOffset !== undefined) return { handled: true, render: false };
 		const index =
 			event.x >= this.contentLeft && event.x < this.contentRight
 				? this.hitRows.get(event.y)
@@ -206,6 +244,7 @@ export class ChristinaModePanel implements Component {
 		// Match Pi's 80% overlay cap. On extremely short displays, move the
 		// highlighted control into view instead of letting Pi clip actions.
 		const maxLines = this.options.maxHeight?.() ?? Math.max(1, Math.floor(terminalRows * 80 / 100));
+		if (this.settingsOffset !== undefined) return this.renderPreview(activeRoster(roster ?? []), width, maxLines);
 		const actionRows = maxLines >= OPTION_COUNT + Number(roster !== undefined) ? OPTION_COUNT : 1;
 		const rosterReserve = roster === undefined ? 0 : Math.min(
 			maxLines - actionRows,
@@ -424,11 +463,39 @@ export class ChristinaModePanel implements Component {
 			lines.push(...rows.map(compactEmpty ? frameCompact : frame));
 		}
 
-		if (framed) lines.push(popupBorder(theme, width, "bottom", this.shortcutHint(width - 2)));
+		if (framed) {
+			const activeCount = sessionEnabled && roster ? activeRoster(roster).length : undefined;
+			lines.push(popupBorder(theme, width, "bottom", this.shortcutHint(width - 2, activeCount)));
+		}
 		return lines;
 	}
 
-	private shortcutHint(room: number): string {
+	private renderPreview(roster: readonly ChristinaRosterRow[], width: number, height: number): string[] {
+		const { theme } = this.options;
+		const framed = width >= 12 && height >= 3;
+		const inner = framed ? width - 4 : width;
+		const available = height - Number(height > 1) - Number(framed);
+		const { heading, rows } = this.renderRoster(roster, inner, available, height > 1);
+		if (height === 1) return rows.map(line => truncateToWidth(line, width, "…"));
+
+		this.titleWidth = width;
+		const title = heading ?? t("christina.roster.title", { count: roster.length });
+		const lines = [popupBorder(theme, width, "top", ` ${title} `, { frameless: !framed })];
+		const side = theme.fg(box.color, box.side);
+		for (const row of rows) {
+			const text = truncateToWidth(row, inner, "…");
+			const pad = " ".repeat(Math.max(0, inner - visibleWidth(text)));
+			lines.push(framed ? `${side} ${text}${pad} ${side}` : text);
+		}
+		if (framed) {
+			const keys = this.keyLabels();
+			const back = [keys.back, keys.cancel].filter(Boolean).join("/");
+			lines.push(popupBorder(theme, width, "bottom", ` ${back} ${t("christina.panel.title")} `));
+		}
+		return lines;
+	}
+
+	private shortcutHint(room: number, activeCount?: number): string {
 		const keys = this.keyLabels();
 		const zh = getLocale() === "zh-CN";
 		const select = [keys.up, keys.down].filter(Boolean).join("/");
@@ -436,6 +503,7 @@ export class ChristinaModePanel implements Component {
 		const hints = [
 			select && `${select} ${zh ? "选择" : "select"}`,
 			`${confirm} ${zh ? "确认" : "activate"}`,
+			activeCount !== undefined && keys.preview && `${keys.preview} ${t("christina.roster.title", { count: activeCount })}`,
 			keys.cancel && `${keys.cancel} ${zh ? "关闭" : "close"}`,
 		].filter(Boolean);
 		// Drop whole hints from the left before clipping the close shortcut.
@@ -452,7 +520,8 @@ export class ChristinaModePanel implements Component {
 		const { theme } = this.options;
 		if (height < 1 || roster.length === 0) {
 			this.rosterOffset = this.rosterMaxOffset = 0;
-			return { rows: height < 1 ? [] : [theme.fg("dim", t("christina.roster.empty"))] };
+			const empty = this.settingsOffset === undefined ? "christina.roster.empty" : "christina.roster.hoverEmpty";
+			return { rows: height < 1 ? [] : [theme.fg("dim", t(empty))] };
 		}
 
 		const now = Date.now();
@@ -475,7 +544,7 @@ export class ChristinaModePanel implements Component {
 		return { heading: visibleWidth(heading) <= width ? heading : compact, rows: visible };
 	}
 
-	private keyLabels(): Record<PanelAction, string> {
+	private keyLabels(): Record<PanelAction | "preview" | "back", string> {
 		const configured = (action: PanelKey): readonly KeyId[] => {
 			try {
 				return this.options.getKeys?.(action) ?? getKeybindings().getKeys(action);
@@ -506,7 +575,11 @@ export class ChristinaModePanel implements Component {
 			labels[action] = visible.join("/");
 		}
 		labels.cancel ||= fallbackClose.find(key => !blocked.has(key.id))?.label ?? "";
-		return labels;
+		return {
+			...labels,
+			preview: claimed.has("right") ? "" : "→",
+			back: claimed.has("left") ? "" : "←",
+		};
 	}
 
 	private scrollRoster(delta: number): boolean {

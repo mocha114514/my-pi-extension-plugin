@@ -6,6 +6,7 @@ import {
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
+	isKeyRelease,
 	matchesKey,
 	sliceByColumn,
 	truncateToWidth,
@@ -13,7 +14,9 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { centeredPopup } from "../../shared/editor/border.ts";
-import type { PopupVisit } from "../../shared/exclusive-popup.ts";
+import { popupPress, type PopupVisit } from "../../shared/exclusive-popup.ts";
+import { showShortcutHints } from "../../shared/interaction/hints.ts";
+import { readPanelNavigation } from "../../shared/interaction/navigation.ts";
 import type { GitChangeFile } from "../../shared/git/changes.ts";
 import {
 	type GitFileDiff,
@@ -28,7 +31,7 @@ import {
 	DIFF_OVERVIEW_WIDTH,
 	type DiffOverviewBucket,
 } from "./diff-overview.ts";
-import { displayPath } from "./preview-format.ts";
+import { displayPath, previewHint } from "./preview-format.ts";
 import { workspaceReference } from "./workspace-reference.ts";
 
 type CodeTheme = Pick<Theme, "fg" | "bg" | "getBgAnsi">;
@@ -38,11 +41,15 @@ export interface GitCodePreviewOptions {
 	maxHeight: () => number;
 	requestRender: () => void;
 	onClose: () => void;
+	isActive?: () => boolean;
+	press?: () => () => boolean;
 	path: string;
 	source: GitFileSource;
 	progress?: string;
 	onNavigate?: (step: -1 | 1) => void;
 	onReference?: (reference: string) => void;
+	showHints?: () => boolean;
+	canReference?: () => boolean;
 	/** Injectable for focused rendering tests; production uses Pi's highlighter. */
 	highlight?: (code: string, language?: string) => string[];
 }
@@ -91,6 +98,8 @@ export class GitCodePreviewPanel implements Component {
 	private width = 0;
 	private viewport = 0;
 	private vertical = 0;
+	private selected = 0;
+	private validPress?: () => boolean;
 	private firstChange = -1;
 	private horizontal = 0;
 	private overviewStart = Number.POSITIVE_INFINITY;
@@ -108,6 +117,7 @@ export class GitCodePreviewPanel implements Component {
 		this.vertical = 0;
 		this.horizontal = 0;
 		this.firstChange = data?.kind === "text" ? data.rows.findIndex(row => row.kind !== "context") : -1;
+		this.selected = Math.max(0, this.firstChange);
 		this.invalidate();
 	}
 
@@ -149,6 +159,9 @@ export class GitCodePreviewPanel implements Component {
 		if (this.firstChange >= 0 && this.viewport > 0) {
 			this.vertical = this.firstChange - Math.min(3, this.viewport - 1);
 			this.firstChange = -1;
+		}
+		if (this.viewport > 0 && this.viewport !== previousViewport && text?.rows.length) {
+			this.vertical = Math.max(this.vertical, this.selected - this.viewport + 1);
 		}
 		this.clamp(count);
 		if (height === 1) return [this.top()];
@@ -192,25 +205,51 @@ export class GitCodePreviewPanel implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "escape")) {
-			this.options.onClose();
+		if (this.options.isActive?.() === false || isKeyRelease(data) || data.includes("\x1b[200~")) return;
+		const key = readPanelNavigation(data);
+		if (key === "cancel") return this.options.onClose();
+		if (key === "confirm") {
+			if (this.painted && this.viewport) this.reference(this.selected, this.horizontal);
 			return;
 		}
-		if (matchesKey(data, "[")) return this.options.onNavigate?.(-1);
-		if (matchesKey(data, "]")) return this.options.onNavigate?.(1);
-		const page = Math.max(1, this.viewport - 1);
-		if (matchesKey(data, "up")) this.vertical--;
-		else if (matchesKey(data, "down")) this.vertical++;
-		else if (matchesKey(data, "pageUp")) this.vertical -= page;
-		else if (matchesKey(data, "pageDown")) this.vertical += page;
-		else if (matchesKey(data, "home")) this.vertical = 0;
-		else if (matchesKey(data, "end")) this.vertical = this.rowCount();
-		else if (matchesKey(data, "left")) this.horizontal = Math.max(0, this.horizontal - 4);
-		else if (matchesKey(data, "right")) this.horizontal += 4;
-		else return;
+		if (!key && matchesKey(data, "[")) return this.options.onNavigate?.(-1);
+		if (!key && matchesKey(data, "]")) return this.options.onNavigate?.(1);
+		const count = this.rowCount();
+		if (key === "up" || key === "down" || key === "pageUp" || key === "pageDown") {
+			const step = key === "up" || key === "down" ? 1 : Math.max(1, this.viewport - 1);
+			const delta = key === "up" || key === "pageUp" ? -step : step;
+			// Retain scrolling by physical rows. The cursor can also reach the
+			// first/last lines when the viewport itself has hit a boundary.
+			this.vertical += delta;
+			this.selected += delta;
+		} else if (key === "home" || key === "end") {
+			this.selected = this.vertical = key === "home" ? 0 : Math.max(0, count - 1);
+		} else if (key === "left") this.horizontal = Math.max(0, this.horizontal - 4);
+		else if (key === "right") this.horizontal += 4;
+		else if (matchesKey(data, "n") || matchesKey(data, "p")) {
+			this.jumpChange(matchesKey(data, "n") ? 1 : -1);
+		} else return;
 		this.clearHit();
-		this.clamp(this.rowCount());
+		this.clamp(count);
 		this.options.requestRender();
+	}
+
+	/** Keyboard counterpart of jumping to a change on the overview ruler. */
+	private jumpChange(step: -1 | 1): void {
+		if (this.data?.kind !== "text") return;
+		const { rows } = this.data;
+		let index = this.selected;
+		while (rows[index] && rows[index].kind !== "context") index += step;
+		while (rows[index]?.kind === "context") index += step;
+		if (!rows[index]) return;
+		this.selected = index;
+		this.vertical = index - Math.floor(this.viewport / 2);
+	}
+
+	private reference(index: number, column: number): void {
+		if (!this.options.onReference || this.options.source.kind !== "workspace" || this.data?.kind !== "text") return;
+		const reference = workspaceReference(this.options.path, this.data, index, column);
+		if (reference) this.options.onReference(reference);
 	}
 
 	// A completed read isn't necessarily on screen yet. Only accept a Ctrl press
@@ -227,11 +266,21 @@ export class GitCodePreviewPanel implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.options.isActive?.() === false) return { handled: true };
+		if (event.type === "press") this.validPress = this.options.press?.();
+		if (event.type === "click" && this.options.press) {
+			const valid = this.validPress;
+			this.validPress = undefined;
+			if (!valid?.()) return { handled: true };
+		}
 		if (event.type === "wheel") {
 			this.clearHit();
 			const delta = Math.trunc(event.wheelDelta ?? 0);
 			if (event.shift) this.horizontal = Math.max(0, this.horizontal + delta * 4);
-			else this.vertical += delta;
+			else {
+				this.vertical += delta;
+				this.selected += delta;
+			}
 			this.clamp(this.rowCount());
 			return { handled: true, render: true };
 		}
@@ -248,8 +297,7 @@ export class GitCodePreviewPanel implements Component {
 			pressed === this.referenceRow(event) && this.data?.kind === "text") {
 			// The frame, left padding and two marker cells do not belong to the source.
 			const column = this.horizontal + Math.max(0, event.x - 4);
-			const reference = workspaceReference(this.options.path, this.data, pressed, column);
-			if (reference) this.options.onReference?.(reference);
+			this.reference(pressed, column);
 			return { handled: true };
 		}
 		if (hitsPopupClose(this.width, event)) {
@@ -266,7 +314,8 @@ export class GitCodePreviewPanel implements Component {
 					(event.y - 1) * (this.rowCount() - 1) / Math.max(1, this.viewport - 1),
 				);
 				this.clearHit();
-				this.vertical = (change ?? proportional) - Math.floor(this.viewport / 2);
+				this.selected = change ?? proportional;
+				this.vertical = this.selected - Math.floor(this.viewport / 2);
 				this.clamp(this.rowCount());
 				return { handled: true, render: true };
 			}
@@ -282,7 +331,9 @@ export class GitCodePreviewPanel implements Component {
 	private message(): string {
 		if (this.failed) return t("gitPreview.codeFailed");
 		if (!this.data) return t("gitPreview.codeLoading");
-		if (this.data.kind === "stale") return t("gitPreview.codeStale");
+		if (this.data.kind === "stale") {
+			return this.options.showHints?.() ? t("gitPreview.codeStaleKeys") : t("gitPreview.codeStale");
+		}
 		if (this.data.kind === "binary") return t("gitPreview.codeBinary");
 		if (this.data.kind === "tooLarge") return t("gitPreview.codeTooLarge");
 		if (this.data.kind === "unavailable") return t("gitPreview.codeUnavailable");
@@ -291,6 +342,10 @@ export class GitCodePreviewPanel implements Component {
 
 	private clamp(count: number): void {
 		this.vertical = Math.max(0, Math.min(this.vertical, Math.max(0, count - this.viewport)));
+		if (this.viewport) {
+			const last = Math.min(count, this.vertical + this.viewport) - 1;
+			this.selected = Math.max(this.vertical, Math.min(this.selected, last));
+		}
 	}
 
 	private overviewCell(index: number): string {
@@ -346,7 +401,10 @@ export class GitCodePreviewPanel implements Component {
 		const inner = Math.max(0, this.width - 2 - visibleWidth(overview));
 		const padding = Math.min(1, Math.floor(inner / 2));
 		const content = truncateToWidth(text, Math.max(0, inner - padding * 2), "");
-		let line = " ".repeat(padding) + content;
+		// The cursor occupies existing padding, never a source or marker column.
+		const selected = kind && overviewRow !== undefined && this.vertical + overviewRow === this.selected;
+		const prefix = selected && padding ? theme.fg("accent", "›") : " ".repeat(padding);
+		let line = prefix + content;
 		line += " ".repeat(Math.max(0, inner - visibleWidth(line)));
 		if (kind === "added" || kind === "removed") {
 			const color = kind === "added" ? "toolSuccessBg" : "toolErrorBg";
@@ -370,11 +428,29 @@ export class GitCodePreviewPanel implements Component {
 		return popupBorder(this.options.theme(), this.width, "top", title);
 	}
 
+	private keyHint(): string {
+		const { source, progress, onReference, canReference } = this.options;
+		const rows = this.data?.kind === "text" ? this.data.rows : undefined;
+		const row = rows?.[this.selected];
+		const actions: string[] = [];
+		// Prefer the current action on narrow screens. A context line, history
+		// view or detached draft cannot accept a keyboard reference.
+		if (row && row.kind !== "context" && source.kind === "workspace" && onReference &&
+			this.viewport > 0 && canReference?.() !== false) {
+			actions.push(t("gitPreview.codeReference"));
+		}
+		if (progress) actions.push(t("gitPreview.codeFiles"));
+		if (rows?.length) actions.push(t("gitPreview.codeChanges"));
+		actions.push(t("gitPreview.codeBack"));
+		return actions.join(" · ");
+	}
+
 	private bottom(count: number): string {
 		const theme = this.options.theme();
 		const position = count > 0 ? ` · ${this.vertical + 1}–${Math.min(count, this.vertical + this.viewport)}/${count}` : "";
 		const column = this.horizontal > 0 ? ` · ↔ ${this.horizontal}` : "";
-		const hint = ` ${t("gitPreview.codeHint")}${position}${column} `;
+		const actions = this.options.showHints?.() ? this.keyHint() : t("gitPreview.codeHint");
+		const hint = previewHint(this.width, actions, position + column);
 		return popupBorder(theme, this.width, "bottom", hint);
 	}
 }
@@ -390,6 +466,7 @@ export function showGitCodePreview(options: {
 	readDiff?: typeof readGitFileDiff;
 	onClose: (current: GitChangeFile) => void;
 	onReference?: (reference: string) => void;
+	canReference?: () => boolean;
 }): () => void {
 	const { readDiff = readGitFileDiff } = options;
 	const group = options.group ?? [options.file];
@@ -410,6 +487,10 @@ export function showGitCodePreview(options: {
 		maxHeight: () => layout.maxHeight,
 		requestRender: () => { if (!closed) options.tui.requestRender(); },
 		onClose: close,
+		isActive: () => !closed && !!handle?.isFocused(),
+		press: options.parent ? () => popupPress(options.tui) : undefined,
+		showHints: () => showShortcutHints(options.tui),
+		canReference: () => !!options.onReference && options.canReference?.() !== false,
 		get path() { return group[index].path; },
 		get progress() { return group.length > 1 ? `${index + 1}/${group.length}` : undefined; },
 		source: options.source,

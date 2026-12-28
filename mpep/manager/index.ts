@@ -1,7 +1,14 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { t } from "../shared/i18n/index.ts";
+import { setShortcutHintMode } from "../shared/interaction/hints.ts";
 import { ManagerPanel } from "./panel.ts";
-import { loadRegistry, writePluginStates, type RegistryItem } from "./preferences.ts";
+import {
+	loadRegistry,
+	readShortcutHintMode,
+	writePluginStates,
+	writeShortcutHintMode,
+	type RegistryItem,
+} from "./preferences.ts";
 
 // Registry IDs and fallback metadata stay compatible with existing installations.
 const builtinIds = [
@@ -102,27 +109,39 @@ async function handleManagerCommand(args: string, ctx: ExtensionCommandContext):
 		return;
 	}
 
-	let hasChanged = false;
+	function save(write: () => void): boolean {
+		try {
+			write();
+			return true;
+		} catch (error) {
+			ctx.ui.notify(t("manager.saveFailed", {
+				error: error instanceof Error ? error.message : String(error),
+			}), "error");
+			return false;
+		}
+	}
+
+	let pluginsChanged = false;
 	const panelItems = items.map(item => ({ ...item, ...display(item) }));
 	await ctx.ui.custom<void>(
 		(tui, theme, keys, done) => new ManagerPanel({
 			items: panelItems,
+			tui,
 			theme,
 			rows: () => tui.terminal.rows,
 			matches: (data, action) => keys.matches(data, action),
 			close: () => done(),
 			change: (changes) => {
-				try {
-					writePluginStates(changes);
-					for (const item of panelItems) {
-						if (Object.hasOwn(changes, item.id)) item.enabled = changes[item.id];
-					}
-					hasChanged = true;
-				} catch (error) {
-					ctx.ui.notify(t("manager.saveFailed", {
-						error: error instanceof Error ? error.message : String(error),
-					}), "error");
+				if (!save(() => writePluginStates(changes))) return;
+				for (const item of panelItems) {
+					if (Object.hasOwn(changes, item.id)) item.enabled = changes[item.id];
 				}
+				pluginsChanged = true;
+			},
+			changeHintMode: mode => {
+				if (!save(() => writeShortcutHintMode(mode))) return;
+				setShortcutHintMode(mode);
+				tui.requestRender();
 			},
 		}),
 		{
@@ -136,12 +155,18 @@ async function handleManagerCommand(args: string, ctx: ExtensionCommandContext):
 		},
 	);
 
-	if (hasChanged) {
+	if (pluginsChanged) {
 		ctx.ui.notify(t("manager.updated"), "info");
 	}
 }
 
 export default function managerExtension(pi: ExtensionAPI) {
+	// Pi also emits session_start when restoring a session or rebinding the UI.
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		setShortcutHintMode(readShortcutHintMode());
+	});
+
 	pi.registerCommand("m-mng", {
 		description: t("manager.description"),
 		handler: async (args, ctx) => {

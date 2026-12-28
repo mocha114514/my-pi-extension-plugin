@@ -7,6 +7,8 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { popupPress } from "../shared/exclusive-popup.ts";
+import { canUseStderr } from "./modal.ts";
 import { type OverlayOwner, standalone, StderrOverlay } from "./overlay.ts";
 
 export interface StderrToastOptions {
@@ -26,6 +28,7 @@ export class StderrToastComponent extends StderrOverlay {
 	private timer?: NodeJS.Timeout;
 	private isHovered = false;
 	private lastRenderedWidth = 0;
+	private press?: () => boolean;
 
 	constructor(options: StderrToastOptions) {
 		super(options.tui, options.owner);
@@ -60,7 +63,8 @@ export class StderrToastComponent extends StderrOverlay {
 
 	private get label(): string {
 		const countLabel = this.newCount > 1 ? ` (${this.newCount} logs)` : "";
-		return ` ⚠ stderr${countLabel} (Click to view) [${this.remainingSec}s] `;
+		const label = this.owner.interaction?.label("stderr") ?? "stderr";
+		return ` ⚠ ${label}${countLabel} (Click to view) [${this.remainingSec}s] `;
 	}
 
 	get preferredWidth(): number {
@@ -93,6 +97,7 @@ export class StderrToastComponent extends StderrOverlay {
 
 		// Check if mouse is hovering over this component row (row 0 in relative overlay coordinates)
 		if (event.y === 0 && event.x >= 0 && event.x < this.lastRenderedWidth) {
+			if (event.type === "press") this.press = popupPress(this.tui);
 			if (event.type === "move" || event.type === "press") {
 				if (!this.isHovered) {
 					this.isHovered = true;
@@ -101,7 +106,8 @@ export class StderrToastComponent extends StderrOverlay {
 			}
 
 			if (event.type === "click" || (event.type === "release" && event.button === "left")) {
-				// User clicked on the toast: open modal and dismiss toast
+				// A captured release can arrive after another dialog opened and closed.
+				if (this.press?.() === false || !canUseStderr(this.tui, "mouse")) return { handled: true };
 				this.dispose();
 				try {
 					this.onOpenModal();

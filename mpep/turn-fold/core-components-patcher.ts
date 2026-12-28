@@ -24,7 +24,7 @@ import { isCompactionDoubleClick, isPaddedLineBlank } from "./view/mouse-interac
 import { safeThemeBold, safeThemeFg } from "./view/summary-preview-renderer.ts";
 
 // Pi does not expose its summary renderer or createMarkdownTransform helper.
-interface CompactionInternals extends Container {
+export interface CompactionInternals extends Container {
 	paddingX: number;
 	paddingY: number;
 	bgFn: ((text: string) => string) | undefined;
@@ -49,9 +49,33 @@ function transformSummary(component: CompactionInternals, markdown: string, avai
 	return transformMarkdown(component.markdownTransformers, markdown, context);
 }
 
+export function compactionTitle(component: CompactionInternals): Text {
+	const tokenStr = component.message?.tokensBefore?.toLocaleString() ?? "...";
+	const title = safeThemeFg("toolTitle", safeThemeBold(t("activity.compaction")));
+	const count = safeThemeFg("accent", t("activity.tokens", { count: tokenStr }));
+	const hint = safeThemeFg("muted", t("activity.expandHint"));
+	return new Text(`${title} • ${count}${hint}`, 0, 0);
+}
+
+export function compactionBody(component: CompactionInternals): Markdown {
+	const tokenStr = component.message?.tokensBefore?.toLocaleString() ?? "...";
+	const header = t("activity.compacted", { count: tokenStr });
+	return new Markdown(
+		component.message?.summary || "",
+		0,
+		0,
+		component.markdownTheme,
+		{ color: (text: string) => safeThemeFg("customMessageText", text) },
+		// Transformers see the summary only; the localized heading is presentation.
+		{ transform: (markdown, width) => header + transformSummary(component, markdown, width) },
+	);
+}
+
+export const compactionHeaders = new WeakMap<CompactionInternals, object>();
+
 const patchSlot = Symbol.for("mpep.turn-fold.patches");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-export function applyPatches(): () => void {
+export function applyPatches(): () => boolean {
 	patches[patchSlot]?.();
 	const disposeActivity = installActivityComponents();
 	const disposePlacement = installCompactionPlacement();
@@ -68,19 +92,11 @@ export function applyPatches(): () => void {
 		this.bgFn = undefined;
 		this.clear();
 
-		const message = this.message;
-		const tokenStr = message?.tokensBefore != null ? message.tokensBefore.toLocaleString() : "...";
-
-		const title = safeThemeFg("toolTitle", safeThemeBold(t("activity.compaction")));
-		const count = safeThemeFg("accent", t("activity.tokens", { count: tokenStr }));
-		const hint = safeThemeFg("muted", t("activity.expandHint"));
-		const summaryLine = `${title} • ${count}${hint}`;
-
 		const isExpanded = this.expanded;
 		if (previousExpansion.has(this) && previousExpansion.get(this) !== isExpanded) markFoldChange();
 		previousExpansion.set(this, isExpanded);
 
-		const headerRegion = new MouseRegion(new Text(summaryLine, 0, 0), (event) => {
+		const headerRegion = new MouseRegion(compactionTitle(this), (event) => {
 			if (event?.button === "left") {
 				if (event.type === "press") return disclosureHit();
 				if (event.type === "click") {
@@ -90,21 +106,12 @@ export function applyPatches(): () => void {
 			}
 			return undefined;
 		});
+		compactionHeaders.set(this, headerRegion);
 		this.addChild(headerRegion);
 		if (isExpanded) {
 			this.addChild(new Spacer(1));
 
-			const summary = message?.summary || "";
-			const header = t("activity.compacted", { count: tokenStr });
-			const mdComp = new Markdown(
-				summary,
-				0,
-				0,
-				this.markdownTheme,
-				{ color: (text: string) => safeThemeFg("customMessageText", text) },
-				// Transformers see the summary only; the localized heading is presentation.
-				{ transform: (markdown, width) => header + transformSummary(this, markdown, width) },
-			);
+			const mdComp = compactionBody(this);
 			const mdRegion = new MouseRegion(mdComp, (event) => {
 				if (event?.button !== "left") return undefined;
 				const line = mdComp.render(event.width || 80)[event.y] ?? "";
@@ -142,6 +149,8 @@ export function applyPatches(): () => void {
 	const installedCompaction = compactionPrototype.updateDisplay;
 	const installedMouse = compactionPrototype.handleMouse;
 	const dispose = () => {
+		// A late shutdown must not reset the replacement's fold model.
+		if (patches[patchSlot] !== dispose) return false;
 		disposeSelection();
 		disposeSettings();
 		disposeActivity();
@@ -149,7 +158,8 @@ export function applyPatches(): () => void {
 		if (compactionPrototype.updateDisplay === installedCompaction)
 			compactionPrototype.updateDisplay = originalCompaction;
 		if (compactionPrototype.handleMouse === installedMouse) compactionPrototype.handleMouse = originalMouse;
-		if (patches[patchSlot] === dispose) delete patches[patchSlot];
+		delete patches[patchSlot];
+		return true;
 	};
 	patches[patchSlot] = dispose;
 	return dispose;

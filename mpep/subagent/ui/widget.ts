@@ -5,9 +5,9 @@
  *   - Indicator: the left slot of the shared row above the editor ("● N subagents"),
  *     colored by the most urgent status present. Hidden entirely when the pool is
  *     empty. The model occupies the right slot. Click toggles the overlay.
- *   - Overlay: a floating, non-focus-capturing panel anchored bottom-left
- *     (just above the editor), one row per instance with a colored status dot,
- *     id, model and thinking level. Capped height with mouse-wheel scrolling.
+ *   - Overlay: a passive click preview or a keyboard-focused list. F5 takes
+ *     over the same preview, including its scroll position. Both paths share
+ *     one popup visit and one viewport.
  *
  * Display-only transitions take precedence over committed mailbox status.
  * The indicator shows a transition label when its dot represents one.
@@ -23,12 +23,16 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { t } from "../../shared/i18n/index.ts";
+import { centeredPopup, getMainEditor } from "../../shared/editor/border.ts";
 import { setEditorStatusSlot } from "../../shared/editor/status-row.ts";
+import { canUsePopup, claimPopup, isPopupRoot, popupPress, type PopupVisit } from "../../shared/exclusive-popup.ts";
+import { t } from "../../shared/i18n/index.ts";
+import { readPanelNavigation } from "../../shared/interaction/navigation.ts";
+import { registerInteraction, type InteractionBinding } from "../../shared/interaction/shortcuts.ts";
 import { panelFrame as box } from "../../shared/panel-frame.ts";
 import { runningStatus, type Instance, type InstancePool, type InstanceStatus } from "../pool.ts";
 
-/** Content rows visible before wheel scrolling kicks in. */
+/** Content rows visible before scrolling kicks in. */
 const MAX_VIEWPORT_ROWS = 8;
 
 type WidgetStatus = InstanceStatus | "starting" | "deleting" | ReturnType<typeof runningStatus>;
@@ -73,40 +77,76 @@ function shortModel(model: string | undefined): string {
 	return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
+// A captured release may arrive after a different dialog has opened and closed.
+// Keep each press local to its indicator or panel, never to the whole terminal.
+function leftClick(tui: TUI, accept: () => boolean, click: (event: TuiMouseEvent) => void) {
+	let press: (() => boolean) | undefined;
+	return (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+		if (event.button !== "left") return;
+		if (event.type === "press") {
+			press = accept() ? popupPress(tui) : undefined;
+			return { handled: true, capture: true, focus: false };
+		}
+		if (event.type !== "click") return;
+		const valid = press;
+		press = undefined;
+		if (valid?.() && accept()) click(event);
+		return { handled: true, focus: false };
+	};
+}
+
 class SubagentOverlay implements Component {
+	focused = false;
 	private scrollOffset = 0;
+	private readonly click: ReturnType<typeof leftClick>;
 
 	constructor(
 		private readonly ctx: ExtensionContext,
 		private readonly pool: InstancePool,
 		private readonly viewportCap: number,
-		/** A layout shift can put the indicator under the panel, so clicking
-		 * anywhere on the panel must still close it. */
+		tui: TUI,
+		private readonly active: () => boolean,
 		private readonly onClose: () => void,
-	) {}
+	) {
+		// The panel itself remains a close target if layout moves over the indicator.
+		this.click = leftClick(tui, active, onClose);
+	}
 
 	invalidate(): void {}
 
-	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (event.type === "click" && event.button === "left") {
-			this.onClose();
-			return { handled: true };
+	clamp(count: number): void {
+		this.setOffset(this.scrollOffset, count);
+	}
+
+	private setOffset(offset: number, count = this.pool.list().length): void {
+		const last = Math.max(0, count - this.viewportCap);
+		this.scrollOffset = Math.max(0, Math.min(offset, last));
+	}
+
+	handleInput(data: string): void {
+		if (!this.focused || !this.active()) return;
+		switch (readPanelNavigation(data)) {
+			case "cancel": return this.onClose();
+			case "up": return this.setOffset(this.scrollOffset - 1);
+			case "down": return this.setOffset(this.scrollOffset + 1);
+			case "pageUp": return this.setOffset(this.scrollOffset - this.viewportCap);
+			case "pageDown": return this.setOffset(this.scrollOffset + this.viewportCap);
+			case "home": return this.setOffset(0);
+			case "end": return this.setOffset(Infinity);
 		}
-		if (event.type !== "wheel" || event.wheelDelta === undefined) return undefined;
-		const maxOffset = Math.max(0, this.pool.list().length - this.viewportCap);
-		// wheelDelta is in logical lines; negative scrolls up.
-		this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset + event.wheelDelta));
-		return { handled: true };
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type !== "wheel" || event.wheelDelta === undefined) return this.click(event);
+		if (this.active()) this.setOffset(this.scrollOffset + event.wheelDelta);
+		return { handled: true, focus: false };
 	}
 
 	render(width: number): string[] {
 		const theme = this.ctx.ui.theme;
 		const items = this.pool.list();
 		if (items.length === 0) return [];
-		const maxOffset = Math.max(0, items.length - this.viewportCap);
-		if (this.scrollOffset > maxOffset) {
-			this.scrollOffset = maxOffset;
-		}
+		this.clamp(items.length);
 
 		const title = ` ${t("subagent.overlayTitle")} (${items.length}) `;
 		const rows = items.map((item) => {
@@ -166,27 +206,128 @@ class SubagentOverlay implements Component {
 	}
 }
 
+interface OpenPanel {
+	panel: SubagentOverlay;
+	handle: OverlayHandle;
+	visit: PopupVisit;
+	columns: number;
+	rows: number;
+}
+
+/** The shared row outlives individual slots. Only this left slot owns F5. */
 class SubagentIndicator implements Component {
+	private readonly interaction: InteractionBinding;
+	private open?: OpenPanel;
+	private disposed = false;
+	readonly handleMouse: ReturnType<typeof leftClick>;
+
 	constructor(
 		private readonly ctx: ExtensionContext,
 		private readonly pool: InstancePool,
-		private readonly toggleOverlay: (anchorRow?: number) => void,
-	) {}
+		private readonly tui: TUI,
+	) {
+		this.interaction = registerInteraction(tui, ctx.ui, "subagent", {
+			getEditor: () => getMainEditor(tui),
+			getPanel: () => this.open?.panel,
+			allowSwitch: () => true,
+			canHandle: source => source === "panel" ? !!this.open : this.available(),
+			onKey: source => {
+				if (source === "panel") return this.close();
+				const preview = this.open;
+				const target = preview ?? this.show();
+				target.handle.focus();
+				if (!target.panel.focused && !preview) this.close();
+				return target.panel.focused;
+			},
+		});
+		this.handleMouse = leftClick(tui, () => this.canInteract() && this.available(), event => {
+			if (this.open) this.close();
+			else this.show(event.screenY);
+		});
+	}
 
 	invalidate(): void {}
 
-	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (event.type === "click" && event.button === "left" && event.y === 0) {
-			// screenY is the indicator's absolute terminal row: the overlay opens
-			// UPWARD with its bottom edge glued to this line.
-			this.toggleOverlay(event.screenY);
-			return { handled: true };
+	private available(): boolean {
+		const { columns, rows } = this.tui.terminal;
+		return !this.disposed && columns >= 10 && rows >= 6 && this.pool.list().length > 0 && !!getMainEditor(this.tui);
+	}
+
+	// Pointer events can reach an exposed part of the dock below an approval.
+	// A temporary editor replacement or a peer's nested input must keep focus.
+	private canInteract(): boolean {
+		const host = this.tui as TUI & { getTopmostVisibleOverlay?(): { component: Component } | undefined };
+		if (this.disposed || !canUsePopup(host) || host.getTopmostVisibleOverlay?.()) return false;
+		if (this.open?.panel.focused) return true;
+		const editor = getMainEditor(host);
+		return !!editor?.focused && !editor.isShowingAutocomplete?.();
+	}
+
+	private show(anchorRow?: number): OpenPanel {
+		const { tui } = this;
+		const { columns, rows } = tui.terminal;
+		const width = Math.min(columns - 2, 120);
+		// Clicks have a precise painted row. Keyboard entry has no pointer
+		// coordinate, especially on the regular screen with a short transcript.
+		const above = anchorRow !== undefined && anchorRow >= 3 && anchorRow <= rows;
+		const layout = above
+			? { anchor: "bottom-left" as const, margin: { left: 1, bottom: rows - anchorRow }, maxHeight: anchorRow }
+			: { ...centeredPopup(tui, width, 80), anchor: "left-center" as const };
+		const cap = Math.min(MAX_VIEWPORT_ROWS, layout.maxHeight - 2);
+		const panel: SubagentOverlay = new SubagentOverlay(
+			this.ctx, this.pool, cap, tui,
+			() => isPopupRoot(tui, panel) && this.canInteract(),
+			() => this.close(),
+		);
+		const visit = claimPopup(tui, panel, () => this.close());
+		try {
+			const handle = tui.showOverlay(panel, { ...layout, width, maxHeight: cap + 2, nonCapturing: true });
+			this.open = { panel, handle, visit, columns, rows };
+			return this.open;
+		} catch (error) {
+			visit.release();
+			throw error;
 		}
-		return undefined;
+	}
+
+	private close(): boolean {
+		const current = this.open;
+		if (!current) return false;
+		this.open = undefined;
+		current.visit.release();
+		// Pi may have replaced the original editor or put a dialog above us.
+		// Only redirect our own focus; hide also repairs the dialog's return path.
+		if (current.panel.focused) current.handle.unfocus({ target: getMainEditor(this.tui) ?? null });
+		current.handle.hide();
+		return true;
+	}
+
+	refresh(): void {
+		if (this.disposed) return;
+		// Clamp before the next key, even if the next frame has not painted yet.
+		// Never remount a preview above a newer approval on a pool update.
+		if (this.open) {
+			const count = this.pool.list().length;
+			if (count) this.open.panel.clamp(count);
+			else this.close();
+		}
+		this.tui.requestRender();
+	}
+
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.interaction.dispose();
+		this.close();
 	}
 
 	render(width: number): string[] {
+		if (this.disposed) return [];
 		const items = this.pool.list();
+		// A resize invalidates an absolute mouse anchor. React on the next
+		// paint instead of subscribing to process-wide terminal events.
+		const { columns, rows } = this.tui.terminal;
+		if (this.open && (!items.length || columns !== this.open.columns || rows !== this.open.rows)) this.close();
 		if (items.length === 0) return [];
 		const theme = this.ctx.ui.theme;
 		const statuses = new Set(items.map(item => widgetStatus(this.pool, item)));
@@ -195,7 +336,10 @@ class SubagentIndicator implements Component {
 		const label = theme.fg("dim", t("subagent.indicator", { count: items.length }));
 		const transition = top === "starting" || top === "deleting" || top === "waiting_answer" || top === "start_unconfirmed"
 			? theme.fg(STATUS_COLOR[top], ` · ${top}`) : "";
-		return [truncateToWidth(` ${dot} ${label}${transition}`, Math.max(1, width))];
+		const text = ` ${dot} ${label}${transition}`;
+		const hinted = this.interaction.label(text);
+		// Never truncate the status to squeeze in a partial shortcut.
+		return [visibleWidth(hinted) <= width ? hinted : truncateToWidth(text, width)];
 	}
 }
 
@@ -205,62 +349,25 @@ export interface SubagentWidgetController {
 	dispose(): void;
 }
 
-/** Mount the indicator widget and wire the click-to-toggle overlay. */
+/** Install one interaction binding per left-slot mount, not per pool update. */
 export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool): SubagentWidgetController {
 	if (!ctx.hasUI || ctx.mode !== "tui") return { refresh() {}, dispose() {} };
 
-	let tui: TUI | undefined;
-	let overlayHandle: OverlayHandle | undefined;
-
-	const closeOverlay = () => {
-		overlayHandle?.hide();
-		overlayHandle = undefined;
-	};
-	const toggleOverlay = (anchorRow?: number) => {
-		if (overlayHandle) return closeOverlay();
-		if (!tui || pool.list().length === 0) return;
-
-		// Pin the bottom edge just above the indicator. Pi recomputes the top
-		// from the rendered height, so adding or removing rows needs no remount.
-		// Fall back to the terminal corner if even one framed row cannot fit.
-		const above = anchorRow !== undefined && anchorRow >= 3;
-		const cap = above ? Math.min(MAX_VIEWPORT_ROWS, anchorRow - 2) : MAX_VIEWPORT_ROWS;
-		overlayHandle = tui.showOverlay(new SubagentOverlay(ctx, pool, cap, closeOverlay), {
-			anchor: "bottom-left",
-			margin: above ? { left: 1, bottom: tui.terminal.rows - anchorRow } : 1,
-			width: Math.max(1, Math.min(tui.terminal.columns - 2, 120)),
-			maxHeight: cap + 2,
-			nonCapturing: true,
-		});
-	};
-
-	const indicatorSlot = setEditorStatusSlot(ctx.ui, "left", (tuiInstance) => {
-		tui = tuiInstance;
-		return new SubagentIndicator(ctx, pool, toggleOverlay);
+	let indicator: SubagentIndicator | undefined;
+	const slot = setEditorStatusSlot(ctx.ui, "left", tui => {
+		indicator?.dispose();
+		indicator = new SubagentIndicator(ctx, pool, tui);
+		return indicator;
 	});
-
-	// Reopening even a non-capturing panel would paint it over newer dialogs
-	// without moving keyboard focus. Keep the original layer and scroll state.
-	const refresh = () => {
-		if (pool.list().length === 0) closeOverlay();
-		tui?.requestRender();
-	};
+	const refresh = () => indicator?.refresh();
 	const unsubscribe = pool.onChange(refresh);
-
-	// Terminal resizes move the indicator row; the absolute anchor we captured
-	// at click time would then be stale (panel could cover the indicator).
-	// Close on resize — the next click reopens at a fresh coordinate.
-	const onResize = () => closeOverlay();
-	process.stdout.on("resize", onResize);
-
 	return {
 		refresh,
 		dispose() {
 			unsubscribe();
-			process.stdout.off("resize", onResize);
-			closeOverlay();
-			indicatorSlot.dispose();
-			tui = undefined;
+			indicator?.dispose();
+			indicator = undefined;
+			slot.dispose();
 		},
 	};
 }

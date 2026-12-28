@@ -1,3 +1,4 @@
+import { notices } from "../reading/bindings.ts";
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
 import { type Component, Text } from "@earendil-works/pi-tui";
 import { getLatestTheme } from "../view/summary-preview-renderer.ts";
@@ -117,6 +118,7 @@ export function installNotifyCapture(): () => void {
 			invalidate: () => text.invalidate(),
 		};
 
+		notices.set(view, width => ["", ...new Text(getLatestTheme().fg("dim", snapshot), 1, 0).render(width)]);
 		let batch!: CapturedBatch;
 		const record = observeNotification(view, (group) => {
 			batch.group = group;
@@ -145,6 +147,7 @@ export function installNotifyCapture(): () => void {
 	modePrototype.showStatus = showStatus;
 
 	const dispose = () => {
+		if (patches[patchSlot] !== dispose) return;
 		if (modePrototype.showStatus === showStatus) modePrototype.showStatus = originalShowStatus;
 		for (const batch of new Set(suppressed.values())) restoreBatch(batch);
 		resetNotifyCapture();

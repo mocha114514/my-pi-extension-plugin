@@ -664,6 +664,7 @@ function listKillFixture(t: TestContext, open: boolean) {
 		ui: {
 			theme: pathTheme(),
 			notify: assert.fail,
+			onTerminalInput: (listener: Parameters<typeof tui.addInputListener>[0]) => tui.addInputListener(listener),
 			setWidget(_key: string, create?: (host: TuiAltScreen) => Component) {
 				above.clear();
 				if (create) above.addChild(create(tui));
