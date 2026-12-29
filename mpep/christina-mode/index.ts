@@ -80,7 +80,7 @@ import { registerWorkerAskAvailability } from "./worker/control/ask-availability
 import { registerWorkerNavigation } from "./worker/navigation/commands.ts";
 import { registerWorkerReleaseGuard } from "./worker/release/guard.ts";
 import { registerWorkerReport } from "./worker/report-tool.ts";
-import { registerWorkerTaskBoundaries } from "./worker/task-queue/boundaries.ts";
+import { installWorkerTaskBoundaries } from "./worker/task-queue/boundaries.ts";
 
 export { resolveInitialChristinaEnabled } from "./foreground/session-state.ts";
 
@@ -250,7 +250,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		registerWorkerAskAvailability(pi);
 		const readInstanceId = registerWorkerNavigation(pi);
 		registerWorkerReleaseGuard(pi);
-		const canReport = registerWorkerTaskBoundaries(pi, undefined, readInstanceId);
+		const canReport = installWorkerTaskBoundaries(pi, undefined, readInstanceId);
 		registerWorkerReport(pi, canReport);
 		const trustedCwd = process.env[CHRISTINA_TRUSTED_CWD_ENV];
 		if (trustedCwd && trustedCwd.length > 0) {

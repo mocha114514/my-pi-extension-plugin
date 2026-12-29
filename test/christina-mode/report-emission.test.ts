@@ -178,7 +178,7 @@ async function negotiated(t: TestContext, configure?: (pi: ExtensionAPI) => void
 	const { ChristinaOutputStore } = await import("../../mpep/christina-mode/storage/output-store.ts");
 	const { ChristinaUnreadEvents } = await import("../../mpep/christina-mode/storage/unread-events.ts");
 	const { collectReport, mailboxFile } = await import("../../mpep/christina-mode/storage/report-mailbox.ts");
-	const { registerWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
+	const { installWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
 	const owner = { storageKey: "main-00112233", mainSessionId: "main" };
 	const binding = { workerId: "w1", sessionId: "", instanceId: "offline-instance" };
 	const assigned = new WeakMap<object, ReportAssignment>();
@@ -192,7 +192,7 @@ async function negotiated(t: TestContext, configure?: (pi: ExtensionAPI) => void
 	let permitted = true;
 	let ready = false;
 	const f = await fixture(t, pi => {
-		registerWorkerTaskBoundaries(pi, () => ({
+		installWorkerTaskBoundaries(pi, () => ({
 			slot,
 			current: id => live && id.sessionId === binding.sessionId && id.instanceId === binding.instanceId,
 			verdict: () => permitted ? "terminal" : "waiting",
@@ -356,12 +356,14 @@ function settled(lines: string[]) {
 
 for (const mode of ["unknown", "duplicate"] as const) {
 	test(`${mode} encoder: no advertisement or session changes`, async t => {
-		const { registerWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
+		const { installWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
 		let requested = false;
-		const f = await fixture(t, pi => registerWorkerTaskBoundaries(pi, () => {
-			requested = true;
-			return undefined;
-		}), undefined, mode);
+		const f = await fixture(t, pi => {
+			installWorkerTaskBoundaries(pi, () => {
+				requested = true;
+				return undefined;
+			});
+		}, undefined, mode);
 		assert.equal(requested, false);
 		await f.prompt();
 		assert.ok(f.lines.some(line => JSON.parse(line).type === "message_start" && line.includes(body)));

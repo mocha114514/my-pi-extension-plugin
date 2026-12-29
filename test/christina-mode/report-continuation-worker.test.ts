@@ -155,7 +155,7 @@ async function worker(t: TestContext, bundle: boolean) {
 	const { collectReport } = await import("../../mpep/christina-mode/storage/report-mailbox.ts");
 	const { reportNotice } = await import("../../mpep/christina-mode/worker/control/completion.ts");
 	const { WorkerQuestions } = await import("../../mpep/christina-mode/worker/control/ask.ts");
-	const { registerWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
+	const { installWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
 	const { workerReportReceiver } = await import("../../mpep/christina-mode/worker/reports/receiver.ts");
 	const { reportLaunchKey, HANDOFF_COMMAND, REPORT_NOTICE, HANDOFF_NOTICE } =
 		await import("../../mpep/christina-mode/worker/reports/protocol.ts");
@@ -215,7 +215,7 @@ async function worker(t: TestContext, bundle: boolean) {
 		const record = registerSubagentSources(tool);
 		pi.registerTool(tool);
 		installAsk(pi, () => assert.fail("no widget in RPC"), ask);
-		const canAutoReport = registerWorkerTaskBoundaries(pi, receiver, undefined, submit => { run = submit; });
+		const canAutoReport = installWorkerTaskBoundaries(pi, receiver, undefined, submit => { run = submit; });
 		pi.on("before_agent_start", async (event, ctx) => {
 			if (event.messageType !== "custom") return;
 			eligibility.push(canAutoReport(ctx));

@@ -203,11 +203,16 @@ export type RunContinuation = (
 	guards: readonly object[], notice: ContinuationNotice, signal?: AbortSignal,
 ) => Promise<ContinuationResult>;
 
+/** Pi's extension factory must not return the private eligibility query. */
+export function registerWorkerTaskBoundaries(pi: ExtensionAPI): void {
+	installWorkerTaskBoundaries(pi);
+}
+
 /** RPC message bodies do not identify the source queue. Tag the original objects
  * in the worker, before their identity disappears at the JSON transport.
  * The returned query checks whether a normal final now could be reported;
  * it neither reserves delivery nor exposes the worker's private assignment. */
-export function registerWorkerTaskBoundaries(
+export function installWorkerTaskBoundaries(
 	pi: ExtensionAPI,
 	reportPort?: ((ctx: ExtensionContext) => ReportEmissionPort | undefined) | WorkerReportReceiver,
 	readInstanceId?: () => string | undefined,

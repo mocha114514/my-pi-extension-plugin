@@ -183,7 +183,7 @@ async function pair(t: TestContext, options: {
 	const { offerPages } = await import("../../mpep/christina-mode/worker/navigation/page-transport.ts");
 	const { reportLaunchKey, REPORT_PROMPT } = await import("../../mpep/christina-mode/worker/reports/protocol.ts");
 	const { workerReportReceiver } = await import("../../mpep/christina-mode/worker/reports/receiver.ts");
-	const { registerWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
+	const { installWorkerTaskBoundaries } = await import("../../mpep/christina-mode/worker/task-queue/boundaries.ts");
 	const { ReportInbox } = await import("../../mpep/christina-mode/storage/report-handoff.ts");
 	const { collectReport, mailboxFile } = await import("../../mpep/christina-mode/storage/report-mailbox.ts");
 	const { WorkerPrompt } = await import("../../mpep/christina-mode/worker/control/prompt.ts");
@@ -215,10 +215,10 @@ async function pair(t: TestContext, options: {
 	const inputs: string[] = [];
 	const users: object[] = [];
 	const eligibility: boolean[] = [];
-	let canAutoReport!: ReturnType<typeof registerWorkerTaskBoundaries>;
+	let canAutoReport!: ReturnType<typeof installWorkerTaskBoundaries>;
 	const f = await memory(t, pi => {
 		const launch = reportLaunchKey(options.wrongLaunch ? crypto.randomUUID() : guard.token);
-		canAutoReport = registerWorkerTaskBoundaries(pi, options.legacy ? undefined : workerReportReceiver(input, launch, {
+		canAutoReport = installWorkerTaskBoundaries(pi, options.legacy ? undefined : workerReportReceiver(input, launch, {
 			slot, instanceId: () => instanceId,
 		}));
 		pi.on("input", event => { inputs.push(JSON.stringify(event)); });
