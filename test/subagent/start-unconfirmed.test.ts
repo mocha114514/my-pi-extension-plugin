@@ -73,7 +73,7 @@ function fixture(t: TestContext) {
 		deleteApprovals: { openRun: () => ({ hasPending: () => false, close: release }) } as unknown as DeleteApprovalBroker,
 		queueNotice: (text, guard) => notices.push({ text, guard }),
 	});
-	dispatch(item, false, item.meta.task, pool);
+	dispatch(item, item.meta.task, pool);
 
 	async function delayed() {
 		await tick(120_001);
@@ -159,12 +159,13 @@ test("one start warning survives busy/idle changes and unrelated IDs; run events
 	assert.equal(run.item.finalOutput, "answer");
 });
 
-test("accepted, quiet work stays running without a start warning; a real aborted settlement suppresses prose", async t => {
+test("accepted, quiet work gets a silence reminder, not a start warning; aborted settlement suppresses prose", async t => {
 	const run = fixture(t);
 	run.state.isStreaming = true;
 	run.reply({ disposition: "started" });
 	await run.tick(600_000);
-	assert.equal(run.notices.length, 0);
+	assert.equal(run.notices.length, 1);
+	assert.equal(run.notices[0].guard?.event?.eventType, "stall");
 	assert.equal(runningStatus(run.item), "running");
 	run.state.isStreaming = false;
 	run.end(true);

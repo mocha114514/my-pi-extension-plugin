@@ -6,15 +6,11 @@ export const ASK_SUPERVISOR = "subagent supervisor";
 type Reply = { message: string; receipt?: AskReceipt };
 type Question = { card: AskCard; reply?: Reply };
 
-// Derive the fixed label from the shared formatter. An unrelated steer can
-// end in JSON too; only the exact private reply envelope belongs here.
-const envelope = askReplyPrompt(ASK_SUPERVISOR, { questionId: "", question: "", options: [] }, "").message;
-const replyPrefix = envelope.slice(0, envelope.indexOf("\n") + 1);
-
-function identifyReply(message: string, questions: Map<string, Question>): Question | undefined {
-	if (!message.startsWith(replyPrefix)) return;
+// The frame selects the Ask channel before this parser runs. Validate the
+// entire canonical envelope against a question observed on this exact task.
+function identifyReply(message: string, questions: Map<string, Question>): Question {
 	let body: unknown;
-	try { body = JSON.parse(message.slice(replyPrefix.length)); }
+	try { body = JSON.parse(message.slice(message.indexOf("\n") + 1)); }
 	catch { throw new Error("Malformed Ask reply."); }
 	if (body && typeof body === "object" && "questionId" in body && "answer" in body &&
 		typeof body.questionId === "string" && typeof body.answer === "string") {
@@ -25,29 +21,23 @@ function identifyReply(message: string, questions: Map<string, Question>): Quest
 	throw new Error("The Ask reply does not match an observed question in this prompt.");
 }
 
-// The managed runtime and child-output can be loaded by separate extension
-// loaders. Share only a weak membership test, never question data or callbacks.
-const KEY = Symbol.for("mpep.subagent.ask-submission.v1");
-const host = globalThis as typeof globalThis & { [KEY]?: WeakSet<object> };
+const unanswered = new WeakSet<object>();
 
 export function hasUnansweredAsk(manager: object): boolean {
-	return host[KEY]?.has(manager) ?? false;
+	return unanswered.has(manager);
 }
 
-/** Protect the one-shot output file. The parent owns waiting and routing; this
- * child-side guard only prevents premature publication, including an ask and
- * submit_result issued in parallel in one assistant message. */
+/** The parent owns waiting and routing. Track actual answer consumption here
+ * so a queued receipt cannot erase a question racing the parent's seal. */
 export function watchAskSubmission(session: AgentSession, channel: string, live: () => boolean) {
-	const blocked = host[KEY] ??= new WeakSet<object>();
 	const manager = session.sessionManager;
 	const questions = new Map<string, Question>();
 	const replies = new Set<string>();
 	let consumed = 0;
-	let mixedBatch = false;
 	let newQuestion = false;
 	const refresh = () => {
-		if (mixedBatch || consumed < questions.size) blocked.add(manager);
-		else blocked.delete(manager);
+		if (consumed < questions.size) unanswered.add(manager);
+		else unanswered.delete(manager);
 	};
 
 	session.subscribe(event => {
@@ -58,9 +48,6 @@ export function watchAskSubmission(session: AgentSession, channel: string, live:
 			// Repeated tool events must not reset an existing delivery receipt.
 			if (!questions.has(card.questionId)) questions.set(card.questionId, { card });
 			newQuestion = true;
-		} else if (event.type === "message_end" && event.message.role === "assistant") {
-			const calls = event.message.content.filter(part => part.type === "toolCall");
-			mixedBatch = calls.some(call => call.name === "ask") && calls.some(call => call.name === "submit_result");
 		} else if (event.type === "message_start" && event.message.role === "user") {
 			// Only an authenticated, same-root steer can add an entry. A queued
 			// receipt by itself does not mean the model has received the answer.
@@ -77,7 +64,6 @@ export function watchAskSubmission(session: AgentSession, channel: string, live:
 			questions.clear();
 			replies.clear();
 			consumed = 0;
-			mixedBatch = false;
 			newQuestion = false;
 			refresh();
 		},
@@ -86,7 +72,7 @@ export function watchAskSubmission(session: AgentSession, channel: string, live:
 		 * tool result before committing the seal. The parent alone knows whether
 		 * registration succeeded; cancellation must not keep rejecting seals. */
 		deferSeal() {
-			if (!newQuestion || consumed >= questions.size) return false;
+			if (!newQuestion || !hasUnansweredAsk(manager)) return false;
 			newQuestion = false;
 			return true;
 		},
@@ -94,7 +80,6 @@ export function watchAskSubmission(session: AgentSession, channel: string, live:
 		 * of the command-work state, which is serialized to the parent. */
 		claim(message: string) {
 			const question = identifyReply(message, questions);
-			if (!question) return;
 			const previous = question.reply;
 			if (previous) {
 				if (previous.message !== message) throw new Error("A different answer already owns this question.");

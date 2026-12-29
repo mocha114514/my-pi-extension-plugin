@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -15,7 +13,7 @@ import { askChildEnv, createAskChannel, type AskBridge, type ChildAsk } from "..
 import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
 import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
 import { snapshotTerminal } from "../../mpep/subagent/delivery/terminal-snapshot.ts";
-import { OUTPUT_FILE, terminalResultMeta, type TerminalResult } from "../../mpep/subagent/mailbox/result.ts";
+import { terminalResultMeta, type TerminalResult } from "../../mpep/subagent/mailbox/result.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import { RpcSubprocess, RpcTransportError } from "../../mpep/subagent/rpc/client.ts";
 import { memoryRpc } from "./helpers/memory-rpc.ts";
@@ -81,7 +79,7 @@ function observeSegments(client: RpcSubprocess) {
 	return reads;
 }
 
-function start(t: TestContext, client: RpcSubprocess, sessionId: string, structured = false) {
+function start(t: TestContext, client: RpcSubprocess, sessionId: string) {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const reads = observeSegments(client);
 	const item: Instance = {
@@ -114,7 +112,7 @@ function start(t: TestContext, client: RpcSubprocess, sessionId: string, structu
 		} as unknown as DeleteApprovalBroker,
 		queueNotice() {},
 	});
-	dispatch(item, structured, item.meta.task, pool);
+	dispatch(item, item.meta.task, pool);
 	async function poll() {
 		await flush();
 		for (let i = 0; i < 2; i++) {
@@ -179,7 +177,7 @@ test("Pi Ask parks without revisiting the segment and delivers only the resumed 
 });
 
 /** Drive terminal events and stable idle separately, without a process or mailbox. */
-async function synthetic(t: TestContext, structured = false) {
+async function synthetic(t: TestContext) {
 	const sessionId = randomUUID();
 	const client = new RpcSubprocess(tmpdir(), [], undefined, undefined, { id: sessionId });
 	const send = (event: object) => client["handleData"](`${JSON.stringify(event)}\n`);
@@ -196,7 +194,7 @@ async function synthetic(t: TestContext, structured = false) {
 			},
 		} },
 	});
-	const run = start(t, client, sessionId, structured);
+	const run = start(t, client, sessionId);
 	await flush();
 	send({ type: "agent_start" });
 	return {
@@ -261,25 +259,26 @@ test("an interrupted stable-idle check keeps the staged length result, not its s
 	assert.deepEqual(run.reads, [0]);
 });
 
-test("the structured submission wins over prose without losing the length flag", async t => {
-	const run = await synthetic(t, true);
-	const file = join(run.item.dir, OUTPUT_FILE);
-	const read = fs.readFileSync;
-	const stub = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
-		if (args[0] === file) return '{"saved":true}';
-		return read(...args);
-	});
-	syncBuiltinESMExports();
-	try {
-		run.end();
-		run.settle();
-		await run.poll();
-		await run.item.runPromise;
-		assert.equal(run.item.finalOutput, JSON.stringify({ saved: true }, null, 2));
-		assert.equal(run.item.meta.outputTruncated, true);
-		assert.deepEqual(run.reads, [0]);
-	} finally {
-		stub.mock.restore();
-		syncBuiltinESMExports();
+test("a tool round cannot become a final answer even when the provider labels it as stop", async t => {
+	const run = await synthetic(t);
+	const messages = segment("stop");
+	run.send({ type: "agent_end", messages: [...messages, {
+		role: "assistant", stopReason: "stop",
+		content: [text("not a report"), { type: "toolCall", name: "ask" }],
+	}] });
+	run.settle();
+	assert.equal(run.item.delivery?.staged, undefined);
+	await run.poll();
+	await run.item.runPromise;
+	assert.equal(run.item.finalOutput, "");
+	assert.equal(run.item.meta.status, "recovered");
+	assert.match(run.item.meta.lastError!, /without producing any final text/);
+	assert.deepEqual(run.reads, [0]);
+});
+
+test("only stop and length can supply a body; earlier assistant text is never substituted", () => {
+	for (const reason of ["aborted", "error", "toolUse", "unknown"]) {
+		assert.equal(snapshotTerminal(segment(reason)).output, "", reason);
 	}
+	assert.equal(snapshotTerminal([...segment(), { role: "assistant", content: [text("missing reason")] }]).output, "");
 });

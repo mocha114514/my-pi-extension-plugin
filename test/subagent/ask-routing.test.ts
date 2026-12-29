@@ -9,6 +9,7 @@ import {
 } from "../../mpep/shared/ask.ts";
 import { RpcFrameTooLargeError, RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { framePrompt, framePromptSeal } from "../../mpep/subagent/rpc/command-work.ts";
+import { frameReport } from "../../mpep/subagent/rpc/report.ts";
 import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
 import { terminalResultMeta } from "../../mpep/subagent/mailbox/result.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
@@ -16,19 +17,13 @@ import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts"
 import { planChildAsk } from "../../mpep/subagent/startup/spawn-policy.ts";
 import { setup as setupAsk } from "../ask/fixture.ts";
 
-test("Ask defaults follow the preset file, not an editable role name, and require a live parent", () => {
+test("Ask is independent of role and requires both a live parent and an enabled plugin", () => {
 	const enabled = () => true;
-	for (const file of ["worker.md", "reviewer.md"]) {
-		const path = join("roles", file);
-		const first = planChildAsk(path, true, enabled)!;
-		assert.ok(first.extension.endsWith(join("ask", "index.ts")));
-		assert.notEqual(first.channel, planChildAsk(path, true, enabled)?.channel);
-		assert.equal(planChildAsk(path, false, enabled), undefined);
-		assert.equal(planChildAsk(path, true, () => false), undefined);
-	}
-	for (const file of ["scout.md", "custom.md", "worker-copy.md"]) {
-		assert.equal(planChildAsk(file, true, enabled), undefined);
-	}
+	const first = planChildAsk(true, enabled)!;
+	assert.ok(first.extension.endsWith(join("ask", "index.ts")));
+	assert.notEqual(first.channel, planChildAsk(true, enabled)?.channel);
+	assert.equal(planChildAsk(false, enabled), undefined);
+	assert.equal(planChildAsk(true, () => false), undefined);
 });
 
 interface Command {
@@ -40,7 +35,7 @@ interface Command {
 
 /** Real JSONL matching and dispatcher. Replace only the child's stdio, lease and
  * publication boundary; no test sessions or real plugin preferences are needed. */
-function fixture(t: TestContext, structured = false, parent?: AskBridge) {
+function fixture(t: TestContext, parent?: AskBridge, stallTimeoutSeconds = 600) {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const sessionId = randomUUID();
 	const dispatchId = randomUUID();
@@ -110,7 +105,7 @@ function fixture(t: TestContext, structured = false, parent?: AskBridge) {
 		deleteApprovals: { openRun: () => approvals } as unknown as DeleteApprovalBroker,
 		needsReap: new WeakSet(), pendingPrompts: new WeakSet(), queueNotice: message => notices.push(message),
 	});
-	dispatch(instance, structured, instance.meta.task, pool);
+	dispatch(instance, instance.meta.task, pool, stallTimeoutSeconds);
 	const promptId = prompts[0]!.message.split("\n", 1)[0]!.slice(-36);
 	assert.equal(prompts[0]!.message, framePrompt(token, promptId, "original"));
 	assert.equal(prompts[0]!.streamingBehavior, "followUp");
@@ -119,6 +114,10 @@ function fixture(t: TestContext, structured = false, parent?: AskBridge) {
 	return {
 		client, instance, pending, prompts, notices, cancelled, lifetime, pool, generations, approvals, send, respond,
 		setOwnership: (state: Ownership) => { ownership = state; },
+		supplement(message: string) {
+			send({ type: "extension_ui_request", method: "notify", id: randomUUID(),
+				message: frameReport(token, promptId, message) });
+		},
 		counts: () => ({ probes, seals, kills: kills.mock.callCount() }),
 		ask(card: AskCard, extra: object = {}, route = channel) {
 			send({ type: "tool_execution_end", toolName: "ask", isError: false,
@@ -252,6 +251,35 @@ for (const reason of ["cancelled", "superseded", "lost", "provider closed"]) {
 	});
 }
 
+test("an actual Ask wait suspends silence warnings and the confirmed answer starts a fresh interval", async t => {
+	const run = fixture(t, undefined, 2);
+	const card = createAskCard("decision");
+	run.ask(card);
+	await run.tick(4);
+	assert.equal(run.notices.length, 1, "unrelated work can still stall before the child parks");
+	run.end("not final");
+	await run.tick(8);
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	assert.equal(run.notices.length, 1);
+	const parked = run.counts();
+	run.supplement(askReplyPrompt("subagent supervisor", card, "not an answer").message);
+	await run.tick(5);
+	assert.deepEqual(run.counts(), parked);
+	assert.equal(run.instance.delivery?.waitingAnswer, true);
+	assert.equal(run.notices.length, 2);
+	assert.match(run.notices[1], /one-way supplement/);
+	assert.equal(await run.answer(card, "started"), "started");
+	run.start();
+	await run.tick(3);
+	assert.equal(run.notices.length, 2);
+	await run.tick(1);
+	assert.equal(run.notices.length, 3);
+	run.end("final");
+	await run.tick();
+	await run.instance.runPromise;
+	assert.equal(run.instance.finalOutput, "final");
+});
+
 test("natural idle parks without probes or sealing; each answer wakes only its own question", async t => {
 	const run = fixture(t);
 	const first = createAskCard("one");
@@ -295,7 +323,7 @@ async function parentQuestion(t: TestContext) {
 	const parent = setupAsk(t, "rpc");
 	const bridge = getAskBridge(parent.pi, parent.ctx);
 	assert.ok(bridge);
-	const run = fixture(t, false, bridge);
+	const run = fixture(t, bridge);
 	const card = createAskCard("Which path?");
 	run.ask(card);
 	run.end("waiting");
@@ -483,8 +511,8 @@ test("unknown or mismatched reply evidence cannot authorize another write; cance
 	assert.deepEqual(run.notices, []);
 });
 
-test("a structured task cannot be nudged or auto-released while waiting; abort revokes its reply", async t => {
-	const run = fixture(t, true);
+test("a pending question cannot be auto-released while waiting; abort revokes its reply", async t => {
+	const run = fixture(t);
 	const card = createAskCard("decision");
 	run.ask(card);
 	run.end("pending");

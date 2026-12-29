@@ -6,12 +6,13 @@ import type { InstanceMeta } from "./meta.ts";
 import { finishRunTiming } from "./timing.ts";
 
 export const RESULT_FILE = "result.md";
-export const OUTPUT_FILE = "output.json";
 export const ABORT_FILE = ".abort.json";
 export const TERMINAL_FILE = ".terminal.json";
 
 export interface TerminalResult {
 	output?: string;
+	/** The child handled the input locally without a model turn. */
+	handledLocally?: true;
 	lastError?: string;
 	outputTruncated?: true;
 	runEndedAt?: number;
@@ -39,6 +40,7 @@ export function readTerminalResult(dir: string, meta: InstanceMeta): TerminalRes
 	// this one finishes; a rolled-back dispatch still uses its original decision.
 	if (!result || result.version !== 1 || result.sessionId !== meta.sessionId || result.dispatchId !== meta.dispatchId) return undefined;
 	if ((result.output !== undefined && (typeof result.output !== "string" || !result.output.trim())) ||
+		(result.handledLocally !== undefined && result.handledLocally !== true) ||
 		(result.lastError !== undefined && typeof result.lastError !== "string") ||
 		(result.outputTruncated !== undefined && result.outputTruncated !== true) ||
 		(result.runEndedAt !== undefined && (!Number.isSafeInteger(result.runEndedAt) || result.runEndedAt > 8.64e15 ||
@@ -53,6 +55,7 @@ export function terminalResultMeta(meta: InstanceMeta, result: TerminalResult): 
 		...meta,
 		status: result.output === undefined ? "recovered" : "awaiting_decision",
 		unread: true,
+		handledLocally: result.handledLocally,
 		lastError: result.lastError,
 		outputTruncated: result.outputTruncated,
 	};
@@ -75,6 +78,7 @@ export function recoverAbortedRun(dir: string, meta: InstanceMeta, owned: boolea
 	// The intent was published before touching RPC. Even if final metadata never
 	// landed, late child output is not a deliverable for this dispatch.
 	meta.resultSuppressed = true;
+	meta.handledLocally = undefined;
 	if (owned) {
 		meta.status = "recovered";
 		meta.unread = false;
@@ -88,20 +92,14 @@ export function resultSuppressed(meta: InstanceMeta): boolean {
 
 export function readResult(dir: string, meta: InstanceMeta): string | undefined {
 	if (resultSuppressed(meta)) return undefined;
-	// A current terminal decision also proves there was no output. Neither a
-	// leftover result.md nor a child's output.json may override that decision.
+	// A matching checkpoint also proves the absence of a body. Never replace
+	// that decision with a leftover result.md from another dispatch.
 	const terminal = readTerminalResult(dir, meta);
 	if (terminal) return terminal.output;
 	try {
 		return fs.readFileSync(path.join(dir, RESULT_FILE), "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-	}
-	if (!meta.hasStructuredOutput) return undefined;
-	try {
-		return JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, OUTPUT_FILE), "utf8")), null, 2);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
 		return undefined;
 	}
 }
@@ -129,8 +127,7 @@ export function readForeignResult(
 	if (!before) return { state: "unavailable", meta: undefined };
 	let missingBody: typeof before | undefined;
 	for (let attempt = 0; attempt < 2; attempt++) {
-		// A child may have written output.json, or the owner may have staged
-		// result.md, before publishing the terminal metadata for this run.
+		// The owner may have staged the body before publishing terminal metadata.
 		const bodyMeta = !before.pending && before.meta.status !== "running" && !resultSuppressed(before.meta)
 			? before.meta : undefined;
 		const result = bodyMeta && readResult(dir, bodyMeta);

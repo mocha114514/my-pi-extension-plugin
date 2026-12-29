@@ -6,7 +6,7 @@ export interface RunTiming {
 	runEndedAt?: number;
 }
 
-/** Reset only when dispatching a new task, not for internal structured-output nudges. */
+/** Start a fresh clock only when the next task is dispatched. */
 export function startRunTiming(timing: RunTiming, now = Date.now()): void {
 	timing.runStartedAt = now;
 	timing.runEndedAt = undefined;

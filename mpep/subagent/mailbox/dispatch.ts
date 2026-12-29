@@ -13,7 +13,8 @@ import { startRunTiming } from "./timing.ts";
 const JOURNAL = ".dispatch";
 export const DISPATCH_EPOCH = ".dispatch-epoch";
 const RUN = "run.json";
-const MAILBOXES = ["output.json", "result.md"] as const;
+// Only the loose body needs staging. Terminal checkpoints carry their dispatch ID.
+const MAILBOX = "result.md";
 const DISPATCH_ID = /^[a-f0-9-]{36}$/;
 
 interface Journal {
@@ -147,11 +148,10 @@ function finishFirstRetirement(dir: string, first: FirstJournal): void {
 
 function finishJournal(dir: string, journal: string, rollback: boolean, first?: FirstJournal): void {
 	if (rollback) {
-		for (const name of MAILBOXES) {
-			const backup = path.join(journal, name);
-			const saved = fs.lstatSync(backup, { throwIfNoEntry: false });
-			if (!saved) continue;
-			const original = path.join(dir, name);
+		const backup = path.join(journal, MAILBOX);
+		const saved = fs.lstatSync(backup, { throwIfNoEntry: false });
+		if (saved) {
+			const original = path.join(dir, MAILBOX);
 			if (!saved.isFile() || fs.lstatSync(original, { throwIfNoEntry: false })) {
 				throw new Error(`Cannot safely restore staged mailbox: ${backup}`);
 			}
@@ -250,15 +250,22 @@ export function commitDispatch(pool: InstancePool, instance: Instance, next: Ins
 	pool.assertOwned(instance);
 	if (failedDispatches.has(instance)) throw new Error("The previous dispatch requires lease recovery before another dispatch.");
 	const { dir, meta: previous } = instance;
-	if (next.id !== previous.id || next.sessionId !== previous.sessionId || next.createdAt !== previous.createdAt) {
-		throw new Error("Dispatch cannot replace its instance or session identity.");
+	if (!sameDispatch(previous, next)) {
+		throw new Error("Dispatch cannot replace a different instance, session or task generation.");
 	}
 	recoverDispatch(dir, previous);
 	// The staged journal's first directory/device barrier also seals the
 	// previous metadata. Up to that point no discoverable paths are changed.
 	syncDispatchRecord(dir, previous);
 	const dispatchId = randomUUID();
-	const committed = { ...next, dispatchId, resultSuppressed: undefined, abortConfirmed: undefined };
+	const committed = {
+		...next,
+		dispatchId,
+		readMailbox: undefined,
+		handledLocally: undefined,
+		resultSuppressed: undefined,
+		abortConfirmed: undefined,
+	};
 	const failed: FailedDispatch = { previous, next: committed };
 	const journal = path.join(dir, JOURNAL);
 	const staging = path.join(dir, `.dispatch-stage-${dispatchId}`);
@@ -283,13 +290,12 @@ export function commitDispatch(pool: InstancePool, instance: Instance, next: Ins
 		// two absent journals can still detect a move-and-restore in between.
 		fs.renameSync(path.join(journal, DISPATCH_EPOCH), path.join(dir, DISPATCH_EPOCH));
 		if (failed.first) recordPublishedFirstEpoch(dir, failed.first);
-		for (const name of MAILBOXES) {
-			const original = path.join(dir, name);
-			const stat = fs.lstatSync(original, { throwIfNoEntry: false });
-			if (!stat) continue;
-			if (!stat.isFile()) throw new Error(`Previous mailbox entry is not a file: ${name}`);
+		const original = path.join(dir, MAILBOX);
+		const stat = fs.lstatSync(original, { throwIfNoEntry: false });
+		if (stat) {
+			if (!stat.isFile()) throw new Error(`Previous mailbox entry is not a file: ${MAILBOX}`);
 			syncFile(original);
-			fs.renameSync(original, path.join(journal, name));
+			fs.renameSync(original, path.join(journal, MAILBOX));
 		}
 		sealJournal(journal);
 		startRunTiming(committed);

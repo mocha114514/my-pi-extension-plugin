@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { getPiInvocation, hostRpcArguments, isStandalonePi } from "../../mpep/subagent/startup/pi-invocation.ts";
 import { usesHostSource } from "../../mpep/subagent/startup/pi-sdk-host.ts";
-import { agentsDir, mainSessionIdentity } from "../../mpep/subagent/storage/paths.ts";
+import { mainSessionIdentity } from "../../mpep/subagent/storage/paths.ts";
 import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { managedBash } from "../../mpep/subagent/macos-bash-extension.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
@@ -211,12 +211,11 @@ test("cold continuation rechecks the cwd after readiness and preserves the prior
 	fs.mkdirSync(project);
 	const recover = t.mock.method(InstancePool.prototype, "recoverFromDisk");
 	await r.emit("session_start");
-	fs.writeFileSync(path.join(agentsDir(), "plain.md"), "---\nname: plain\ndescription: fixture\n---\n");
 	const pool = recover.mock.calls[0]!.this as InstancePool;
 	const instance: Instance = {
-		meta: { id: "plain-test", agent: "plain", task: "prior task", cwd: project, sessionId: randomUUID(),
+		meta: { id: "worker-test", agent: "worker", task: "prior task", cwd: project, sessionId: randomUUID(),
 			status: "recovered", createdAt: 1, updatedAt: 1 },
-		dir: pool.directoryFor("plain-test"), displayItems: [], usage: emptyUsage(), finalOutput: "",
+		dir: pool.directoryFor("worker-test"), displayItems: [], usage: emptyUsage(), finalOutput: "",
 	};
 	pool.add(instance);
 	fs.writeFileSync(path.join(instance.dir, `2026-11-24T00-00-00_${instance.meta.sessionId}.jsonl`), JSON.stringify({

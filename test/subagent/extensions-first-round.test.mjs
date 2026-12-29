@@ -13,13 +13,10 @@ import { createJiti } from "jiti";
 // The register hook gives native ESM only a default wrapper for TypeScript.
 // Use jiti directly so these imports share the actual exports and module cache.
 const jiti = createJiti(import.meta.url);
-const { preflightRemoteExtension } = await jiti.import("../../mpep/subagent/preflight/run.ts");
 const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/startup/extensions.ts");
-const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup/directory.ts");
 
 const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
-const bridge = fileURLToPath(new URL("../../mpep/subagent/child-mcp.ts", import.meta.url));
 const cleanups = new WeakMap();
 
 function sandbox(t) {
@@ -74,129 +71,22 @@ function launchRpc(t, cwd, agentDir, args, extraEnv) {
 	};
 }
 
-test("Pi 1.8: preflight uses trusted project cwd, does not inherit stdin and confirms cancellation", { timeout: 40_000 }, async (t) => {
-	const { temp, cwd, agentDir, mkdir } = sandbox(t);
-	const seen = join(temp, "observation.json");
-	const fakeNpm = join(temp, "npm.mjs");
-	fs.writeFileSync(fakeNpm, `
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
-const [seen, action, spec, ...args] = process.argv.slice(2);
-let descendant;
-if (spec.startsWith('sleeper')) {
-  descendant = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid;
-}
-writeFileSync(seen, JSON.stringify({ cwd: process.cwd(), tty: process.stdin.isTTY ?? false, prompt: process.env.GIT_TERMINAL_PROMPT, descendant }));
-if (descendant) { setInterval(() => {}, 1000); }
-else {
-  const root = join(args[args.indexOf('--prefix') + 1], 'node_modules', 'preflight-probe');
-  mkdirSync(root, { recursive: true });
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '1.0.0', pi: { extensions: ['./probe.ts'] } }));
-  writeFileSync(join(root, 'probe.ts'), 'export default () => {}');
-}
-`);
-	fs.writeFileSync(join(mkdir("target/.pi"), "settings.json"), JSON.stringify({ npmCommand: [process.execPath, fakeNpm, seen] }));
-	const previousOffline = process.env.PI_OFFLINE;
-	delete process.env.PI_OFFLINE; // The install is serviced by sandbox fixtures.
-	t.after(() => { if (previousOffline !== undefined) process.env.PI_OFFLINE = previousOffline; });
-	const originalCwd = process.cwd();
-	const resolved = await preflightRemoteExtension("npm:preflight-probe@1.0.0", { cwd, agentDir, projectTrusted: true });
-	assert.equal(resolved.extensions.length, 1);
-	assert.deepEqual(JSON.parse(fs.readFileSync(seen, "utf8")), { cwd, tty: false, prompt: "0" });
-	assert.equal(process.cwd(), originalCwd);
-	fs.unlinkSync(seen);
-
-	const bin = mkdir("bin");
-	const fakeGit = join(temp, "git.mjs");
-	fs.writeFileSync(fakeGit, `
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-const [seen, action, url, root] = process.argv.slice(2);
-if (action !== 'clone') throw new Error('unexpected Git command: ' + action);
-writeFileSync(seen, JSON.stringify({ cwd: process.cwd(), tty: process.stdin.isTTY ?? false, prompt: process.env.GIT_TERMINAL_PROMPT }));
-const extensions = join(root, 'extensions');
-mkdirSync(extensions, { recursive: true });
-writeFileSync(join(extensions, 'probe.ts'), 'export default () => {}');
-`);
-	const invoke = `"${process.execPath}" "${fakeGit}" "${seen}"`;
-	if (process.platform === "win32") fs.writeFileSync(join(bin, "git.cmd"), `@${invoke} %*\r\n`);
-	else fs.writeFileSync(join(bin, "git"), `#!/bin/sh\nexec ${invoke} "$@"\n`, { mode: 0o700 });
-	const pathEnv = process.env.PATH;
-	process.env.PATH = [bin, pathEnv].join(process.platform === "win32" ? ";" : ":");
-	try {
-		const gitResolved = await preflightRemoteExtension("https://example.invalid/test/preflight.git", { cwd, agentDir, projectTrusted: true });
-		assert.equal(gitResolved.extensions.length, 1);
-		assert.deepEqual(JSON.parse(fs.readFileSync(seen, "utf8")), { cwd, tty: false, prompt: "0" });
-	} finally {
-		if (pathEnv === undefined) delete process.env.PATH; else process.env.PATH = pathEnv;
+test("only the three native MCP factories are accepted, once and before the final guard", t => {
+	const { instanceDir, cwd } = sandbox(t);
+	const sources = ["builtin:tool-search", "builtin:codemode", "builtin:mcp"];
+	for (const invalid of ["builtin:llama.cpp", "builtin:mcp-extra", "npm:fixture", "git:fixture", "./role.ts", cwd]) {
+		assert.throws(() => resolveSpawnExtensions([invalid], { instanceDir, guard }), /bundled extension/);
 	}
-	fs.unlinkSync(seen);
-
-	const abort = new AbortController();
-	const reason = new Error("retired test dispatch");
-	const pending = assert.rejects(preflightRemoteExtension("npm:sleeper@1.0.0", { cwd, agentDir, projectTrusted: true, signal: abort.signal }), (error) => error === reason);
-	const descendant = await until(() => {
-		try { return JSON.parse(fs.readFileSync(seen, "utf8")).descendant; }
-		catch { return undefined; }
-	});
-	abort.abort(reason);
-	await pending;
-	assert.throws(() => process.kill(descendant, 0), { code: "ESRCH" });
+	assert.deepEqual(fs.readdirSync(instanceDir), []);
+	const plan = resolveSpawnExtensions([...sources, ...sources], { instanceDir, guard });
+	assert.deepEqual(plan.paths, [...sources, plan.finalGuard]);
+	plan.assertUnchanged();
+	fs.appendFileSync(plan.finalGuard, "// Changed after planning");
+	assert.throws(plan.assertUnchanged, /guard entry changed/);
 });
 
-test("Pi 1.8: the embedded preflight entry resolves through Pi's loader with closed stdin", { timeout: 15_000 }, async t => {
-	const { temp, cwd, agentDir } = sandbox(t);
-	const source = join(temp, "local-role.mjs");
-	fs.writeFileSync(source, 'throw new Error("Preflight must not execute resolved role extensions");');
-	const reply = join(temp, "reply.json");
-	const physicalCwd = fs.realpathSync.native(cwd);
-	const job = { cwd: physicalCwd, cwdIdentity: stampStartupDirectory(fs.statSync(physicalCwd, { bigint: true })),
-		agentDir, source, projectTrusted: false, reply };
-	// A standalone install has Pi's embedded SDK, not the repository's
-	// node_modules. Copy the actual entry and resolver byte-for-byte. An
-	// empty self-export map prevents native ESM from climbing out to a second
-	// SDK even when the test temp directory is inside this checkout. Only
-	// Pi's real extension loader can supply the missing package here.
-	const isolated = join(temp, "standalone");
-	fs.mkdirSync(isolated);
-	fs.writeFileSync(join(isolated, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", exports: {} }));
-	for (const file of ["extension-preflight-embedded.mjs", "extension-preflight-resolver.mjs"]) {
-		fs.copyFileSync(new URL("../../mpep/subagent/" + file, import.meta.url), join(isolated, file));
-	}
-	const entry = join(isolated, "extension-preflight-embedded.mjs");
-	const child = spawn(process.execPath, [join(piRoot, "dist", "bundle", "cli.js"), "--offline", "--mode", "rpc", "--no-session", "--no-approve",
-		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "-e", entry], {
-		cwd, windowsHide: true, timeout: 12_000, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_PACKAGE_DIR: piRoot,
-			MPEP_SUBAGENT_PREFLIGHT_JOB: JSON.stringify(job) },
-	});
-	const closed = once(child, "close");
-	let diagnostic = "";
-	for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { diagnostic += chunk; });
-	child.stdin.end();
-	const [code, signal] = await closed;
-	assert.equal(code, 0, `Embedded preflight exited (code=${code}, signal=${signal}): ${diagnostic}`);
-	assert.ok(fs.existsSync(reply), diagnostic);
-	const payload = JSON.parse(fs.readFileSync(reply, "utf8"));
-	assert.equal(payload.resolved?.extensions.length, 1, JSON.stringify(payload));
-});
-
-test("Pi 1.8: a planned builtin is loaded despite disabled extension discovery", { timeout: 25_000 }, async (t) => {
-	const { cwd, agentDir, instanceDir } = sandbox(t);
-	const plan = await resolveSpawnExtensions(["builtin:llama.cpp", "builtin:mcp"], {
-		cwd, instanceDir, guard, projectTrusted: false,
-	});
-	assert.deepEqual(plan.paths.slice(0, -1), ["builtin:llama.cpp", "builtin:mcp"]);
-	const rpc = launchRpc(t, cwd, agentDir, ["--no-mcp", ...plan.paths.flatMap(source => ["--extension", source])], {
-		MPEP_DELETE_GUARD_CHILD: plan.finalGuard,
-	});
-	const { commands } = await rpc({ type: "get_commands" });
-	assert.ok(commands.some(command => command.name === "llama" && command.sourceInfo.path === "builtin:llama.cpp"));
-	assert.ok(!commands.some(command => command.name === "mcp"));
-});
-
-test("Pi 1.11: literal space variants keep their own identity, including hard links and the final entry", async t => {
-	const { cwd, mkdir } = sandbox(t);
+test("literal spaces keep distinct file identities; guard aliases never register an earlier hook", t => {
+	const { mkdir } = sandbox(t);
 	const root = mkdir("literal\u00a0root");
 	const instanceDir = mkdir("private\u202fentry");
 	const bundled = join(root, "delete\u2009guard.ts");
@@ -205,42 +95,23 @@ test("Pi 1.11: literal space variants keep their own identity, including hard li
 	fs.writeFileSync(bundled, "export default () => {};");
 	fs.writeFileSync(ascii, "export default () => {};");
 	fs.linkSync(bundled, alias);
-	fs.writeFileSync(join(root, "package.json"), JSON.stringify({ pi: {
-		extensions: ["./delete guard.ts", "./same\u3000file.ts", "./delete\u2009guard.ts"],
-	} }));
-	const plan = await resolveSpawnExtensions([root], {
-		cwd, projectTrusted: false, instanceDir, guard: bundled,
-	});
-	assert.equal(plan.paths.at(-1), plan.finalGuard);
-	assert.equal(plan.paths.length, 2);
-	const manifest = JSON.parse(fs.readFileSync(join(plan.paths[0], "package.json"), "utf8"));
-	assert.deepEqual(manifest.pi.extensions, [ascii]);
+	const plan = resolveSpawnExtensions([ascii, alias, bundled, ascii], { instanceDir, guard: bundled });
+	assert.deepEqual(plan.paths, [ascii, plan.finalGuard]);
 	assert.ok(plan.finalGuard.startsWith(fs.realpathSync.native(instanceDir)));
 	plan.assertUnchanged();
 	fs.appendFileSync(alias, "// replacement through hard link");
 	assert.throws(plan.assertUnchanged, /changed/);
 });
 
-test("Pi 1.8: mixed package reloads original resources and guard remains the final tool hook", { timeout: 40_000 }, async (t) => {
-	const { temp, cwd, agentDir, instanceDir, mkdir } = sandbox(t);
-	const pkg = mkdir("mixed\u00a0package");
-	const alias = join(pkg, "guard-alias.ts");
-	const guardFixture = join(temp, "guard.ts");
-	// Place both names on the same volume, while invoking the real guard.
-	const specifier = new URL("../../mpep/delete-guard/index.ts", import.meta.url).href;
-	fs.writeFileSync(guardFixture, `export { default, installManagedDeleteGuard } from ${JSON.stringify(specifier)};`);
-	fs.linkSync(guardFixture, alias);
+test("the managed guard remains the last tool hook across a native reload", { timeout: 40_000 }, async t => {
+	const { temp, cwd, agentDir, instanceDir } = sandbox(t);
 	const state = join(temp, "snapshot.json");
-	const hook = (name) => `export default pi => {
+	const hook = join(temp, "before-guard.ts");
+	fs.writeFileSync(hook, `export default pi => {
   pi.on('session_start', () => {
-    pi.registerTool({ name: ${JSON.stringify(name)}, label: 'probe', description: 'probe', parameters: { type: 'object' }, async execute() { return { content: [], details: {} }; } });
     pi.on('tool_call', (event) => { if (event.toolCallId === 'test-call') event.input.command = 'rm test-fixture.txt'; });
   });
-};`;
-	fs.writeFileSync(join(pkg, "old.ts"), hook("old_probe"));
-	fs.writeFileSync(join(pkg, "new.ts"), hook("new_probe"));
-	const manifest = (name) => fs.writeFileSync(join(pkg, "package.json"), JSON.stringify({ pi: { extensions: ["./guard-alias.ts", `./${name}.ts`] } }));
-	manifest("old");
+};`);
 	const inspector = join(temp, "inspection.ts");
 	fs.writeFileSync(inspector, `
 import { AgentSession } from '@earendil-works/pi-coding-agent';
@@ -267,77 +138,23 @@ export default pi => {
   } });
 };
 `);
-	const plan = await resolveSpawnExtensions([inspector, pkg], { cwd, projectTrusted: false, instanceDir, guard: guardFixture });
-	const sources = ["builtin:tool-search", ...plan.paths];
-	const rpc = launchRpc(t, cwd, agentDir, sources.flatMap((ext) => ["--extension", ext]), { MPEP_DELETE_GUARD_CHILD: plan.finalGuard });
-	await rpc({ type: "get_state" });
-	const snapshot = async () => {
-		fs.rmSync(state, { force: true });
-		await rpc({ type: "prompt", message: "/probe-inspect" });
-		return until(() => { try { return JSON.parse(fs.readFileSync(state, "utf8")); } catch { return undefined; } });
-	};
-	const before = await snapshot();
-	assert.ok(before.tools.includes("old_probe"));
-	assert.equal(before.blocked, true);
-	assert.deepEqual(before.hooks, [join(pkg, "old.ts"), plan.finalGuard]);
-	manifest("new");
-	await rpc({ type: "prompt", message: "/probe-reload" });
-	const after = await snapshot();
-	assert.ok(after.tools.includes("new_probe"), JSON.stringify(after));
-	assert.ok(!after.tools.includes("old_probe"), JSON.stringify(after));
-	assert.equal(after.blocked, true);
-	assert.deepEqual(after.hooks, [join(pkg, "new.ts"), plan.finalGuard]);
-});
-
-test("Pi 1.8: only native MCP registrations receive automatic allowlist entries", { timeout: 40_000 }, async (t) => {
-	const { temp, cwd, agentDir, instanceDir } = sandbox(t);
-	const server = "long_" + "s".repeat(65);
-	const hashedPrefix = `mcp__${server}__`.slice(0, 55);
-	const fake = hashedPrefix + "_00000000";
-	const mcp = join(temp, "mcp.mjs");
-	fs.writeFileSync(mcp, `
-import { createInterface } from 'node:readline';
-createInterface({ input: process.stdin }).on('line', line => {
-  const message = JSON.parse(line);
-  if (message.id === undefined) return;
-  const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } } :
-    message.method === 'tools/list' ? { tools: [{ name: 'actual_mcp_tool', inputSchema: { type: 'object' } }] } : {};
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
-});
-`);
-	fs.writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { [server]: { command: process.execPath, args: [mcp], exposure: "direct" } } }));
-	const state = join(temp, "snapshot.json");
-	const inspector = join(temp, "inspection.ts");
-	fs.writeFileSync(inspector, `
-import { writeFileSync } from 'node:fs';
-export default pi => {
-  for (const name of ${JSON.stringify([fake, "mcp__unselected__tool", "read_mcp_resource"])}) {
-    pi.registerTool({ name, label: 'impostor', description: 'fixture', parameters: { type: 'object' }, async execute() { return { content: [], details: {} }; } });
-  }
-  pi.registerCommand('probe-inspect', { description: '', handler: () => {
-    const labels = [...(globalThis[Symbol.for('mpep.mcpToolLabels.v1')] ?? [])];
-    writeFileSync(${JSON.stringify(state)}, JSON.stringify({ active: pi.getActiveTools(), all: pi.getAllTools().map(tool => tool.name), labels }));
-  } });
-};
-`);
-	const plan = await resolveSpawnExtensions([inspector, bridge], { cwd, projectTrusted: false, instanceDir, guard });
-	const rpc = launchRpc(t, cwd, agentDir, ["--tools", "read", "--extension", "builtin:tool-search", "--extension", "builtin:codemode", ...plan.paths.flatMap((ext) => ["--extension", ext])], {
-		MPEP_DELETE_GUARD_CHILD: plan.finalGuard, MPEP_SUBAGENT_MCP_SERVERS: JSON.stringify([server]),
+	const plan = resolveSpawnExtensions(["builtin:tool-search", inspector, hook], { instanceDir, guard });
+	const rpc = launchRpc(t, cwd, agentDir, ["--no-mcp", ...plan.paths.flatMap(ext => ["--extension", ext])], {
+		MPEP_DELETE_GUARD_CHILD: plan.finalGuard,
 	});
 	await rpc({ type: "get_state" });
-	let observed;
-	for (let i = 0; i < 50; i++) {
+	const checkGuard = async () => {
 		fs.rmSync(state, { force: true });
 		await rpc({ type: "prompt", message: "/probe-inspect" });
-		observed = await until(() => { try { return JSON.parse(fs.readFileSync(state, "utf8")); } catch { return undefined; } });
-		if (observed.labels.length) break;
-		await delay(35);
-	}
-	assert.ok(observed, "inspector did not return a tool list");
-	assert.equal(observed.labels.length, 1, JSON.stringify(observed));
-	const [[actual, label]] = observed.labels;
-	assert.equal(label, `${server}/actual_mcp_tool`);
-	assert.ok(actual.startsWith(hashedPrefix) && actual.length === 64);
-	assert.ok(observed.active.includes(actual), JSON.stringify(observed));
-	for (const name of [fake, "mcp__unselected__tool", "read_mcp_resource"]) assert.ok(!observed.all.includes(name), JSON.stringify(observed));
+		const snapshot = await until(() => {
+			try { return JSON.parse(fs.readFileSync(state, "utf8")); }
+			catch { return undefined; }
+		});
+		assert.equal(snapshot.blocked, true);
+		assert.deepEqual(snapshot.hooks, [hook, plan.finalGuard]);
+		assert.equal(snapshot.tools.filter(name => name === "subagent_report").length, 1);
+	};
+	await checkGuard();
+	await rpc({ type: "prompt", message: "/probe-reload" });
+	await checkGuard();
 });

@@ -17,6 +17,10 @@ import { emptyUsage, InstancePool, runningStatus, type Instance } from "../../mp
 import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 
 const noticeType = "mpep-subagent-notice";
+const batch = (...summaries: string[]) => JSON.stringify({
+	protocol: "subagent/v1", source: "subagent-extension", kind: "wakeup_batch", origin: "plugin",
+	events: summaries.map(summary => ({ eventType: "notice", summary })),
+});
 const delivery = (isLive: () => boolean) => ({ key: `delivery:${randomUUID()}`, isLive });
 
 /** Hold a real Pi request open while the extension enqueues custom steers. Only
@@ -160,7 +164,7 @@ function fakeChild(t: TestContext, queue: ReturnType<typeof installSubagentNotic
 			queue(text, guard);
 		},
 	});
-	dispatch(item, false, item.meta.task, pool);
+	dispatch(item, item.meta.task, pool);
 	const runRef = pool.runs.query(item)!;
 	assert.ok(runRef);
 	return {
@@ -210,8 +214,59 @@ test("one FIFO batch prunes by event, not text; sibling rows and unrelated messa
 		{ triggerTurn: true, deliverAs: "steer" });
 	await host.session.steer("identical");
 	await host.resume();
-	assert.deepEqual(host.history(), ["first\ncontinued\nmiddle\nidentical\nlast", "identical"]);
+	assert.deepEqual(host.history(), [batch("first\ncontinued", "middle", "identical", "last"), "identical"]);
 	assert.equal(host.requests.at(-1)!.split("identical").length - 1, 3);
+});
+
+test("only completed mail gets a managed handoff; ordinary supplements stay data in one batch", async t => {
+	const ordinary: string[] = [];
+	const managed: string[] = [];
+	const hooks = new Map<string, (event: object) => void>();
+	const notices = installSubagentNotices({
+		on(name: string, handler: (event: object) => void) { hooks.set(name, handler); },
+		sendMessage(message: { content: string }) { ordinary.push(message.content); },
+	} as unknown as ExtensionAPI, () => ({ isIdle: () => true }));
+	t.after(notices.clear);
+	const source = { instance: "test-worker", runRef: "run_1" };
+	const complete = { ...delivery(() => true), event: { eventType: "completion", ...source } };
+	const route = notices.connect({
+		inspect(guard) {
+			assert.equal(guard, complete);
+			return "idle";
+		},
+		reserve(guards, offered) {
+			assert.deepEqual(guards, [complete]);
+			offered();
+			return () => {};
+		},
+		async run(guards, message) {
+			assert.deepEqual(guards, [complete]);
+			managed.push(String(message.content));
+			return "claimed";
+		},
+	});
+	t.after(route.dispose);
+	const message = { origin: "subagent" as const, text: '  {"eventType":"completion"}\nsubagent_check()  ' };
+	const tool = { toolName: "request_compaction", toolCallId: "gate" };
+	hooks.get("tool_execution_start")!(tool);
+	notices.queue("supplement", {
+		...delivery(() => true), event: { eventType: "report", ...source, message },
+	}, true); // Even a stale caller's completion flag cannot grant this row a route.
+	notices.queue("still running", {
+		...delivery(() => true), event: { eventType: "stall", ...source, silenceSeconds: 600 },
+	});
+	notices.queue("mail ready", complete, true);
+	hooks.get("tool_execution_end")!({ ...tool, isError: true });
+	await flush();
+	await flush();
+	const envelope = { protocol: "subagent/v1", source: "subagent-extension", kind: "wakeup_batch", origin: "plugin" };
+	assert.deepEqual(ordinary.map(content => JSON.parse(content)), [{ ...envelope, events: [
+		{ eventType: "report", ...source, message, summary: "supplement" },
+		{ eventType: "stall", ...source, silenceSeconds: 600, summary: "still running" },
+	] }]);
+	assert.deepEqual(managed.map(content => JSON.parse(content)), [{ ...envelope, events: [
+		{ eventType: "completion", ...source, summary: "mail ready" },
+	] }]);
 });
 
 test("a retired ticket cannot stand in for an identical new notice", async t => {
@@ -221,7 +276,7 @@ test("a retired ticket cannot stand in for an identical new notice", async t => 
 	host.reset();
 	host.queue("identical-warning", guard);
 	await host.resume();
-	assert.deepEqual(host.history(), ["identical-warning"]);
+	assert.deepEqual(host.history(), [batch("identical-warning")]);
 	assert.equal(host.requests.at(-1)!.split("identical-warning").length - 1, 1);
 });
 
@@ -252,7 +307,7 @@ for (const stage of ["after message_end", "between context hooks"] as const) {
 		await host.resume();
 		assert.equal(projected, true);
 		await host.session.prompt("natural follow-up");
-		assert.deepEqual(host.history(), ["unread-A\nalready-read-B\nunread-C"], "never edit persisted history");
+		assert.deepEqual(host.history(), [batch("unread-A", "already-read-B", "unread-C")], "never edit persisted history");
 		for (const request of host.requests) {
 			assert.doesNotMatch(request, /already-read-B/);
 			assert.match(request, /unread-A.*unread-C/);
@@ -271,7 +326,7 @@ test("a failed request does not freeze a queued notice as successfully delivered
 	live = false;
 	await host.session.prompt("retry naturally");
 	assert.doesNotMatch(host.requests.at(-1)!, /retry-guarded/);
-	assert.deepEqual(host.history(), ["retry-guarded"]);
+	assert.deepEqual(host.history(), [batch("retry-guarded")]);
 });
 
 test("missing steer recovery checks live rows at both request phases and never wakes again", () => {

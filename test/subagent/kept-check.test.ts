@@ -12,10 +12,9 @@ const { InstancePool, emptyUsage } = await jiti.import<typeof import("../../mpep
 );
 
 const id = "worker-memory";
-const required = '\n\n---\nREQUIRED: before finishing your current run, call subagent_decide with ' +
-	'instance "worker-memory", its current runRef and decision "keep" (retain it for follow-up exchanges) or "drop" (delete it).';
-const warning = " If you have not decided by the time your run ends, it is dropped automatically.";
-const preview = "\n\n---\nPreview only: read status and automatic cleanup eligibility are unchanged. " +
+const followUp = "Continue directly with subagent({ instance, runRef, task }), or use subagent_decide to keep or drop it.";
+const warning = " If neither continued nor kept, this read result is dropped automatically when your whole run settles.";
+const preview = "Preview only: read status and automatic cleanup eligibility are unchanged. " +
 	"To mark read, call subagent_check directly with this runRef.";
 
 // Capture only the check tool. The pool keeps its real runRef, read and sweep
@@ -88,23 +87,37 @@ async function recorder(t: TestContext, status: "kept" | "awaiting_decision" | "
 			assert.equal(result.details.isError, result.isError);
 			assert.equal(result.details.runRef, runRef);
 			if (status === "recovered") assert.equal(result.details.status, status);
-			const text = result.content[0].text;
-			if (lastError) {
-				assert.equal(result.details.errorMessage, lastError);
-				assert.ok(text.includes(`Last error: ${lastError}`));
+			assert.equal(result.content.length, 1);
+			const envelope = JSON.parse(result.content[0].text);
+			assert.equal(envelope.kind, "tool_result", "reading a failed run is still a successful lookup");
+			assert.equal(envelope.ok, true);
+			const { data } = envelope;
+			assert.equal(data.preview, mode !== "direct");
+			assert.equal(data.status, status);
+			assert.equal(data.runRef, runRef);
+			assert.equal(data.lastError, lastError);
+			assert.equal(data.handledLocally, item.meta.handledLocally);
+			if (lastError) assert.equal(result.details.errorMessage, lastError);
+			if (item.meta.handledLocally) {
+				assert.equal(data.report, undefined);
+				assert.equal(data.localNotice, item.finalOutput);
+			} else if (item.finalOutput) {
+				assert.deepEqual(data.report, { origin: "subagent", text: item.finalOutput });
+				assert.equal(data.localNotice, undefined);
+			} else {
+				assert.equal(data.report, undefined);
+				assert.match(data.localNotice, /interrupted and has no result/);
 			}
-			const body = item.finalOutput || `Subagent "${id}" was interrupted and has no result.`;
-			assert.ok(text.includes(body));
-			return text.slice(text.indexOf(body) + body.length);
+			return data.guidance as string;
 		},
 	};
 }
 
-test("direct successful kept checks retain the exact decision requirement without a sweep warning", async t => {
+test("direct kept checks allow immediate follow-up without a sweep warning", async t => {
 	const { item, pool, read } = await recorder(t, "kept");
 	const original = { ...item.meta };
-	assert.equal(await read("direct"), required);
-	assert.equal(await read("direct"), required);
+	assert.equal(await read("direct"), followUp);
+	assert.equal(await read("direct"), followUp);
 	assert.equal(pool.get(id), item);
 	assert.deepEqual(item.meta, original);
 	assert.equal(pool["canSweep"](item), false);
@@ -116,12 +129,12 @@ test("awaiting decision retains the automatic drop warning after a direct read",
 	assert.equal(await read("script"), preview);
 	assert.equal(item.meta.unread, true);
 	assert.equal(pool["canSweep"](item), false);
-	assert.equal(await read("direct"), required + warning);
+	assert.equal(await read("direct"), followUp + warning);
 	assert.equal(item.meta.unread, false);
 	assert.equal(pool["canSweep"](item), true);
 });
 
-test("a kept error still requires a decision but never advertises automatic removal", async t => {
+test("a kept error permits direct continuation and never advertises automatic removal", async t => {
 	const { item, pool, read } = await recorder(t, "kept");
 	assert.equal(await read("preview"), preview);
 	assert.equal(await read("script"), preview);
@@ -129,7 +142,7 @@ test("a kept error still requires a decision but never advertises automatic remo
 	const original = { ...item.meta };
 	assert.equal(await read("preview"), preview);
 	assert.equal(await read("script"), preview);
-	assert.equal(await read("direct"), required);
+	assert.equal(await read("direct"), followUp);
 	assert.deepEqual(item.meta, original);
 	assert.equal(pool["canSweep"](item), false);
 });
@@ -139,16 +152,25 @@ test("an awaiting error becomes sweepable on direct read and retains the exact w
 	item.meta.lastError = "fixture error";
 	assert.equal(await read("script"), preview);
 	assert.equal(pool["canSweep"](item), false);
-	assert.equal(await read("direct"), required + warning);
+	assert.equal(await read("direct"), followUp + warning);
 	assert.equal(item.meta.readMailbox, item.meta.dispatchId);
 	assert.equal(pool["canSweep"](item), true);
 });
 
 function assertResume(guidance: string): void {
 	assert.match(guidance, /resume it first/);
-	assert.ok(guidance.includes(`subagent({ instance: "${id}", runRef, task:`));
+	assert.ok(guidance.includes("subagent({ instance, runRef, task })"));
 	assert.doesNotMatch(guidance, /Preview only|REQUIRED:|dropped automatically|"keep"/);
 }
+
+test("a local receipt and an identical child report are distinguished by provenance, not text", async t => {
+	const { item, read } = await recorder(t, "awaiting_decision");
+	item.finalOutput = "Input was handled locally by the child; no model turn started.";
+	item.meta.handledLocally = true;
+	await read("preview");
+	item.meta.handledLocally = undefined;
+	await read("direct");
+});
 
 test("unread recovery requires a direct check, not a keep, before suggesting continuation", async t => {
 	const { item, pool, read } = await recorder(t, "recovered");

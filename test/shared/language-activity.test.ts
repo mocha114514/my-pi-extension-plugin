@@ -16,7 +16,6 @@ const { default: language } = await import("../../mpep/language/index.ts");
 const { default: subagent } = await import("../../mpep/subagent/index.ts");
 const { getLanguageMode, getLocale, reloadLanguageSettings, t } = await import("../../mpep/shared/i18n/index.ts");
 const { InstancePool } = await import("../../mpep/subagent/pool.ts");
-const { UnconfirmedPreflightStop } = await import("../../mpep/subagent/preflight/run.ts");
 const { subagentActivityFor } = await import("../../mpep/shared/subagent-activity.ts");
 
 // Exercise the real extension registrations, but never let the fixture acquire a lease,
@@ -268,7 +267,7 @@ test("a local dispatch stays protected through answer, approval, receipt and abo
   assert.equal(pool.hasActiveWork(), false, "a listing without a local lease is not our dispatch");
 });
 
-test("startup protection spans lease waits and cleanup that outlives a kept reservation", async () => {
+test("lease waits and startup clear on completion; an unconfirmed stop stays active until the child detaches", async () => {
   const pool = new InstancePool("fixture");
   const finishFirst = pool.trackLeaseWait();
   const finishSecond = pool.trackLeaseWait();
@@ -281,13 +280,7 @@ test("startup protection spans lease waits and cleanup that outlives a kept rese
   task.meta.status = "kept";
   const finish = pool.trackStartup(task, Promise.resolve());
   assert.equal(pool.hasActiveWork(), true);
-  let retries = 0;
-  const cleanup = new UnconfirmedPreflightStop([], "fixture", async () => { retries++; });
-  pool.retainPreflightCleanup(task, cleanup);
   finish();
-  assert.equal(pool.hasActiveWork(), true);
-  assert.equal(retries, 0, "checking activity must not retry cleanup");
-  await pool.retryPreflightCleanup(task);
   assert.equal(pool.hasActiveWork(), false);
 
   const client = { stopAndConfirm: async () => { throw new Error("unconfirmed"); } } as unknown as NonNullable<Instance["client"]>;

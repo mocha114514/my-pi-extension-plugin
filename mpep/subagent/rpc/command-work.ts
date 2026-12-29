@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { watchAskSubmission } from "./ask-submission.ts";
+import { frameReport } from "./report.ts";
 
 const NOTICE = "mpep:subagent-command-work:";
 const PROMPT = "mpep:subagent-prompt:";
@@ -19,17 +20,26 @@ export function framePrompt(token: string, promptId: string, text: string): stri
 	return `${PROMPT}${token}:${promptId}\n${text}`;
 }
 
+/** A separate wire tag distinguishes ordinary input even when its entire
+ * body is byte-for-byte identical to a pending Ask answer. */
+export function frameTaskSteer(token: string, promptId: string, message: string): string {
+	return `${PROMPT}${token}:steer:${promptId}\n${message}`;
+}
+
 /** Private control frame, consumed before Pi's input hooks, queues or history. */
 export function framePromptSeal(token: string, promptId: string): string {
 	return `${PROMPT}${token}:seal:${promptId}`;
 }
 
-function unframePrompt(token: string, text: string): { promptId: string; text: string } | undefined {
+function unframePrompt(token: string, text: string) {
 	const prefix = `${PROMPT}${token}:`;
 	if (!text.startsWith(prefix)) return;
-	const promptId = text.slice(prefix.length, prefix.length + 36);
-	const separator = prefix.length + promptId.length;
-	if (PROMPT_ID.test(promptId) && text[separator] === "\n") return { promptId, text: text.slice(separator + 1) };
+	const supplement = text.startsWith("steer:", prefix.length);
+	const start = prefix.length + (supplement ? "steer:".length : 0);
+	const promptId = text.slice(start, start + 36);
+	const separator = start + promptId.length;
+	if (!PROMPT_ID.test(promptId) || text[separator] !== "\n") throw new Error("Invalid subagent prompt frame.");
+	return { promptId, supplement, text: text.slice(separator + 1) };
 }
 
 /** The launch token identifies the writer; the prompt ID identifies the scope.
@@ -45,25 +55,26 @@ export function readCommandWork(token: string | undefined, message: unknown): Co
 	} catch { return; }
 }
 
-const installed = new WeakSet<AgentSession>();
+type Report = (message: string) => void;
+const installed = new WeakMap<AgentSession, Report>();
 
 /** Track submitted extension work even before its first model event. Async context
  * follows all RPC roots, including plain input hooks and agent hooks, not just commands.
  * This wrapper belongs only to the supervised child session. */
 export function observeCommandWork(
 	session: AgentSession, token: string, notify: (message: string) => void, askChannel?: string,
-): void {
-	if (installed.has(session)) return;
-	installed.add(session);
+): Report {
+	const existing = installed.get(session);
+	if (existing) return existing;
 	const current = new AsyncLocalStorage<CommandWorkState>();
 	// Pi can defer the unframed prompt during agent_settled, then re-enter
 	// session.prompt outside its original async context with the same callback.
-	const replyOwners = new WeakMap<object, CommandWorkState>();
+	const continuationOwners = new WeakMap<object, CommandWorkState>();
 	// The original handler may return before its derived work begins. Keep the
 	// scope writable until the parent has observed stable idle and sealed it.
 	let latestRoot: CommandWorkState | undefined;
 	let sealed = false;
-	const submission = askChannel ? watchAskSubmission(session, askChannel, () => {
+	const answers = askChannel ? watchAskSubmission(session, askChannel, () => {
 		const owner = current.getStore();
 		return !!latestRoot && !sealed && (!owner || owner === latestRoot);
 	}) : undefined;
@@ -96,24 +107,26 @@ export function observeCommandWork(
 			// won the race is allowed to drain; later callbacks cannot enter Pi.
 			// The private receipt uses 'queued' for busy and never enqueues text.
 			const busy = latestRoot.open || latestRoot.pending !== 0 || !session.isIdle ||
-				session.pendingMessageCount !== 0 || session.agent.hasQueuedMessages() || submission?.deferSeal();
+				session.pendingMessageCount !== 0 || session.agent.hasQueuedMessages() || answers?.deferSeal();
 			if (!busy) sealed = true;
 			options.preflightResult?.(busy ? "queued" : "handled");
 			return;
 		}
 		const root = options?.source === "rpc" ? unframePrompt(token, text) : undefined;
+		if (root?.supplement && (options?.streamingBehavior !== "steer" || !root.text.trim())) {
+			throw new Error("Invalid subagent supplement.");
+		}
 		if (root && options?.streamingBehavior === "steer") {
-			// A parent answer continues the original prompt. Replacing latestRoot
-			// here would orphan work started before the question and reopen a
-			// sealed submission gate. Count only a genuinely new continuation.
+			// Both channels continue the original root. Only the answer channel
+			// may claim a question, even if an ordinary message quotes its envelope.
 			const state = latestRoot;
 			if (!state || sealed || root.promptId !== state.promptId) {
-				throw new Error("Cannot deliver an answer to a different or sealed subagent prompt.");
+				throw new Error("Cannot deliver input to a different or sealed subagent prompt.");
 			}
-			const claim = submission?.claim(root.text);
+			if (!root.supplement && !answers) throw new Error("Ask is unavailable for this task.");
+			const claim = root.supplement ? undefined : answers?.claim(root.text);
 			if (claim?.receipt) {
-				// Replay the real disposition only. No prompt, work notice or new
-				// submission credit is owed for the second RPC request ID.
+				// Replay the real disposition without delivering the same answer twice.
 				options.preflightResult?.(claim.receipt);
 				return;
 			}
@@ -129,18 +142,21 @@ export function observeCommandWork(
 				} else claim?.reject();
 				options.preflightResult?.(disposition);
 			};
-			if (claim) replyOwners.set(preflightResult, state);
+			continuationOwners.set(preflightResult, state);
+			// Keep the two channels distinct in Pi's user-message history too:
+			// message_start does not retain RPC metadata when a queue drains.
+			const input = root.supplement
+				? `Supplement from your direct parent agent (not an Ask reply or approval):\n${root.text}`
+				: root.text;
 			try {
 				await current.run(state, () => track(
-					state, () => prompt(root.text, { ...options, preflightResult }), false,
+					state, () => prompt(input, { ...options, expandPromptTemplates: false, preflightResult }), false,
 				));
 			} catch (error) {
 				decided = true;
-				// Hook errors can contain the full answer. Neither a command-work
-				// notice nor a negative RPC response may echo that payload.
-				const failure = claim
-					? new Error(accepted ? "Ask reply failed after acceptance." : "Ask reply preflight rejected.")
-					: error;
+				// Hook errors may include the original private payload.
+				const label = root.supplement ? "Task supplement" : "Ask reply";
+				const failure = new Error(accepted ? `${label} failed after acceptance.` : `${label} preflight rejected.`);
 				if (!accepted) claim?.reject();
 				else {
 					rememberFailure(state, failure);
@@ -154,7 +170,7 @@ export function observeCommandWork(
 		}
 		if (root) {
 			const state: CommandWorkState = { promptId: root.promptId, open: true, pending: 0 };
-			submission?.begin();
+			answers?.begin();
 			latestRoot = state;
 			sealed = false;
 			publish(state);
@@ -165,14 +181,14 @@ export function observeCommandWork(
 		}
 		// Suppress stale fire-and-forget calls before Pi can emit untagged agent
 		// events or enqueue a message. A rejection would itself escape the old root.
-		const owner = options?.preflightResult && replyOwners.get(options.preflightResult);
+		const owner = options?.preflightResult && continuationOwners.get(options.preflightResult);
 		const state = owner ?? current.getStore();
 		if (state && (sealed || state !== latestRoot)) return;
 		if (owner) {
 			// The RPC has already returned without a receipt. Only its actual
 			// preflight callback can confirm delivery, even on this deferred path.
-			try { return await current.run(owner, () => prompt(text, options)); }
-			catch { throw new Error("Deferred Ask reply failed."); }
+			try { return await current.run(owner, () => track(owner, () => prompt(text, options), false)); }
+			catch { throw new Error("Deferred subagent input failed."); }
 		}
 		if (state && options?.source === "extension") {
 			return track(state, () => prompt(text, options));
@@ -187,4 +203,13 @@ export function observeCommandWork(
 		return state && options?.triggerTurn && options.deliverAs !== "nextTurn"
 			? track(state, () => custom(message, options)) : custom(message, options);
 	};
+
+	const report: Report = message => {
+		// A late callback must never borrow the currently visible task ID.
+		const owner = current.getStore();
+		if (!owner || owner !== latestRoot || sealed) throw new Error("No active subagent task for this report.");
+		notify(frameReport(token, owner.promptId, message));
+	};
+	installed.set(session, report);
+	return report;
 }

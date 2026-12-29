@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { COMPACTION_HANDOFF, matchesCompaction, type CompactionHandoff, type CompactionRequest } from "../../shared/compaction-request.ts";
 import { SteerReceipts } from "../../shared/steer-receipts.ts";
 import { completionQueue } from "./continuations.ts";
-import { NOTICE_TYPE, QueuedNotices, type Notice, type SubagentNoticeGuard } from "./queued-notices.ts";
+import { NOTICE_TYPE, noticeBatch, QueuedNotices, type Notice, type SubagentNoticeGuard } from "./queued-notices.ts";
 
 export type { SubagentNoticeGuard } from "./queued-notices.ts";
 
@@ -43,7 +43,7 @@ export function installSubagentNotices(
 			const context = getContext();
 			if (!context) return;
 			const ticket = !compactionQueued && !context.isIdle() ? {} : undefined;
-			const content = notices.map(notice => notice.content).join("\n");
+			const content = noticeBatch(notices);
 			pi.sendMessage(
 				{ customType: NOTICE_TYPE, display: false, content, ...(ticket && { details: ticket }) },
 				compactionQueued ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
@@ -77,14 +77,17 @@ export function installSubagentNotices(
 	const queue = (content: string, guard?: SubagentNoticeGuard, completed = false) => {
 		if (!getContext() || (guard && !guard.isLive())) return;
 		if (guard) steers.delete(guard.key); // A newer wake supersedes this request's previous one.
-		if (completed && guard && completions.accept(content, guard)) return;
+		const event = { eventType: "notice", ...guard?.event, summary: content };
+		// A report or warning never obtains completion privileges, even if its
+		// task finishes while the ordinary notice is waiting for delivery.
+		if (completed && guard && event.eventType === "completion" && completions.accept(event, guard)) return;
 		if (treeTimer !== undefined || compactionInFlight || checkingCalls.size) {
 			// A recovered ownership notice replaces an undelivered earlier notice for
 			// the same request. Recheck cancellation/decision at the point of delivery.
-			held.set(guard?.key ?? Symbol(), { content, guard });
+			held.set(guard?.key ?? Symbol(), { event, guard });
 			return;
 		}
-		send([{ content, guard }]);
+		send([{ event, guard }]);
 	};
 
 	pi.on("message_start", ({ message }) => {

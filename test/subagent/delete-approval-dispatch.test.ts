@@ -86,7 +86,7 @@ function fixture(t: TestContext, relay?: DeleteApprovalRelay) {
 		}),
 	}, "rpc");
 	async function begin() {
-		dispatch(instance, false, "inert", pool);
+		dispatch(instance, "inert", pool);
 		jobs.push(instance.runPromise!);
 		await runner.emit({ type: "agent_start" });
 		await runner.emit({ type: "turn_start", turnIndex: 0, timestamp: Date.now() });

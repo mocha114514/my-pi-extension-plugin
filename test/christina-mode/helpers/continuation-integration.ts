@@ -210,6 +210,10 @@ type Tool = { name: string; args: Record<string, string> };
 type Reply = { text: string; tools?: Tool[]; before?: () => Promise<void> };
 type Spec = { args: string[]; env: NodeJS.ProcessEnv; cwd: string };
 
+// Exercise the packaged role and normal dispatch path, not a synthetic
+// role installed in the settings cache. Only the child process is simulated.
+export const child = (name: string): Tool => ({ name: "subagent", args: { agent: "worker", task: name, name } });
+
 export async function until(check: () => boolean, label: string, timeout = 5000) {
 	const deadline = performance.now() + timeout;
 	while (!check()) {
@@ -393,8 +397,6 @@ export async function integration(t: TestContext, bundle: boolean) {
 			const file = spec.args[spec.args.indexOf("--session") + 1];
 			for (const path of [subagent, ask, christina, guard]) assert.ok(spec.args.includes(path), path);
 			peer = await create(true, [subagent, ask, christina, guard], file);
-			fs.writeFileSync(join(root, "mpep-cache", "subagent", "agents", "memory.md"),
-				["---", "name: memory", "description: Synthetic worker", "---", "Memory only"].join("\n"));
 			const { toJsonEvent } = await load("modes/json-event.js");
 			const { attachJsonlLineReader, serializeJsonLine } = await jsonl(bundle);
 			const imports = {

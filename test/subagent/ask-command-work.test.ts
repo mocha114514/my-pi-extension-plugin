@@ -4,10 +4,15 @@ import test from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { askReplyPrompt, askResultDetails, createAskCard, createAskChannel } from "../../mpep/shared/ask.ts";
 import { hasUnansweredAsk } from "../../mpep/subagent/rpc/ask-submission.ts";
-import { framePrompt, framePromptSeal, observeCommandWork, readCommandWork } from "../../mpep/subagent/rpc/command-work.ts";
+import { framePrompt, framePromptSeal, frameTaskSteer, observeCommandWork, readCommandWork } from "../../mpep/subagent/rpc/command-work.ts";
 
 type Receipt = "started" | "queued" | "handled";
-type PromptOptions = { source: string; streamingBehavior?: string; preflightResult?(value: Receipt): void };
+type PromptOptions = {
+	source: string;
+	streamingBehavior?: string;
+	expandPromptTemplates?: boolean;
+	preflightResult?(value: Receipt): void;
+};
 
 /** Exercise the child wrapper at the actual Pi prompt boundary, with no RPC process. */
 function replyFixture() {
@@ -43,9 +48,9 @@ function replyFixture() {
 			emit({ type: "tool_execution_end", toolName: "ask", isError: false, result: { details: askResultDetails(route, card) } });
 		},
 		consume(text: string) { emit({ type: "message_start", message: { role: "user", content: text } }); },
-		async steer(text: string, promptId = id) {
+		async steer(text: string, promptId = id, frame = framePrompt) {
 			let receipt: Receipt | undefined;
-			await session.prompt(framePrompt(token, promptId, text), {
+			await session.prompt(frame(token, promptId, text), {
 				source: "rpc", streamingBehavior: "steer", preflightResult: value => { receipt = value; },
 			});
 			return receipt;
@@ -115,7 +120,7 @@ test("only an authenticated, canonical parent reply to an observed question can 
 	assert.equal(run.calls.length, 0);
 	await run.session.prompt(answer, { source: "rpc", streamingBehavior: "steer" });
 	await run.session.prompt(answer, { source: "extension", streamingBehavior: "steer" });
-	await run.steer("ordinary text" + answer.slice(answer.indexOf("\n")));
+	await run.steer("ordinary text" + answer.slice(answer.indexOf("\n")), undefined, frameTaskSteer);
 	const broken = answer.slice(0, -1);
 	await assert.rejects(run.steer(broken), /^Error: Malformed Ask reply[.]$/);
 	run.consume(answer);
@@ -123,6 +128,27 @@ test("only an authenticated, canonical parent reply to an observed question can 
 	run.setAction(async options => { options.preflightResult?.("started"); });
 	assert.equal(await run.steer(answer), "started");
 	assert.equal(run.calls.length, 4);
+});
+
+test("quoting an exact reply as a supplement cannot reserve or consume an Ask", async () => {
+	const run = replyFixture();
+	await run.begin();
+	const card = createAskCard("decision");
+	const answer = askReplyPrompt("subagent supervisor", card, "choice").message;
+	run.ask(card);
+	run.setAction(async options => { options.preflightResult?.("queued"); });
+	assert.equal(await run.steer(answer, undefined, frameTaskSteer), "queued");
+	assert.equal(await run.steer(answer), "queued");
+	assert.equal(run.calls.length, 2, "only the real reply can claim the question");
+	const [supplement, reply] = run.calls;
+	assert.notEqual(supplement.text, reply.text);
+	assert.ok(supplement.text.endsWith(answer));
+	run.consume(supplement.text);
+	assert.equal(hasUnansweredAsk(run.manager), true);
+	run.consume(reply.text);
+	assert.equal(hasUnansweredAsk(run.manager), false);
+	assert.equal(await run.steer(answer), "queued");
+	assert.equal(run.calls.length, 2, "a retry reuses the real receipt");
 });
 
 test("a rejected Ask preflight can be replaced but an error after acceptance cannot unlock it", async () => {
@@ -218,7 +244,6 @@ test("framed answers keep the original async work and gate; queued is not model 
 				startDerived = () => { trigger.resolve(); return work; };
 				await finishRoot.promise;
 			} else if (text === "derived") await finishExtension.promise;
-			else if (text === "rejected") throw new Error("preflight rejected");
 			else {
 				assert.equal(text, answer);
 				assert.equal(options.streamingBehavior, "steer");
@@ -240,7 +265,7 @@ test("framed answers keep the original async work and gate; queued is not model 
 	emit({ type: "tool_execution_end", toolName: "ask", isError: false, result: { details: askResultDetails(channel, card) } });
 	assert.equal(hasUnansweredAsk(manager), true);
 	await assert.rejects(steer(answer, randomUUID()), /different or sealed/);
-	await assert.rejects(steer("rejected"), /preflight rejected/);
+	await assert.rejects(steer("rejected"), /Malformed Ask reply/);
 	await steer(answer);
 	assert.deepEqual(readCommandWork(token, notices.at(-1)), { promptId: id, open: true, pending: 0, error: undefined });
 	assert.equal(hasUnansweredAsk(manager), true);

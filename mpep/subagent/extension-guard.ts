@@ -8,10 +8,9 @@ import { runnerEntries } from "../delete-guard/managed-proof.ts";
 import { readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 
-import { verifyMcpBridge } from "./mcp/registry.ts";
 import { radiusPublisher } from "./radius.ts";
 import { observeCommandWork } from "./rpc/command-work.ts";
-import { MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, mcpGenerations, readMcpNames, type McpDiagnostic, type McpGeneration } from "./mcp/policy.ts";
+import { bindReportTool, registerReportTool } from "./rpc/report.ts";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -72,7 +71,6 @@ export type ChildBashCapability = {
 export type ChildCapabilities = {
 	guard: "registered" | "disabled";
 	bash: ChildBashCapability | null;
-	mcp?: "filtered";
 };
 
 const CAPABILITIES_INSTALLED = Symbol.for("mpep.subagent.capability-lifecycle.v1");
@@ -101,32 +99,26 @@ export function installChildCapabilities(pi: ExtensionAPI, finalGuard: string, i
 	delete process.env[CHILD_CAPABILITY_ENV];
 	const bindRadius = radiusPublisher(token);
 	const requiresMac = token?.startsWith("mac:") === true;
-	const requiresMcp = readMcpNames(process.env[MCP_SERVERS_ENV]).length > 0;
-	const reported = new Set<McpDiagnostic>();
-	let active: McpGeneration | undefined;
-	let previous: McpGeneration | undefined;
+	let report: ((message: string) => void) | undefined;
+	let unbindReport: (() => void) | undefined;
+
+	// Register at factory time, including on reload after the launch token was consumed.
+	// Pi applies its normal tool allowlist; the tool adds no tool_call handler.
+	registerReportTool(pi);
 
 	installManagedRuntime(pi, installGuard, {
 		entry: finalGuard,
-		worker: false,
+		// Built-ins such as native MCP can follow the last CLI extension. Move only
+		// this dedicated entry before proving the guard's order on every runner.
+		worker: true,
 		prefix: token && CHILD_CAPABILITY_NOTICE + token + ":",
 		attach(session, notify) {
 			bindRadius(session, notify);
-			if (token) observeCommandWork(session, token, notify, readAskChannel(process.env));
+			if (token) report = observeCommandWork(session, token, notify, readAskChannel(process.env));
 		},
-		begin(session, generation, notify) {
+		begin(session) {
+			unbindReport?.();
 			observations.set(session.sessionManager, []);
-			if (!requiresMcp) return;
-			previous = active;
-			const epoch: McpGeneration = {
-				report(code) {
-					if (!token || active !== epoch || reported.has(code)) return;
-					reported.add(code);
-					notify(MCP_DIAGNOSTIC_NOTICE + token + ":" + JSON.stringify([generation, code]));
-				},
-			};
-			active = epoch;
-			mcpGenerations.set(session.sessionManager, epoch);
 		},
 		verify(session) {
 			const mac = observations.get(session.sessionManager) ?? [];
@@ -135,43 +127,26 @@ export function installChildCapabilities(pi: ExtensionAPI, finalGuard: string, i
 				path.normalize(entry.path) === MAC_ADAPTER_PATH && entry.handlers.get("session_start")?.length))) {
 				throw new Error("Pi did not start its supervised macOS Bash adapter");
 			}
-			if (requiresMcp && (!active || !verifyMcpBridge(session, active))) {
-				throw new Error("Pi did not confirm the filtered MCP bridge for this extension generation");
-			}
-			return {
-				bash: requiresMac && token ? mac[0](session, token) : null,
-				...(requiresMcp && { mcp: "filtered" }),
-			};
-		},
-		restore(session) {
-			observations.delete(session.sessionManager);
-			if (!requiresMcp) return;
-			if (!previous || !verifyMcpBridge(session, previous)) throw new Error("Lost filtered MCP bridge");
-			active = previous;
-			mcpGenerations.set(session.sessionManager, active);
+			if (report) unbindReport = bindReportTool(session, report);
+			return { bash: requiresMac && token ? mac[0](session, token) : null };
 		},
 		dispose(session) {
-			active = previous = undefined;
-			mcpGenerations.delete(session.sessionManager);
+			unbindReport?.();
+			report = undefined;
 			observations.delete(session.sessionManager);
 		},
 	});
 }
 
-/**
- * Pi retains its original --extension arguments across reload. Translate only
- * this child's saved projections, then let the host resolve the original
- * manifests, globs and resource metadata in their original order.
- */
-export function installGuardReloadResolution(finalGuard: string, guardFile: string, projections: [string, string][]): void {
+/** Let Pi resolve its original sources, then enforce one final managed guard on reload. */
+export function installGuardReloadResolution(finalGuard: string, guardFile: string): void {
 	if (!isFinalEntry(finalGuard)) return;
 	const proto = DefaultPackageManager.prototype;
 	if ((proto as unknown as Record<symbol, boolean>)[INSTALLED]) return;
 	const original = proto.resolveExtensionSources;
-	const sourcesByProjection = new Map(projections);
 	proto.resolveExtensionSources = async function (sources, options) {
 		if (!options?.temporary || !sources.includes(finalGuard)) return original.call(this, sources, options);
-		const resolved = await original.call(this, sources.map((source) => sourcesByProjection.get(source) ?? source), options);
+		const resolved = await original.call(this, sources, options);
 		const stat = (file: string) => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 		const currentGuard = stat(guardFile);
 		if (!currentGuard?.isFile()) throw new Error(`Cannot reload without the managed delete guard: "${guardFile}".`);

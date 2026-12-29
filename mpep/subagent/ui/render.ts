@@ -6,6 +6,8 @@
 
 import { Text } from "@earendil-works/pi-tui";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
+import { TOKEN_LIMIT_NOTICE } from "../delivery/outcome.ts";
+import { readToolContent } from "../tools/protocol.ts";
 
 export interface DisplayItem {
 	type: "text" | "toolCall" | "toolResult";
@@ -182,18 +184,80 @@ export interface SubagentRenderDetails {
 	errorMessage?: string;
 }
 
+interface RenderResult {
+	content: Array<{ type: string; text?: string }>;
+	details?: unknown;
+}
+
+/** Render the outer protocol only. Keep plain host errors and historical text
+ * blocks readable, and never parse a child report as plugin instructions. */
+function resultText(result: RenderResult, expanded: boolean): string {
+	const raw = result.content.filter(item => item.type === "text").map(item => item.text ?? "").join("\n");
+	const envelope = readToolContent(raw);
+	if (!envelope) return raw;
+	if (!envelope.ok) return envelope.error.message;
+	switch (envelope.tool) {
+		case "subagent_list": {
+			const { instances, legacy } = envelope.data;
+			const lines = instances.length ? [] : ["Instances: none"];
+			for (const item of instances) {
+				const live = item.foreignOwner ?? (item.alive ? "resident" : "no process");
+				lines.push(`${item.instance} [${item.status}, ${live}]${item.unread ? " UNREAD" : ""}${item.task ? ` — ${item.task}` : ""}`);
+				if (expanded && item.runRef) lines.push(`  runRef=${item.runRef}`);
+				if (expanded && item.timing) lines.push(`  ${item.timing}`);
+			}
+			if (legacy.blocked.length) lines.push("Legacy mailboxes not imported (retry with the full ID):");
+			for (const row of legacy.blocked) lines.push(`  ${row.id} [${row.state}]`);
+			if (legacy.unverified) lines.push("Some legacy storage could not be verified and was not imported.");
+			if (!expanded && lines.length > COLLAPSED_ITEM_COUNT) {
+				const remaining = lines.length - COLLAPSED_ITEM_COUNT;
+				return [...lines.slice(0, COLLAPSED_ITEM_COUNT), `… ${remaining} more lines (Ctrl+O to expand)`].join("\n");
+			}
+			return lines.join("\n");
+		}
+		case "subagent_send":
+			return `${envelope.data.instance}: supplement ${envelope.data.receipt}.`;
+		case "subagent_decide": {
+			const { instance, decision, guidance } = envelope.data;
+			return decision === "drop" ? `${instance}: dropped.` : `${instance}: kept. ${guidance ?? ""}`;
+		}
+		case "subagent_abort":
+			return `${envelope.data.instance}: aborted. ${envelope.data.guidance}`;
+		case "subagent": {
+			const { runRef, guidance } = envelope.data;
+			return [runRef && `runRef=${runRef}`, guidance].filter(Boolean).join("\n");
+		}
+		case "subagent_check": {
+			const data = envelope.data;
+			return [
+				data.timing,
+				data.runRef && `runRef=${data.runRef}`,
+				data.foreignOwner && `[${data.foreignOwner}]`,
+				data.outputTruncated && TOKEN_LIMIT_NOTICE,
+				data.lastError && `Last error: ${data.lastError}`,
+				data.localNotice,
+				data.report?.text,
+				data.guidance,
+			].filter(Boolean).join("\n");
+		}
+	}
+}
+
+export function renderControlResult(result: RenderResult, { expanded }: { expanded: boolean }): Text {
+	return new Text(resultText(result, expanded) || "(no output)", 0, 0);
+}
+
 /**
  * Collapsed: status icon, instance id, last few streamed items, usage.
  * Expanded (Ctrl+O): full streamed items and the final output.
  */
 export function renderSubagentResult(
-	result: { content: Array<{ type: string; text?: string }>; details?: unknown },
+	result: RenderResult,
 	options: { expanded: boolean },
 	theme: Theme,
 ): Text {
 	const details = result.details as SubagentRenderDetails | undefined;
-	const rawText = () => result.content.filter(item => item.type === "text").map(item => item.text ?? "").join("\n");
-	if (!details) return new Text(rawText() || "(no output)", 0, 0);
+	if (!details?.usage || !Array.isArray(details.displayItems)) return renderControlResult(result, options);
 
 	const foreign = typeof details.foreignOwnerPid === "number";
 	const progress = details.status === "starting" || details.status === "running" ||
@@ -222,13 +286,18 @@ export function renderSubagentResult(
 		return new Text(`${header}${body}${error}\n${theme.fg("muted", "(Ctrl+O to expand)")}`, 0, 0);
 	}
 
-	const lines = details.displayItems.map((item) => {
+	// A terminal delta can be the complete report. Suppress only that trailing
+	// preview, not earlier tool progress or the actual, unmodified payload.
+	const last = details.displayItems.at(-1);
+	const items = last?.type === "text" && last.text === details.finalOutput
+		? details.displayItems.slice(0, -1) : details.displayItems;
+	const lines = items.map((item) => {
 		if (item.type === "toolCall") return theme.fg("toolTitle", `  ${item.text}`);
 		if (item.type === "toolResult" && item.isError) return theme.fg("error", `  ⎿ ${item.text}`);
 		return theme.fg("muted", `  ${item.text}`);
 	});
 	// Check content includes timing, ownership, errors and decision guidance.
 	// finalOutput is only the payload and must not replace those sections.
-	const output = rawText() || details.finalOutput;
+	const output = resultText(result, true) || details.finalOutput;
 	return new Text([header, ...lines, "", output].join("\n"), 0, 0);
 }

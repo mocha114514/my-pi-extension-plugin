@@ -37,9 +37,9 @@ export interface InstanceMeta extends RunTiming {
 	/** A checked recovery mailbox must not be projected again after reload. */
 	readMailbox?: string;
 	lastError?: string;
-	/** Warm continuations honor the spawn-time contract, not edited agent definitions. */
-	hasStructuredOutput?: boolean;
-	/** The terminal response hit the provider token limit, including when output.json is intact. */
+	/** A local handling notice is not a model report, even if the text matches. */
+	handledLocally?: true;
+	/** The terminal response hit the provider token limit, with or without a partial body. */
 	outputTruncated?: true;
 	/** Identifies the dispatch that committed, even when wall-clock timestamps coincide. */
 	dispatchId?: string;
@@ -93,8 +93,8 @@ export function isValidMeta(value: unknown): value is InstanceMeta {
 		(r.unread === undefined || typeof r.unread === "boolean") &&
 		(r.readMailbox === undefined || typeof r.readMailbox === "string") &&
 		(r.lastError === undefined || typeof r.lastError === "string") &&
+		(r.handledLocally === undefined || r.handledLocally === true) &&
 		(r.outputTruncated === undefined || r.outputTruncated === true) &&
-		(r.hasStructuredOutput === undefined || typeof r.hasStructuredOutput === "boolean") &&
 		(r.dispatchId === undefined || (typeof r.dispatchId === "string" && /^[a-f0-9-]{36}$/.test(r.dispatchId))) &&
 		(r.resultSuppressed === undefined || r.resultSuppressed === true) &&
 		(r.abortConfirmed === undefined || (r.abortConfirmed === true && r.resultSuppressed === true && r.status !== "running"))

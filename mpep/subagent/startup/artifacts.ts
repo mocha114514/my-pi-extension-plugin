@@ -12,15 +12,16 @@ export interface StartupFileRecord {
 
 const statOptions = { bigint: true, throwIfNoEntry: false } as const;
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-type ArtifactCheck = () => boolean;
-const artifacts = new WeakMap<Mailbox, Map<string, ArtifactCheck>>();
-const fresh = new WeakSet<Mailbox>();
 
-/** An existing name must not become a rollback credential just because startup reused it. */
-export function trackStartupArtifacts(mailbox: Mailbox): void { fresh.add(mailbox); }
-export function isTrackingStartupArtifacts(mailbox: Mailbox | undefined): boolean { return !!mailbox && fresh.has(mailbox); }
+// Map membership marks a fresh reservation, even before its first file is created.
+// A basename is only a lookup key; verify the recorded file again before rollback.
+const artifacts = new WeakMap<Mailbox, Map<string, StartupFileRecord>>();
+
+export function trackStartupArtifacts(mailbox: Mailbox): void {
+	if (!artifacts.has(mailbox)) artifacts.set(mailbox, new Map());
+}
+
 export function finishStartupArtifacts(mailbox: Mailbox): void {
-	fresh.delete(mailbox);
 	artifacts.delete(mailbox);
 }
 
@@ -78,8 +79,8 @@ export function recordMovedStartupFile(file: string, original: StartupFileRecord
 }
 
 /** Capture identity from the exclusively opened descriptor, not from a later scan. */
-export function createStartupFile(file: string, content: string | Buffer): StartupFileRecord {
-	const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
+export function createStartupFile(file: string, content: string): StartupFileRecord {
+	const bytes = Buffer.from(content, "utf8");
 	const fd = fs.openSync(file, "wx", 0o600);
 	try {
 		fs.writeFileSync(fd, bytes);
@@ -87,21 +88,16 @@ export function createStartupFile(file: string, content: string | Buffer): Start
 	} finally { fs.closeSync(fd); }
 }
 
-function remember(mailbox: Mailbox, file: string, verify: ArtifactCheck): void {
-	const name = path.basename(file);
-	let checks = artifacts.get(mailbox);
-	if (!checks) artifacts.set(mailbox, checks = new Map());
-	checks.set(name, verify);
-}
-
 export function isOwnedStartupArtifact(mailbox: Mailbox, name: string): boolean {
-	return artifacts.get(mailbox)?.get(name)?.() === true;
+	const record = artifacts.get(mailbox)?.get(name);
+	return !!record && matchesStartupFile(path.join(mailbox.dir, name), record);
 }
 
 export function recordStartupFile(mailbox: Mailbox | undefined, file: string, record: StartupFileRecord): void {
-	if (mailbox && fresh.has(mailbox)) remember(mailbox, file, () => matchesStartupFile(path.join(mailbox.dir, path.basename(file)), record));
+	if (mailbox) artifacts.get(mailbox)?.set(path.basename(file), record);
 }
 
+/** The first dispatch journal must still contain exactly the files that were staged. */
 export function matchesStartupArtifactDirectory(
 	dir: string, identity: StartupDirectoryStamp, files: ReadonlyMap<string, StartupFileRecord>,
 ): boolean {
@@ -117,15 +113,6 @@ export function matchesStartupArtifactDirectory(
 	}) && matches();
 }
 
-/** Register only an exclusively created projection and its actual published leaves. */
-export function recordStartupDirectory(
-	mailbox: Mailbox | undefined, dir: string, identity: StartupDirectoryStamp, files: ReadonlyMap<string, StartupFileRecord>,
-): void {
-	if (mailbox && fresh.has(mailbox)) {
-		remember(mailbox, dir, () => matchesStartupArtifactDirectory(path.join(mailbox.dir, path.basename(dir)), identity, files));
-	}
-}
-
 export function writeStartupPrompt(mailbox: Mailbox, file: string, body: string): () => void {
 	const assertPrompt = (record: StartupFileRecord) => () => {
 		if (!matchesStartupFile(file, record)) throw new Error(`Subagent startup prompt changed: ${file}`);
@@ -137,13 +124,13 @@ export function writeStartupPrompt(mailbox: Mailbox, file: string, body: string)
 		return assertPrompt(record);
 	}
 	const owned = isOwnedStartupArtifact(mailbox, path.basename(file));
-	if (!current.isFile() || (fresh.has(mailbox) && !owned)) throw new Error(`Conflicting subagent startup prompt: ${file}`);
+	if (!current.isFile() || (artifacts.has(mailbox) && !owned)) throw new Error(`Conflicting subagent startup prompt: ${file}`);
 	// Replace a regular prompt on continuation without following it. An old
 	// untracked file is not promoted into a fresh-reservation credential.
 	const temporary = path.join(path.dirname(file), `.prompt-${randomUUID()}.tmp`);
 	const record = createStartupFile(temporary, body);
 	try {
-		if (fresh.has(mailbox) && !isOwnedStartupArtifact(mailbox, path.basename(file))) {
+		if (artifacts.has(mailbox) && !isOwnedStartupArtifact(mailbox, path.basename(file))) {
 			throw new Error(`Conflicting subagent startup prompt: ${file}`);
 		}
 		fs.renameSync(temporary, file);

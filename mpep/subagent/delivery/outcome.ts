@@ -1,7 +1,5 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { OUTPUT_FILE, type TerminalResult } from "../mailbox/result.ts";
+import type { TerminalResult } from "../mailbox/result.ts";
 import type { Instance, InstancePool } from "../pool.ts";
 
 export const TOKEN_LIMIT_NOTICE = "[Output truncated at token limit / length]";
@@ -13,53 +11,28 @@ export interface PromptOutcome {
 	aborted?: true;
 	handled?: true;
 	ran?: true;
-	mayNudge?: true;
 	truncated?: true;
 }
 
-type Submission = { state: "missing" | "invalid" } | { state: "submitted"; output: string };
-
-/** Only ENOENT proves absence. An unreadable mailbox has not been classified yet. */
-export function readSubmission(instance: Instance): Submission {
-	let text: string;
-	try {
-		text = fs.readFileSync(path.join(instance.dir, OUTPUT_FILE), "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" };
-		throw error;
-	}
-	try {
-		return { state: "submitted", output: JSON.stringify(JSON.parse(text), null, 2) };
-	} catch (error) {
-		if (error instanceof SyntaxError) return { state: "invalid" };
-		throw error;
-	}
-}
-
-/** The mailbox body is payload only. A completed submission remains valid JSON
- * even if a later turn fails or the run reaches its token limit. */
-export function finalizeOutcome(outcome: PromptOutcome, submission?: Submission, runEndedAt?: number): TerminalResult {
-	let output = outcome.aborted || !outcome.output.trim() ? undefined : outcome.output;
+/** Preserve free text verbatim. Diagnostics, truncation and time belong to
+ * the mailbox metadata, never to the child's answer. */
+export function finalizeOutcome(outcome: PromptOutcome, runEndedAt?: number): TerminalResult {
+	const output = outcome.aborted || !outcome.output.trim() ? undefined : outcome.output;
 	let lastError = outcome.problem;
-	if (submission?.state === "submitted") {
-		output = submission.output;
-	} else if (submission?.state === "invalid") {
-		const invalid = "The structured result is invalid JSON.";
-		lastError = lastError ? `${lastError}\n${invalid}` : invalid;
-	} else if (submission?.state === "missing" && output) {
-		lastError ??= "The subagent did not submit a structured result; the available output is raw text.";
+	// Identical text from a model is still a child report. Only this branch
+	// creates a plugin-authored body; never reclassify by matching its text.
+	if (!output && !lastError && outcome.handled && !outcome.ran && !outcome.aborted && !outcome.truncated) {
+		return { output: HANDLED_NOTICE, handledLocally: true, runEndedAt };
 	}
-	if (!output && !lastError && outcome.handled && !outcome.ran && !outcome.truncated) output = HANDLED_NOTICE;
 	if (!output) lastError ??= outcome.truncated ? "The run hit the token limit without producing any output."
-		: "Run ended without producing any output (likely a provider failure).";
+		: "Run ended without producing any final text.";
 	return { output, lastError, outputTruncated: outcome.truncated, runEndedAt };
 }
 
 /**
  * Retry foreground delivery while the current dispatch and lease still permit it.
  * Retirement can finish the observed outcome without replaying a prompt.
- * Only synchronous mailbox I/O may opt into replay. A prompt goes through this
- * gate once to check ownership before sending; its outcome is never retried here.
+ * Only the synchronous mailbox commit is retried, never the child prompt.
  */
 export async function withDeliveryLease<T>(
 	pool: InstancePool,

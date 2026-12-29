@@ -9,11 +9,12 @@ import { setImmediate as flush } from "node:timers/promises";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { framePromptSeal, observeCommandWork } from "../../mpep/subagent/rpc/command-work.ts";
 import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
+import { frameReport } from "../../mpep/subagent/rpc/report.ts";
 import { CHILD_CAPABILITY_NOTICE } from "../../mpep/subagent/extension-guard.ts";
 import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approval/broker.ts";
 import { commitDispatch } from "../../mpep/subagent/mailbox/dispatch.ts";
 import { META_FILE } from "../../mpep/subagent/mailbox/meta.ts";
-import { OUTPUT_FILE, RESULT_FILE, TERMINAL_FILE } from "../../mpep/subagent/mailbox/result.ts";
+import { RESULT_FILE, TERMINAL_FILE } from "../../mpep/subagent/mailbox/result.ts";
 import { mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts";
@@ -21,7 +22,7 @@ import { createRunDispatcher } from "../../mpep/subagent/delivery/dispatcher.ts"
 const idleState = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
 
 /** Use the real JSONL request matching, watchdog, and mailbox; replace only Pi's stdio. */
-function fixture(t: TestContext, structured = false, task = "Do the task", token?: string, fresh = false) {
+function fixture(t: TestContext, task = "Do the task", token?: string, fresh = false) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-rpc-second-round-"));
 	const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
@@ -43,7 +44,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 	const instance: Instance = {
 		meta: {
 			id: "worker", agent: "worker", task, cwd: root, sessionId: randomUUID(), dispatchId: randomUUID(),
-			runStartedAt: now, createdAt: now, updatedAt: now, status: "running", hasStructuredOutput: structured,
+			runStartedAt: now, createdAt: now, updatedAt: now, status: "running",
 		},
 		dir: pool.directoryFor("worker"), displayItems: [], finalOutput: "", usage: emptyUsage(),
 	};
@@ -95,7 +96,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 		deleteApprovals: { openRun: () => ({ hasPending: () => false, close() {} }) } as unknown as DeleteApprovalBroker,
 		generations: new WeakMap(), needsReap, pendingPrompts, queueNotice: text => notices.push(text),
 	});
-	dispatch(instance, structured, task, pool);
+	dispatch(instance, task, pool, 0);
 	return {
 		client, instance, notices, needsReap, pendingPrompts, prompts, pool, send, root,
 		kills: () => kill.mock.callCount(),
@@ -107,6 +108,11 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 			const payload = { phase, generation, guard: "registered", bash: null };
 			send({ type: "extension_ui_request", id: randomUUID(), method: "notify",
 				message: `${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify(payload)}` });
+		},
+		report(text: string) {
+			assert.ok(token);
+			const promptId = prompts.at(-1)!.message.split("\n", 1)[0]!.slice(-36);
+			send({ type: "extension_ui_request", id: randomUUID(), method: "notify", message: frameReport(token, promptId, text) });
 		},
 		work(open: boolean, pending = 0, error?: string) {
 			assert.ok(token);
@@ -121,7 +127,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 		},
 		startNext(task: string) {
 			commitDispatch(pool, instance, { ...instance.meta, task, status: "running", lastError: undefined });
-			dispatch(instance, structured, task, pool);
+			dispatch(instance, task, pool, 0);
 		},
 		end(reason: string, text = "") {
 			state = idleState;
@@ -144,8 +150,8 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 	};
 }
 
-test("handled /ask delivers its derived turn's native structured submission", async t => {
-	const run = fixture(t, true, "/ask Work through this");
+test("handled /ask delivers the free text of its derived turn", async t => {
+	const run = fixture(t, "/ask Work through this");
 	run.send({ type: "extension_error", event: "command", extensionPath: "command:other", error: "unrelated" });
 	run.send({ type: "agent_start" });
 	run.setState({ ...idleState, isStreaming: true });
@@ -153,13 +159,12 @@ test("handled /ask delivers its derived turn's native structured submission", as
 	await run.tick(1, 600_000);
 	assert.equal(run.kills(), 0);
 	assert.equal(run.instance.meta.status, "running");
-	fs.writeFileSync(path.join(run.instance.dir, OUTPUT_FILE), '{"answer":42}');
 	run.end("stop", "raw text");
 	await run.tick(2);
 	await run.instance.runPromise;
 	assert.equal(run.instance.meta.status, "awaiting_decision");
 	assert.equal(run.instance.meta.lastError, undefined);
-	assert.deepEqual(JSON.parse(run.instance.finalOutput), { answer: 42 });
+	assert.equal(run.instance.finalOutput, "raw text");
 	assert.equal(run.prompts.length, 1);
 	assert.doesNotMatch(run.notices.join(""), /no model turn|unrelated/);
 });
@@ -167,7 +172,7 @@ test("handled /ask delivers its derived turn's native structured submission", as
 for (const task of ["/ask late", "plain input handled by a hook\nwith another line"]) {
 	test(`derived work survives idle probes and cannot leak into the next root (${task.split("\n")[0]})`, async t => {
 		const token = randomUUID();
-		const run = fixture(t, true, task, token);
+		const run = fixture(t, task, token);
 		const gate = Promise.withResolvers<void>();
 		const gap = Promise.withResolvers<void>();
 		const late = Promise.withResolvers<void>();
@@ -222,7 +227,7 @@ for (const task of ["/ask late", "plain input handled by a hook\nwith another li
 		assert.equal(run.instance.finalOutput, "actual late answer");
 
 		// A is delivered but no B frame has arrived yet. The child-side seal,
-		// not a newer root ID, must prevent both of these submissions.
+		// not a newer root ID, must prevent both of these calls.
 		gap.resolve();
 		await gapWork;
 		assert.deepEqual(effects, ["nested message", "current derived turn"]);
@@ -247,7 +252,7 @@ for (const task of ["/ask late", "plain input handled by a hook\nwith another li
 }
 
 test("a handled command cannot publish while a callback is racing its idle probe", async t => {
-	const run = fixture(t, false, "/local", randomUUID());
+	const run = fixture(t, "/local", randomUUID());
 	let attempts = 0;
 	run.onSeal(async (_message, respond) => {
 		if (++attempts === 1) {
@@ -269,7 +274,7 @@ test("a handled command cannot publish while a callback is racing its idle probe
 });
 
 test("same-file object replacement retires an open command; reload alone does not", async t => {
-	const run = fixture(t, false, "/switch", randomUUID());
+	const run = fixture(t, "/switch", randomUUID());
 	run.work(true);
 	run.ack("handled");
 	run.capability("loading");
@@ -288,7 +293,7 @@ test("same-file object replacement retires an open command; reload alone does no
 });
 
 test("a fresh writer pins its first reported absolute session file before it exists", async t => {
-	const run = fixture(t, false, "fresh", undefined, true);
+	const run = fixture(t, "fresh", undefined, true);
 	run.ack("started");
 	run.setState({ ...idleState, isStreaming: true, sessionFile: undefined });
 	await run.tick();
@@ -306,7 +311,7 @@ test("a fresh writer pins its first reported absolute session file before it exi
 
 for (const phase of ["preflight", "open command"] as const) {
 	test(`a responsive replacement session retires the original ${phase} on its first mismatched probe`, async t => {
-		const run = fixture(t, false, "/local", randomUUID());
+		const run = fixture(t, "/local", randomUUID());
 		run.work(true);
 		if (phase === "open command") {
 			run.ack("handled");
@@ -327,12 +332,11 @@ for (const phase of ["preflight", "open command"] as const) {
 	});
 }
 
-test("same-ID history replacement revokes both the interrupted candidate and the submission", async t => {
-	const run = fixture(t, true);
+test("same-ID history replacement revokes the interrupted text candidate", async t => {
+	const run = fixture(t);
 	run.ack("started");
 	run.end("stop", "old answer");
 	await run.tick();
-	fs.writeFileSync(path.join(run.instance.dir, OUTPUT_FILE), '{"answer":"replacement"}');
 	run.setState({ ...idleState, sessionFile: path.join(run.root, "other.jsonl") });
 	await run.tick();
 	assert.equal(run.kills(), 1);
@@ -346,7 +350,7 @@ test("same-ID history replacement revokes both the interrupted candidate and the
 });
 
 test("a handled reply after a derived turn never triggers a second prompt", async t => {
-	const run = fixture(t, true, "/ask Do the work");
+	const run = fixture(t, "/ask Do the work");
 	run.send({ type: "turn_start" });
 	run.setState({ ...idleState, isStreaming: true });
 	await run.tick(1, 600_000);
@@ -363,24 +367,18 @@ test("a handled reply after a derived turn never triggers a second prompt", asyn
 	assert.doesNotMatch(run.notices.join(""), /no model turn/);
 });
 
-test("a normal model prompt can still request its missing submission exactly once", async t => {
-	const run = fixture(t, true);
+test("a normal model prompt publishes free text once without another prompt", async t => {
+	const run = fixture(t);
 	run.ack("started");
-	run.end("stop", "answer not submitted");
-	await run.tick(2);
-	assert.equal(run.prompts.length, 2);
-	assert.match(run.prompts[1]!.message, /submit_result/);
-	fs.writeFileSync(path.join(run.instance.dir, OUTPUT_FILE), '{"answer":42}');
-	run.ack("started");
-	run.end("stop");
+	run.end("stop", "answer\nwith a second line");
 	await run.tick(2);
 	await run.instance.runPromise;
-	assert.equal(run.prompts.length, 2);
-	assert.deepEqual(JSON.parse(run.instance.finalOutput), { answer: 42 });
+	assert.equal(run.prompts.length, 1);
+	assert.equal(run.instance.finalOutput, "answer\nwith a second line");
 });
 
 test("a correlated command extension error wins over a handled ACK", async t => {
-	const run = fixture(t, true, "/local args");
+	const run = fixture(t, "/local args");
 	run.send({ type: "extension_error", event: "command", extensionPath: "command:local", error: "handler failed" });
 	run.ack("handled");
 	await run.tick(20);
@@ -412,21 +410,19 @@ for (const event of ["agent_start", "turn_start"]) {
 	});
 }
 
-for (const structured of [false, true]) {
-	test(`a length stop with only whitespace has no ${structured ? "structured" : "text"} result`, async t => {
-		const run = fixture(t, structured);
-		run.ack("started");
-		run.end("length", "  \n");
-		await run.tick(2);
-		await run.instance.runPromise;
-		assert.equal(run.instance.meta.status, "recovered");
-		assert.equal(run.instance.meta.outputTruncated, true);
-		assert.equal(run.instance.finalOutput, "");
-		assert.equal(fs.existsSync(path.join(run.instance.dir, RESULT_FILE)), false);
-		assert.match(run.instance.meta.lastError!, /token limit without producing any output/);
-		assert.equal(run.prompts.length, 1);
-	});
-}
+test("a length stop with only whitespace has no text result", async t => {
+	const run = fixture(t);
+	run.ack("started");
+	run.end("length", "  \n");
+	await run.tick(2);
+	await run.instance.runPromise;
+	assert.equal(run.instance.meta.status, "recovered");
+	assert.equal(run.instance.meta.outputTruncated, true);
+	assert.equal(run.instance.finalOutput, "");
+	assert.equal(fs.existsSync(path.join(run.instance.dir, RESULT_FILE)), false);
+	assert.match(run.instance.meta.lastError!, /token limit without producing any output/);
+	assert.equal(run.prompts.length, 1);
+});
 
 test("an aborted Pi run suppresses earlier assistant prose", async t => {
 	const run = fixture(t);
@@ -488,7 +484,7 @@ for (const [description, event] of [
 
 for (const mode of ["exit", "retirement"] as const) {
 	test(`${mode} before stable idle preserves a closed scope's answer only as interrupted`, async t => {
-		const run = fixture(t, false, "answer", randomUUID());
+		const run = fixture(t, "answer", randomUUID());
 		run.work(true);
 		run.ack("started");
 		await flush();
@@ -520,12 +516,12 @@ for (const mode of ["exit", "retirement"] as const) {
 
 for (const reason of ["length", "error"] as const) {
 	for (const interruption of ["exit", "retirement"] as const) {
-		test(`structured ${reason} without usable prose survives early ${interruption}`, async t => {
-			const run = fixture(t, true, "submit", randomUUID());
+		test(`a report cannot replace missing ${reason} prose on ${interruption}`, async t => {
+			const run = fixture(t, "work", randomUUID());
 			run.work(true);
 			run.ack("started");
 			await flush();
-			fs.writeFileSync(path.join(run.instance.dir, OUTPUT_FILE), '{"answer":42}');
+			run.report("supplement only");
 			run.send({ type: "agent_end", messages: [{
 				role: "assistant", stopReason: reason, content: [],
 				errorMessage: reason === "error" ? "provider disconnected" : undefined,
@@ -533,7 +529,7 @@ for (const reason of ["length", "error"] as const) {
 			run.send({ type: "agent_settled", aborted: false });
 			run.work(false);
 			assert.equal(run.instance.meta.status, "running");
-			assert.equal(run.notices.length, 0);
+			assert.equal(run.notices.length, 1);
 			if (interruption === "exit") {
 				run.exit();
 				await run.instance.runPromise;
@@ -542,10 +538,8 @@ for (const reason of ["length", "error"] as const) {
 			run.retire();
 			assert.equal(await run.pool.reapInBackground(), true);
 			const { instance } = run.reopen();
-			assert.deepEqual(JSON.parse(instance.finalOutput), { answer: 42 });
-			assert.equal(instance.meta.unread, true);
-			assert.equal(instance.meta.outputTruncated, reason === "length" ? true : undefined);
-			assert.match(instance.meta.lastError!, reason === "error" ? /provider disconnected/ : /interrupted/i);
+			assert.equal(instance.finalOutput, "");
+			assert.equal(instance.meta.status, "recovered");
 			assert.equal(run.prompts.length, 1);
 		});
 	}
@@ -572,15 +566,19 @@ for (const resumed of [false, true]) {
 	});
 }
 
-test("a structured submission still wins over an interrupted text candidate", async t => {
-	const run = fixture(t, true);
+test("a one-way report is not the interrupted text candidate", async t => {
+	const run = fixture(t, "work", randomUUID());
+	run.work(true);
 	run.ack("started");
-	run.end("length", "text fallback");
+	run.report("supplement only");
+	assert.equal(run.instance.meta.status, "running");
+	assert.equal(run.instance.finalOutput, "");
+	run.end("length", "actual answer");
+	run.work(false);
 	await run.tick();
-	fs.writeFileSync(path.join(run.instance.dir, OUTPUT_FILE), '{"answer":42}');
 	run.exit();
 	await run.instance.runPromise;
-	assert.deepEqual(JSON.parse(run.instance.finalOutput), { answer: 42 });
+	assert.equal(run.instance.finalOutput, "actual answer");
 	assert.equal(run.instance.meta.outputTruncated, true);
 	assert.match(run.instance.meta.lastError!, /exited/);
 	assert.equal(run.prompts.length, 1);
@@ -603,7 +601,7 @@ for (const event of ["agent_start", "turn_start", "auto_retry_start"]) {
 
 for (const scope of ["open", "pending", "failed"] as const) {
 	test(`an interrupted segment cannot supply a fallback when its scope is ${scope}`, async t => {
-		const run = fixture(t, false, "answer", randomUUID());
+		const run = fixture(t, "answer", randomUUID());
 		run.work(true);
 		run.ack("started");
 		run.end("stop", "not a final answer");
@@ -651,45 +649,25 @@ test("a failed explicit drop cannot republish a revoked answer on late exit", as
 	assert.equal(instance.finalOutput, "");
 });
 
-test("a real structured submission and its length flag survive a failed read and pool handoff", async t => {
-	const run = fixture(t, true);
-	const outputFile = path.join(run.instance.dir, OUTPUT_FILE);
-	fs.writeFileSync(outputFile, '{"kept":"structured result"}');
-	const readFile = fs.readFileSync;
-	const failure = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
-		if (args[0] === outputFile) throw Object.assign(new Error("temporarily unreadable"), { code: "EBUSY" });
-		return readFile(...args);
-	});
-	syncBuiltinESMExports();
-	try {
-		run.ack("started");
-		run.end("length");
-		await run.tick(2);
-		assert.equal(run.instance.meta.status, "running");
-		assert.equal(failure.mock.callCount() > 0, true);
-		run.retire();
-		await run.instance.runPromise;
-		assert.equal(await run.pool.reapInBackground(), false, "an unclassified submission must not be discarded");
-	} finally {
-		failure.mock.restore();
-		syncBuiltinESMExports();
-	}
+test("a report cannot supply a result on pool handoff before settlement", async t => {
+	const run = fixture(t, "work", randomUUID());
+	run.work(true);
+	run.ack("started");
+	run.report("supplement only");
+	await flush();
+	assert.equal(run.notices.length, 1);
+	run.retire();
 	assert.equal(await run.pool.reapInBackground(), true);
 	const { instance } = run.reopen();
-	assert.equal(instance.meta.outputTruncated, true);
-	assert.equal(instance.meta.status, "awaiting_decision");
-	assert.deepEqual(JSON.parse(instance.finalOutput), { kept: "structured result" });
+	assert.equal(instance.meta.status, "recovered");
+	assert.equal(instance.finalOutput, "");
 	assert.equal(run.prompts.length, 1);
 });
 
-for (const { handled, structured } of [
-	{ handled: true, structured: false },
-	{ handled: true, structured: true },
-	{ handled: false, structured: false },
-]) {
-	const outcome = handled ? `${structured ? "structured" : "unstructured"} role's handled notice` : "text length result";
+for (const handled of [true, false]) {
+	const outcome = handled ? "handled notice" : "text length result";
 	test(`an observed ${outcome} survives a failed publish and reload`, async t => {
-		const run = fixture(t, structured, handled ? "/local" : "Do the work");
+		const run = fixture(t, handled ? "/local" : "Do the work");
 		const metaFile = path.join(run.instance.dir, META_FILE);
 		const runningMeta = fs.readFileSync(metaFile, "utf8");
 		const rename = fs.renameSync;

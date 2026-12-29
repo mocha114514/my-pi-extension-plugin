@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import { hostname } from "node:os";
 import * as path from "node:path";
 import type { RpcSubprocess } from "./rpc/client.ts";
-import type { UnconfirmedPreflightStop } from "./preflight/run.ts";
 import {
 	enqueueRetiredPool,
 	forgetRecoveryReminderProjection,
@@ -27,7 +26,7 @@ import {
 } from "./keep/handoff.ts";
 import { DropStorage, publishDurable, syncFile } from "./storage/durability.ts";
 import { discoverDrops, finishDrop, prepareDrop, reapOrphanDrop, resolveDropMove, retireDrop, type Drop, type DropRecovery } from "./drop/storage.ts";
-import { assertDropRecoveryRoot, claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease, type PreparePreflight } from "./storage/lease.ts";
+import { assertDropRecoveryRoot, claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease } from "./storage/lease.ts";
 import {
 	ABORT_FILE, RESULT_FILE, TERMINAL_FILE,
 	readForeignResult, readResult, readTerminalResult, recoverAbortedRun, resultSuppressed,
@@ -46,7 +45,7 @@ import {
 } from "./mailbox/pool-io.ts";
 import { getSelfStartId } from "./process/reaper.ts";
 import type { DisplayItem, UsageStats } from "./ui/render.ts";
-import { finalizeOutcome, readSubmission, type PromptOutcome } from "./delivery/outcome.ts";
+import { finalizeOutcome, type PromptOutcome } from "./delivery/outcome.ts";
 import {
 	findHistory, releaseKeptHistoryPin, verifyKeptHistory, type KeptHistory,
 } from "./startup/spawn-policy.ts";
@@ -65,7 +64,6 @@ export type { InstanceMeta, InstanceStatus } from "./mailbox/meta.ts";
 interface StagedResult {
 	readonly client: RpcSubprocess;
 	readonly observed: PromptOutcome;
-	readonly expectsOutput: boolean;
 	result?: TerminalResult;
 	checkpointAttempted?: true;
 	checkpointed?: true;
@@ -79,7 +77,6 @@ export interface Instance {
 	client?: RpcSubprocess;
 	/** Reserved for startup until the new dispatch is committed or fails. */
 	starting?: boolean;
-	preparePreflight?: PreparePreflight;
 	/** Read-only until a recheck wins ownership. An unconfirmed reap can outlive the PID. */
 	foreignOwner?: ForeignOwner;
 	/** The identity is known, but the foreign body failed snapshot validation. */
@@ -168,8 +165,6 @@ export class InstancePool {
 	private readonly activeStartups = new WeakMap<Instance, Promise<void>>();
 	private leaseWaiters = 0;
 	private readonly startupStops = new WeakSet<RpcSubprocess>();
-	/** Retain the installer and scratch cleanup with the lease, not the tool invocation. */
-	private readonly preflightCleanups = new WeakMap<Instance, UnconfirmedPreflightStop>();
 	private readonly interruptedDispatches = new WeakMap<Instance, InstanceMeta>();
 	/** These exact handles have finished all pre-release work in a closed pool. */
 	private readonly preparedRetirements = new WeakSet<InstanceLease>();
@@ -287,7 +282,7 @@ export class InstancePool {
 		if (this.leaseWaiters) return true;
 		for (const instance of this.leases.keys()) {
 			if (instance.foreignOwner || this.deleting.has(instance)) continue;
-			if (instance.starting || this.activeStartups.has(instance) || this.preflightCleanups.has(instance)) return true;
+			if (instance.starting || this.activeStartups.has(instance)) return true;
 			const client = this.guardedClients.get(instance) ?? instance.client;
 			if (client && this.startupStops.has(client)) return true;
 
@@ -419,44 +414,19 @@ export class InstancePool {
 		this.requireLease(instance);
 	}
 
-	/** Fence retirement before startup can authorize an installer or an RPC writer. */
+	/** Fence retirement before startup can authorize an RPC writer. */
 	trackStartup(instance: Instance, done: Promise<void>): () => void {
-		if (!this.managesClient(instance) || !this.leases.has(instance) || this.activeStartups.has(instance)) {
+		if (!this.managesClient(instance) || !this.leases.has(instance) || this.activeStartups.has(instance) ||
+			instance.starting || instance.meta.status === "running" || instance.meta.unread) {
 			throw new Error(`Cannot reserve startup for subagent "${instance.meta.id}".`);
 		}
 		this.runs.clearSelection(instance);
 		this.activeStartups.set(instance, done);
-		instance.preparePreflight = (tree, assets) => {
-			if (this.activeStartups.get(instance) !== done) throw new Error("Installer preflight startup was superseded.");
-			return this.requireLease(instance).preparePreflight(tree, assets);
-		};
 		return () => {
 			if (this.activeStartups.get(instance) !== done) return;
 			this.runs.clearSelection(instance);
 			this.activeStartups.delete(instance);
-			instance.preparePreflight = undefined;
 		};
-	}
-
-	retainPreflightCleanup(instance: Instance, owner: UnconfirmedPreflightStop): void {
-		// Drop and retirement may already have revoked foreground writes, but
-		// neither can have released this lease while its startup is still active.
-		if (!this.activeStartups.has(instance) || !this.leases.has(instance) || this.preflightCleanups.has(instance)) {
-			throw new Error(`Cannot transfer preflight cleanup for "${instance.meta.id}".`, { cause: owner });
-		}
-		this.preflightCleanups.set(instance, owner);
-	}
-
-	hasRetryableFreshReservation(instance: Instance): boolean {
-		return this.unstarted.has(instance) && this.preflightCleanups.has(instance);
-	}
-
-	/** Only success from the original owner proves both stop and scratch cleanup. */
-	retryPreflightCleanup(instance: Instance): Promise<void> | undefined {
-		const owner = this.preflightCleanups.get(instance);
-		return owner?.retryStop().then(() => {
-			if (this.preflightCleanups.get(instance) === owner) this.preflightCleanups.delete(instance);
-		});
 	}
 
 	/** A completed receipt selects the original file even when Pi would rank a different name first. */
@@ -628,6 +598,8 @@ export class InstancePool {
 			ownerStartId: getSelfStartId(),
 		};
 		if (!isValidMeta(meta)) throw new Error(`Invalid metadata for subagent "${proposed.id}".`);
+		// Aborts and interrupted drops revoke the result, including its origin.
+		if (meta.resultSuppressed) meta.handledLocally = undefined;
 		return meta;
 	}
 
@@ -799,7 +771,7 @@ export class InstancePool {
 		const { meta } = instance;
 		if (this.pendingAborts.has(instance) || instance.starting || meta.status === "running") return;
 		const mailbox = recoveryMailbox(meta);
-		if (!this.pendingKeptReads.has(instance) && !meta.unread && (meta.status !== "recovered" || meta.readMailbox === mailbox)) return;
+		if (!this.pendingKeptReads.has(instance) && !meta.unread && (meta.status === "kept" || meta.readMailbox === mailbox)) return;
 		if (meta.status === "kept") this.pendingKeptReads.commit(instance, lease, mailbox, proposed => this.stampMeta(proposed));
 		else instance.meta = this.persistMeta(instance, lease, { ...meta, unread: false, readMailbox: mailbox });
 		forgetRecoveryReminderProjection(this.sessionKey, meta.sessionId);
@@ -972,7 +944,8 @@ export class InstancePool {
 			const running = recoverFailedDispatch(instance);
 			if (!running) return;
 			interrupted = this.stampMeta({
-				...running, status: "recovered", unread: false, lastError: "Dispatch did not start: its commit was unconfirmed.",
+				...running, status: "recovered", unread: false, handledLocally: undefined,
+				lastError: "Dispatch did not start: its commit was unconfirmed.",
 			});
 			finishRunTiming(interrupted);
 			this.interruptedDispatches.set(instance, interrupted);
@@ -1088,7 +1061,6 @@ export class InstancePool {
 		}
 		const result = staged.result ?? finalizeOutcome(
 			staged.observed,
-			staged.expectsOutput ? readSubmission(instance) : undefined,
 			this.metaWithRunTiming(instance).runEndedAt,
 		);
 		this.persistDelivery(instance, lease, result, staged);
@@ -1320,16 +1292,11 @@ export class InstancePool {
 		const storage = attempt.rollback ? new StartupRollbackStorage(instance) : new DropStorage();
 		try {
 			// Startup rollback is itself part of the startup. Every other drop
-			// must wait until the startup owner has published any cleanup debt.
+			// must wait for the startup owner to finish handling its writer.
 			const startup = this.activeStartups.get(instance);
 			if (startup && !attempt.rollback) await startup;
 			const recovery = this.recoveringDrops.get(canonicalId(instance.meta.id));
 			if (recovery) await recovery;
-			if (!this.closed) {
-				attempt.verifyRun?.();
-				const cleanup = this.retryPreflightCleanup(instance);
-				if (cleanup) await cleanup;
-			}
 			if (!this.closed) {
 				attempt.verifyRun?.();
 				this.resolveUncertainMove(instance, lease);
@@ -1562,13 +1529,14 @@ export class InstancePool {
 	}
 
 	private canSweep(instance: Instance): boolean {
-		return !instance.foreignOwner && !instance.starting && !this.dropping.has(instance) &&
-			!this.pendingAborts.has(instance) && !this.pendingKeeps.has(instance) && !this.pendingKeptReads.has(instance) &&
-			instance.meta.status === "awaiting_decision" && !instance.meta.unread;
+		return instance.meta.status === "awaiting_decision" && instance.meta.unread === false &&
+			!instance.foreignOwner && !instance.starting && !this.activeStartups.has(instance) &&
+			!this.dispatchUnconfirmed(instance) && !this.dropping.has(instance) &&
+			!this.pendingAborts.has(instance) && !this.pendingKeeps.has(instance) && !this.pendingKeptReads.has(instance);
 	}
 
 	async sweepUndecided(): Promise<string[]> {
-		// The sweep applies only to the dispatches eligible when the turn settled.
+		// Snapshot eligible dispatches at the parent agent_settled, not between tool calls.
 		// Later completions, checks, and replacements belong to the next sweep.
 		const candidates = this.list().filter(instance => this.canSweep(instance))
 			.map(instance => ({ instance, dispatch: dispatchIdentity(instance.meta) }));
@@ -1586,7 +1554,7 @@ export class InstancePool {
 		// A reaper must not publish release across an await while the storage
 		// transaction still depends on this lease, even if the writer stopped.
 		if (!dropCompleted && this.dropStorageInFlight(instance)) throw new Error("Subagent drop still holds its lease.");
-		if (this.preflightCleanups.has(instance) || (!dropCompleted && this.activeStartups.has(instance))) {
+		if (!dropCompleted && this.activeStartups.has(instance)) {
 			throw new Error("Subagent startup cleanup still holds its lease.");
 		}
 		lease.release();
@@ -1714,9 +1682,8 @@ export class InstancePool {
 	}
 
 	private async reapPass(): Promise<boolean> {
-		// Keep admission and installer cleanup serial. Overlap at most two RPC
-		// stops (each Windows stop can itself launch a helper). Each completion
-		// owns only its original lease and can hand it off without its neighbor.
+		// Overlap at most two RPC stops (each Windows stop can launch a helper).
+		// Each completion may hand off its own lease without waiting for its neighbor.
 		const stopping = new Set<Promise<void>>();
 		for (const [instance, lease] of this.leases) {
 			if (this.finalizingExit) break;
@@ -1726,11 +1693,7 @@ export class InstancePool {
 					this.publishFailedDrop(instance, lease);
 					continue;
 				}
-				if (this.activeStartups.has(instance)) continue;
-				const cleanup = this.retryPreflightCleanup(instance);
-				if (cleanup) await cleanup;
-				if (this.finalizingExit) break;
-				if (this.dropStorageInFlight(instance) || this.leases.get(instance) !== lease) continue;
+				if (this.activeStartups.has(instance) || this.leases.get(instance) !== lease) continue;
 				const client = this.processFor(instance);
 				const stop = this.stopRetiredWriter(instance, lease, client)
 					.finally(() => { stopping.delete(stop); });
@@ -1780,9 +1743,8 @@ export class InstancePool {
 					let stopped = !client;
 					try { if (client) stopped = !client.killSync() && client.hasConfirmedExit(); }
 					catch { /* A thrown stop is not confirmation either. */ }
-					// An async-only installer receipt cannot be manufactured in an
-					// exit hook. Never mark its lease released without that receipt.
-					if (stopped && !this.activeStartups.has(instance) && !this.preflightCleanups.has(instance)) {
+					// A startup may still own the reservation even before a writer is attached.
+					if (stopped && !this.activeStartups.has(instance)) {
 						this.finishRetiredLease(instance, lease, client);
 						continue;
 					}
@@ -1801,6 +1763,7 @@ export class InstancePool {
 
 	private invalidateForeignResult(instance: Instance): void {
 		instance.finalOutput = "";
+		if (instance.meta.handledLocally) instance.meta = { ...instance.meta, handledLocally: undefined };
 		instance.foreignResultUnavailable = true;
 	}
 
@@ -2257,6 +2220,7 @@ export class InstancePool {
 				if (terminal) {
 					meta = terminalResultMeta(meta, terminal);
 				} else if (meta.status === "running") {
+					meta.handledLocally = undefined;
 					meta.status = result === undefined ? "recovered" : "awaiting_decision";
 					if (result !== undefined) {
 						meta.unread = true;

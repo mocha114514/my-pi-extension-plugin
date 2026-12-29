@@ -14,7 +14,7 @@ const piRoot = fileURLToPath(new URL("../", resolveModule("@earendil-works/pi-co
 // observed runtime as headroom for slower runs.
 test("Pi 1.8 handles a command in the supervised child, then continues the same warm session", { timeout: 135_000 }, async t => {
 	const { sandbox } = await import("./helpers/lifecycle-runner.ts");
-	const { agentsDir } = await import("../../mpep/subagent/storage/paths.ts");
+	const { RpcSubprocess } = await import("../../mpep/subagent/rpc/client.ts");
 	const { InstancePool } = await import("../../mpep/subagent/pool.ts");
 	const { getPiInvocation } = await import("../../mpep/subagent/startup/pi-invocation.ts");
 	const { root, runner } = sandbox(t);
@@ -27,12 +27,20 @@ test("Pi 1.8 handles a command in the supervised child, then continues the same 
 		pi.registerCommand("local-only", { description: "test", handler: async () => {} });
 		pi.registerCommand("local-error", { description: "test", handler: async () => { throw new Error("command failed in child"); } });
 	};`);
-	fs.writeFileSync(path.join(agentsDir(), "plain-rpc.md"), ["---", "name: plain-rpc", "description: local test",
-		"extensions:", `  - ${JSON.stringify(extensionFile)}`, "---", "Test."].join("\n"));
-	const id = "plain-rpc-real";
+	// Inject just this fixture command at the RPC boundary. Production role
+	// settings cannot add extensions, and the managed guard must remain last.
+	const start = RpcSubprocess.prototype.start;
+	t.mock.method(RpcSubprocess.prototype, "start", function (this: InstanceType<typeof RpcSubprocess>, ...args: Parameters<typeof start>) {
+		const argv = this["args"];
+		const guard = argv.lastIndexOf("--extension");
+		assert.ok(guard >= 0);
+		argv.splice(guard, 0, "--extension", extensionFile);
+		return start.apply(this, args);
+	});
+	const id = "worker-real";
 	await r.emit("session_start");
 	try {
-		const launched = await r.call("subagent", { agent: "plain-rpc", name: "real", task: "/local-only" });
+		const launched = await r.call("subagent", { agent: "worker", name: "real", task: "/local-only" });
 		const instance = add.mock.calls.at(-1)?.arguments[0];
 		assert.ok(instance, launched.content[0].text);
 		const writer = instance.client;
@@ -48,13 +56,17 @@ test("Pi 1.8 handles a command in the supervised child, then continues the same 
 			await instance.runPromise;
 			assert.equal(instance.client, writer);
 			const checked = await r.call("subagent_check", { instance: id, runRef });
-			assert.match(checked.content[0].text, /no model turn started/);
-			await r.call("subagent_decide", { instance: id, runRef, decision: "keep" });
+			const { data } = JSON.parse(checked.content[0].text);
+			assert.match(data.localNotice, /no model turn started/);
+			assert.equal(data.report, undefined);
+			assert.equal(data.unread, false);
+			// Exercise both immediate continuation and explicit retention.
+			if (round) await r.call("subagent_decide", { instance: id, runRef, decision: "keep" });
 		}
 		runRef = (await r.call("subagent", { instance: id, runRef, task: "/local-error" })).details.runRef;
 		await instance.runPromise;
 		const failure = await r.call("subagent_check", { instance: id, runRef });
-		assert.match(failure.content[0].text, /command failed in child/);
+		assert.match(JSON.parse(failure.content[0].text).data.lastError, /command failed in child/);
 		assert.doesNotMatch(failure.content[0].text, /no model turn started/);
 	} finally {
 		if (add.mock.calls.length && fs.existsSync(add.mock.calls[0].arguments[0].dir)) {

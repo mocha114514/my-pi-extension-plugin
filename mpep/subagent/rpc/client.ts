@@ -31,13 +31,13 @@ import { RadiusReceiver } from "../radius.ts";
 import { THINKING_LEVELS } from "../agents/catalog.ts";
 import { getPiInvocation } from "../startup/pi-invocation.ts";
 import { ASK_SUPERVISOR } from "./ask-submission.ts";
-import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, readCommandWork } from "./command-work.ts";
+import { COMMAND_WORK_EVENT, framePrompt, framePromptSeal, frameTaskSteer, readCommandWork } from "./command-work.ts";
+import { readReport, REPORT_EVENT, REPORT_NOTICE } from "./report.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { isPluginEnabled } from "../../manager/preferences.ts";
 import { askChildEnv, askReplyPrompt, readAskChannel, requireAskReceipt, type AskCard, type AskReceipt } from "../../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
 import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE, type ChildCapabilities } from "../extension-guard.ts";
-import { MCP_DIAGNOSTICS, MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, readMcpNames, type McpDiagnostic } from "../mcp/policy.ts";
 import { PosixProcessSupervisor, type PosixProcessTree } from "../process/posix-supervisor.ts";
 import { getSelfStartId, OwnedProcessReaper } from "../process/reaper.ts";
 import { WindowsProcessJob, type WindowsProcessTree } from "../process/windows-job.ts";
@@ -150,6 +150,7 @@ interface PendingRequest {
 	resolve: (data: unknown) => void;
 	reject: (error: Error) => void;
 	observer?: PromptDispatchObserver;
+	seal?: boolean;
 }
 
 type RpcState = Pick<RpcSessionState, "sessionId" | "sessionFile" | "isStreaming" | "isCompacting" | "pendingMessageCount">;
@@ -286,6 +287,8 @@ export class RpcSubprocess {
 	private lastForwardEventAt = 0;
 	private runStartVersion = 0;
 	private activePromptId: string | undefined;
+	private inputRevoked = false;
+	private pendingSteerId: string | undefined;
 	readonly askChannel: string | undefined;
 	private readonly askReplies = new Map<string, AskReplyState>();
 	onRadiusPayg?: () => void;
@@ -295,8 +298,6 @@ export class RpcSubprocess {
 	// Unconfirmed preferences must never be interpreted as an opt-out.
 	private guardRequired: (generation: number) => boolean = () => true;
 	private childCapabilities: ChildCapabilities | undefined;
-	private readonly requiresMcp: boolean;
-	private readonly mcpDiagnosticCodes = new Set<McpDiagnostic>();
 	private readonly cwd: string;
 	private readonly args: string[];
 	private readonly env: Record<string, string> | undefined;
@@ -311,7 +312,6 @@ export class RpcSubprocess {
 		this.args = args;
 		this.env = env;
 		this.askChannel = env && readAskChannel(env);
-		this.requiresMcp = readMcpNames(env?.[MCP_SERVERS_ENV]).length > 0;
 		this.assertSpawnInputs = assertSpawnInputs;
 		this.assertInitialPrompt = expectedSession?.file ? assertSpawnInputs : undefined;
 		this.expectedSession = expectedSession && { ...expectedSession };
@@ -336,12 +336,8 @@ export class RpcSubprocess {
 		};
 	}
 
-	mcpDiagnostics(): string[] {
-		return [...this.mcpDiagnosticCodes].map((code) => MCP_DIAGNOSTICS[code]);
-	}
-
 	stderrText(): string {
-		const lines = [...this.stderrTail, ...this.mcpDiagnostics()];
+		const lines = [...this.stderrTail];
 		if (this.stopFailure) lines.push(this.stopFailure.message);
 		return lines.join("\n");
 	}
@@ -407,6 +403,7 @@ export class RpcSubprocess {
 		}
 		// Private per-launch notices, never an ancestor's inherited protocol.
 		delete env[CHILD_CAPABILITY_ENV];
+		delete env.MPEP_SUBAGENT_MCP_SERVERS;
 		delete env.MPEP_POSIX_BASH_ADAPTER_TOKEN;
 		if (this.env?.[DELETE_GUARD_CHILD_ENV] || invocation.requiresBashAdapter) {
 			const token = `${invocation.requiresBashAdapter ? "mac" : "guard"}:${randomUUID()}`;
@@ -546,6 +543,8 @@ export class RpcSubprocess {
 		for (const { reject } of this.pending.values()) reject(error);
 		this.pending.clear();
 		this.askReplies.clear();
+		this.pendingSteerId = undefined;
+		this.activePromptId = undefined;
 		const listeners = [...this.exitListeners];
 		this.exitListeners.clear();
 		for (const listener of listeners) {
@@ -607,8 +606,8 @@ export class RpcSubprocess {
 		const prefix = `${CHILD_CAPABILITY_NOTICE}${this.capabilityToken}:`;
 		if (!text.startsWith(prefix)) return false;
 		try {
-			const { phase, generation, guard, bash, mcp } = JSON.parse(text.slice(prefix.length)) as {
-				phase: unknown; generation: unknown; guard?: unknown; bash?: ChildCapabilities["bash"]; mcp?: unknown;
+			const { phase, generation, guard, bash } = JSON.parse(text.slice(prefix.length)) as {
+				phase: unknown; generation: unknown; guard?: unknown; bash?: ChildCapabilities["bash"];
 			};
 			if (phase === "loading" && generation === this.capabilityGeneration + 1) {
 				this.capabilityGeneration = generation;
@@ -627,34 +626,16 @@ export class RpcSubprocess {
 					["managed-local", "external", "extension-hook"].includes(bash.user)
 				: bash === null;
 			if (phase === "ready" && this.capabilityGeneration > 0 && generation === this.capabilityGeneration &&
-				!this.childCapabilities && (guard === "registered" || guard === "disabled") && validBash &&
-				mcp === (this.requiresMcp ? "filtered" : undefined)) {
+				!this.childCapabilities && (guard === "registered" || guard === "disabled") && validBash) {
 				// A fresh launch must match the parent's opt-in. On reload sample the
 				// current preference again so an explicit disable remains effective.
 				if (this.guardRequired(generation) !== (guard === "registered")) throw new Error("Managed deletion guard mismatch");
-				this.childCapabilities = { guard, bash: bash ?? null, ...(mcp === "filtered" ? { mcp } : {}) };
+				this.childCapabilities = { guard, bash: bash ?? null };
 				return true;
 			}
 		} catch { /* An invalid capability frame cannot leave an older readiness valid. */ }
 		this.handleClose(null, new RpcProtocolError("Pi reported invalid subagent extension capabilities"));
 		this.kill();
-		return true;
-	}
-
-	private handleMcpDiagnostic(text: unknown): boolean {
-		if (!this.capabilityToken || typeof text !== "string") return false;
-		const prefix = `${MCP_DIAGNOSTIC_NOTICE}${this.capabilityToken}:`;
-		if (!text.startsWith(prefix)) return false;
-		// Bound parsing as well as storage. Only known codes are kept, once per child.
-		const payload = text.slice(prefix.length, prefix.length + 65);
-		if (!this.requiresMcp || this.capabilityGeneration === 0 || payload.length > 64) return true;
-		try {
-			const row: unknown = JSON.parse(payload);
-			if (Array.isArray(row) && row.length === 2 && row[0] === this.capabilityGeneration &&
-				typeof row[1] === "string" && Object.hasOwn(MCP_DIAGNOSTICS, row[1])) {
-				this.mcpDiagnosticCodes.add(row[1] as McpDiagnostic);
-			}
-		} catch { /* A malformed diagnostic is neither logged nor surfaced. */ }
 		return true;
 	}
 
@@ -675,8 +656,8 @@ export class RpcSubprocess {
 		}
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
 		const message = parsed as Record<string, unknown>;
-		// Command-work events are synthesized only from this launch's private notice.
-		if (message.type === COMMAND_WORK_EVENT) return;
+		// These events are synthesized only from this launch's private notices.
+		if (message.type === COMMAND_WORK_EVENT || message.type === REPORT_EVENT) return;
 
 		if (message.type === "response") {
 			const id = typeof message.id === "string" ? message.id : "";
@@ -684,11 +665,15 @@ export class RpcSubprocess {
 			// A late, matched response records evidence only: never wake a turn,
 			// redeliver input, or turn malformed data into permission to resend.
 			const reply = this.askReplies.get(id);
-			if (reply && message.command === "prompt" && typeof message.success === "boolean") {
+			if ((reply || id === this.pendingSteerId) && message.command === "prompt" && typeof message.success === "boolean") {
 				const disposition = (message.data as { disposition?: unknown } | undefined)?.disposition;
-				if (!message.success || disposition === "handled") reply.outcome = "rejected";
-				else if (disposition === "queued" || disposition === "started") reply.outcome = disposition;
-				if (reply.outcome) this.askReplies.delete(id);
+				const outcome = !message.success || disposition === "handled" ? "rejected"
+					: disposition === "queued" || disposition === "started" ? disposition : undefined;
+				if (outcome && reply) {
+					reply.outcome = outcome;
+					this.askReplies.delete(id);
+				}
+				if (outcome && id === this.pendingSteerId) this.pendingSteerId = undefined;
 			}
 			const entry = this.pending.get(id);
 			if (!entry) return;
@@ -698,6 +683,11 @@ export class RpcSubprocess {
 			}
 			this.pending.delete(id);
 			if (message.success) {
+				// Retire input on the ordered stdout boundary. A second frame in
+				// this same chunk can run before sealPrompt's promise resumes.
+				if (entry.seal && (message.data as { disposition?: unknown } | undefined)?.disposition === "handled") {
+					this.inputRevoked = true;
+				}
 				// A reply can establish dispatch before the local stream callback fires.
 				entry.observer?.onSent();
 				entry.resolve(message.data);
@@ -712,7 +702,7 @@ export class RpcSubprocess {
 		// are single-use and bound to this exact process, including after teardown.
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (message.method === "notify") {
-				if (this.handleCapabilityNotice(message.message) || this.handleMcpDiagnostic(message.message)) return;
+				if (this.handleCapabilityNotice(message.message)) return;
 				if (this.radius?.receive(message.message, this.capabilitiesReady() ? this.onRadiusPayg : undefined)) return;
 				const work = readCommandWork(this.capabilityToken, message.message);
 				if (work) {
@@ -730,6 +720,15 @@ export class RpcSubprocess {
 				if (oldest !== undefined) this.seenUIRequests.delete(oldest);
 			}
 			this.seenUIRequests.add(message.id);
+			if (message.method === "notify" && typeof message.message === "string" && message.message.startsWith(REPORT_NOTICE)) {
+				// A private notification is never a dialog, even if malformed or stale.
+				if (!message.id.trim() || !this.activePromptId || this.inputRevoked || !this.capabilityToken || !this.capabilitiesReady()) return;
+				const report = readReport(this.capabilityToken, this.activePromptId, message.message);
+				if (report) {
+					for (const listener of this.listeners) listener(report);
+				}
+				return;
+			}
 			const proc = this.proc;
 			let answered = false;
 			const respond: RpcUIResponder = (response) => {
@@ -771,7 +770,7 @@ export class RpcSubprocess {
 	}
 
 	private sendInternal(
-		command: Record<string, unknown>, observer?: PromptDispatchObserver, reply?: AskReplyState,
+		command: Record<string, unknown>, observer?: PromptDispatchObserver, receipt?: AskReplyState | "steer" | "seal",
 	): { id: string; promise: Promise<unknown> } {
 		const stdin = this.proc?.stdin;
 		if (!stdin || !this.alive || stdin.destroyed || stdin.writableEnded) {
@@ -797,9 +796,10 @@ export class RpcSubprocess {
 		}
 		const id = `req-${++this.nextId}`;
 		const promise = new Promise((resolve, reject) => {
-			const pending = { command: type, resolve, reject, observer };
+			const pending = { command: type, resolve, reject, observer, seal: receipt === "seal" };
 			this.pending.set(id, pending);
-			if (reply) this.askReplies.set(id, reply);
+			if (receipt === "steer") this.pendingSteerId = id;
+			else if (typeof receipt === "object") this.askReplies.set(id, receipt);
 			const onWriteError = (cause: unknown) => {
 				this.pending.delete(id);
 				const detail = cause instanceof Error ? cause.message : String(cause);
@@ -851,6 +851,10 @@ export class RpcSubprocess {
 	 * After a run starts, only the caller's run watchdog may retire it.
 	 */
 	prompt(message: string, observer?: PromptDispatchObserver): Promise<PromptReceipt> {
+		if (this.capabilityToken && this.activePromptId) {
+			return Promise.reject(new RpcCommandError("prompt", "The previous subagent prompt has not been sealed."));
+		}
+		this.inputRevoked = false;
 		const previousRun = this.runStartVersion;
 		let lastProgressAt = performance.now();
 		let seenEvents = this.forwardEventVersion;
@@ -858,8 +862,14 @@ export class RpcSubprocess {
 		const promptId = this.activePromptId = observer?.promptId ?? randomUUID();
 		const text = this.capabilityToken ? framePrompt(this.capabilityToken, promptId, message) : message;
 		const { id, promise } = this.sendInternal({ type: "prompt", message: text, streamingBehavior: "followUp" }, observer);
-		const receipt = promise.then(requirePromptReceipt);
-		if (!id) return receipt;
+		const receipt = promise.then(requirePromptReceipt).catch(error => {
+			if (this.activePromptId === promptId) this.inputRevoked = true;
+			throw error;
+		});
+		if (!id) {
+			this.activePromptId = undefined;
+			return receipt;
+		}
 		const cancellation = new AbortController();
 		const awaitingPreflight = () => this.pending.has(id) && this.runStartVersion === previousRun;
 		let failures = 0;
@@ -925,18 +935,52 @@ export class RpcSubprocess {
 		});
 	}
 
+	/** A cancelled waiter cannot retract bytes already written. Retain only the
+	 * request ID until a matched late receipt, a confirmed seal or teardown. */
+	get hasPendingSteer(): boolean {
+		return this.pendingSteerId !== undefined;
+	}
+
+	async steerTask(message: string, signal?: AbortSignal): Promise<"queued" | "started"> {
+		signal?.throwIfAborted();
+		const promptId = this.activePromptId;
+		if (!promptId || !this.capabilityToken || this.inputRevoked || !this.alive || !this.capabilitiesReady()) {
+			throw new RpcCommandError("prompt", "The original managed subagent prompt is not open for input.");
+		}
+		if (!message.trim()) throw new RpcCommandError("prompt", "Provide a non-blank task supplement.");
+		if (this.hasPendingSteer) throw new RpcTransportError("Previous supplement receipt unknown. Do not resend.");
+
+		// Native prompt preflight chooses queue vs wake atomically. Never retry the
+		// write or turn it into a follow-up root when the task has just closed.
+		const { id, promise } = this.sendInternal({
+			type: "prompt", streamingBehavior: "steer",
+			message: frameTaskSteer(this.capabilityToken, promptId, message),
+		}, undefined, "steer");
+		try {
+			const data = await (id ? this.boundRequest(id, promise, PROMPT_IDLE_TIMEOUT_MS, true, signal) : promise);
+			const { disposition } = requirePromptReceipt(data);
+			if (disposition !== "handled") return disposition;
+		} catch (error) {
+			if (!id || error instanceof RpcCommandError) {
+				throw new RpcCommandError("prompt", "Task supplement was not accepted by the original prompt.");
+			}
+			throw new RpcTransportError("Task supplement receipt unknown. Do not resend.");
+		}
+		throw new RpcCommandError("prompt", "Task supplement was handled without model delivery.");
+	}
+
 	get hasPendingAskReply(): boolean {
 		// An unresolved write may still start the old task after a soft abort.
 		return this.askReplies.size !== 0;
 	}
 
 	/** A reply is input to the current prompt, not an RPC root. In particular it
-	 * must not replace activePromptId, open a new submission scope, or change the
+	 * must not replace activePromptId, open a new task scope, or change the
 	 * followUp behavior of ordinary dispatches. Pi chooses queue vs wake atomically. */
 	async replyToAsk(
 		promptId: string, card: AskCard, answer: string, state: AskReplyState = {},
 	): Promise<AskReceipt> {
-		if (!this.askChannel || this.activePromptId !== promptId) {
+		if (!this.askChannel || this.inputRevoked || this.activePromptId !== promptId) {
 			state.outcome = "rejected";
 			throw new Error("The original subagent prompt is no longer active.");
 		}
@@ -959,20 +1003,29 @@ export class RpcSubprocess {
 	async sealPrompt(promptId: string, signal?: AbortSignal): Promise<boolean> {
 		if (!this.capabilityToken || !this.activePromptId) return true;
 		if (this.activePromptId !== promptId) throw new RpcProtocolError("Subagent prompt changed before sealing");
-		const receipt = requirePromptReceipt(await this.sendWithTimeout({
+		signal?.throwIfAborted();
+		const { id, promise } = this.sendInternal({
 			type: "prompt", message: framePromptSeal(this.capabilityToken, promptId),
-		}, STATE_TIMEOUT_MS, false, signal));
+		}, undefined, "seal");
+		const data = await (id ? this.boundRequest(id, promise, STATE_TIMEOUT_MS, false, signal) : promise);
+		const receipt = requirePromptReceipt(data);
 		if (receipt.disposition === "queued") return false;
 		if (receipt.disposition !== "handled" || this.activePromptId !== promptId) {
 			throw new RpcProtocolError("Pi did not confirm the original subagent prompt seal");
 		}
 		this.activePromptId = undefined;
 		this.askReplies.clear();
+		if (this.pendingSteerId) {
+			this.failRequest(this.pendingSteerId, new RpcTransportError("Prompt sealed before supplement confirmation."));
+			this.pendingSteerId = undefined;
+		}
 		return true;
 	}
 
 	/** A supervising caller must not mistake a rejected RPC command for a successful abort. */
 	abort(): Promise<unknown> {
+		this.inputRevoked = true;
+		if (this.pendingSteerId) this.failRequest(this.pendingSteerId, new RpcTransportError("Subagent task aborted."));
 		return this.send({ type: "abort" });
 	}
 

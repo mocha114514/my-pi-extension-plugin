@@ -5,7 +5,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { RpcSubprocess } from "../../mpep/subagent/rpc/client.ts";
 import { commitDispatch } from "../../mpep/subagent/mailbox/dispatch.ts";
@@ -65,18 +64,19 @@ function writer() {
 function storageFailure() { return Object.assign(new Error("Simulated storage failure"), { code: "EIO" }); }
 
 async function buildArtifacts(pool: InstancePool, root: string, instance: Instance) {
-	const pkg = path.join(root, `package-${instance.meta.id}`);
-	fs.mkdirSync(pkg);
-	const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
-	fs.writeFileSync(path.join(pkg, "worker.ts"), "export default function () {}\n");
-	fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ pi: { extensions: [guard, "./worker.ts"] } }));
-	const role = { name: "scout", description: "fixture", extensions: [pkg], mcp: [], systemPrompt: "Fixture prompt.", filePath: pkg };
+	const role = {
+		name: "scout" as const, description: "fixture", stallTimeoutSeconds: 600,
+		systemPrompt: "Fixture prompt.",
+	};
 	const context = { cwd: root, isProjectTrusted: () => false } as ExtensionContext;
 	const plan = await buildSpawn(role, instance, root, context, undefined, () => pool.assertOwned(instance));
-	const projection = plan.args.find(value => path.basename(value).startsWith(".cli-package-"));
-	const guardEntry = plan.args.find(value => path.basename(value).startsWith(".delete-guard-"));
-	assert.ok(projection && guardEntry, "the actual startup plan must create a projection and guard");
-	return { projection, guardEntry, prompt: path.join(instance.dir, "prompt.md"), plan };
+	const guardEntry = plan.args[plan.args.lastIndexOf("--extension") + 1];
+	const prompt = plan.args[plan.args.indexOf("--append-system-prompt") + 1];
+	assert.match(path.basename(guardEntry), /^\.delete-guard-[a-f0-9-]{36}\.ts$/);
+	assert.equal(path.dirname(guardEntry), fs.realpathSync.native(instance.dir));
+	assert.equal(prompt, path.join(instance.dir, "prompt.md"));
+	assert.equal(fs.readFileSync(prompt, "utf8"), role.systemPrompt);
+	return { guardEntry, prompt, plan };
 }
 
 test("rollback removes its actual startup files, but never matches them by familiar names alone", async t => {
@@ -85,36 +85,45 @@ test("rollback removes its actual startup files, but never matches them by famil
 	const owned = add(pool, root, "owned");
 	const actual = await buildArtifacts(pool, root, owned);
 	actual.plan.assertCwd();
+	// Even an exact name and byte-for-byte copy cannot transfer ownership.
+	const unclaimed = [
+		[path.basename(actual.guardEntry), fs.readFileSync(actual.guardEntry, "utf8")],
+		[path.basename(actual.prompt), fs.readFileSync(actual.prompt, "utf8")],
+		[".drop-anchor", "Unrelated fixture data."],
+	] as const;
 	assert.equal(await pool.rollbackUnstarted(owned), true);
 	assert.equal(fs.existsSync(owned.dir), false);
 
-	const names = ["prompt.md", ".drop-anchor", `.delete-guard-${randomUUID()}.ts`, `.cli-package-${"a".repeat(24)}`];
-	for (const [index, name] of names.entries()) {
+	for (const [index, [name, text]] of unclaimed.entries()) {
 		const instance = add(pool, root, `unknown-${index}`);
 		const foreign = path.join(instance.dir, name);
-		fs.writeFileSync(foreign, "Unrelated fixture data.");
+		fs.writeFileSync(foreign, text);
 		assert.equal(await pool.rollbackUnstarted(instance), false, name);
-		assert.equal(fs.readFileSync(foreign, "utf8"), "Unrelated fixture data.");
+		assert.equal(fs.readFileSync(foreign, "utf8"), text);
 	}
 });
 
-test("a replaced artifact or a new projection entry blocks startup rollback", async t => {
+test("an extra mailbox file or a replaced guard or prompt blocks startup rollback", async t => {
 	const { root, track } = fixture(t);
 	const pool = track();
-	const instance = add(pool, root, "replaced");
-	const { projection, guardEntry, prompt, plan } = await buildArtifacts(pool, root, instance);
-	const extra = path.join(projection, "unrelated.txt");
+	const extended = add(pool, root, "extended");
+	await buildArtifacts(pool, root, extended);
+	const extra = path.join(extended.dir, "unrelated.txt");
 	fs.writeFileSync(extra, "Must not be removed.");
-	assert.equal(await pool.rollbackUnstarted(instance), false);
+	assert.equal(await pool.rollbackUnstarted(extended), false);
 	assert.equal(fs.readFileSync(extra, "utf8"), "Must not be removed.");
-	fs.unlinkSync(extra);
 
-	const substitute = path.join(root, "replacement.ts");
-	fs.copyFileSync(guardEntry, substitute);
-	fs.renameSync(substitute, guardEntry);
-	assert.equal(await pool.rollbackUnstarted(instance), false);
-	assert.throws(plan.assertCwd, /delete-guard entry changed/);
-	assert.equal(fs.readFileSync(prompt, "utf8"), "Fixture prompt.");
+	for (const target of ["guardEntry", "prompt"] as const) {
+		const instance = add(pool, root, `replaced-${target}`);
+		const artifacts = await buildArtifacts(pool, root, instance);
+		const original = artifacts[target];
+		const substitute = path.join(root, `replacement-${target}`);
+		fs.copyFileSync(original, substitute);
+		fs.renameSync(substitute, original);
+		assert.equal(await pool.rollbackUnstarted(instance), false);
+		assert.throws(artifacts.plan.assertCwd, target === "guardEntry" ? /delete-guard entry changed/ : /startup prompt changed/);
+		assert.equal(fs.readFileSync(artifacts.prompt, "utf8"), "Fixture prompt.");
+	}
 });
 
 test("first dispatch rollback can finish its own retired journal after a cleanup fault", async t => {
@@ -152,11 +161,10 @@ test("first dispatch rollback can finish its own retired journal after a cleanup
 test("a matching terminal checkpoint takes priority for owned and foreign mailbox reads", async t => {
 	const { root, track } = fixture(t);
 	const first = track();
-	const instance = add(first, root, "terminal", { status: "awaiting_decision", dispatchId: randomUUID(), hasStructuredOutput: true });
+	const instance = add(first, root, "terminal", { status: "awaiting_decision", dispatchId: randomUUID() });
 	const { dir, meta } = instance;
 	const file = path.join(dir, TERMINAL_FILE);
 	fs.writeFileSync(path.join(dir, "result.md"), "old markdown");
-	fs.writeFileSync(path.join(dir, "output.json"), '{"old":true}');
 	fs.writeFileSync(file, terminalResultText({ ...meta, dispatchId: randomUUID() }, { output: "older checkpoint" }));
 	assert.equal(readResult(dir, meta), "old markdown");
 	fs.writeFileSync(file, terminalResultText(meta, { output: "checkpoint body" }));

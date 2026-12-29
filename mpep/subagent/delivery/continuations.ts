@@ -1,7 +1,7 @@
 import type { CompletionRoute } from "../../shared/subagent-continuation.ts";
-import { NOTICE_TYPE, type Notice, type QueuedNotices, type SubagentNoticeGuard } from "./queued-notices.ts";
+import { NOTICE_TYPE, noticeBatch, type Notice, type QueuedNotices, type SubagentNoticeGuard } from "./queued-notices.ts";
 
-type Row = { content: string; guard: SubagentNoticeGuard };
+type Row = Notice & { guard: SubagentNoticeGuard };
 type Batch = {
 	rows: Row[];
 	offered: boolean;
@@ -33,7 +33,7 @@ export function completionQueue(
 	// projection receives the extra branch fence, through first acceptance.
 	function tracked(owner: CompletionRoute, rows: Row[]): Notice[] {
 		return rows.map(row => ({
-			content: row.content,
+			event: row.event,
 			guard: {
 				key: row.guard.key, recheckOnDelivery: true,
 				isLive: () => classify(owner, row) !== "stale",
@@ -66,7 +66,7 @@ export function completionQueue(
 		try {
 			const result = await owner.run(rows.map(row => row.guard), {
 				customType: NOTICE_TYPE, display: false, details: ticket,
-				content: rows.map(row => row.content).join("\n"),
+				content: noticeBatch(rows),
 			}, controller.signal);
 			if (batch !== current) return;
 			if (result === "unavailable" || result === "withdrawn") {
@@ -148,11 +148,11 @@ export function completionQueue(
 				clear();
 			} };
 		},
-		accept(content: string, guard: SubagentNoticeGuard) {
+		accept(event: Notice["event"], guard: SubagentNoticeGuard) {
 			if (!managed) return false;
 			if (!route || seen.has(guard)) return true;
 			seen.add(guard);
-			pending.add({ content, guard });
+			pending.add({ event, guard });
 			if (streaming()) flush();
 			else changed();
 			return true;

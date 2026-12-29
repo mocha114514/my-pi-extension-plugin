@@ -71,8 +71,8 @@ export function subagentRoot(): string {
 	return resolve(getCacheDir(), "subagent");
 }
 
-export function agentsDir(): string {
-	return join(subagentRoot(), "agents");
+export function rolesDir(): string {
+	return join(subagentRoot(), "roles");
 }
 
 export function sessionsDir(): string {
@@ -109,6 +109,6 @@ export function instanceLeaseDir(key: string, instanceId: string): string {
 }
 
 export function ensureSubagentDirs(): void {
-	mkdirSync(agentsDir(), { recursive: true });
+	// Role settings are seeded separately; a read-only cache must not hide built-in roles.
 	mkdirSync(sessionsDir(), { recursive: true });
 }

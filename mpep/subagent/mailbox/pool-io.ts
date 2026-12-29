@@ -4,11 +4,10 @@ import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DISPATCH_EPOCH, matchesRollbackDispatchEpoch } from "./dispatch.ts";
 import { DropStorage, finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "../storage/durability.ts";
-import { isOwnedPreflightAsset } from "../preflight/assets.ts";
 import { assertCompletedKeepSource, type PendingKeep } from "../keep/handoff.ts";
 import type { InstanceLease } from "../storage/lease.ts";
 import { KEPT_READ_FILE, META_FILE, readKeptReadIntent, readStoredMeta, type InstanceMeta, type KeptReadIntent } from "./meta.ts";
-import { OUTPUT_FILE, RESULT_FILE, TERMINAL_FILE, readResult, readTerminalResult, resultSuppressed } from "./result.ts";
+import { RESULT_FILE, TERMINAL_FILE, readTerminalResult, resultSuppressed } from "./result.ts";
 import type { Instance } from "../pool.ts";
 import { recoveryMailbox } from "../lifecycle/retired-pools.ts";
 import { pinKeptHistory, releaseKeepReader, verifyKeptHistory, type KeptHistoryPin } from "../startup/spawn-policy.ts";
@@ -49,7 +48,7 @@ export function initialMailboxProof(instance: Instance): string | undefined {
 	// Names and even matching bytes do not establish ownership of an artifact.
 	// The lease, metadata and dispatch epoch have their own checks below or at admission.
 	if (fs.readdirSync(dir).some(name => ![META_FILE, "owner.lock", DISPATCH_EPOCH].includes(name) &&
-		!isOwnedStartupArtifact(instance, name) && !isOwnedPreflightAsset(instance, name))) return undefined;
+		!isOwnedStartupArtifact(instance, name))) return undefined;
 	if (!matchesRollbackDispatchEpoch(instance)) return undefined;
 	const stored = readStoredMeta(dir);
 	if (!stored || !stored.bytes.equals(Buffer.from(metaText(meta)))) return undefined;
@@ -121,18 +120,13 @@ export function syncKeepFiles(instance: Instance, fallbackCwd?: string): KeptHis
 	if (!resultSuppressed(meta)) {
 		const terminal = readTerminalResult(dir, meta);
 		if (terminal) {
-			// A checkpoint owns this dispatch, even if its result is empty. Loose
-			// files are only a legacy fallback and need not be made durable here.
+			// The checkpoint seals the entire outcome, including an absent body.
 			if (!syncOptionalKeepFile(path.join(dir, TERMINAL_FILE)) ||
 				!isDeepStrictEqual(readTerminalResult(dir, meta), terminal) || terminal.output !== (instance.finalOutput || undefined)) {
 				throw new Error(`The recorded terminal result for "${meta.id}" changed.`);
 			}
-		} else {
-			const savedResult = syncOptionalKeepFile(path.join(dir, RESULT_FILE));
-			if (meta.hasStructuredOutput) syncOptionalKeepFile(path.join(dir, OUTPUT_FILE));
-			if (!savedResult && instance.finalOutput && readResult(dir, meta) !== instance.finalOutput) {
-				throw new Error(`The recorded result for "${meta.id}" is missing.`);
-			}
+		} else if (!syncOptionalKeepFile(path.join(dir, RESULT_FILE)) && instance.finalOutput) {
+			throw new Error(`The recorded result for "${meta.id}" is missing.`);
 		}
 	}
 	return pinKeptHistory(dir, meta.sessionId, meta.cwd, fallbackCwd, meta.startupDirectory);

@@ -1,13 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { t } from "../../shared/i18n/index.ts";
-import { hasPresetFiles, resetPresets } from "./catalog.ts";
+import { hasPresetFiles, resetPresets } from "./preset-files.ts";
 
 export function registerSubagentResetCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("m-sub_reset", {
 		description: t("subagent.reset.description"),
 		handler: async (_args, ctx) => {
 			try {
-				// Check at invocation time, not against the role list captured at startup.
+				// Check the three settings files at invocation time, not the fixed role catalog.
 				const overwrite = hasPresetFiles();
 				if (overwrite) {
 					if (!ctx.hasUI) {

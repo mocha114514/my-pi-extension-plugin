@@ -5,17 +5,31 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, type ThemeCo
 import extension from "../../mpep/subagent/index.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import { renderSubagentResult } from "../../mpep/subagent/ui/render.ts";
-import { finalizeOutcome, TOKEN_LIMIT_NOTICE } from "../../mpep/subagent/delivery/outcome.ts";
+import { finalizeOutcome, HANDLED_NOTICE, TOKEN_LIMIT_NOTICE } from "../../mpep/subagent/delivery/outcome.ts";
+import { toolContent } from "../../mpep/subagent/tools/protocol.ts";
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
 const theme = { fg: (_color: ThemeColor, text: string) => text, bold: (text: string) => text };
 
-test("mailbox payload remains native JSON alongside error and length metadata", () => {
-	const output = JSON.stringify({ findings: ["verified", "partial"] }, null, 2);
-	const result = finalizeOutcome({ output: "raw prose", problem: "failed after submitting", truncated: true },
-		{ state: "submitted", output }, 12);
-	assert.deepEqual(result, { output, lastError: "failed after submitting", outputTruncated: true, runEndedAt: 12 });
-	assert.deepEqual(JSON.parse(result.output!), { findings: ["verified", "partial"] });
+test("a free-text result is never reparsed, prefixed or trimmed by the mailbox", () => {
+	const output = '  {"findings": ["verified", "partial"]}  ';
+	const result = finalizeOutcome({ output, truncated: true }, 12);
+	assert.deepEqual(result, { output, lastError: undefined, outputTruncated: true, runEndedAt: 12 });
+});
+
+test("local handling is an explicit origin, not a reserved sentence in child reports", () => {
+	const local = finalizeOutcome({ output: "", handled: true }, 12);
+	assert.deepEqual(local, { output: HANDLED_NOTICE, handledLocally: true, runEndedAt: 12 });
+	for (const handled of [undefined, true] as const) {
+		const child = finalizeOutcome({ output: HANDLED_NOTICE, handled, ran: true });
+		assert.equal(child.output, HANDLED_NOTICE);
+		assert.ok(!("handledLocally" in child));
+	}
+	for (const extra of [{ ran: true }, { truncated: true }, { aborted: true }, { problem: "failed" }] as const) {
+		const invalid = finalizeOutcome({ output: "", handled: true, ...extra });
+		assert.equal(invalid.output, undefined);
+		assert.ok(!("handledLocally" in invalid));
+	}
 });
 
 test("Pi SDK marks interrupted checks as actual tool errors and direct dispose retires only its runner", async t => {
@@ -84,13 +98,17 @@ test("Pi SDK marks interrupted checks as actual tool errors and direct dispose r
 	assert.match(JSON.stringify(listed.content), /test-other/);
 });
 
-test("expanded local check renders timing, body and decision instructions exactly once", () => {
+test("expanded check renders timing, body and direct continuation guidance exactly once", () => {
 	const body = '{"findings": ["test"]}';
 	const view = renderSubagentResult({
-		content: [{ type: "text", text: `Started: fixture\n${body}` }, { type: "text", text: "REQUIRED: choose keep or drop." }],
+		content: toolContent("subagent_check", {
+			instance: "test", agent: "fixture", status: "awaiting_decision", preview: false,
+			timing: "Started: fixture", report: { origin: "subagent", text: body },
+			guidance: "Continue directly with the current runRef.",
+		}),
 		details: { instanceId: "test", agent: "fixture", finalOutput: body, displayItems: [], usage: emptyUsage() },
 	}, { expanded: true }, theme).render(200).join("\n");
 	assert.match(view, /Started: fixture/);
-	assert.match(view, /REQUIRED: choose keep or drop/);
+	assert.match(view, /Continue directly with the current runRef/);
 	assert.equal(view.split(body).length, 2);
 });

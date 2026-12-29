@@ -27,7 +27,10 @@ async function fixture(t: TestContext, legacy = false) {
 	const file = path.join(dir, META_FILE);
 	mailbox(dir, id, pool.mainSession);
 	const initial = readStoredMeta(dir)!.meta;
-	if (!legacy) initial.dispatchId = randomUUID();
+	if (!legacy) {
+		initial.agent = "worker";
+		initial.dispatchId = randomUUID();
+	}
 	function make(meta: InstanceMeta): Instance {
 		return { dir: pool.directoryFor(meta.id), meta, displayItems: [], usage: emptyUsage(), finalOutput: `body for ${meta.id}` };
 	}
@@ -70,6 +73,7 @@ async function fixture(t: TestContext, legacy = false) {
 		if (runRef !== undefined) await assert.rejects(check(runRef, instance), stale);
 		await assert.rejects(host.call("subagent", { ...args, task: "different task" }), stale);
 		await assert.rejects(host.call("subagent_abort", args), stale);
+		await assert.rejects(host.call("subagent_send", { ...args, message: "supplement" }), stale);
 		for (const decision of ["keep", "drop"]) {
 			await assert.rejects(host.call("subagent_decide", { ...args, decision }), stale);
 		}
@@ -105,7 +109,9 @@ test("legacy metadata: no token before a real query; only the confirmed holding 
 	const preview = await run.check(undefined, "review");
 	const { runRef, instanceId } = preview.details;
 	assert.ok(runRef);
-	assert.match(preview.content[0].text, /Preview only/);
+	const { data } = JSON.parse(preview.content[0].text);
+	assert.equal(data.preview, true);
+	assert.equal(data.runRef, runRef);
 	assert.equal(await run.query(), runRef);
 	await run.host.call("subagent_decide", { instance: instanceId, runRef, decision: "keep" });
 	assert.equal(run.keep.mock.callCount(), 1);
@@ -227,6 +233,24 @@ test("a warm probe cannot commit over a later dispatch; startup has its own temp
 	assert.equal(prompt.mock.callCount(), 0);
 	assert.equal(source.mock.callCount(), 0);
 	await assert.rejects(host.call("subagent_abort", { instance, runRef: startup }), stale);
+});
+
+test("a late steer receipt cannot be attributed or replayed to a replacement dispatch", async t => {
+	const { item, host, save, query } = await fixture(t);
+	item.meta.status = "running";
+	item.delivery = { dispatchId: item.meta.dispatchId, cancel: new AbortController() };
+	save();
+	const client = item.client = new RpcSubprocess(".", []);
+	client.alive = true;
+	const pending = Promise.withResolvers<"queued">();
+	const steer = t.mock.method(client, "steerTask", () => pending.promise);
+	const request = host.call("subagent_send", { instance: item.meta.id, runRef: await query(), message: "same task" });
+	assert.equal(steer.mock.callCount(), 1);
+	item.meta.dispatchId = randomUUID();
+	save();
+	pending.resolve("queued");
+	await assert.rejects(request, /Original task receipt: queued.*runRef.*subagent_list/);
+	assert.equal(steer.mock.callCount(), 1);
 });
 
 test("abort cannot clear queues, force-stop or save a replacement across an asynchronous receipt", async t => {

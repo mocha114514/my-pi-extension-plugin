@@ -203,7 +203,8 @@ for (const mode of ["inactive", "on", "only"] as const) {
 			assert.equal(modelSawBody, returned);
 			assert.equal(contents.includes(body), returned);
 			if (!nested) {
-				assert.match(check.text, /REQUIRED:.*subagent_decide/);
+				assert.match(check.text, /Continue directly.*subagent_decide/);
+				assert.doesNotMatch(check.text, /REQUIRED:|must keep/i);
 				assert.equal(item.meta.unread, false);
 				assert.equal(item.meta.readMailbox, before.dispatchId);
 				assert.equal(candidates.mock.calls[0]?.arguments[0], item);
@@ -313,7 +314,11 @@ async function assertProgress(session: AgentSession, item: Instance, status: "ru
 	const collapsed = renderSubagentResult(result, { expanded: false }, theme).render(180).join("\n");
 	assert.ok(collapsed.includes(`[${status}]`), collapsed);
 	const list = await invoke(session, "subagent_list", {});
-	assert.ok(JSON.stringify(list.content).includes(`${item.meta.id} [${status}, resident]`));
+	const [block] = list.content;
+	assert.equal(block.type, "text");
+	const row = JSON.parse(block.text).data.instances.find((entry: { instance: string }) => entry.instance === item.meta.id);
+	assert.equal(row.status, status);
+	assert.equal(row.alive, true);
 }
 
 for (const route of ["initial", "ask_reply"] as const) {
@@ -373,7 +378,7 @@ for (const route of ["initial", "ask_reply"] as const) {
 			});
 			const reply = () => invoke(parent.session, "ask_reply", { questionId: trace.questionId, answer: "fixture" });
 			try {
-				dispatch(item, false, item.meta.task, pool);
+				dispatch(item, item.meta.task, pool, 600);
 				await flush();
 				let timeout: Promise<void> | undefined;
 				if (answering) {

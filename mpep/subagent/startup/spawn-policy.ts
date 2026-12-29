@@ -3,21 +3,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../../manager/preferences.ts";
 import { askChildEnv, createAskChannel } from "../../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
-import { normalizeCliToolList, type AgentConfig } from "../agents/catalog.ts";
-import { discardUnhandedExtensions, resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
-import { MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV, normalizeMcpNames } from "../mcp/policy.ts";
+import type { AgentConfig } from "../agents/catalog.ts";
+import { ROLE_DEFAULTS, ROLE_NAMES } from "../agents/presets.ts";
+import { buildInheritedMcpPlan } from "../mcp/inherit.ts";
 import type { Instance } from "../pool.ts";
-import { describeSchema } from "../agents/output-schema.ts";
+import { resolveSpawnExtensions } from "./extensions.ts";
 import { writeStartupPrompt } from "./artifacts.ts";
 import { compareStartupDirectories, matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./directory.ts";
 
-/** Absolute path of the child-side companion extension (this plugin ships it). */
-const childExtensionPath = fileURLToPath(new URL("../child-output.ts", import.meta.url));
-const childMcpPath = fileURLToPath(new URL("../child-mcp.ts", import.meta.url));
 /** Sibling plugin loaded into every subagent by default: pre-compaction
  * forewarning matters just as much in a child's context window. Its own
  * isPluginEnabled guard still applies, so disabling it in the plugin
@@ -35,11 +32,9 @@ const askExtensionPath = fileURLToPath(new URL("../../ask/index.ts", import.meta
 /** Passive guard hooks also cover scout; its own manager enable guard applies. */
 const deleteGuardPath = fileURLToPath(new URL("../../delete-guard/index.ts", import.meta.url));
 
-/** Preset identity is the filename, not the editable role name (see ../agents/catalog.ts).
- * Ask is optional: never widen an explicit tool allowlist or override an exclusion. */
-export function planChildAsk(filePath: string, parentCanReply: boolean, enabled = () => isPluginEnabled("ask")) {
-	const file = filePath && path.basename(filePath);
-	if (!parentCanReply || (file !== "reviewer.md" && file !== "worker.md") || !enabled()) return;
+/** All roles can ask through a live parent. Reporting does not depend on this channel. */
+export function planChildAsk(parentCanReply: boolean, enabled = () => isPluginEnabled("ask")) {
+	if (!parentCanReply || !enabled()) return;
 	return { extension: askExtensionPath, channel: createAskChannel() };
 }
 
@@ -712,13 +707,6 @@ export function restoreKeptHistoryReader(
 	}
 }
 
-/** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
-function excludesSubmission(pattern: string): boolean {
-	if (!pattern.includes("*")) return false;
-	const segments = pattern.split("*").map(part => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
-	return new RegExp(`^${segments.join(".*")}$`).test("submit_result");
-}
-
 export interface SpawnPlan {
 	cwd: string;
 	startupDirectory?: StartupDirectoryStamp;
@@ -739,9 +727,11 @@ export async function buildSpawn(
 	verify?: () => void,
 	signal?: AbortSignal,
 	parentCanReply = false,
+	parentPi?: Pick<ExtensionAPI, "getCommands" | "getAllTools">,
 ): Promise<SpawnPlan> {
 	signal?.throwIfAborted();
-	const mcpNames = normalizeMcpNames(agent.mcp);
+	if (!ROLE_NAMES.includes(agent.name)) throw new Error(`Unknown subagent role: "${agent.name}".`);
+	const scout = agent.name === "scout";
 	const working = identifyDirectory(cwd);
 	const startupDirectory = instance.meta.startupDirectory ?? stampStartupDirectory(working);
 	if (startupDirectory && !matchesStartupDirectory(startupDirectory, working)) {
@@ -766,151 +756,73 @@ export async function buildSpawn(
 		}
 	};
 
-	const inheritThinking = parentContext.thinkingLevel ?? "off";
-	const inheritModel = parentContext.model ? `${parentContext.model.provider}/${parentContext.model.id}` : undefined;
-	// On resume, Pi uses the header's cwd for runtime services. A legacy alias may
-	// resume, but cannot carry an approval override for that independently resolved path.
+	// On resume, Pi uses the history header's cwd for runtime services. An alias may
+	// resume but must not carry a trust override for an independently resolved path.
 	const inheritTrust = working.ino !== 0n && (!historyCwd || path.resolve(historyCwd) === working.cwd) &&
 		sameDirectory(working.cwd, parentContext.cwd) && parentContext.isProjectTrusted();
+	const assertLaunch = () => {
+		signal?.throwIfAborted();
+		assertCwd();
+		if (inheritTrust && (!parentContext.isProjectTrusted() || !sameDirectory(working.cwd, parentContext.cwd))) {
+			throw new Error("Project trust changed before subagent startup.");
+		}
+	};
+
+	const ask = planChildAsk(parentCanReply);
+	// Scout never probes the parent. The other roles delegate all native MCP restrictions to one policy.
+	const mcp = scout ? { args: ["--no-mcp"], extensions: [] } : buildInheritedMcpPlan(parentPi);
 	const args = [
 		"--mode", "rpc",
-		"--no-extensions", // no plugin discovery: prevents recursive subagent loading
-		"--no-mcp", // disable even explicit builtin:mcp; only the role-filtered bridge may connect
+		"--no-extensions", // Only the fixed entries below, never user extension discovery.
+		...mcp.args,
 		inheritTrust ? "--approve" : "--no-approve",
 		"--session-dir", instance.dir,
 		...(history ? ["--session", history] : ["--session-id", instance.meta.sessionId]),
 	];
-	// Omitted in the .md means "inherit the dispatching session", for both
-	// model and thinking level; without --model the child would fall back to
-	// pi's global default instead of the session's current model.
-	const model = agent.model ?? inheritModel;
-	const thinking = agent.thinking ?? inheritThinking;
+	const parentModel = parentContext.model;
+	const model = agent.model?.trim() || (parentModel ? `${parentModel.provider}/${parentModel.id}` : undefined);
+	const thinking = agent.thinking ?? ROLE_DEFAULTS[agent.name].thinking;
 	if (model) args.push("--model", model);
 	args.push("--thinking", thinking);
-	if (agent.tools) {
-		// The allowlist applies to extension tools too: list_read/list_write/tips
-		// stay unavailable unless explicitly named, while event hooks and passive
-		// reminders still run. Keep the channels the child needs: submit_result
-		// (structured delivery) and request_compaction (compact-forewarn).
-		const tools = normalizeCliToolList(agent.tools);
-		const isModifier = (entry: string) => entry.startsWith("+") || entry.startsWith("-");
-		const usesModifiers = tools.some(isModifier);
-		const usesPatterns = tools.some(entry => entry.includes("*"));
-		if (usesModifiers && (usesPatterns || tools.some(entry => !isModifier(entry)))) {
-			throw new Error("Subagent tools must use either a plain allowlist or only +name/-name modifiers with exact names.");
-		}
-		const addDefault = (name: string, required = false) => {
-			if (!usesModifiers) {
-				if (!tools.includes(name)) tools.push(name);
-				return;
-			}
-			// Pi applies modifiers in order, including repeated entries. Respect the
-			// final explicit choice except when structured delivery requires the tool.
-			const enabled = tools.lastIndexOf(`+${name}`);
-			const disabled = tools.lastIndexOf(`-${name}`);
-			if ((enabled < 0 && disabled < 0) || (required && disabled > enabled)) tools.push(`+${name}`);
-		};
-		// MCP authorization is applied to native registrations inside the child, not to name patterns here.
-		if (agent.output) addDefault("submit_result", true);
-		addDefault("request_compaction");
+	if (scout) {
+		// Pi filters extension tools too. Reporting stays available without an Ask provider.
+		const tools = ["read", "grep", "find", "ls", "request_compaction", "subagent_report"];
+		if (ask) tools.push("ask");
 		args.push("--tools", tools.join(","));
 	}
-	if (agent.excludeTools) {
-		const exclusions = normalizeCliToolList(agent.excludeTools).filter((name) => !agent.output || name !== "submit_result");
-		// Pi treats only '*' specially. Preserve deny rules rather than widening unrelated access.
-		if (agent.output && exclusions.some(excludesSubmission)) {
-			throw new Error('exclude_tools conflicts with required structured-output tool "submit_result".');
-		}
-		if (exclusions.length) args.push("--exclude-tools", exclusions.join(","));
-	}
-	// Shared defaults stay internal so bundled paths remain portable across installs.
-	const extensionSources = [
+
+	const sources = [
 		compactForewarnPath,
 		responsesWsPath,
 		responsesHostedToolsPath,
 		reasoningCleanupPath,
 	];
-	// Scout stays a lean researcher: List has no practical value under its tool
-	// allowlist, and Tips would still inject passive reminders if loaded.
-	if (agent.name !== "scout") extensionSources.push(listExtensionPath, tipsExtensionPath);
-	const ask = planChildAsk(agent.filePath, parentCanReply);
-	if (ask) extensionSources.push(ask.extension);
-	for (const extension of agent.extensions) {
-		const source = resolveAgentExtension(extension, working.cwd);
-		if (source !== ask?.extension) extensionSources.push(source);
-	}
-	if (mcpNames.length > 0) {
-		// Pi may load these built-ins after filesystem extensions, but neither
-		// registers a tool_call hook. MCP calls still reach the filtered bridge.
-		for (const extension of Object.values(MCP_DISCOVERY_EXTENSIONS)) args.push("--extension", extension);
-		extensionSources.push(childMcpPath);
-	}
-	if (agent.output) extensionSources.push(childExtensionPath);
-	const verifyDispatch = () => {
-		signal?.throwIfAborted();
-		verify?.();
-		assertCwd();
-	};
-	const preflightIdentity = stampStartupDirectory(working);
-	const extensions = await resolveSpawnExtensions(extensionSources, {
-		cwd: historyCwd ?? working.cwd,
-		projectTrusted: inheritTrust,
+	if (!scout) sources.push(listExtensionPath, tipsExtensionPath);
+	if (ask) sources.push(ask.extension);
+	sources.push(...mcp.extensions);
+
+	// The only startup artifacts are the final managed guard entry and the appended prompt.
+	verify?.();
+	assertLaunch();
+	const extensions = resolveSpawnExtensions(sources, {
 		instanceDir: instance.dir,
-		role: agent.name,
 		mailbox: instance,
 		guard: deleteGuardPath,
-		beforeWrite: verifyDispatch,
-		beforePreflight: () => {
-			verifyDispatch();
-			if (inheritTrust && (!parentContext.isProjectTrusted() || !sameDirectory(working.cwd, parentContext.cwd))) {
-				throw new Error("Project trust changed before package preflight.");
-			}
-		},
-		preflightDirectory: preflightIdentity && { path: working.cwd, identity: preflightIdentity },
-		preparePreflight: instance.preparePreflight,
-		signal,
-		deferHandoff: true,
 	});
-	try {
-		for (const extensionPath of extensions.paths) args.push("--extension", extensionPath);
-		let assertPrompt: (() => void) | undefined;
-		const assertSpawnInputs = () => {
-			signal?.throwIfAborted();
-			assertCwd();
-			extensions.assertUnchanged();
-			assertPrompt?.();
-		};
-		// The package resolver can yield. Don't write a stale prompt or start in a
-		// replaced directory if this dispatch was superseded during resolution.
-		verify?.();
-		assertSpawnInputs();
+	for (const entry of extensions.paths) args.push("--extension", entry);
+	const env = {
+		...askChildEnv(ask?.channel),
+		[DELETE_GUARD_CHILD_ENV]: extensions.finalGuard,
+	};
 
-		// Always reset the selection, including an empty one, rather than inheriting
-		// an ancestor process's selection. Only names, never config secrets, travel.
-		const env: Record<string, string> = {
-			...askChildEnv(ask?.channel),
-			[MCP_SERVERS_ENV]: JSON.stringify(mcpNames),
-			[DELETE_GUARD_CHILD_ENV]: extensions.finalGuard,
-		};
-		// Structured output: pass schema + output path through the environment.
-		if (agent.output) {
-			env.MPEP_SUBAGENT_SCHEMA = JSON.stringify(agent.output);
-			env.MPEP_SUBAGENT_OUTPUT = path.join(instance.dir, "output.json");
-		}
-
-		const promptBody = agent.output
-			? `${agent.systemPrompt}\n\n<structured-output>\nWhen the task is complete you MUST call the submit_result tool exactly once. ` +
-				(ask ? "Never submit_result together with ask or while answers are pending. Stop naturally if blocked; replies resume this task. " : "") +
-				`Its parameters are your deliverable; do not also repeat them in prose. Required format:\n${describeSchema(agent.output)}\n</structured-output>`
-			: agent.systemPrompt;
-		if (promptBody.trim()) {
-			const promptFile = path.join(instance.dir, "prompt.md");
-			assertPrompt = writeStartupPrompt(instance, promptFile, promptBody);
-			args.push("--append-system-prompt", promptFile);
-		}
-		extensions.handoff();
-		return { cwd: working.cwd, startupDirectory, assertCwd: assertSpawnInputs, args, env, model, thinking };
-	} catch (failure) {
-		return discardUnhandedExtensions(failure, extensions.discard);
-	}
+	const promptFile = path.join(instance.dir, "prompt.md");
+	const assertPrompt = writeStartupPrompt(instance, promptFile, agent.systemPrompt);
+	args.push("--append-system-prompt", promptFile);
+	const assertSpawnInputs = () => {
+		assertLaunch();
+		extensions.assertUnchanged();
+		assertPrompt();
+	};
+	assertSpawnInputs();
+	return { cwd: working.cwd, startupDirectory, assertCwd: assertSpawnInputs, args, env, model, thinking };
 }

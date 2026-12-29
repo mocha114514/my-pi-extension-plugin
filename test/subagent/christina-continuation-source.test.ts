@@ -34,7 +34,7 @@ async function fixture(t: TestContext) {
 	const ctx = {
 		cwd: "/synthetic", hasUI: false, mode: "rpc", sessionManager: manager, modelRegistry: {},
 	} as unknown as ExtensionContext;
-	const notices: { text: string; guard: SubagentNoticeGuard }[] = [];
+	const notices: { text: string; guard: SubagentNoticeGuard; completed: boolean }[] = [];
 	const state = { task: "A", failVerify: false, failCommit: false, interruptWrite: false, readOnCommit: false };
 	const noop = () => {};
 	async function stub(path: string, name: string, replacement: (...args: never[]) => unknown) {
@@ -44,7 +44,9 @@ async function fixture(t: TestContext) {
 	await stub("manager/preferences", "isPluginEnabled", () => true);
 	await stub("subagent/agents/reset-command", "registerSubagentResetCommand", noop);
 	await stub("subagent/agents/preset-files", "seedPresets", noop);
-	await stub("subagent/agents/catalog", "discoverAgents", () => []);
+	await stub("subagent/agents/catalog", "discoverAgents", () => [
+		{ name: "worker", description: "Synthetic resident worker", stallTimeoutSeconds: 5 },
+	]);
 	await stub("subagent/storage/paths", "ensureSubagentDirs", noop);
 	await stub("subagent/storage/paths", "mainSessionIdentity", () => ({
 		kind: "memory", path: "memory", sessionId: manager.getSessionId(),
@@ -54,7 +56,7 @@ async function fixture(t: TestContext) {
 		openRun: () => ({ hasPending: () => false, close: noop }), closeAll: noop,
 	}));
 	await stub("subagent/delivery/notices", "installSubagentNotices", () => ({
-		queue(text: string, guard: SubagentNoticeGuard) { notices.push({ text, guard }); },
+		queue(text: string, guard: SubagentNoticeGuard, completed = false) { notices.push({ text, guard, completed }); },
 		clear: noop,
 	}));
 	await stub("subagent/mailbox/dispatch", "commitDispatch", (owner: Pool, item: Instance, next: InstanceMeta) => {
@@ -79,6 +81,7 @@ async function fixture(t: TestContext) {
 
 	let emit!: (event: object) => void;
 	let warn!: (signal: AbortSignal) => void;
+	let promptId!: string;
 	const client = {
 		alive: true,
 		async verifySession() {
@@ -88,7 +91,8 @@ async function fixture(t: TestContext) {
 		onEvent(listener: typeof emit) { emit = listener; return noop; },
 		onExit: () => noop,
 		getState: async () => ({ isStreaming: false, isCompacting: false, pendingMessageCount: 0 }),
-		prompt: t.mock.fn(async (_task: string, options: { onStartUnconfirmed: typeof warn }) => {
+		prompt: t.mock.fn(async (_task: string, options: { promptId: string; onStartUnconfirmed: typeof warn }) => {
+			promptId = options.promptId;
 			warn = options.onStartUnconfirmed;
 			return { disposition: "started" };
 		}),
@@ -142,6 +146,7 @@ async function fixture(t: TestContext) {
 		pool, item, tool, ctx, manager, runner, session, tasks, remember, resolve, bind,
 		state, notices, ref, pins, query, finish, prompt: client.prompt,
 		warn: (signal: AbortSignal) => warn(signal),
+		report: (message: string) => emit({ type: "mpep_subagent_report", promptId, message }),
 		start(receiver = tool, context = ctx) {
 			const args = { instance: item.meta.id, runRef: ref(), task: "synthetic child task" };
 			return receiver.execute("dispatch", args, undefined, undefined, context);
@@ -194,7 +199,9 @@ test("the invocation captures A; only the committed unread delivery exposes its 
 	assert.equal(guard.key, h.notices[0].guard.key);
 	assert.equal(observer.read(h.notices[0].guard), undefined);
 	assert.equal(observer.read({ ...guard }), undefined);
-	assert.deepEqual(Object.keys(guard).sort(), ["isLive", "key"]);
+	assert.deepEqual(Object.keys(guard).sort(), ["event", "isLive", "key"]);
+	assert.equal(guard.event?.eventType, "completion");
+	assert.equal(guard.event?.runRef, details.runRef);
 	assert.ok(text.includes(details.runRef));
 	assert.doesNotMatch(text, /private output|synthetic child task/);
 	const source = observer.read(guard);
@@ -211,6 +218,28 @@ test("the invocation captures A; only the committed unread delivery exposes its 
 	h.pool.markRead(h.item);
 	guard.isLive = () => true;
 	assert.equal(observer.read(guard), undefined);
+});
+
+test("nested supplements and silence reminders neither expose an origin nor claim completion", async t => {
+	const h = await fixture(t);
+	const observer = h.bind();
+	const { details } = await h.start();
+	await flush();
+	h.report("private supplement");
+	t.mock.timers.tick(5_000);
+	await flush();
+	assert.deepEqual(h.notices.map(row => row.guard.event?.eventType), ["report", "stall"]);
+	for (const row of h.notices) {
+		assert.equal(row.completed, false);
+		assert.equal(row.guard.event?.runRef, details.runRef);
+		assert.equal(observer.read(row.guard), undefined);
+	}
+	assert.equal(h.finish.mock.callCount(), 0);
+	await h.settle();
+	assert.equal(h.notices[1].guard.isLive(), false);
+	assert.deepEqual(h.notices.map(row => row.completed), [false, false, true]);
+	assert.equal(observer.read(h.notices[0].guard), undefined);
+	assert.equal(observer.read(h.notices[2].guard)?.runRef, details.runRef);
 });
 
 test("failed readiness or commit never binds the old mailbox or leaves a startup reserved", async t => {
@@ -277,7 +306,7 @@ test("a new dispatch on the same resident client gets its own source and cancell
 	const old = h.notices[0].guard;
 	const first = observer.read(old)!;
 	h.pool.markRead(h.item);
-	h.item.meta.status = "kept";
+	assert.equal(h.item.meta.status, "awaiting_decision");
 	h.state.task = "B";
 	await h.start();
 	await h.settle();

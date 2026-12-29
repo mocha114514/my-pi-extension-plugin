@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
-	lostRpcContact, RpcFrameTooLargeError, RpcPromptUnconfirmedError, RpcSessionMismatchError, RpcSubprocess, RpcTransportError,
+	lostRpcContact, RpcFrameTooLargeError, RpcSessionMismatchError, RpcSubprocess, RpcTransportError,
 } from "../rpc/client.ts";
 import type { AskBridge } from "../../shared/ask.ts";
 import type { RecordSubagentSource } from "../../shared/subagent-continuation.ts";
 import { AnswerWait, type QuestionContext } from "./answer-wait.ts";
+import { watchSilence } from "./stall.ts";
 import { snapshotTerminal } from "./terminal-snapshot.ts";
 import { committedRunRef } from "../mailbox/run-ref.ts";
 import { COMMAND_WORK_EVENT } from "../rpc/command-work.ts";
+import { REPORT_EVENT } from "../rpc/report.ts";
 import type { DeleteApprovalBroker } from "../delete-approval/broker.ts";
 import type { SubagentNoticeGuard } from "./notices.ts";
 import type { Instance, InstancePool } from "../pool.ts";
@@ -15,7 +17,7 @@ import {
 	aggregateUsage, formatToolCallItem, snapshotProgress, truncate,
 	type SubagentRenderDetails,
 } from "../ui/render.ts";
-import { finalizeOutcome, HANDLED_NOTICE, readSubmission, TOKEN_LIMIT_NOTICE, withDeliveryLease, type PromptOutcome } from "./outcome.ts";
+import { finalizeOutcome, TOKEN_LIMIT_NOTICE, withDeliveryLease, type PromptOutcome } from "./outcome.ts";
 
 export { TOKEN_LIMIT_NOTICE } from "./outcome.ts";
 
@@ -80,7 +82,11 @@ export function createRunDispatcher(controls: DeliveryControls) {
 	 * idle. Results are never pushed in full — the main agent pulls them.
 	 */
 	function runInBackground(
-		instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool, onUpdate?: ProgressUpdate,
+		instance: Instance,
+		task: string,
+		currentPool: InstancePool,
+		stallTimeoutSeconds: number = 600,
+		onUpdate?: ProgressUpdate,
 	): void {
 		const generation = generations.get(instance);
 		const { id, sessionId } = instance.meta;
@@ -95,6 +101,9 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			!instance.abortInitiated && !delivery.cancel.signal.aborted;
 		const running = () => current() && instance.meta.status === "running";
 		const noticeKey = `delivery:${sessionId}:${delivery.dispatchId}`;
+		const runRef = committedRunRef(currentPool.sessionKey, instance.meta);
+		const source = { instance: id, agent: instance.meta.agent, runRef };
+		const ownedRun = () => running() && currentPool.ownershipState(instance) === "owned";
 		const onStartUnconfirmed = (until: AbortSignal) => {
 			if (!running() || currentPool.ownershipState(instance) === "lost") return;
 			// Revoking a warning is not cancellation of a prompt. The RPC receipt
@@ -104,7 +113,25 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			currentPool.setStartUnconfirmed(instance, delivery, true);
 			queueNotice(startUnconfirmedNotice(id), {
 				key: noticeKey,
-				isLive: () => !lifetime.aborted && running() && currentPool.ownershipState(instance) === "owned",
+				event: { eventType: "start_unconfirmed", ...source },
+				isLive: () => !lifetime.aborted && ownedRun(),
+			});
+		};
+		const onReport = (text: string) => {
+			// Separate keys keep two supplements distinct through batching. A
+			// subsequent completion does not erase an already accepted message.
+			queueNotice(`Subagent "${id}" sent a one-way supplement, not a final result.`, {
+				key: `${noticeKey}:report:${randomUUID()}`,
+				event: { eventType: "report", ...source, message: { origin: "subagent", text } },
+				isLive: () => current() && currentPool.ownershipState(instance) === "owned",
+			});
+		};
+		const onSilent = (stillSilent: () => boolean) => {
+			if (!ownedRun()) return;
+			queueNotice(`Subagent "${id}" has made no observable progress for ${stallTimeoutSeconds}s. The task is still running.`, {
+				key: `${noticeKey}:stall`,
+				event: { eventType: "stall", ...source, silenceSeconds: stallTimeoutSeconds },
+				isLive: () => stillSilent() && ownedRun(),
 			});
 		};
 		let warned = false;
@@ -112,119 +139,84 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			if (warned) return;
 			warned = true;
 			queueNotice(`Delivery for "${instance.meta.id}" is waiting for mailbox storage; it will retry without rerunning the task.`, {
-				key: noticeKey, isLive: () => current() && instance.meta.status === "running",
+				key: noticeKey, event: { eventType: "delivery_delayed", ...source }, isLive: running,
 			});
 		};
-		const withLease = <T,>(attempt: () => T, retryIo = false) =>
-			withDeliveryLease(currentPool, instance, current, delivery.cancel.signal, attempt, onDelayed, retryIo);
 		instance.runPromise = (async () => {
 			let observed: PromptOutcome = { output: "" };
-			let acceptSubmission = expectsOutput;
-			const read = () => withLease(() => acceptSubmission ? readSubmission(instance) : undefined, true);
+			let candidate: PromptOutcome | undefined;
 			// Only the active dispatch may stage an observation. Retirement can take
 			// it synchronously, but publication still belongs to the lease holder.
 			const stage = (outcome: PromptOutcome | undefined) => {
 				if (client && generations.get(instance) === generation && sameDispatch() && !instance.abortInitiated) {
-					delivery.staged = outcome && { client, observed: outcome, expectsOutput: acceptSubmission };
+					delivery.staged = outcome && { client, observed: outcome };
 				}
 			};
-			const timedPrompt = async (message: string, followUp = false): Promise<void> => {
-				const previousEnd = delivery.promptEndedAt;
-				let sent = false;
-				let candidate: PromptOutcome | undefined;
-				// Use the same precedence for a nudge's interrupted fallback and its
-				// confirmed outcome. Only confirmation replaces the original answer.
-				const combine = (outcome: PromptOutcome): PromptOutcome => followUp ? {
-					...observed,
-					output: outcome.aborted ? "" : observed.output.trim() ? observed.output : outcome.output,
-					problem: outcome.problem ?? observed.problem,
-					aborted: outcome.aborted,
-					truncated: observed.truncated || outcome.truncated,
-				} : outcome;
-				const observe = (outcome: PromptOutcome) => {
-					observed = combine(outcome);
-					stage(observed);
-				};
-				try {
-					await runPrompt(instance, message, undefined, onUpdate, {
-						dispatchSignal: delivery.cancel.signal,
-						taskId: delivery.dispatchId,
-						isCurrent: running,
-						onStartUnconfirmed: followUp ? undefined : onStartUnconfirmed,
-						ownership: () => currentPool.ownershipState(instance),
-						setWaiting: waiting => currentPool.setWaitingAnswer(instance, delivery, waiting),
-						onCandidate: next => {
-							// A structured body lives outside the assistant message. Stage its
-							// terminal metadata even when there is no usable prose.
-							if (next && !next.output && !acceptSubmission) return;
-							if (!next && !candidate) return;
-							candidate = next;
-							// A nudge must not erase an already confirmed original answer.
-							stage(next ? combine(next) : followUp ? observed : undefined);
-						},
-						onInvalidResult: problem => {
-							// No payload is authoritative after a session mismatch or loss of a required answer.
-							acceptSubmission = false;
-							observed = { output: "", problem };
-							stage(observed);
-						},
-						onSent: () => {
-							if (sent || !sameDispatch()) return;
-							sent = true;
-							delivery.promptEndedAt = undefined;
-						},
-						onSettled: (preflightRejected) => {
-							if (!sameDispatch()) return;
-							// A failed write or explicit preflight rejection did not add another run.
-							delivery.promptEndedAt = !followUp || (sent && !preflightRejected) ? Date.now() : previousEnd;
-							currentPool.observePromptEnd(instance, delivery);
-						},
-					}, observe);
-				} catch (error) {
-					// Transport interruption during retirement does not create a terminal
-					// observation; the reaper can still deliver an already observed body.
-					const detail = error instanceof Error ? error.message : String(error);
-					if (current()) observe({
-						output: candidate?.output ?? "",
-						truncated: candidate?.truncated,
-						problem: candidate?.problem ? `${candidate.problem}\n${detail}` : detail,
-					});
-				}
+			const observe = (outcome: PromptOutcome) => {
+				observed = outcome;
+				stage(outcome);
 			};
-			await timedPrompt(task);
-			let submission = expectsOutput ? await read() : undefined;
-			if (expectsOutput && !submission) return;
-			if (submission?.value?.state === "missing" && observed.mayNudge && !observed.truncated && !observed.problem) {
-				// A handled command owns its derived turns. Do not send another prompt
-				// on its behalf, or replay the nudge to cope with a storage failure.
-				const nudge = await withLease(() => timedPrompt(
-					"You finished without calling submit_result. Call submit_result exactly once now, with the required fields.", true,
-				));
-				if (!nudge) return;
-				await nudge.value;
-				submission = await read();
-				if (!submission) return;
+			try {
+				await runPrompt(instance, task, onUpdate, {
+					dispatchSignal: delivery.cancel.signal,
+					taskId: delivery.dispatchId,
+					isCurrent: running,
+					onStartUnconfirmed,
+					onReport,
+					onSilent,
+					stallTimeoutSeconds,
+					ownership: () => currentPool.ownershipState(instance),
+					setWaiting: waiting => currentPool.setWaitingAnswer(instance, delivery, waiting),
+					onCandidate: next => {
+						if (!next && !candidate) return;
+						candidate = next;
+						stage(next);
+					},
+					onSettled: () => {
+						if (!sameDispatch()) return;
+						delivery.promptEndedAt = Date.now();
+						currentPool.observePromptEnd(instance, delivery);
+					},
+				}, observe);
+			} catch (error) {
+				// Only an already settled candidate can survive a transport loss.
+				// Retirement owns its own copy and must not have it overwritten.
+				const detail = error instanceof Error ? error.message : String(error);
+				if (current()) observe({
+					output: candidate?.output ?? "",
+					truncated: candidate?.truncated,
+					problem: candidate?.problem ? `${candidate.problem}\n${detail}` : detail,
+				});
 			}
-			const result = finalizeOutcome(observed, submission?.value, currentPool.metaWithRunTiming(instance).runEndedAt);
-			const committed = await withLease(() => currentPool.finishDelivery(instance, result), true);
+			const result = finalizeOutcome(observed, currentPool.metaWithRunTiming(instance).runEndedAt);
+			const committed = await withDeliveryLease(
+				currentPool, instance, current, delivery.cancel.signal,
+				() => currentPool.finishDelivery(instance, result), onDelayed, true,
+			);
 			if (!committed || !current()) return;
 			const summary = result.lastError ? `was interrupted: ${truncate(result.lastError, 200)}.`
-				: observed.handled && !observed.ran && result.output === HANDLED_NOTICE ? "handled the input locally; no model turn started."
+				: result.handledLocally ? "handled the input locally; no model turn started."
 					: result.outputTruncated ? `has completed with partial output ${TOKEN_LIMIT_NOTICE}.` : "has completed.";
-			const runRef = committedRunRef(currentPool.sessionKey, instance.meta);
 			const check = JSON.stringify({ instance: instance.meta.id, runRef });
-			const guard = { key: noticeKey, isLive: () => current() && instance.meta.unread === true };
+			const guard: SubagentNoticeGuard = {
+				key: noticeKey,
+				event: {
+					eventType: "completion", ...source,
+					...(result.handledLocally && { handledLocally: result.handledLocally }),
+				},
+				isLive: () => current() && instance.meta.unread === true,
+			};
 			// Keep observation outside the retryable write and off warning paths.
 			// Do not modify the guard or let a failed check suppress its notice.
-			const observe = sources.get(delivery);
+			const recordSource = sources.get(delivery);
 			sources.delete(delivery);
-			try { observe?.(guard); }
+			try { recordSource?.(guard); }
 			catch { /* Ordinary delivery is independent of provenance. */ }
 			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary} ` +
 				`Call subagent_check(${check}) for details before continuing or dropping it.`, guard);
 		})().catch((error: unknown) => {
 			if (current()) queueNotice(`Subagent "${instance.meta.id}" could not deliver its mailbox: ${String(error)}`, {
-				key: noticeKey, isLive: current,
+				key: noticeKey, event: { eventType: "delivery_failed", ...source }, isLive: current,
 			});
 		});
 	}
@@ -233,30 +225,28 @@ export function createRunDispatcher(controls: DeliveryControls) {
 	function runPrompt(
 		instance: Instance,
 		task: string,
-		signal: AbortSignal | undefined,
 		onUpdate: ProgressUpdate | undefined,
 		hooks: {
 			dispatchSignal: AbortSignal;
 			taskId: string | undefined;
 			isCurrent(): boolean;
-			onStartUnconfirmed?: (until: AbortSignal) => void;
+			onStartUnconfirmed(until: AbortSignal): void;
+			onReport(text: string): void;
+			onSilent(stillSilent: () => boolean): void;
+			stallTimeoutSeconds: number;
 			ownership(): ReturnType<InstancePool["ownershipState"]>;
 			setWaiting(waiting: boolean): void;
-			onSent(): void;
-			onSettled(preflightRejected: boolean): void;
+			onSettled(): void;
 			onCandidate(outcome: PromptOutcome | undefined): void;
-			onInvalidResult(problem: string): void;
 		},
 		onCompleted: (outcome: PromptOutcome) => void,
 	): Promise<void> {
 		const client = instance.client;
 		// An already-aborted signal (e.g. Esc during startup) must not send the task.
-		if (!client || signal?.aborted) {
-			hooks.onSettled(false);
+		if (!client || hooks.dispatchSignal.aborted) {
+			hooks.onSettled();
 			return Promise.reject(new Error(!client ? "instance has no live process" : "aborted by user"));
 		}
-		// Usage is per-task and reset by the dispatch site; nudge rounds of the
-		// same delivery must accumulate onto it.
 
 		return new Promise<void>((resolve, reject) => {
 			const promptId = randomUUID();
@@ -280,16 +270,31 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			let disposition: Awaited<ReturnType<RpcSubprocess["prompt"]>>["disposition"] | undefined;
 			let ran = false;
 			let activity = 0;
-			let preflightRejected = false;
 			let settledAborted: boolean | undefined;
 			let idleStreak = 0;
 			let failStreak = 0;
 			let turn = 0;
 			let awaitingReplyTurn = false;
+			const silence = watchSilence(hooks.stallTimeoutSeconds, hooks.dispatchSignal, hooks.onSilent);
+			let waitingAnswer = false;
+			let waitingApproval = false;
+			// Only a real wait suspends the reminder. A registered question does
+			// not prevent the child from continuing unrelated work. Settlement
+			// probes and mailbox I/O are not work the child can make progress on.
+			const progress = () => {
+				const settling = settledAborted !== undefined && !promptScopeOpen && pendingWork === 0;
+				if (waitingAnswer || waitingApproval || settling) silence.pause();
+				else silence.progress();
+			};
 			const answers = new AnswerWait({
 				client, promptId, source: instance.meta.id, taskId: hooks.taskId,
 				signal: hooks.dispatchSignal, isCurrent: hooks.isCurrent, ownership: hooks.ownership,
-				lookup: controls.askBridge, questions: controls.questions, display: hooks.setWaiting,
+				lookup: controls.askBridge, questions: controls.questions,
+				display: waiting => {
+					waitingAnswer = waiting;
+					progress();
+					hooks.setWaiting(waiting);
+				},
 				interrupted: reason => { askError ??= reason; },
 				mismatch: error => retire(error),
 				turn: () => turn,
@@ -311,18 +316,16 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			// is an interruption fallback, never permission to skip stable idle.
 			const protectAnswer = () => {
 				if (disposition === undefined || settledAborted !== false || promptScopeOpen || pendingWork !== 0 ||
-					commandError || workError || askError || answers.hasPending) return;
-				if (!terminal) return;
-				const { reason, error: failure, output } = terminal;
-				if (reason !== "stop" && reason !== "length" && reason !== "error") return;
+					commandError || workError || askError || answers.hasPending || waitingApproval) return;
+				if (!terminal?.output || client.hasPendingSteer) return;
+				const { reason, output } = terminal;
 				hooks.onCandidate({
 					output,
-					problem: failure ? `Subagent run ended on a provider error: ${failure}` :
-						"Subagent interrupted before stable idle was confirmed.",
+					problem: "Subagent interrupted before stable idle was confirmed.",
 					truncated: reason === "length" ? true : undefined,
 				});
 			};
-			const touchActivity = () => {
+			const touchActivity = (workProgress = true) => {
 				// Any new work revokes the candidate before a synchronous retirement.
 				hooks.onCandidate(undefined);
 				activity++;
@@ -330,6 +333,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				failStreak = 0;
 				// Deferred child work can resume independently of a parent answer.
 				if (answers.active()) confirmIdle();
+				if (workProgress) progress();
 			};
 			const approvalRun = deleteApprovals.openRun({
 				instanceId: instance.meta.id,
@@ -339,7 +343,10 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				// can matter. A replacement may use the very same resident client.
 				dispatchSignal: hooks.dispatchSignal,
 				isCurrent: () => hooks.isCurrent() ? hooks.ownership() : "lost",
-				onPending: touchActivity,
+				onPending: () => {
+					waitingApproval = true;
+					touchActivity();
+				},
 			});
 			// Reset only the incoming line. The displayed row stays intact until
 			// the next assistant actually emits previewable text.
@@ -347,7 +354,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				currentTextItem = "";
 				previewComplete = false;
 			};
-			const report = (note: string) => {
+			const updatePreview = (note: string) => {
 				onUpdate?.({
 					content: [{ type: "text", text: note }],
 					details: {
@@ -360,14 +367,25 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			};
 
 			const offEvent = client.onEvent((event) => {
+				if (done) return;
+				if (event.type === REPORT_EVENT) {
+					if (event.promptId !== promptId || typeof event.message !== "string" || !event.message.trim() ||
+						!hooks.isCurrent() || !client.alive || hooks.ownership() !== "owned") return;
+					// The RPC layer has authenticated the sender. Never interpret the
+					// body as a command, a question, a settlement or a new turn.
+					hooks.onReport(event.message);
+					progress();
+					return;
+				}
 				if (event.type === COMMAND_WORK_EVENT) {
 					if (event.promptId !== promptId) return;
+					const changed = !scoped || promptScopeOpen !== event.open || pendingWork !== event.pending;
 					scoped = true;
 					promptScopeOpen = event.open === true;
 					pendingWork = Number(event.pending);
 					sawDerivedWork ||= pendingWork > 0;
 					if (typeof event.error === "string") workError ??= `Child prompt work failed: ${event.error}`;
-					touchActivity();
+					touchActivity(changed);
 					protectAnswer();
 					confirmIdle();
 				} else if (event.type === "extension_error" && event.event === "command" && commandPath && event.extensionPath === commandPath) {
@@ -378,20 +396,30 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					turn++;
 					awaitingReplyTurn = false;
 					ran = true;
-					touchActivity();
 					terminal = undefined;
 					settledAborted = undefined;
+					touchActivity();
 					// A command handler can await a model turn before replying to prompt.
 					// Its run watchdog must take over before that reply, not after it.
 					confirmIdle();
 				} else if (event.type === "message_start") {
 					// One dispatch can span several answers (e.g. Ask). A text block,
 					// queued user message or retry signal is not an assistant boundary.
-					if ((event.message as { role?: unknown } | undefined)?.role === "assistant") resetPreview();
+					const role = (event.message as { role?: unknown } | undefined)?.role;
+					if (role === "assistant") {
+						resetPreview();
+						progress();
+					} else if (role === "user" && settledAborted !== undefined) {
+						// An ordinary steer can be taken after the previous segment settled.
+						// The old text cannot cover newly consumed input, even while idle.
+						terminal = undefined;
+						settledAborted = undefined;
+						touchActivity();
+					}
 				} else if (event.type === "message_update") {
 					ran = true;
-					touchActivity();
-					const delta = (event.assistantMessageEvent as { type?: string; delta?: string } | undefined);
+					const delta = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
+					touchActivity(delta?.delta !== "");
 					if (delta?.type === "text_delta" && typeof delta.delta === "string") {
 						// Keep one lookahead character to distinguish exactly-full from
 						// truncated lines. Only agent_end supplies the delivery payload.
@@ -406,7 +434,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							if (last?.type === "text") last.text = currentTextItem;
 							else instance.displayItems.push({ type: "text", text: currentTextItem });
 						}
-						report("subagent running");
+						updatePreview("subagent running");
 					}
 				} else if (event.type === "tool_execution_start") {
 					ran = true;
@@ -414,12 +442,12 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					resetPreview();
 					const text = formatToolCallItem(String(event.toolName ?? "?"), (event.args ?? {}) as Record<string, unknown>);
 					instance.displayItems.push({ type: "toolCall", text });
-					report("subagent running");
+					updatePreview("subagent running");
 				} else if (event.type === "auto_retry_start") {
 					// The retry may start before the next agent_start arrives.
-					touchActivity();
 					terminal = undefined;
 					settledAborted = undefined;
+					touchActivity();
 				} else if (event.type === "tool_execution_update" || event.type === "turn_end" ||
 					event.type === "auto_retry_end" || event.type === "compaction_start" ||
 					event.type === "compaction_end" || event.type === "summarization_retry_scheduled" ||
@@ -456,9 +484,9 @@ export function createRunDispatcher(controls: DeliveryControls) {
 						retire(new RpcTransportError("Invalid RPC agent_settled event: expected boolean aborted"));
 						return;
 					}
-					touchActivity();
 					ran = true;
 					settledAborted = awaitingReplyTurn && !event.aborted ? undefined : event.aborted;
+					touchActivity();
 					protectAnswer();
 					confirmIdle();
 				}
@@ -467,8 +495,13 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			// Pi can run deferred actions after emitting agent_settled. Confirm stable
 			// idle and wait for scoped work; a quiet but busy child is not wedged.
 			const waitForApproval = () => {
-				if (!approvalRun.hasPending()) return false;
-				touchActivity();
+				const pending = approvalRun.hasPending();
+				if (pending !== waitingApproval) {
+					waitingApproval = pending;
+					progress();
+				}
+				if (!pending) return false;
+				touchActivity(false);
 				pollActive = false;
 				confirmIdle();
 				return true;
@@ -503,7 +536,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							const delivered = disposition !== undefined && (
 								(disposition === "handled" && !ran && idleStreak >= 1) ||
 								(settledAborted !== undefined && idleStreak >= 2));
-							// Do not seal, nudge for submit_result, or stage an intermediate answer.
+							// Do not seal or stage an intermediate answer.
 							// No timer runs while parked. A reply, RPC activity, exit or cancellation
 							// will resume or retire this exact prompt, without a new dispatch.
 							if (answers.hasPending && disposition !== undefined && idleStreak >= 2 &&
@@ -517,7 +550,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 								return;
 							}
 							if (delivered && scoped) {
-								// Close the child-side submission gate before publishing a result.
+								// Seal the original prompt before publishing a result.
 								// A legal callback racing the probe must settle before we can finish.
 								let sealed: boolean;
 								try { sealed = await client.sealPrompt(promptId); }
@@ -528,7 +561,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 								}
 								if (done) return;
 								if (!sealed || activity !== probeActivity) {
-									if (!sealed && activity === probeActivity) touchActivity();
+									if (!sealed && activity === probeActivity) touchActivity(false);
 									pollActive = false;
 									confirmIdle();
 									return;
@@ -571,24 +604,17 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				// Pi reports provider failures through agent_end. Do not mistake prose
 				// from a prior turn for a successful outcome after a provider failure.
 				const stopError = terminal?.error;
-				const aborted = settledAborted === true;
+				const aborted = settledAborted === true || terminal?.reason === "aborted";
 				const problem = commandError ?? (aborted ? "subagent run was aborted internally before finishing"
 					: stopError ? `subagent run ended on a provider error: ${stopError}` : workError);
-				if (askError) {
-					// An orphaned question cannot turn a waiting message or an early
-					// structured submission into a completed task.
-					hooks.onInvalidResult(problem ?? askError);
-					resolve();
-					return;
-				}
+				// An orphaned question cannot promote a waiting message to a result.
 				const handled = disposition === "handled";
 				onCompleted({
-					output: aborted ? "" : terminal?.output ?? "",
-					problem,
+					output: problem || askError ? "" : terminal?.output ?? "",
+					problem: problem ?? askError,
 					aborted: aborted ? true : undefined,
 					handled: handled ? true : undefined,
 					ran: ran ? true : undefined,
-					mayNudge: ran && !handled ? true : undefined,
 					truncated: terminal?.reason === "length" ? true : undefined,
 				});
 				resolve();
@@ -604,12 +630,16 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				needsReap.add(client);
 				const failure = client.alive ? client.killSync() : undefined;
 				if (error instanceof RpcSessionMismatchError) {
-					hooks.onInvalidResult(failure ? `${error.message}\n${failure.message}` : error.message);
+					onCompleted({ output: "", problem: failure ? `${error.message}\n${failure.message}` : error.message });
 					resolve();
 				} else reject(failure ?? error);
 			};
 
 			const offExit = client.onExit((code, cause) => {
+				// Transport close rejects all outstanding requests before this event.
+				// Release the preflight fence now, not when its promise chain catches
+				// up. Cancellation alone must never release a live writer's fence.
+				pendingPrompts.delete(client);
 				if (cause instanceof RpcSessionMismatchError) {
 					retire(cause);
 					return;
@@ -622,38 +652,36 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				else reject(new Error(`subagent process exited mid-run (code ${code}). ${client.stderrText()}`.trim()));
 			});
 
-			const onAbort = () => {
-				done = true;
-				cleanup();
-				void client.abort().catch(() => undefined);
-				client.kill();
-				reject(new Error("aborted by user"));
-			};
 			const cleanup = () => {
 				// Record now, before reaping or any mailbox I/O (including sync shutdown).
+				silence.close();
 				answers.close();
-				hooks.onSettled(preflightRejected);
+				hooks.onSettled();
 				approvalRun.close("Child prompt retired.");
 				offEvent();
 				offExit();
 				if (settleTimer) clearTimeout(settleTimer);
 				pollActive = false;
-				signal?.removeEventListener("abort", onAbort);
 			};
-			signal?.addEventListener("abort", onAbort, { once: true });
 
+			let sent = false;
 			pendingPrompts.add(client);
 			client.prompt(task, {
 				promptId,
-				onSent: () => { if (!done && !preflightRejected) hooks.onSent(); },
-				onPreflightRejected: () => { preflightRejected = true; },
+				onSent: () => {
+					// The write callback and the matching receipt can both signal dispatch.
+					if (sent || done) return;
+					sent = true;
+					progress();
+				},
+				onPreflightRejected: silence.pause,
 				onStartUnconfirmed: hooks.onStartUnconfirmed,
 			}).then(
 				reply => {
 					pendingPrompts.delete(client);
 					if (done) return;
 					disposition = reply.disposition;
-					touchActivity();
+					touchActivity(!sent);
 					protectAnswer();
 					confirmIdle();
 				},
@@ -665,9 +693,6 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					} else {
 						done = true;
 						cleanup();
-						// Only a bounded follow-up can expire here. It may still write its session.
-						if (error instanceof RpcPromptUnconfirmedError) needsReap.add(client);
-						// An explicit business rejection needs no such quarantine.
 						if (commandError) {
 							onCompleted({ output: "", problem: commandError });
 							resolve();

@@ -4,14 +4,28 @@ import type { ContextEvent } from "@earendil-works/pi-coding-agent";
 export const NOTICE_TYPE = "mpep-subagent-notice";
 const DISCARDED = "mpep-subagent-discarded";
 
+/** Event metadata is supplied by the producer, never parsed from notice text.
+ * The payload is data from the child, not part of the plugin's instructions. */
+export interface NoticeMetadata {
+	eventType: string;
+	instance?: string;
+	runRef?: string;
+	agent?: string;
+	requestId?: string;
+	handledLocally?: true;
+	silenceSeconds?: number;
+	message?: { origin: "subagent"; text: string };
+}
+
 export interface SubagentNoticeGuard {
+	readonly event?: NoticeMetadata;
 	key: string;
 	/** Keep checking this guard after enqueue until the first accepted model request. */
 	recheckOnDelivery?: boolean;
 	isLive(): boolean;
 }
 
-export type Notice = { content: string; guard?: SubagentNoticeGuard };
+export type Notice = { event: NoticeMetadata & { summary: string }; guard?: SubagentNoticeGuard };
 type Message = ContextEvent["messages"][number];
 type Custom = Extract<Message, { role: "custom" }>;
 
@@ -20,11 +34,19 @@ type Custom = Extract<Message, { role: "custom" }>;
 function deliveryRows(notices: Notice[]): Notice[] | undefined {
 	const tracked = ({ guard }: Notice) => guard && (guard.recheckOnDelivery || guard.key.startsWith("delivery:"));
 	if (!notices.some(tracked)) return;
-	return notices.map(row => tracked(row) ? row : { content: row.content });
+	return notices.map(row => tracked(row) ? row : { event: row.event });
 }
 
-function text(rows: Notice[]): string {
-	return rows.map(row => row.content).join("\n");
+/** Serialize only live events. Tickets, guards and private route identities
+ * remain local even when a queued batch is rebuilt during context projection. */
+export function noticeBatch(rows: Notice[]): string {
+	return JSON.stringify({
+		protocol: "subagent/v1",
+		source: "subagent-extension",
+		kind: "wakeup_batch",
+		origin: "plugin",
+		events: rows.map(row => row.event),
+	});
 }
 
 /** Pi retains the ticket by identity through message_end, then clones details
@@ -58,10 +80,10 @@ export class QueuedNotices {
 		if (!live.length) {
 			return { message: { ...message, customType: DISCARDED, content: [], details: undefined } };
 		}
-		if (!live.some(row => row.guard)) return { message: { ...message, content: text(live) } };
+		if (!live.some(row => row.guard)) return { message: { ...message, content: noticeBatch(live) } };
 		const noticeId = randomUUID();
 		this.pending.set(noticeId, live);
-		return { message: { ...message, content: text(live), details: { noticeId } } };
+		return { message: { ...message, content: noticeBatch(live), details: { noticeId } } };
 	}
 
 	/** The first phase supplies any lost steers (including an empty array).
@@ -82,7 +104,7 @@ export class QueuedNotices {
 			if (rows) this.recovery = { id: randomUUID(), rows };
 			result ??= messages.slice();
 			result.push({
-				role: "custom", customType: NOTICE_TYPE, display: false, content: text(missing), timestamp: Date.now(),
+				role: "custom", customType: NOTICE_TYPE, display: false, content: noticeBatch(missing), timestamp: Date.now(),
 				...(this.recovery && { details: { noticeId: this.recovery.id } }),
 			});
 		}
@@ -106,13 +128,13 @@ export class QueuedNotices {
 		if (this.recovery?.id === id) {
 			const live = this.recovery.rows.filter(row => !row.guard || row.guard.isLive());
 			if (live.length === this.recovery.rows.length) return;
-			return live.length ? text(live) : null;
+			return live.length ? noticeBatch(live) : null;
 		}
 		const rows = this.pending.get(id);
 		if (rows) {
 			const live = rows.filter(row => !row.guard || row.guard.isLive());
 			if (live.length !== rows.length) {
-				this.masks.set(id, live.length ? text(live) : null);
+				this.masks.set(id, live.length ? noticeBatch(live) : null);
 				if (live.some(row => row.guard)) this.pending.set(id, live);
 				else this.pending.delete(id);
 			}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { integration, until } from "./helpers/continuation-integration.ts";
+import { child, integration, until } from "./helpers/continuation-integration.ts";
 
 test("parked Ask recovery / managed Pi bundle, memory archive", { timeout: 45_000 }, async t => {
 	const h = await integration(t, true);
@@ -91,7 +91,7 @@ test("parked Ask recovery / managed Pi bundle, memory archive", { timeout: 45_00
 		const count = h.reports().length;
 		const name = "follow-on";
 		h.replies.push(
-			{ text: "", tools: [{ name: "subagent", args: { agent: "memory", task: name, name } }] },
+			{ text: "", tools: [child(name)] },
 			{ text: "first report" },
 		);
 		await h.send("delegate");

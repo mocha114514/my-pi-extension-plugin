@@ -49,7 +49,7 @@ function start(t: TestContext, client: RpcSubprocess, sessionId: string) {
 		queueNotice() {},
 	});
 	const updates: Instance["displayItems"][] = [];
-	dispatch(item, false, item.meta.task, pool, ({ details }) => updates.push(details.displayItems));
+	dispatch(item, item.meta.task, pool, 600, ({ details }) => updates.push(details.displayItems));
 	async function poll() {
 		await flush();
 		for (let i = 0; i < 2; i++) {
@@ -61,7 +61,7 @@ function start(t: TestContext, client: RpcSubprocess, sessionId: string) {
 	return { item, updates, poll, texts, question: () => question };
 }
 
-/** Use the actual Ask tool, RPC submission gate and Pi's two settled runs.
+/** Use the actual Ask tool, RPC prompt scope and Pi's two settled runs.
  * The model deliberately emits several deltas and a private thinking block. */
 async function askSession(t: TestContext, waiting: string) {
 	const channel = createAskChannel();

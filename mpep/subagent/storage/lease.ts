@@ -1,13 +1,8 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { hostname, tmpdir } from "node:os";
-import { basename, dirname, join, relative, sep, toNamespacedPath } from "node:path";
-import { finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "./durability.ts";
-import {
-	isStoredPreflightAsset, recoverPreflightAsset, storePreflightAsset,
-	type OwnedPreflightDirectory, type PreflightRoots, type StoredPreflightAsset,
-} from "../preflight/assets.ts";
-import { subagentRoot } from "./paths.ts";
+import { hostname } from "node:os";
+import { basename, dirname, join, sep, toNamespacedPath } from "node:path";
+import { finishRecordBarrier, syncCacheDirectories, syncFile } from "./durability.ts";
 import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "../process/posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "../process/posix-supervisor.ts";
 import { getSelfStartId, linuxZombieOwner, processStartIdsProveReuse, readProcessStartId } from "../process/reaper.ts";
@@ -28,45 +23,7 @@ interface Owner extends ProcessIdentity {
 }
 
 type WriterTree = WindowsProcessTree | PosixProcessTree;
-type PendingWriter = Pick<ForeignOwner, "writerPid" | "writerKind" | "writerReceiptRetry" | "preflight">;
-
-export interface PreflightJournal {
-	readonly receipt: string;
-	start(): void;
-	spawned(pid: number): void;
-	/** Record only assets still owned by this attempt, after containment drained. */
-	drained(assets: readonly OwnedPreflightDirectory[]): void;
-	finish(): void;
-}
-
-export type PreparePreflight = (tree: WriterTree, assets: readonly OwnedPreflightDirectory[]) => PreflightJournal;
-
-type PreflightRecord = { state: "stopped" } | {
-	state: "starting" | "spawned" | "drained";
-	tree: WriterTree;
-	assets: readonly StoredPreflightAsset[];
-	pid?: number;
-};
-
-const PREFLIGHT_TOKEN = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
-const PREFLIGHT_JOURNAL = new RegExp(`^owner\\.json\\.preflight-(${PREFLIGHT_TOKEN})\\.json$`);
-
-function preflightRoots(leaseDir: string): PreflightRoots {
-	const root = subagentRoot();
-	const leaseRoot = join(root, "leases");
-	const sessionKey = /^v[23]-[a-f0-9]{64}$/;
-	let [session, ...parts] = relative(leaseRoot, leaseDir).split(sep);
-	// Cold drop can elect on a verified physical path under a reserved subtree.
-	// Use the configured lease root in either spelling, not a name in the record.
-	if (process.platform === "win32" && !sessionKey.test(session)) {
-		try { [session, ...parts] = relative(fs.realpathSync.native(leaseRoot), leaseDir).split(sep); }
-		catch { /* An unresolvable root supplies no mailbox authority. */ }
-	}
-	const instance = parts.at(-1);
-	const mailbox = sessionKey.test(session) && instance && /^[a-z0-9_-]+$/.test(instance)
-		? join(root, "sessions", session, instance) : undefined;
-	return { scratch: tmpdir(), agentDir: dirname(dirname(root)), mailbox };
-}
+type PendingWriter = Pick<ForeignOwner, "writerPid" | "writerKind" | "writerReceiptRetry">;
 
 type Writer = { state: "stopped" } | (
 	({ state: "starting" } | ({ state: "spawned"; pidKind?: "windows-supervisor" | "posix-supervisor" } & ProcessIdentity)) & { tree?: WriterTree }
@@ -159,51 +116,28 @@ function pendingWriter(slot: string): PendingWriter | undefined {
 	};
 }
 
-function preflightReceipt(file: string, tree: WriterTree): string {
-	return `${file.slice(0, -5)}${tree.kind === "posix-supervisor" ? ".posix" : ""}`;
+const LEASE_FILES = new Set(["owner.json", "owner.json.released", "owner.json.unconfirmed", "owner.json.writer"]);
+const WRITER_RECEIPT = /^owner\.json\.writer-[a-f0-9-]{36}\.(?:armed|drained|posix)$/;
+const PRIVATE_WRITE = /^(?:owner\.json\.writer\.|\.receipt-)[a-f0-9-]{36}\.tmp$/;
+
+/** An unfamiliar journal may describe a separate writer. Never infer its
+ * state from the RPC receipt or follow it to a path outside the election. */
+function generationFiles(dir: string): string[] | undefined {
+	if (!fs.lstatSync(dir).isDirectory()) return undefined;
+	const files: string[] = [];
+	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+		const { name } = entry;
+		if (!entry.isFile() || (!LEASE_FILES.has(name) && !WRITER_RECEIPT.test(name) && !PRIVATE_WRITE.test(name))) {
+			return undefined;
+		}
+		files.push(name);
+	}
+	return files;
 }
 
-/** Called only after proving the election owner and its RPC writer cannot write. */
-function pendingPreflight(slot: string, priorBoot: boolean): PendingWriter | undefined {
-	const dir = dirname(slot);
-	const roots = preflightRoots(dirname(dirname(dir)));
-	let entries: string[];
-	try { entries = fs.readdirSync(dir); }
-	catch { return { preflight: true, writerReceiptRetry: true }; }
-	for (const name of entries) {
-		const match = PREFLIGHT_JOURNAL.exec(name);
-		if (!match) continue;
-		const file = join(dir, name);
-		let record: PreflightRecord | null | undefined;
-		try {
-			const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-			if (!stat?.isFile() || stat.size > 8192) return { preflight: true };
-			record = readRecord<PreflightRecord>(file);
-		}
-		catch (error) {
-			return { preflight: true, ...(error instanceof SyntaxError ? {} : { writerReceiptRetry: true }) };
-		}
-		if (record?.state === "stopped") continue;
-		if (!record || !["starting", "spawned", "drained"].includes(record.state) || record.tree?.token !== match[1] ||
-			!["posix-supervisor", "windows-job"].includes(record.tree.kind) || !Array.isArray(record.assets) ||
-			record.assets.length > 2 || !record.assets.every(isStoredPreflightAsset)) return { preflight: true };
-		const { tree } = record;
-		const pending = { preflight: true as const, writerKind: tree.kind,
-			writerPid: isProcessIdentity(record) ? record.pid : undefined };
-		if (!priorBoot && record.state !== "drained") {
-			const receipt = preflightReceipt(file, tree);
-			const recovery = tree.kind === "windows-job" ? recoverWindowsProcessTree(tree.token, receipt) :
-				process.platform === "linux" || process.platform === "darwin"
-					? recoverPosixProcessTree(receipt, record.state === "starting") : "blocked";
-			if (recovery !== "confirmed") return { ...pending,
-				...((recovery === "draining" || recovery === "retryable") && { writerReceiptRetry: true as const }) };
-		}
-		try {
-			for (const asset of record.assets) recoverPreflightAsset(asset, roots);
-		} catch {
-			return { ...pending, writerReceiptRetry: true };
-		}
-	}
+function unverifiedGeneration(slot: string): PendingWriter | undefined {
+	try { return generationFiles(dirname(slot)) ? undefined : {}; }
+	catch { return { writerReceiptRetry: true }; }
 }
 
 function publishRecord(target: string, record: Owner | Writer | number, durable = false): void {
@@ -305,7 +239,6 @@ export class InstanceLease {
 	private readonly owner: Owner;
 	private readonly witnessRoot?: WitnessRootIdentity;
 	private writerTree?: WriterTree;
-	private readonly preparing = new Set<string>();
 
 	constructor(slot: string, owner: Owner, witnessRoot?: WitnessRootIdentity) {
 		this.slot = slot;
@@ -349,7 +282,6 @@ export class InstanceLease {
 
 	release(): void {
 		this.assertHeld();
-		if (this.preparing.size) throw new Error("Cannot release a lease with unfinished installer preflights.");
 		mark(`${this.slot}.released`);
 	}
 
@@ -369,55 +301,6 @@ export class InstanceLease {
 			pid: process.pid, host: MIGRATED_LEASE_HOST, token: randomUUID(), migrationTarget: target,
 		}, true);
 		confirmMigrationFence(dirname(rolling), target);
-	}
-
-	/** An installer gets its own durable gate and never edits the RPC journal. */
-	preparePreflight(tree: WriterTree, assets: readonly OwnedPreflightDirectory[]): PreflightJournal {
-		this.assertHeld();
-		if (!PREFLIGHT_JOURNAL.test(`owner.json.preflight-${tree.token}.json`) || this.preparing.has(tree.token) || assets.length > 2) {
-			throw new Error("Invalid installer preflight registration.");
-		}
-		const roots = preflightRoots(dirname(dirname(dirname(this.slot))));
-		const entries = new Map(assets.map(asset => [asset, storePreflightAsset(asset, roots)]));
-		const file = `${this.slot}.preflight-${tree.token}.json`;
-		const receipt = preflightReceipt(file, tree);
-		let state: PreflightRecord | undefined;
-		const publish = (next: PreflightRecord) => {
-			this.assertHeld();
-			publishDurable(file, JSON.stringify(next));
-			state = next;
-		};
-		this.preparing.add(tree.token);
-		return {
-			receipt,
-			// The caller can still close this handle if the first barrier fails
-			// after publication. No supervisor has been launched in that case.
-			start: () => {
-				if (state) throw new Error("Installer preflight already registered.");
-				publish({ state: "starting", tree, assets: [...entries.values()] });
-			},
-			spawned: (pid) => {
-				if (state?.state !== "starting" || !isProcessIdentity({ pid })) throw new Error("Invalid preflight supervisor identity.");
-				publish({ state: "spawned", tree, assets: state.assets, pid });
-			},
-			drained: (remaining) => {
-				const evidence = remaining.map(asset => entries.get(asset));
-				const previous = state?.state === "stopped" ? undefined : state?.assets;
-				if (state?.state === "stopped" || evidence.some(asset => !asset || (previous && !previous.includes(asset)))) {
-					throw new Error("Cannot add relinquished installer cleanup evidence.");
-				}
-				publish({ state: "drained", tree, assets: evidence as StoredPreflightAsset[] });
-			},
-			finish: () => {
-				if (state?.state === "stopped") return;
-				if (state?.state !== "drained") throw new Error("Cannot close an installer preflight before drain.");
-				publish({ state: "stopped" });
-				this.preparing.delete(tree.token);
-				for (const suffix of tree.kind === "posix-supervisor" ? [""] : [".armed", ".drained"]) {
-					try { fs.unlinkSync(`${receipt}${suffix}`); } catch { /* Inert after the stopped record. */ }
-				}
-			},
-		};
 	}
 
 	prepareWriter(tree?: WriterTree): string | undefined {
@@ -477,7 +360,6 @@ export interface ForeignOwner {
 	writerKind?: "windows-job" | "posix-supervisor";
 	/** Recheck transient receipt I/O or an armed POSIX gate still missing its drain proof. */
 	writerReceiptRetry?: true;
-	preflight?: true;
 	/** Only a sealed legacy election can name the migration destination. */
 	migrationTarget?: string;
 }
@@ -510,6 +392,15 @@ function readFloor(file: string): number {
 	return floor;
 }
 
+/** The floor retires an election, not arbitrary files in its directory.
+ * A late arrival must prevent rmdir rather than be swept up recursively. */
+function pruneGeneration(dir: string): void {
+	const files = generationFiles(dir);
+	if (!files) return;
+	for (const name of files) fs.unlinkSync(join(dir, name));
+	fs.rmdirSync(dir);
+}
+
 function compactGenerations(dir: string, floorFile: string, generation: number): void {
 	// Only the validated, unreleased winner can advance the floor. Publish it before
 	// pruning so a contender delayed at rename can never acquire a recycled path.
@@ -518,7 +409,7 @@ function compactGenerations(dir: string, floorFile: string, generation: number):
 		const staleClaim = /^\.claim-(0|[1-9]\d*)-/.exec(entry);
 		const old = GENERATION.test(entry) ? Number(entry) : Number(staleClaim?.[1]);
 		if (old < generation) {
-			try { fs.rmSync(join(dir, entry), { recursive: true, force: true }); } catch { /* Retry at the next compaction. */ }
+			try { pruneGeneration(join(dir, entry)); } catch { /* Retry at the next compaction. */ }
 		}
 	}
 }
@@ -627,10 +518,10 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 					return { foreignOwner: { pid, host, unconfirmedReap: true, ...writer } };
 				}
 			}
-			const installer = pendingPreflight(previous.slot, boot === "prior-boot");
-			if (installer) {
+			const unknown = unverifiedGeneration(previous.slot);
+			if (unknown) {
 				if (readFloor(floorFile) !== floor) continue;
-				return { foreignOwner: { pid, host, unconfirmedReap: true, ...installer } };
+				return { foreignOwner: { pid, host, unconfirmedReap: true, ...unknown } };
 			}
 		}
 
@@ -654,7 +545,7 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 		if (readFloor(floorFile) > generation) {
 			// Publication in a pruned slot is inert. All occupants below the floor
 			// are stale, so even a concurrent cleanup or republication is harmless.
-			try { fs.rmSync(generationDir, { recursive: true, force: true }); } catch { /* Retry at compaction. */ }
+			try { pruneGeneration(generationDir); } catch { /* Retry at compaction. */ }
 			continue;
 		}
 		if (sealLegacy) return { foreignOwner: { pid: candidate.pid, host } };

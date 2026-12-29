@@ -1,75 +1,88 @@
-/** Disk maintenance for the three reserved filenames. Discovery never writes. */
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { getLocale, type Locale } from "../../shared/i18n/index.ts";
-import { agentsDir, subagentRoot } from "../storage/paths.ts";
-import { defaultPresetHeader, isLegacyPresetHeader, PRESET_FILES, presetBody, type PresetFile } from "./presets.ts";
-import { isOutputSchema } from "./output-schema.ts";
+import { rolesDir } from "../storage/paths.ts";
+import {
+	DEFAULT_STALL_TIMEOUT_SECONDS, ROLE_DEFAULTS, ROLE_NAMES, THINKING_LEVELS,
+	defaultPreset, type RoleName,
+} from "./presets.ts";
 
 const statOptions = { bigint: true, throwIfNoEntry: false } as const;
 
-/** lstat includes dangling links. Only a missing entry counts as absent, not an I/O error. */
+/** Do not follow a redirected settings directory, including a junction to another cache. */
+function settingsDirectory(): string {
+	const dir = rolesDir();
+	if (!fs.lstatSync(dir, statOptions)) fs.mkdirSync(dir, { recursive: true });
+	if (!fs.lstatSync(dir).isDirectory()) throw new Error(`Not a role settings directory: ${dir}`);
+	return dir;
+}
+
+/** Count even dangling links as occupied names when deciding whether to ask. */
 export function hasPresetFiles(): boolean {
-	const dir = agentsDir();
-	return PRESET_FILES.some(file => fs.lstatSync(path.join(dir, file), statOptions) !== undefined);
+	const dir = settingsDirectory();
+	return ROLE_NAMES.some(name => fs.lstatSync(path.join(dir, `${name}.md`), statOptions) !== undefined);
 }
 
-/**
- * Deleting even the entire agents directory must not opt back into initialization.
- * Claim the one-time migration exclusively, before touching any role: simultaneous
- * loaders must not both decide to recreate files or upgrade a user's header.
- * A manual reset also establishes this state if it runs before the first seed.
- */
-function claimInitialization(): boolean {
-	const marker = path.join(subagentRoot(), ".presets-initialized");
-	if (fs.lstatSync(marker, statOptions)?.isFile()) return false;
-	try {
-		fs.writeFileSync(marker, "", { flag: "wx" });
-		return true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "EEXIST" && fs.lstatSync(marker, statOptions)?.isFile()) return false;
-		throw error;
+function createPreset(target: string, name: RoleName): void {
+	fs.writeFileSync(target, defaultPreset(name), { flag: "wx", mode: 0o600 });
+}
+
+/** A second loader may win the exclusive create. Read its settings rather than overwriting them. */
+function ensurePreset(name: RoleName): string {
+	const target = path.join(settingsDirectory(), `${name}.md`);
+	if (!fs.lstatSync(target, statOptions)) {
+		try { createPreset(target, name); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+	return target;
+}
+
+export function seedPresets(): void {
+	for (const name of ROLE_NAMES) {
+		try { ensurePreset(name); }
+		catch { /* An unavailable settings file never disables a built-in role. */ }
 	}
 }
 
-function factoryPreset(file: PresetFile, locale: Locale): Buffer {
-	return Buffer.from(`${defaultPresetHeader(file, locale)}\n${presetBody(file, locale, true)}\n`);
+interface RoleSettings {
+	model?: string;
+	thinking: string;
+	stallTimeoutSeconds: number;
 }
 
-function hasStructuredOutput(header: string): boolean {
+export function readRoleSettings(name: RoleName): RoleSettings {
+	const settings: RoleSettings = {
+		thinking: ROLE_DEFAULTS[name].thinking,
+		stallTimeoutSeconds: DEFAULT_STALL_TIMEOUT_SECONDS,
+	};
 	try {
-		const { frontmatter } = parseFrontmatter<{ output?: unknown }>(header);
-		return isOutputSchema(frontmatter.output);
+		const target = ensurePreset(name);
+		const current = fs.lstatSync(target, statOptions);
+		if (!current?.isFile()) return settings;
+
+		const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+		const fd = fs.openSync(target, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+		let text: string;
+		try {
+			if (!samePresetFile(current, fs.fstatSync(fd, { bigint: true }))) return settings;
+			text = fs.readFileSync(fd, "utf8");
+		} finally { fs.closeSync(fd); }
+
+		// Select fields explicitly. Neither unknown keys nor the Markdown body are executable policy.
+		const { frontmatter } = parseFrontmatter<Record<string, unknown>>(text);
+		const { model, thinking, stall_timeout_seconds: seconds } = frontmatter;
+		if (typeof model === "string" && model.trim()) settings.model = model.trim();
+		if (typeof thinking === "string" && THINKING_LEVELS.has(thinking)) settings.thinking = thinking;
+		if (typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 0) {
+			settings.stallTimeoutSeconds = seconds;
+		}
 	} catch {
-		// A broken YAML document is not a reason to reset it. Discovery still rejects
-		// the role; the disk prompt must not demand an unavailable submission tool.
-		return false;
+		// Leave malformed or inaccessible files intact for the user to repair.
 	}
-}
-
-function synchronizedPreset(file: PresetFile, locale: Locale, bytes: Buffer, initialize: boolean): Buffer | undefined {
-	// Pi's parser normalizes line endings, strips the BOM and trims the body. Locate
-	// the fences separately in a one-byte-per-character view so we can copy the
-	// exact original prefix, even if the YAML or its UTF-8 encoding is damaged.
-	const view = bytes.toString("latin1");
-	const opening = /^(?:\xEF\xBB\xBF)?---[ \t]*(\r\n|\n|\r)/.exec(view);
-	if (!opening) return undefined;
-	const closing = /^---([^\r\n]*)(\r\n|\n|\r|$)/gm;
-	closing.lastIndex = opening[0].length;
-	const end = closing.exec(view);
-	// Do not scan past an ambiguous fence to a horizontal rule in the body.
-	if (!end || !/^[ \t]*$/.test(end[1])) return undefined;
-
-	const header = bytes.subarray(0, closing.lastIndex);
-	const raw = header.toString("utf8");
-	if (initialize && isLegacyPresetHeader(file, raw)) return factoryPreset(file, locale);
-
-	const newline = end[2] || opening[1];
-	const gap = end[2] ? newline : newline + newline; // A closing fence at EOF has no terminator yet.
-	const body = presetBody(file, locale, hasStructuredOutput(raw)).replaceAll("\n", newline);
-	return Buffer.concat([header, Buffer.from(gap + body + newline)]);
+	return settings;
 }
 
 function samePresetFile(before: fs.BigIntStats, after: fs.BigIntStats | undefined): boolean {
@@ -94,69 +107,26 @@ function replacePreset(target: string, current: fs.BigIntStats, content: Buffer)
 	}
 }
 
-type Operation = "initialize" | "sync" | "create" | "reset";
-
-function updatePreset(dir: string, file: PresetFile, locale: Locale, operation: Operation): boolean {
-	const target = path.join(dir, file);
-	const current = fs.lstatSync(target, statOptions);
-	if (!current) {
-		if (operation !== "sync") fs.writeFileSync(target, factoryPreset(file, locale), { flag: "wx" });
-		return true;
-	}
-	// A file may have appeared since the command checked for an empty directory.
-	// Without confirmation even an apparent factory copy is not ours to replace.
-	if (operation === "create" || !current.isFile()) return false;
-
-	const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-	const fd = fs.openSync(target, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
-	let bytes: Buffer;
-	try {
-		if (!samePresetFile(current, fs.fstatSync(fd, { bigint: true }))) return false;
-		bytes = fs.readFileSync(fd);
-	} finally { fs.closeSync(fd); }
-
-	const next = operation === "reset"
-		? factoryPreset(file, locale)
-		: synchronizedPreset(file, locale, bytes, operation === "initialize");
-	if (!next) return false;
-	if (bytes.equals(next)) return samePresetFile(current, fs.lstatSync(target, statOptions));
-	return replacePreset(target, current, next);
-}
-
-function updatePresets(request: "seed" | "create" | "reset"): string[] {
-	let dir: string;
-	let locale: Locale;
-	let operation: Operation;
-	try {
-		dir = agentsDir();
-		locale = getLocale();
-		fs.mkdirSync(dir, { recursive: true });
-		if (!fs.lstatSync(dir).isDirectory()) return [...PRESET_FILES];
-		const first = claimInitialization();
-		operation = request === "seed" ? (first ? "initialize" : "sync") : request;
-	} catch {
-		// An inaccessible marker is not evidence of a first run.
-		return [...PRESET_FILES];
-	}
-
+/** Only the reset command may replace existing settings, after interactive confirmation. */
+export function resetPresets(overwrite: boolean): string[] {
+	const dir = settingsDirectory();
 	const failed: string[] = [];
-	for (const file of PRESET_FILES) {
+	for (const name of ROLE_NAMES) {
+		const file = `${name}.md`;
+		const target = path.join(dir, file);
 		try {
-			if (updatePreset(dir, file, locale, operation)) continue;
+			const current = fs.lstatSync(target, statOptions);
+			if (!current) {
+				createPreset(target, name);
+				continue;
+			}
+			if (overwrite && current.isFile() && replacePreset(target, current, Buffer.from(defaultPreset(name)))) {
+				continue;
+			}
 		} catch {
-			// Keep failures local: still attempt the other two files.
+			// Report individual failures without skipping the other two roles.
 		}
 		failed.push(file);
 	}
 	return failed;
-}
-
-/** Loading is best-effort. After initialization, missing roles stay deleted. */
-export function seedPresets(): void {
-	updatePresets("seed");
-}
-
-/** The caller must have confirmed replacement before passing overwrite=true. */
-export function resetPresets(overwrite: boolean): string[] {
-	return updatePresets(overwrite ? "reset" : "create");
 }

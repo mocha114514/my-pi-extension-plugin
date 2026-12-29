@@ -274,7 +274,7 @@ test("Pi retires before serving RPC when its local Bash adapter has no executabl
 	const entry = fileURLToPath(resolveModule("@earendil-works/pi-coding-agent/rpc-entry", import.meta.url));
 	const adapter = fileURLToPath(new URL("../../mpep/subagent/macos-bash-extension.ts", import.meta.url));
 	const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
-	const { finalGuard } = await resolveSpawnExtensions([], { cwd: root, projectTrusted: false, instanceDir: root, guard });
+	const { finalGuard } = resolveSpawnExtensions([], { instanceDir: root, guard });
 	const token = "mac:test-binding";
 	const child = spawn(process.execPath, [entry, "--mode", "rpc", "--no-extensions", "--no-session", "--no-approve",
 		"-e", adapter, "--extension", finalGuard], {

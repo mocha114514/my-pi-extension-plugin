@@ -63,6 +63,21 @@ function noticeBus() {
 	};
 }
 
+/** The scheduler assertions below compare logical rows. Keep the real wire
+ * payload intact through message_start, message_end and both context hooks. */
+function summaries(content: string): string {
+	const { events, ...envelope } = JSON.parse(content);
+	assert.deepEqual(envelope, {
+		protocol: "subagent/v1", source: "subagent-extension", kind: "wakeup_batch", origin: "plugin",
+	});
+	assert.ok(Array.isArray(events) && events.length > 0);
+	return events.map(event => {
+		assert.equal(typeof event.eventType, "string");
+		assert.equal(typeof event.summary, "string");
+		return event.summary;
+	}).join("\n");
+}
+
 function noticeRunner(events = noticeBus(), owner?: ExtensionContext) {
 	const sessionManager = owner?.sessionManager ?? { getSessionId: () => "shared-id" } as ExtensionContext["sessionManager"];
 	let idle = true;
@@ -74,7 +89,7 @@ function noticeRunner(events = noticeBus(), owner?: ExtensionContext) {
 		on(type: string, listener: (event: object) => unknown) { listeners.set(type, listener); },
 		sendMessage(message: { content: string; details?: unknown }, options: { triggerTurn: boolean }) {
 			messages.push(message);
-			sent.push({ content: message.content, triggerTurn: options.triggerTurn });
+			sent.push({ content: summaries(message.content), triggerTurn: options.triggerTurn });
 		},
 	};
 	const emit = (type: string, fields = {}) => listeners.get(type)?.({ type, ...fields });
@@ -102,7 +117,7 @@ function noticeRunner(events = noticeBus(), owner?: ExtensionContext) {
 		assistantEnd(stopReason = "stop") { emit("message_end", { message: { role: "assistant", stopReason } }); },
 		context() {
 			const result = emit("context", { messages: [] }) as { messages: Array<{ content: string }> } | undefined;
-			return result?.messages.map(message => message.content) ?? [];
+			return result?.messages.map(message => summaries(message.content)) ?? [];
 		},
 		setIdle: (value: boolean) => { idle = value; },
 		startRequest: (toolCallId = "request") => emit("tool_execution_start", { toolName: "request_compaction", toolCallId }),
@@ -376,7 +391,8 @@ test("a mixed FIFO batch keeps unverified approvals and unrelated rows in order 
 	const first = runner.project("context", history);
 	const final = runner.project("context_with_system", first);
 	const content = ["completion", lines[2], "unrelated", "plain"].join("\n");
-	assert.deepEqual(final, [{ ...history[0], content }]);
+	assert.deepEqual(final, history);
+	assert.equal(summaries((final[0] as { content: string }).content), content);
 	assert.deepEqual(replies, []);
 	runner.assistantEnd();
 

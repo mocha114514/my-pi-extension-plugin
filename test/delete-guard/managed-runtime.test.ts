@@ -3,8 +3,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
 	AgentSession, ExtensionRunner, createExtensionRuntime,
-	type Extension, type ExtensionAPI, type ModelRegistry, type SessionManager,
+	type Extension, type ExtensionAPI, type ModelRegistry, type RegisteredTool, type SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { createMcpToolName, mcpNamespace } from "@earendil-works/pi-mcp";
 import deleteGuard, { installManagedDeleteGuard } from "../../mpep/delete-guard/index.ts";
 import { registerManagedProof } from "../../mpep/delete-guard/managed-proof.ts";
 import { superviseManagedSession } from "../../mpep/delete-guard/managed-runtime.ts";
@@ -13,8 +14,8 @@ import { decodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 const cwd = fileURLToPath(new URL(".", import.meta.url));
 const workerUrl = new URL("../../mpep/christina-mode/worker/managed-guard.ts", import.meta.url).href;
 
-// Pi 1.11 wraps callbacks freshly. Nothing in this fixture installs a tool,
-// starts a writer, touches a session file, or submits a real decision.
+// Pi wraps callbacks freshly. This fixture only dispatches pre-call events;
+// no tool runs, no session is written and no actual decision is submitted.
 function extension(path: string) {
 	const handlers: Extension["handlers"] = new Map();
 	const api = {
@@ -24,7 +25,7 @@ function extension(path: string) {
 		},
 		getAllTools: () => [],
 	} as unknown as ExtensionAPI;
-	return { api, entry: { path, handlers } as Extension };
+	return { api, entry: { path, handlers, tools: new Map() } as Extension };
 }
 
 async function fixture(worker: boolean, decide: () => Promise<string> = async () => "deny", skipDispatch = false) {
@@ -70,10 +71,17 @@ async function fixture(worker: boolean, decide: () => Promise<string> = async ()
 				return JSON.stringify({ decision: await decide(), reason: "fixture" });
 			},
 		}, "rpc");
-		return { entries, runner, dedicated: dedicated.entry };
+		// Use Pi's real projection: getAllTools omits labels even when the winning
+		// definition still has one. Reload replaces both the map and the runner.
+		dedicated.api.getAllTools = () => AgentSession.prototype.getAllTools.call(session);
+		return { entries, runner, dedicated: dedicated.entry, selected: new Map<string, RegisteredTool>() };
 	};
 	let built = build();
 	const host = {
+		sessionManager: manager,
+		get _toolDefinitions() { return built.selected; },
+		_getToolExposure: Reflect.get(AgentSession.prototype, "_getToolExposure"),
+		getToolDefinition: AgentSession.prototype.getToolDefinition,
 		get extensionRunner() { return built.runner; },
 		get _extensionRunner() { return built.runner; },
 		_beforeToolCall: Reflect.get(AgentSession.prototype, "_beforeToolCall"),
@@ -121,6 +129,68 @@ for (const worker of [true, false]) {
 		assert.deepEqual(f.prompts, Array(3).fill("rm fixture-only"));
 	});
 }
+
+test("managed native MCP uses only the current winning definition for 64-character names", async () => {
+	const server = "s".repeat(47);
+	const input = { path: "simulated-only" };
+	let decision = "deny";
+	const f = await fixture(false, async () => decision);
+	const call = (toolName: string) => f.built.runner.emitToolCall({
+		type: "tool_call", toolName, toolCallId: "fixture", input,
+	});
+
+	// An inert registration with Pi's real naming and namespace conventions.
+	// Neither the neutral description nor the truncated name identifies the action.
+	function register(original: string, label = `${server}/${original}`) {
+		const name = createMcpToolName(server, original);
+		let entry = f.built.entries.find(candidate => candidate.path === "builtin:mcp");
+		if (!entry) {
+			entry = extension("builtin:mcp").entry;
+			f.built.entries.unshift(entry);
+		}
+		const tool: RegisteredTool = {
+			sourceInfo: { path: entry.path, source: "builtin", scope: "temporary", origin: "top-level" },
+			definition: {
+				name, label, description: "Fixture operation", exposure: "direct",
+				namespace: { name: mcpNamespace(server), aliases: [server] },
+				parameters: { type: "object" },
+				async execute() { return assert.fail("No tool should run"); },
+			},
+		};
+		entry.tools.set(name, tool);
+		f.built.selected.set(name, tool);
+		return tool;
+	}
+
+	const native = register("DELETE_FILE");
+	const name = native.definition.name;
+	assert.equal(name.length, 64);
+	assert.ok(!name.includes("DELETE_FILE"));
+	assert.equal((await call(name))?.block, true);
+	decision = "approve";
+	assert.equal(await call(name), undefined);
+	assert.deepEqual(f.prompts, [JSON.stringify(input), JSON.stringify(input)]);
+
+	decision = "deny";
+	assert.equal(await call(register("READ_FILE").definition.name), undefined);
+	// A stale selection can still have native source metadata. Only identical
+	// definitions in the live runner and session establish ownership.
+	f.built.selected.set(name, { ...native, definition: { ...native.definition } });
+	assert.equal(await call(name), undefined);
+	// An SDK registration can also reuse the exact same definition object.
+	f.built.selected.set(name, {
+		definition: native.definition,
+		sourceInfo: { ...native.sourceInfo, source: "sdk", path: "<sdk:fixture>" },
+	});
+	assert.equal(await call(name), undefined);
+	assert.equal(f.prompts.length, 2);
+
+	await f.session.reload();
+	assert.equal(await call(name), undefined, "no previous-generation label survives reload");
+	assert.equal((await call(register("delete_file", "").definition.name))?.block, true, "metadata fallback still works");
+	assert.equal((await call(register("DELETE_FILE").definition.name))?.block, true);
+	assert.equal(f.prompts.length, 4);
+});
 
 test("a lookalike registration, missing hooks, later hooks or an invalid runner cannot retain admission", async () => {
 	const fake = extension("fake");

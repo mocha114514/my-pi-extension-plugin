@@ -1,10 +1,12 @@
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionContext, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 
 type Runner = AgentSession["extensionRunner"];
 type Entry = { path: string; handlers: Map<string, unknown[]> };
+export type ResolveMcpLabel = (ctx: ExtensionContext, tool: ToolInfo) => string | undefined;
+
 type Registration = {
-	attach(): void;
+	attach(resolveMcpLabel: ResolveMcpLabel): void;
 	consume(event: object): boolean;
 	owns(registry: ExtensionContext["modelRegistry"]): boolean;
 };
@@ -80,13 +82,32 @@ export class ManagedProof {
 		proofs.pending.delete(this.registry);
 		if (registration) {
 			if (!registration.owns(this.registry)) throw invalid();
-			registration.attach();
+			registration.attach((ctx, tool) => this.mcpLabel(ctx, tool));
 			this.handler = this.entry.handlers.get("tool_call")?.[0];
 			if (typeof this.handler !== "function") throw invalid();
 		}
 		this.dispatch = this.runner.emitToolCall;
 		this.registration = registration;
 		this.bound = true;
+	}
+
+	/**
+	 * Pi omits labels from ToolInfo. Resolve the original server/tool on this
+	 * dispatch only: a refresh can replace a definition without replacing its
+	 * runner, and an SDK override can win over the runner's registration.
+	 */
+	private mcpLabel(ctx: ExtensionContext, tool: ToolInfo): string | undefined {
+		if (tool.sourceInfo?.source !== "builtin" || tool.sourceInfo.path !== "builtin:mcp") return;
+		if (ctx.modelRegistry !== this.registry || ctx.sessionManager !== this.session.sessionManager ||
+			this.session.extensionRunner !== this.runner) return;
+
+		const selected = this.session.getToolDefinition(tool.name);
+		if (!selected || selected !== this.runner.getToolDefinition(tool.name)) return;
+		const { label, namespace } = selected;
+		if (typeof label !== "string") return;
+		const separator = label.indexOf("/");
+		if (separator <= 0 || separator === label.length - 1) return;
+		if (namespace?.aliases?.includes(label.slice(0, separator))) return label;
 	}
 
 	consume(event: object): boolean {

@@ -78,10 +78,14 @@ test("verified legacy exact IDs block suffix fallback; retry imports them only a
 	assert.ok("lease" in live);
 	try {
 		const text: string = (await r.call("subagent_list", {})).content[0].text;
-		assert.match(text, /^  busy \[busy\]$/m);
-		assert.match(text, /legacy storage could not be verified and was not imported/);
-		assert.doesNotMatch(text, /^  unknown\s|legacy busy body|unproven secret/m);
-		await assert.rejects(r.call("subagent_check", { instance: "busy" }), /verified legacy subagent instance "busy" is busy/);
+		const { legacy } = JSON.parse(text).data;
+		assert.deepEqual(legacy.blocked, [{ id: "busy", state: "busy" }]);
+		assert.equal(legacy.unverified, true);
+		assert.doesNotMatch(text, /legacy busy body|unproven secret/);
+		await assert.rejects(r.call("subagent_check", { instance: "busy" }), (error: Error) => {
+			assert.match(JSON.parse(error.message).error.message, /verified legacy subagent instance "busy" is busy/);
+			return true;
+		});
 		const checked = await r.call("subagent_check", { instance: "unknown" });
 		assert.equal(checked.details.instanceId, "agent-unknown");
 		assert.doesNotMatch(checked.content[0].text, /unproven secret/);
@@ -101,9 +105,12 @@ test("a canonical pre-v2 path locates a mixed-case raw ID without authorizing it
 	const old = path.join(legacySessionIdDirectory(identity)!, "agent-task");
 	mailbox(old, "Agent-Task", identity, "unfenced history");
 	mailbox(instanceDir(key, "other-agent-task"), "other-agent-task", identity);
-	await assert.rejects(r.call("subagent_check", { instance: "Agent-Task" }), /"Agent-Task" is unfenced/);
+	await assert.rejects(r.call("subagent_check", { instance: "Agent-Task" }), (error: Error) => {
+		assert.match(JSON.parse(error.message).error.message, /"Agent-Task" is unfenced/);
+		return true;
+	});
 	const text: string = (await r.call("subagent_list", {})).content[0].text;
-	assert.match(text, /^  Agent-Task \[unfenced\]$/m);
+	assert.deepEqual(JSON.parse(text).data.legacy.blocked, [{ id: "Agent-Task", state: "unfenced" }]);
 	assert.doesNotMatch(text, /unfenced history/);
 	assert.equal((await r.call("subagent_check", { instance: "agent-task" })).details.instanceId, "other-agent-task");
 	assert.equal(fs.existsSync(old), true);

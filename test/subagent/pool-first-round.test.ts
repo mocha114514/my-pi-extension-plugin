@@ -130,9 +130,11 @@ test("synchronous exit takes over both in-flight stops without a second handoff"
 test("sweep fixes eligible dispatches before waiting for its first writer to stop", async t => {
 	const { key, track, add } = fixture(t);
 	const pool = track(new InstancePool(key));
-	const first = add(pool, "first", { status: "awaiting_decision" });
+	const first = add(pool, "first", { status: "awaiting_decision", unread: true });
 	const readLater = add(pool, "later", { status: "awaiting_decision", unread: true });
-	const newRun = add(pool, "new-run", { status: "awaiting_decision" });
+	const newRun = add(pool, "new-run", { status: "awaiting_decision", unread: true });
+	pool.markRead(first);
+	pool.markRead(newRun);
 	const stopped = Promise.withResolvers<void>();
 	writer(pool, first, stopped.promise);
 	const sweeping = pool.sweepUndecided();
@@ -262,7 +264,8 @@ test("a failed dispatch with published new metadata never restores the old resul
 	const instance = add(pool, "current", { status: "awaiting_decision", unread: true });
 	const result = path.join(instance.dir, "result.md");
 	fs.writeFileSync(result, "old body");
-	assert.throws(() => commitDispatch(pool, instance, { ...instance.meta, status: "running", unread: false }), /lost commit receipt/);
+	pool.markRead(instance);
+	assert.throws(() => commitDispatch(pool, instance, { ...instance.meta, status: "running" }), /lost commit receipt/);
 	assert.equal(fs.existsSync(result), false);
 	pool.assertOwned(instance);
 	assert.equal(instance.meta.status, "recovered");

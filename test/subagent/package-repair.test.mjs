@@ -1,306 +1,145 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
-import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { resolveToFile } from "../../mpep/subagent/extension-preflight-resolver.mjs";
 import { createJiti } from "jiti";
 
-// The register hook gives native ESM only a default wrapper for TypeScript.
-// Use jiti directly so these imports share the actual exports and module cache.
 const jiti = createJiti(import.meta.url);
-const { isOwnedPreflightAsset } = await jiti.import("../../mpep/subagent/preflight/assets.ts");
-const { FixedPreflightCache } = await jiti.import("../../mpep/subagent/preflight/cache.ts");
-const { preflightRemoteExtension } = await jiti.import("../../mpep/subagent/preflight/run.ts");
-const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/startup/extensions.ts");
+const { discoverAgents } = await jiti.import("../../mpep/subagent/agents/catalog.ts");
+const { hostPackageRoot } = await jiti.import("../../mpep/subagent/startup/pi-sdk-host.ts");
 const { buildSpawn } = await jiti.import("../../mpep/subagent/startup/spawn-policy.ts");
-const { stampStartupDirectory } = await jiti.import("../../mpep/subagent/startup/directory.ts");
-
-function env(t, name, value) {
-	const original = process.env[name];
-	const set = (next) => { if (next === undefined) delete process.env[name]; else process.env[name] = next; };
-	set(value);
-	t.after(() => set(original));
-}
 
 function fixture(t) {
-	const root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), "mpep-package-repair-")));
-	t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
-	const mkdir = (name) => { const dir = join(root, name); fs.mkdirSync(dir, { recursive: true }); return dir; };
-	const cwd = mkdir("target");
-	const agentDir = mkdir("agent");
-	const instanceDir = mkdir("instance");
-	const guard = join(root, "guard.ts");
-	fs.writeFileSync(guard, "export default () => {};");
-	env(t, "PI_CODING_AGENT_DIR", agentDir);
-	env(t, "PI_OFFLINE", undefined);
-	return { root, mkdir, cwd, agentDir, instanceDir, guard, role: "fixture", projectTrusted: false };
-}
-
-function mockNpm({ agentDir, root }) {
-	const log = join(root, "npm.log");
-	const program = join(root, "npm.mjs");
-	fs.writeFileSync(program, `
-import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-const [log, command, spec, ...args] = process.argv.slice(2);
-assert.equal(command, 'install');
-assert.equal(spec, 'fixture-package@1.0.0');
-const prefix = args[args.indexOf('--prefix') + 1];
-const pkg = join(prefix, 'node_modules', 'fixture-package');
-mkdirSync(pkg, { recursive: true });
-writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'fixture-package', version: '1.0.0', pi: { extensions: ['entry.ts'] } }));
-writeFileSync(join(pkg, 'entry.ts'), 'export default () => {};');
-appendFileSync(log, pkg + '\\n');
-`);
-	fs.writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ npmCommand: [process.execPath, program, log] }));
-	return () => fs.readFileSync(log, "utf8").trim().split(/\r?\n/);
-}
-
-const npmSource = "npm:fixture-package@1.0.0";
-const attempts = (dir) => fs.readdirSync(dir).filter(name => name.startsWith(".preflight-"));
-
-test("deduplicated npm is reusable offline only after a private mailbox handoff", { timeout: 25_000 }, async (t) => {
-	const options = fixture(t);
-	const installs = mockNpm(options);
-	const mailbox = { dir: options.instanceDir };
-	const plan = await resolveSpawnExtensions([npmSource, npmSource], { ...options, mailbox, deferHandoff: true });
-	const [name] = attempts(mailbox.dir);
-	assert.deepEqual(plan.paths, [installs()[0], plan.finalGuard]);
-	assert.equal(installs().length, 1);
-	assert.equal(isOwnedPreflightAsset(mailbox, name), false);
-	process.env.PI_OFFLINE = "1";
-	await assert.rejects(preflightRemoteExtension(npmSource, options), /previously completed private npm install/);
-	plan.handoff();
-	assert.equal(isOwnedPreflightAsset(mailbox, name), true);
-	const offline = await preflightRemoteExtension(npmSource, options);
-	assert.equal(offline.startupSource, plan.paths[0]);
-	assert.equal(offline.extensions.length, 1);
-	await assert.rejects(preflightRemoteExtension(npmSource, { ...options, role: "different" }), /previously completed private npm install/);
-	await assert.rejects(preflightRemoteExtension(npmSource, { ...options, instanceDir: options.mkdir("other-instance") }), /in this mailbox/);
-	assert.equal(installs().length, 1);
-	fs.writeFileSync(join(mailbox.dir, name, "completion.json"), "incomplete");
-	assert.throws(offline.assertComplete, /private package changed/);
-});
-
-function agent(options, overrides) {
-	return { name: options.role, description: "fixture", extensions: [], mcp: [], systemPrompt: "", filePath: "fixture", ...overrides };
-}
-
-function instance(options) {
-	return { dir: options.instanceDir, meta: { sessionId: "fixture-session" } };
-}
-
-test("an undelivered startup plan reclaims only its own npm install", { timeout: 30_000 }, async (t) => {
-	const options = fixture(t);
-	const installs = mockNpm(options);
-	const mailbox = instance(options);
-	const context = { cwd: options.cwd, isProjectTrusted: () => false };
-	const config = agent(options, { extensions: [npmSource] });
-	const delivered = await buildSpawn(config, mailbox, options.cwd, context);
-	const [owned] = attempts(mailbox.dir);
-	assert.equal(isOwnedPreflightAsset(mailbox, owned), true);
-	fs.mkdirSync(join(mailbox.dir, "prompt.md"));
-	await assert.rejects(buildSpawn({ ...config, systemPrompt: "fixture prompt" }, mailbox, options.cwd, context), /startup prompt/);
-	const [first, abandoned] = installs();
-	assert.ok(delivered.args.includes(first));
-	assert.ok(fs.existsSync(first));
-	assert.equal(fs.existsSync(abandoned), false);
-	assert.deepEqual(attempts(mailbox.dir), [owned]);
-	process.env.PI_OFFLINE = "1";
-	assert.equal((await preflightRemoteExtension(npmSource, options)).startupSource, first);
-});
-
-test("a failure while sealing an undelivered npm plan still reclaims the private install", { timeout: 20_000 }, async (t) => {
-	const options = fixture(t);
-	const installs = mockNpm(options);
-	const native = createRequire(import.meta.url)("node:fs");
-	const link = native.linkSync;
-	const mock = t.mock.method(native, "linkSync", (source, target) => {
-		link(source, target);
-		if (basename(target) === "completion.json" && basename(dirname(target)).startsWith(".preflight-")) {
-			throw new Error("Fixture completion barrier failed");
-		}
+	const root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), "mpep-bundled-launch-")));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	const argv = process.argv;
+	// Identify a Pi CLI parent without actually launching it. An SDK host cannot attest CLI options.
+	process.argv = [process.execPath, join(hostPackageRoot(), "dist", "bundle", "cli.js")];
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	t.after(() => {
+		process.argv = argv;
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 	});
-	syncBuiltinESMExports();
-	try {
-		await assert.rejects(resolveSpawnExtensions([npmSource], options), /Fixture completion barrier failed/);
-		assert.equal(installs().length, 1);
-		assert.deepEqual(attempts(options.instanceDir), []);
-	} finally {
-		mock.mock.restore();
-		syncBuiltinESMExports();
-	}
-});
-
-test("Pi 1.8 validates tool selectors before startup and preserves structured delivery", async (t) => {
-	const options = fixture(t);
-	mockNpm(options);
-	const mailbox = instance(options);
-	const context = { cwd: options.cwd, isProjectTrusted: () => false };
-	const structured = { output: { summary: "string" }, extensions: [npmSource] };
-	await assert.rejects(buildSpawn(agent(options, { ...structured, tools: ["read", "-submit_result"] }), mailbox, options.cwd, context),
-		/must use either a plain allowlist or only \+name\/-name modifiers/);
-	assert.equal(fs.existsSync(join(options.root, "npm.log")), false);
-	assert.deepEqual(fs.readdirSync(mailbox.dir), []);
-	const modifiers = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["-submit_result", "-bash"] }),
-		mailbox, options.cwd, context);
-	assert.equal(modifiers.args[modifiers.args.indexOf("--tools") + 1], "-submit_result,-bash,+submit_result,+request_compaction");
-	const plan = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["read", "mcp_*"], excludeTools: ["submit_result", "bash*"] }),
-		mailbox, options.cwd, context);
-	assert.equal(plan.args[plan.args.indexOf("--tools") + 1], "read,mcp_*,submit_result,request_compaction");
-	assert.equal(plan.args[plan.args.indexOf("--exclude-tools") + 1], "bash*");
-	await assert.rejects(buildSpawn(agent(options, { ...structured, extensions: [], excludeTools: ["submit_*"] }),
-		mailbox, options.cwd, context), /conflicts with required structured-output tool/);
-});
-
-test("scout loads hosted tools once without granting local attach_video or changing its model", async (t) => {
-	const options = fixture(t);
-	const role = agent(options, {
-		name: "scout",
-		model: "custom/scout-model",
-		tools: ["read", "grep", "find", "ls"],
-		excludeTools: ["attach_video", "bash*"],
-	});
-	const { args } = await buildSpawn(role, instance(options), options.cwd, {
-		cwd: options.cwd, isProjectTrusted: () => false, model: { provider: "custom", id: "parent" },
-	});
-	const hosted = join("responses-openai-hosted-tools", "index.ts");
-	assert.equal(args.filter((arg, i) => args[i - 1] === "--extension" && arg.endsWith(hosted)).length, 1);
-	assert.equal(args[args.indexOf("--model") + 1], role.model);
-	assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls,request_compaction");
-	assert.equal(args[args.indexOf("--exclude-tools") + 1], "attach_video,bash*");
-});
-
-test("role-builtins are kept verbatim and MCP still uses the role-filtered path", async (t) => {
-	const options = fixture(t);
-	const plan = await buildSpawn(agent(options, {
-		extensions: ["builtin:llama.cpp", "builtin:tool-search", "builtin:llama.cpp", "builtin:mcp"],
-	}), instance(options), options.cwd, { cwd: options.cwd, isProjectTrusted: () => false });
-	const extensions = plan.args.flatMap((arg, index) => arg === "--extension" ? [plan.args[index + 1]] : []);
-	assert.deepEqual(extensions.filter(source => source.startsWith("builtin:")), [
-		"builtin:llama.cpp", "builtin:tool-search", "builtin:mcp",
-	]);
-	assert.equal(extensions.at(-1), plan.env.MPEP_DELETE_GUARD_CHILD);
-	assert.ok(plan.args.includes("--no-mcp"));
-	assert.equal(plan.env.MPEP_SUBAGENT_MCP_SERVERS, "[]");
-	assert.doesNotThrow(plan.assertCwd);
-});
-
-test("concurrent fixed Git repairs pick one valid winner without overwriting the earlier checkout", (t) => {
-	const options = fixture(t);
-	const head = "b".repeat(40);
-	const scope = { cwd: options.cwd, role: options.role, projectTrusted: false, source: `https://example.invalid/team/pkg.git@${head}`, ref: head, host: "fixture" };
-	const start = () => {
-		const cache = new FixedPreflightCache(options.agentDir, scope);
-		const owned = cache.start();
-		const pkg = join(owned.path, "checkout");
-		fs.mkdirSync(join(pkg, ".git"), { recursive: true });
-		fs.writeFileSync(join(pkg, ".git", "HEAD"), head + "\n");
-		return { cache, pkg, publish: () => cache.publish(owned, pkg, head, true) };
+	const roles = discoverAgents();
+	const context = {
+		cwd: root,
+		model: { provider: "fixture", id: "parent" },
+		isProjectTrusted: () => false,
 	};
-	const original = start();
-	original.publish();
-	const slot = dirname(original.cache.attempt);
-	fs.writeFileSync(join(slot, "completion.json"), "interrupted");
-	assert.equal(original.cache.find(), undefined);
-	const first = start();
-	const second = start();
-	const native = createRequire(import.meta.url)("node:fs");
-	const link = native.linkSync;
-	let secondResult;
-	const mock = t.mock.method(native, "linkSync", (source, target) => {
-		if (source === join(first.cache.attempt, "completion.json")) secondResult = second.publish();
-		return link(source, target);
+	const instance = { dir: join(root, "instance"), meta: { sessionId: "fixture-session" } };
+	fs.mkdirSync(instance.dir);
+	const role = name => roles.find(entry => entry.name === name);
+	return { role, instance, context, root };
+}
+
+function extensions(args) {
+	return args.flatMap((arg, i) => arg === "--extension" ? [args[i + 1]] : []);
+}
+
+function checkFixedEntries(plan, expectedAsk) {
+	const { args, env } = plan;
+	const entries = extensions(args);
+	assert.equal(entries.at(-1), env.MPEP_DELETE_GUARD_CHILD);
+	assert.equal(entries.length, new Set(entries).size);
+	assert.ok(args.includes("--no-extensions"));
+	for (const plugin of ["compact-forewarn", "responses-ws", "responses-openai-hosted-tools", "drop-useless-reasoning-item-before-compact"]) {
+		assert.ok(entries.some(entry => entry.endsWith(join(plugin, "index.ts"))), plugin);
+	}
+	assert.equal(entries.some(entry => entry.endsWith(join("ask", "index.ts"))), expectedAsk);
+	assert.equal(Boolean(env.MPEP_ASK_CHANNEL), expectedAsk);
+	assert.doesNotThrow(plan.assertCwd);
+}
+
+for (const parentCanReply of [false, true]) {
+	test(`scout is read-only and can report independently of Ask (parentCanReply=${parentCanReply})`, async t => {
+		const { role, instance, context, root } = fixture(t);
+		const scout = { ...role("scout"), model: "custom/scout" };
+		const forbidden = t.mock.fn(() => []);
+		const plan = await buildSpawn(scout, instance, root, context, undefined, undefined, undefined, parentCanReply, {
+			getCommands: forbidden,
+			getAllTools: forbidden,
+		});
+		assert.equal(forbidden.mock.callCount(), 0, "Scout must not inspect the parent's MCP capabilities");
+		checkFixedEntries(plan, parentCanReply);
+		const { args } = plan;
+		assert.equal(plan.model, "custom/scout");
+		assert.equal(args[args.indexOf("--model") + 1], plan.model);
+		assert.ok(args.includes("--no-mcp"));
+		assert.ok(!extensions(args).some(entry => entry.startsWith("builtin:")));
+		for (const plugin of ["list", "tips"]) {
+			assert.ok(!extensions(args).some(entry => entry.endsWith(join(plugin, "index.ts"))));
+		}
+		const tools = ["read", "grep", "find", "ls", "request_compaction", "subagent_report"];
+		if (parentCanReply) tools.push("ask");
+		assert.deepEqual(args[args.indexOf("--tools") + 1].split(",").sort(), tools.sort());
 	});
-	syncBuiltinESMExports();
-	try {
-		const firstResult = first.publish();
-		assert.equal(secondResult?.startupSource, second.pkg);
-		assert.equal(firstResult.startupSource, second.pkg);
-		assert.equal(original.cache.find()?.startupSource, second.pkg);
-		firstResult.assertComplete();
-		assert.ok(fs.existsSync(original.pkg));
-		assert.deepEqual(fs.readdirSync(slot).filter(name => /^completion(?:\.\d+)?\.json$/.test(name)).sort(),
-			["completion.1.json", "completion.json"]);
-	} finally {
-		mock.mock.restore();
-		syncBuiltinESMExports();
-	}
+}
+
+for (const name of ["reviewer", "worker"]) {
+	test(`${name} keeps default tools and forwards the parent MCP plan before the guard`, async t => {
+		const { role, instance, context, root } = fixture(t);
+		const parentPi = {
+			getCommands: () => [{
+				name: "mcp", source: "extension", sourceInfo: { source: "builtin", path: "builtin:mcp" },
+			}],
+			getAllTools: () => [
+				{ name: "codemode", sourceInfo: { source: "builtin", path: "builtin:codemode" } },
+				{ name: "tool_search", sourceInfo: { source: "builtin", path: "builtin:tool-search" } },
+			],
+		};
+		const agent = role(name);
+		const plan = await buildSpawn(agent, instance, root, context, undefined, undefined, undefined, true, parentPi);
+		checkFixedEntries(plan, true);
+		const { args } = plan;
+		assert.equal(plan.model, "fixture/parent");
+		assert.equal(args[args.indexOf("--thinking") + 1], name === "reviewer" ? "high" : "medium");
+		assert.ok(!args.includes("--tools") && !args.includes("--exclude-tools"));
+		const entries = extensions(args);
+		for (const plugin of ["list", "tips"]) {
+			assert.ok(entries.some(entry => entry.endsWith(join(plugin, "index.ts"))));
+		}
+		assert.deepEqual(entries.filter(entry => entry.startsWith("builtin:")).sort(), [
+			"builtin:codemode", "builtin:mcp", "builtin:tool-search",
+		]);
+		assert.ok(!args.includes("--no-mcp"));
+		const prompt = args[args.indexOf("--append-system-prompt") + 1];
+		assert.ok(!args.includes("--system-prompt"));
+		assert.equal(fs.readFileSync(prompt, "utf8"), agent.systemPrompt);
+		assert.deepEqual(fs.readdirSync(instance.dir).sort(), [basename(plan.env.MPEP_DELETE_GUARD_CHILD), "prompt.md"].sort());
+	});
+}
+
+test("a restricted parent forwards its tool limits and disables MCP exactly once", async t => {
+	const { role, instance, context, root } = fixture(t);
+	process.argv.push("--no-mcp", "--exclude-tools", "bash");
+	const plan = await buildSpawn(role("worker"), instance, root, context);
+	const { args } = plan;
+	assert.equal(args.filter(arg => arg === "--no-mcp").length, 1);
+	assert.equal(args[args.indexOf("--exclude-tools") + 1], "bash");
+	assert.ok(!extensions(args).some(entry => entry.startsWith("builtin:")));
 });
 
-test("a hex tag stays symbolic even when its target starts with the same hex", async (t) => {
-	const options = fixture(t);
-	const head = "a".repeat(40);
-	const ref = head.slice(0, 8);
-	const checkout = options.mkdir("checkout");
-	const reply = join(options.root, "result.json");
-	class Manager {
-		parseSource() { return { type: "git", ref }; }
-		getGitInstallPath() { throw new Error("Expected the private checkout override"); }
-		async resolveExtensionSources() {
-			fs.mkdirSync(this.getGitInstallPath({}, "temporary"));
-			return { extensions: [], skills: [], prompts: [], themes: [] };
-		}
-		async runCommandCapture(_command, [action]) {
-			return action === "for-each-ref" ? `refs/tags/${ref}\n` : `${head}\n`;
-		}
+test("launch revalidates inherited trust and the managed prompt before spawning", async t => {
+	const { role, instance, context, root } = fixture(t);
+	let trusted = true;
+	context.isProjectTrusted = () => trusted;
+	const plan = await buildSpawn(role("scout"), instance, root, context);
+	if (plan.args.includes("--approve")) {
+		trusted = false;
+		assert.throws(plan.assertCwd, /trust changed/);
+		trusted = true;
 	}
-	const Settings = { create: () => ({ getNpmCommand: () => undefined }), inMemory: () => ({}) };
-	const original = process.cwd();
-	try {
-		assert.equal(await resolveToFile({ DefaultPackageManager: Manager, SettingsManager: Settings }, {
-			...options, checkout, reply, source: `https://example.invalid/team/pkg.git@${ref}`,
-			cwdIdentity: stampStartupDirectory(fs.statSync(options.cwd, { bigint: true })),
-		}), 1);
-	} finally { process.chdir(original); }
-	assert.match(JSON.parse(fs.readFileSync(reply, "utf8")).error, /named ref, not a fixed commit/);
+	fs.appendFileSync(join(instance.dir, "prompt.md"), "Unexpected change");
+	assert.throws(plan.assertCwd, /startup prompt changed/);
 });
 
-test("interrupted floating Git cannot reuse a shared partial checkout on retry", { timeout: 35_000 }, async (t) => {
-	const options = fixture(t);
-	const source = "https://example.invalid/team/pkg.git";
-	const manager = new DefaultPackageManager({ cwd: options.cwd, agentDir: options.agentDir, settingsManager: SettingsManager.inMemory() });
-	const shared = manager.getGitInstallPath(manager.parseSource(source), "temporary");
-	fs.mkdirSync(shared, { recursive: true });
-	fs.writeFileSync(join(shared, "unrelated.txt"), "existing shared cache");
-	const bin = options.mkdir("bin");
-	const log = join(options.root, "git.log");
-	const program = join(options.root, "git.mjs");
-	fs.writeFileSync(program, `
-import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-const [log, action, url, checkout] = process.argv.slice(2);
-assert.equal(action, 'clone');
-const interrupted = !existsSync(log);
-const extensions = join(checkout, 'extensions');
-mkdirSync(extensions, { recursive: true });
-appendFileSync(log, checkout + '\\n');
-if (interrupted) setInterval(() => {}, 1000);
-else writeFileSync(join(extensions, 'entry.ts'), 'export default () => {};');
-`);
-	const command = `"${process.execPath}" "${program}" "${log}"`;
-	if (process.platform === "win32") fs.writeFileSync(join(bin, "git.cmd"), `@${command} %*\r\n`);
-	else fs.writeFileSync(join(bin, "git"), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
-	env(t, "PATH", [bin, process.env.PATH].join(delimiter));
-	const controller = new AbortController();
-	const stopped = assert.rejects(preflightRemoteExtension(source, { ...options, signal: controller.signal }), { name: "AbortError" });
-	try {
-		const deadline = performance.now() + 9_000;
-		while (!fs.existsSync(log) && performance.now() < deadline) await delay(20);
-		assert.ok(fs.existsSync(log), "the isolated clone should create its partial fixture");
-	} finally { controller.abort(); await stopped; }
-	assert.deepEqual(attempts(options.instanceDir), []);
-	const result = await preflightRemoteExtension(source, options);
-	const [partial, completed] = fs.readFileSync(log, "utf8").trim().split(/\r?\n/);
-	assert.equal(result.startupSource, completed);
-	assert.notEqual(completed, partial);
-	assert.ok(basename(dirname(completed)).startsWith(".preflight-"));
-	assert.equal(fs.existsSync(partial), false);
-	assert.deepEqual(fs.readdirSync(shared), ["unrelated.txt"]);
+test("a cancelled dispatch or an unknown role cannot create launch artifacts", async t => {
+	const { role, instance, context, root } = fixture(t);
+	const cancelled = AbortSignal.abort(new Error("Retired dispatch"));
+	await assert.rejects(buildSpawn(role("worker"), instance, root, context, undefined, undefined, cancelled), /Retired dispatch/);
+	await assert.rejects(buildSpawn({ ...role("worker"), name: "external" }, instance, root, context), /Unknown subagent role/);
+	assert.deepEqual(fs.readdirSync(instance.dir), []);
 });

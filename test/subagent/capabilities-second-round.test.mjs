@@ -24,16 +24,15 @@ const {
 } = await jiti.import("../../mpep/subagent/extension-guard.ts");
 const { resolveSpawnExtensions } = await jiti.import("../../mpep/subagent/startup/extensions.ts");
 const { managedBash } = await jiti.import("../../mpep/subagent/macos-bash-extension.ts");
-const { MCP_DIAGNOSTICS, MCP_SERVERS_ENV } = await jiti.import("../../mpep/subagent/mcp/policy.ts");
+const { buildInheritedMcpPlan } = await jiti.import("../../mpep/subagent/mcp/inherit.ts");
 
 const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
 const adapter = fileURLToPath(new URL("../../mpep/subagent/macos-bash-extension.ts", import.meta.url));
-const bridge = fileURLToPath(new URL("../../mpep/subagent/child-mcp.ts", import.meta.url));
 const require = createRequire(import.meta.url);
 
 async function rpcChild(t, fixture, {
-	mac = false, withAdapter = mac, missingHelper = false, noOpGuard = false, tools, persistent = false, mcp = false,
+	mac = false, withAdapter = mac, missingHelper = false, noOpGuard = false, tools, persistent = false, mcp,
 } = {}) {
 	const cwd = fs.mkdtempSync(join(tmpdir(), "mpep-capability-test-"));
 	const role = join(cwd, "role.ts");
@@ -42,10 +41,14 @@ async function rpcChild(t, fixture, {
 	if (mac) fs.writeFileSync(join(cwd, "settings.json"), JSON.stringify({ shellPath: process.execPath }));
 	if (noOpGuard) fs.writeFileSync(guardFile, "export function installManagedDeleteGuard() {}");
 	fs.writeFileSync(role, fixture);
-	if (mcp) fs.writeFileSync(join(cwd, "mcp.json"), "malformed-config-fixture-secret");
-	const plan = await resolveSpawnExtensions([role, ...(mcp ? [bridge] : [])], { cwd, projectTrusted: false, instanceDir: cwd, guard: guardFile });
+	// Exercise Pi's native registration and lifecycle, never an actual transport.
+	if (mcp) fs.writeFileSync(join(cwd, "mcp.json"), JSON.stringify({ mcpServers: {} }));
+	const plan = await resolveSpawnExtensions([role, ...(mcp?.extensions ?? [])], {
+		cwd, projectTrusted: false, instanceDir: cwd, guard: guardFile,
+	});
 	const token = `${mac ? "mac" : "guard"}:test-capability-binding`;
 	const args = ["--mode", "rpc", "--no-approve", "--no-extensions"];
+	if (mcp) args.push("--offline", ...mcp.args);
 	if (persistent) {
 		const file = join(cwd, "same-session.jsonl");
 		fs.writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "same-id-fixture", timestamp: new Date().toISOString(), cwd }) + "\n");
@@ -61,7 +64,6 @@ async function rpcChild(t, fixture, {
 		env: {
 			...process.env, PI_CODING_AGENT_DIR: cwd, PI_PACKAGE_DIR: piRoot, MPEP_DELETE_GUARD_CHILD: plan.finalGuard,
 			[CHILD_CAPABILITY_ENV]: token,
-			[MCP_SERVERS_ENV]: mcp ? '["selected"]' : "[]",
 			...(mac && {
 				MPEP_POSIX_BASH_ADAPTER_TOKEN: token,
 				MPEP_POSIX_GROUP_EXECUTABLE: missingHelper ? join(cwd, "missing-group-helper") : process.execPath,
@@ -144,6 +146,14 @@ proto._buildRuntime = function (...args) {
   return build.apply(this, args);
 };
 export default pi => {
+  if (mode === 'move-mcp') {
+    // Simulate an extension moving a tool_call hook past the verified entry during reload.
+    pi.on('session_start', () => {
+      const entries = session.extensionRunner.extensions;
+      const index = entries.findIndex(entry => entry.path === 'builtin:mcp');
+      if (index !== -1) entries.push(...entries.splice(index, 1));
+    });
+  }
   if (mode === 'role') {
     pi.on('session_start', () => {
       pi.registerTool({ name: 'bash', label: 'Role Bash', description: 'Fixture tool', parameters: { type: 'object' },
@@ -159,6 +169,8 @@ export default pi => {
       sameExecute: before.execute === session.getToolDefinition('bash')?.execute,
       active: pi.getActiveTools(), previousActive: before.active, source: bash?.sourceInfo.source,
       userHooks: session.extensionRunner.extensions.flatMap(ext => ext.handlers.get('user_bash') ?? []).length,
+      toolCallOrder: session.extensionRunner.extensions.filter(ext => ext.handlers.get('tool_call')?.length).map(ext => ext.path),
+      mcpSource: pi.getCommands().find(command => command.name === 'mcp')?.sourceInfo.path,
     }));
   } });
 };`;
@@ -316,37 +328,41 @@ test("Pi 1.8: a reload that now needs an unavailable helper retires instead of r
 	assert.deepEqual(child.notices().at(-1), { generation: 2, phase: "loading" });
 });
 
-test("Pi 1.8: the filtered MCP bridge is validated each generation and diagnostics reach the parent", {
+test("native MCP runs before the managed guard on startup and reload; a later hook revokes readiness", {
 	timeout: 20_000,
-}, async (t) => {
-	const child = await rpcChild(t, `
-import { DefaultResourceLoader } from '@earendil-works/pi-coding-agent';
-let omit = false;
-const read = DefaultResourceLoader.prototype.getExtensions;
-DefaultResourceLoader.prototype.getExtensions = function () {
-  const result = read.call(this);
-  return omit ? { ...result, extensions: result.extensions.filter(ext => ext.path !== ${JSON.stringify(bridge)}) } : result;
-};
-export default pi => {
-  pi.registerCommand('fixture-reload', { description: '', handler: (args, ctx) => {
-    omit = args === 'omit';
-    return ctx.reload();
-  } });
-};`, { mcp: true });
-	const client = new RpcSubprocess(process.cwd(), [], { [MCP_SERVERS_ENV]: '["selected"]' });
+}, async t => {
+	const mcp = buildInheritedMcpPlan({
+		getCommands: () => [{ name: "mcp", source: "extension", sourceInfo: { source: "builtin", path: "builtin:mcp" } }],
+		getAllTools: () => [],
+	}, ["-ne", "-e", "builtin:mcp"]);
+	const child = await rpcChild(t, fixture("local"), { mcp });
+	const client = new RpcSubprocess(process.cwd(), []);
 	child.attachClient(client);
 	await child.rpc("get_state");
-	assert.deepEqual(child.notices().at(-1), { generation: 1, phase: "ready", guard: "registered", bash: null, mcp: "filtered" });
-	assert.deepEqual(client.mcpDiagnostics(), [MCP_DIAGNOSTICS.config, MCP_DIAGNOSTICS.unavailable]);
-	assert.doesNotMatch(JSON.stringify(child.rows), /malformed-config-fixture-secret/);
-	await child.rpc("prompt", { message: "/fixture-reload" });
-	await child.waitFor(() => child.notices().find((notice) => notice.generation === 2 && notice.phase === "ready"));
-	assert.equal(child.notices().at(-1).mcp, "filtered");
-	assert.equal(client.mcpDiagnostics().length, 2, "reload must not repeat known diagnostics");
-	child.send("prompt", { message: "/fixture-reload omit" });
+
+	for (const generation of [1, 2]) {
+		if (generation === 2) await child.rpc("prompt", { message: "/fixture-reload" });
+		await child.waitFor(() => child.notices().find(row => row.generation === generation && row.phase === "ready"));
+		assert.deepEqual(child.notices().slice(-2), [
+			{ generation, phase: "loading" },
+			{ generation, phase: "ready", guard: "registered", bash: null },
+		]);
+		assert.deepEqual(client.childCapabilities, { guard: "registered", bash: null });
+
+		const offset = child.rows.length;
+		await child.rpc("prompt", { message: "/fixture-inspect" });
+		const row = await child.waitFor(() => child.rows.slice(offset).find(value => value.message?.startsWith?.("fixture:")));
+		const info = JSON.parse(row.message.slice("fixture:".length));
+		assert.equal(info.mcpSource, "builtin:mcp");
+		assert.deepEqual(info.toolCallOrder, ["builtin:mcp", child.finalGuard]);
+	}
+
+	fs.writeFileSync(child.role, fixture("move-mcp"));
+	child.send("prompt", { message: "/fixture-reload" });
 	assert.equal((await child.closed)[0], 1, child.stderr());
-	assert.match(child.stderr(), /filtered MCP bridge/);
+	assert.match(child.stderr(), /final managed delete-guard entry, owner or handler order/);
 	assert.deepEqual(child.notices().at(-1), { generation: 3, phase: "loading" });
+	assert.equal(client.childCapabilities, undefined);
 });
 
 test("RPC readiness is required at startup and invalidated until the next generation is verified", async t => {

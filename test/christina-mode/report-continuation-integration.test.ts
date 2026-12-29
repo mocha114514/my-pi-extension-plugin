@@ -2,15 +2,46 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { join } from "node:path";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
-import { integration, until } from "./helpers/continuation-integration.ts";
+import type { Message } from "@earendil-works/pi-ai";
+import { askReplyPrompt, type AskCard } from "../../mpep/shared/ask.ts";
+import { child, integration, until } from "./helpers/continuation-integration.ts";
 
-const child = (name: string) => ({ name: "subagent", args: { agent: "memory", task: name, name } });
+const instanceId = (name: string) => "worker-" + name;
 
-// Tool results also contain instance names and the check tool's name. Only
-// the completion notice proves this row reached the actual provider input.
+function batchDeliveries(text: string, name: string): number {
+	let batch;
+	try { batch = JSON.parse(text); }
+	catch { return 0; } // Ordinary instructions need not be JSON.
+	if (batch?.protocol !== "subagent/v1" || batch.kind !== "wakeup_batch") return 0;
+	assert.equal(batch.source, "subagent-extension");
+	assert.equal(batch.origin, "plugin");
+	assert.ok(Array.isArray(batch.events));
+	const instance = instanceId(name);
+	let count = 0;
+	for (const event of batch.events) {
+		if (event.eventType !== "completion" || event.instance !== instance) continue;
+		assert.equal(event.agent, "worker");
+		assert.match(event.runRef, /^run_[A-Za-z0-9_-]+$/);
+		const check = JSON.stringify({ instance, runRef: event.runRef });
+		assert.ok(event.summary.startsWith(`Subagent "${instance}" (agent: worker) has completed. Call subagent_check(${check})`));
+		count++;
+	}
+	return count;
+}
+
+// Pi projects custom notices into user text blocks. Only inspect those blocks
+// at the provider boundary, never an assistant call, tool receipt or details.
+function userTexts(request: string) {
+	const messages = JSON.parse(request) as Message[];
+	return messages.flatMap(message => {
+		if (message.role !== "user") return [];
+		if (typeof message.content === "string") return [message.content];
+		return message.content.flatMap(block => block.type === "text" ? [block.text] : []);
+	});
+}
+
 function deliveries(request: string, name: string) {
-	const prefix = JSON.stringify('Subagent "memory-' + name + '" (agent: memory) has completed. Call subagent_check(');
-	return request.split(prefix.slice(1, -1)).length - 1;
+	return userTexts(request).reduce((count, text) => count + batchDeliveries(text, name), 0);
 }
 
 type Host = Awaited<ReturnType<typeof integration>>;
@@ -30,11 +61,29 @@ function continuation(bundle: boolean, run: (t: TestContext, host: Host) => Prom
 for (const bundle of [true, false]) {
 	continuation(bundle, async (t, h) => {
 		function mailbox(name: string) {
-			const suffix = join("memory-" + name, "meta.json");
+			const suffix = join(instanceId(name), "meta.json");
 			for (const [path, file] of h.files) {
 				if (path.endsWith(suffix)) return JSON.parse(file.bytes.toString()) as { unread?: boolean };
 			}
 		}
+
+		async function checkChild(name: string, runRef?: string) {
+			const instance = instanceId(name);
+			const result = await h.tool(h.peer, "subagent_check", runRef ? { instance, runRef } : { instance });
+			const [block] = result.content;
+			assert.equal(block.type, "text");
+			const { data, ...envelope } = JSON.parse(block.text);
+			assert.deepEqual(envelope, {
+				protocol: "subagent/v1", source: "subagent-extension", kind: "tool_result",
+				origin: "plugin", tool: "subagent_check", ok: true,
+			});
+			assert.equal(data.instance, instance);
+			assert.equal(data.preview, !runRef);
+			assert.equal(data.unread, !runRef);
+			if (runRef) assert.equal(data.runRef, runRef);
+			assert.deepEqual(data.report, { origin: "subagent", text: "private child output" });
+		}
+
 		const counts = () => [h.calls.length, h.registered(), h.unread().length, h.reports().length, h.frontCalls.length];
 		async function received(total: number) {
 			await until(() => h.reports().length >= total, "report " + total);
@@ -201,7 +250,7 @@ for (const bundle of [true, false]) {
 			assert.deepEqual(h.errors, []);
 			await h.peer.waitForIdle();
 			await h.front.waitForIdle();
-			const last = h.results.at(-1) as { card: { questionId: string } };
+			const last = h.results.at(-1) as { card: AskCard };
 			assert.ok(last.card.questionId);
 			assert.equal(h.reports().length, at + 1);
 			assert.equal(h.unread().length, at + 1);
@@ -210,7 +259,8 @@ for (const bundle of [true, false]) {
 			await h.tool(h.front, "ask_reply", { questionId: last.card.questionId, answer: "exact reply" });
 			await received(at + 2);
 			assert.equal(h.calls.length, calls + 3);
-			assert.ok(h.calls.at(-1)?.includes("exact reply"));
+			const answer = askReplyPrompt("Christina", last.card, "exact reply").message;
+			assert.equal(userTexts(h.calls.at(-1)!).filter(text => text === answer).length, 1);
 			assert.equal(h.registered(), at + 2);
 			assert.deepEqual(h.outputs().slice(at), ["question first", "answered R2"]);
 		});
@@ -263,8 +313,7 @@ for (const bundle of [true, false]) {
 			assert.equal(h.calls.length, calls + 1);
 			assert.equal(h.registered(), reg + 2);
 			assert.equal(h.controls.up, up);
-			const preview = await h.tool(h.peer, "subagent_check", { instance: "memory-old" });
-			assert.ok(JSON.stringify(preview.content).includes("private child output"));
+			await checkChild("old");
 			assert.ok(mailbox("old")?.unread);
 		});
 
@@ -376,7 +425,7 @@ for (const bundle of [true, false]) {
 		});
 
 		function replaceLease(name: string) {
-			const suffix = join("memory-" + name, ".rolling", "0", "owner.json");
+			const suffix = join(instanceId(name), ".rolling", "0", "owner.json");
 			const owners = [...h.files].filter(([name]) => name.endsWith(suffix));
 			assert.equal(owners.length, 1);
 			const owner = owners[0][1];
@@ -415,8 +464,7 @@ for (const bundle of [true, false]) {
 			try {
 				h.children.get("read")!.finish();
 				await until(() => h.controls.up === up + 1, "held read");
-				const result = await h.tool(h.peer, "subagent_check", { instance: "memory-read", runRef });
-				assert.ok(JSON.stringify(result.content).includes("private child output"));
+				await checkChild("read", runRef);
 				assert.equal(mailbox("read")?.unread, false);
 			} finally { await h.attach(); }
 			await tick();
@@ -456,7 +504,7 @@ for (const bundle of [true, false]) {
 			const release = Promise.withResolvers<void>();
 			let preparing: string | undefined;
 			h.state.beforeCustom = content => {
-				preparing = JSON.stringify(content);
+				preparing = content;
 				return release.promise;
 			};
 			let old: string;
@@ -470,7 +518,7 @@ for (const bundle of [true, false]) {
 					} finally { await h.attach(); }
 				} else h.children.get(initial[0])!.finish();
 				await until(() => !!preparing, "custom preparation");
-				for (const name of initial) assert.equal(deliveries(preparing!, name), 1);
+				for (const name of initial) assert.equal(batchDeliveries(preparing!, name), 1);
 				const issued = h.registeredIds().filter(id => !previous.has(id));
 				assert.equal(issued.length, 1);
 				old = issued[0];
@@ -490,11 +538,11 @@ for (const bundle of [true, false]) {
 		}
 
 		async function readResult(name: string) {
-			const instance = "memory-" + name;
+			const instance = instanceId(name);
 			const items = h.results as { instanceId?: string; runRef?: string }[];
 			const runRef = items.find(item => item?.instanceId === instance)?.runRef;
 			assert.ok(runRef);
-			await h.tool(h.peer, "subagent_check", { instance, runRef });
+			await checkChild(name, runRef);
 			assert.equal(mailbox(name)?.unread, false);
 		}
 

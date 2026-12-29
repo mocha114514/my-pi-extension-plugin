@@ -7,7 +7,7 @@ import { DELETE_GUARD_CHILD_ENV, type DeleteApprovalRequest } from "../shared/de
 import { reportAttention } from "../shared/human-attention.ts";
 import { t } from "../shared/i18n/index.ts";
 import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
-import { provideManagedGuard } from "./managed-proof.ts";
+import { provideManagedGuard, type ResolveMcpLabel } from "./managed-proof.ts";
 import { detectDeletion } from "./detection.ts";
 import { HumanApprovalLifetime } from "./human-lifetime.ts";
 import { describeRequest, visible } from "./review.ts";
@@ -31,17 +31,20 @@ const SLOT = Symbol.for("mpep.delete-guard.runners.v1");
 const shared = globalThis as typeof globalThis & { [SLOT]?: RunnerGuards };
 const installations: RunnerGuards = shared[SLOT] ??= new WeakMap();
 
-/** Shared across extensions in the same process to recover original MCP tool labels after 64-char truncation. */
-const MCP_LABELS_SLOT = Symbol.for("mpep.mcpToolLabels.v1");
 const blocked = (reason: string) => ({ block: true as const, reason });
 const doNotBypass = "Do not automatically retry, disguise the command, or delegate it to a subagent to bypass approval.";
 
-function detectToolDeletion(pi: ExtensionAPI, toolName: string, input: unknown, cwd: string) {
-	const labels = (globalThis as unknown as Record<symbol, Map<string, string> | undefined>)[MCP_LABELS_SLOT];
-	const recordedLabel = labels?.get(toolName);
+function detectToolDeletion(
+	pi: ExtensionAPI,
+	toolName: string,
+	input: unknown,
+	ctx: ExtensionContext,
+	resolveMcpLabel?: ResolveMcpLabel,
+) {
 	const info = pi.getAllTools().find((candidate) => candidate.name === toolName);
+	const label = info && resolveMcpLabel?.(ctx, info);
 	return {
-		intent: detectDeletion(toolName, input, cwd, recordedLabel ? [recordedLabel] : [], info),
+		intent: detectDeletion(toolName, input, ctx.cwd, label ? [label] : [], info),
 		info,
 	};
 }
@@ -200,7 +203,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 	// Receipt for this exact dispatch object, never a remembered decision
 	// or permission for another invocation with the same provider call ID.
 	const observed = new WeakSet<object>();
-	const attach = () => pi.on("tool_call", async (event, ctx) => {
+	const attach = (resolveMcpLabel?: ResolveMcpLabel) => pi.on("tool_call", async (event, ctx) => {
 		try {
 			const guard = bind(ctx);
 			// Only a duplicate can defer to another handler. A retired runner
@@ -210,7 +213,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string, ma
 			// A non-deleting tool can own nested deletion requests. Record its
 			// validated input before the detector skips it, never the cloned prompt.
 			const branch = child ? undefined : guard?.human?.claim(event, ctx.signal);
-			const { intent, info } = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
+			const { intent, info } = detectToolDeletion(pi, event.toolName, event.input, ctx, resolveMcpLabel);
 			if (!intent) {
 				if (managed && guard) observed.add(event);
 				return;

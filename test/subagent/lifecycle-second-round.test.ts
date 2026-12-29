@@ -5,12 +5,11 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { RpcSessionMismatchError, RpcSubprocess, RpcTransportError } from "../../mpep/subagent/rpc/client.ts";
-import { UnconfirmedPreflightStop } from "../../mpep/subagent/preflight/run.ts";
 import extension from "../../mpep/subagent/index.ts";
 import { stampStartupDirectory } from "../../mpep/subagent/startup/directory.ts";
-import { agentsDir, mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
+import { mainSessionKey } from "../../mpep/subagent/storage/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import {
 	enqueueRetiredPool, hasProjectedRecoveryReminder, markRecoveryReminderProjected,
@@ -54,164 +53,104 @@ function sandbox(t: TestContext) {
 			call: (name: string, args: object) => tools.get(name)!.execute("call", args, undefined, undefined, context),
 		};
 	}
-	const open = (id?: ReturnType<typeof randomUUID>) => {
-		const result = runner(id);
-		fs.writeFileSync(path.join(agentsDir(), "plain.md"), "---\nname: plain\ndescription: local test\n---\nTest.");
-		return result;
-	};
-	return { root, open };
+	return { root, open: runner };
 }
 
-/** Inject only the resolver failure: the pool, lease, startup and drop are real. */
-function installerFault(t: TestContext, retryStop: () => Promise<void>) {
-	const entered = Promise.withResolvers<void>();
-	const fail = Promise.withResolvers<void>();
-	const failure = new UnconfirmedPreflightStop([], "installer stop unconfirmed", retryStop);
-	const resolveSources = DefaultPackageManager.prototype.resolveExtensionSources;
-	const resolve = t.mock.method(DefaultPackageManager.prototype, "resolveExtensionSources", async function (
-		this: DefaultPackageManager, ...args: Parameters<typeof resolveSources>
-	) {
-		if (resolve.mock.callCount() === 1) {
-			entered.resolve();
-			await fail.promise;
-			throw failure;
-		}
-		return resolveSources.apply(this, args);
-	});
-	return { entered: entered.promise, fail: fail.resolve, resolve };
-}
+const dispatch = { agent: "worker", name: "test", task: "task" };
+const drop = { instance: "worker-test", decision: "drop" };
 
-const dispatch = { agent: "plain", name: "test", task: "task" };
-const drop = { instance: "plain-test", decision: "drop" };
-
-test("failed concurrent drop clears the startup flag and retains the exact installer for retry and drop", async t => {
-	const { root, open } = sandbox(t);
-	const runner = open();
-	await runner.start();
-	const scratch = path.join(root, "installer-scratch");
-	fs.writeFileSync(scratch, "cleanup belongs to the original installer");
-	const draining = Promise.withResolvers<void>();
-	const drained = Promise.withResolvers<void>();
-	let attempts = 0;
-	const installer = installerFault(t, async () => {
-		if (++attempts === 1) throw new Error("original installer still busy");
-		draining.resolve();
-		await drained.promise;
-		fs.unlinkSync(scratch);
-	});
+/** Stop at the real RPC startup boundary. A late success must not undo an
+ * admitted cancellation, revive an old session, or publish a prompt. */
+function suspendedStartup(t: TestContext) {
+	const entered = Promise.withResolvers<AbortSignal>();
+	const finish = Promise.withResolvers<void>();
 	const add = t.mock.method(InstancePool.prototype, "add");
-	const starting = runner.call("subagent", dispatch);
-	const rejected = assert.rejects(starting, /installer stop unconfirmed/);
-	const [instance] = add.mock.calls[0]!.arguments;
-	try {
-		await Promise.race([installer.entered, starting]);
-		const deleting = runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
-		const notDeleted = assert.rejects(deleting, /installer stop unconfirmed/);
-		installer.fail();
-		await Promise.all([rejected, notDeleted]);
-		assert.equal(instance.starting, false);
-		assert.ok(fs.existsSync(instance.dir));
-
-		const resolvedBeforeRetry = installer.resolve.mock.callCount();
-		const runRef = await queryRunRef(runner, drop.instance);
-		await assert.rejects(runner.call("subagent", { ...dispatch, runRef }), /original installer still busy/);
-		assert.equal(installer.resolve.mock.callCount(), resolvedBeforeRetry, "retry must not authorize another installer");
-		assert.equal(add.mock.callCount(), 1);
-		const retryDrop = runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
-		await Promise.race([draining.promise, retryDrop]);
-		assert.ok(fs.existsSync(instance.dir));
-		assert.ok(fs.existsSync(scratch));
-		drained.resolve();
-		await retryDrop;
-		assert.equal(attempts, 2);
-		assert.ok(!fs.existsSync(scratch));
-		assert.ok(!fs.existsSync(instance.dir));
-	} finally { installer.fail(); drained.resolve(); }
-});
-
-test("a same-name retry waits for cleanup before proving its reservation is fresh", async t => {
-	const { open } = sandbox(t);
-	const runner = open();
-	await runner.start();
-	let checkout: string;
-	const entered = Promise.withResolvers<void>();
-	const drain = Promise.withResolvers<void>();
-	const installer = installerFault(t, async () => {
-		entered.resolve();
-		await drain.promise;
-		fs.rmdirSync(checkout);
-	});
-	const add = t.mock.method(InstancePool.prototype, "add");
-	const start = t.mock.method(RpcSubprocess.prototype, "start", async function (this: RpcSubprocess) {
-		assert.ok(!fs.existsSync(checkout));
+	const prompt = t.mock.method(RpcSubprocess.prototype, "prompt", async () => ({ disposition: "handled" }));
+	const start = t.mock.method(RpcSubprocess.prototype, "start", async function (this: RpcSubprocess, signal: AbortSignal) {
+		entered.resolve(signal);
+		await finish.promise;
 		this.alive = true;
 	});
-	t.mock.method(RpcSubprocess.prototype, "prompt", async () => ({ disposition: "handled" }));
-	const starting = runner.call("subagent", dispatch);
-	const rejected = assert.rejects(starting, /installer stop unconfirmed/);
+	return { start, prompt, add, entered: entered.promise, finish: finish.resolve };
+}
+
+test("a concurrent drop waits for the cancelled startup and its RPC stop", async t => {
+	const runner = sandbox(t).open();
+	await runner.start();
+	const startup = suspendedStartup(t);
+	const stop = t.mock.method(RpcSubprocess.prototype, "stopAndConfirm");
+	const pending = runner.call("subagent", dispatch);
+	const rejected = assert.rejects(pending, /superseded|dropped during startup/);
+	const signal = await Promise.race([startup.entered, pending]);
+	const [instance] = startup.add.mock.calls[0].arguments;
+	const runRef = await queryRunRef(runner, drop.instance);
+	const dropping = runner.call("subagent_decide", { ...drop, runRef });
 	try {
-		await Promise.race([installer.entered, starting]);
-		checkout = path.join(add.mock.calls[0]!.arguments[0].dir, `.preflight-${randomUUID()}`);
-		fs.mkdirSync(checkout);
-		installer.fail();
-		await rejected;
-		const retry = runner.call("subagent", { ...dispatch, runRef: await queryRunRef(runner, drop.instance) });
-		await Promise.race([entered.promise, retry]);
-		assert.equal(start.mock.callCount(), 0);
-		drain.resolve();
-		await retry;
-		assert.equal(add.mock.callCount(), 1);
-		assert.equal(start.mock.callCount(), 1);
-		await runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
-		await add.mock.calls[0]!.arguments[0].runPromise;
-	} finally { installer.fail(); drain.resolve(); }
+		assert.ok(signal.aborted);
+		assert.equal(instance.starting, true);
+		assert.equal(stop.mock.callCount(), 0);
+		assert.ok(fs.existsSync(instance.dir));
+	} finally { startup.finish(); }
+	await Promise.all([rejected, dropping]);
+	assert.equal(instance.starting, false);
+	assert.equal(startup.prompt.mock.callCount(), 0);
+	assert.equal(stop.mock.callCount(), 1);
+	assert.ok(!fs.existsSync(instance.dir));
 });
 
-test("a session switch fences startup until its installer is handed to the retired pool", async t => {
-	const { root, open } = sandbox(t);
-	const id = randomUUID();
-	const original = open(id);
-	await original.start();
-	const add = t.mock.method(InstancePool.prototype, "add");
-	const reap = t.mock.method(InstancePool.prototype, "reapInBackground");
-	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const scratch = path.join(root, "unconfirmed-scratch");
-	fs.writeFileSync(scratch, "pending");
-	let attempts = 0;
-	const installer = installerFault(t, async () => {
-		if (++attempts === 1) throw new Error("cleanup must retry after reload");
-		fs.unlinkSync(scratch);
-	});
-	const dispatching = original.call("subagent", dispatch);
-	const rejected = assert.rejects(dispatching, /installer stop unconfirmed/);
+test("unconfirmed startup cleanup fences the name until the original writer is stopped", async t => {
+	const runner = sandbox(t).open();
+	await runner.start();
+	const startup = suspendedStartup(t);
+	const stop = t.mock.method(RpcSubprocess.prototype, "stopAndConfirm");
+	stop.mock.mockImplementationOnce(async () => { throw new Error("writer stop unconfirmed"); });
+	const pending = runner.call("subagent", dispatch);
+	const rejected = assert.rejects(pending, /writer stop unconfirmed/);
+	await Promise.race([startup.entered, pending]);
+	const [original] = startup.add.mock.calls[0].arguments;
+	const runRef = await queryRunRef(runner, drop.instance);
+	const abort = runner.call("subagent_abort", { instance: drop.instance, runRef });
+	startup.finish();
+	await Promise.all([rejected, assert.rejects(abort, /writer stop unconfirmed/)]);
+	assert.equal(original.starting, false);
+	assert.equal(original.client?.alive, true);
+	await assert.rejects(runner.call("subagent", dispatch), /already exists/);
+	assert.equal(startup.start.mock.callCount(), 1);
+	assert.equal(startup.prompt.mock.callCount(), 0);
+	assert.ok(fs.existsSync(original.dir));
+
+	await runner.call("subagent_decide", { ...drop, runRef: await queryRunRef(runner, drop.instance) });
+	assert.equal(stop.mock.callCount(), 2);
+	assert.ok(!fs.existsSync(original.dir));
+	const next = await runner.call("subagent", dispatch);
+	const [replacement] = startup.add.mock.calls.at(-1)!.arguments;
+	assert.notEqual(replacement.meta.sessionId, original.meta.sessionId);
+	assert.equal(startup.start.mock.callCount(), 2);
+	assert.equal(startup.prompt.mock.callCount(), 1);
+	await runner.call("subagent_decide", { ...drop, runRef: next.details.runRef });
+	await replacement.runPromise;
+});
+
+test("a session switch revokes the original startup even if the child reports late readiness", async t => {
+	const runner = sandbox(t).open();
+	await runner.start();
+	const startup = suspendedStartup(t);
+	const publish = t.mock.method(InstancePool.prototype, "finishDelivery");
+	const pending = runner.call("subagent", dispatch);
+	const rejected = assert.rejects(pending, /not writable|cancelled/i);
+	const signal = await Promise.race([startup.entered, pending]);
+	const [original] = startup.add.mock.calls[0].arguments;
+	const retired = startup.add.mock.calls[0].this as InstancePool;
 	try {
-		await Promise.race([installer.entered, dispatching]);
-		await original.switchSession();
-		const next = open(id);
-		await next.start();
-		const [instance] = add.mock.calls[0]!.arguments;
-		const tick = async (ms: number) => {
-			t.mock.timers.tick(ms);
-			return await reap.mock.calls.at(-1)!.result;
-		};
-		assert.equal(await tick(0), false);
-		assert.equal(attempts, 0);
-		await assert.rejects(next.call("subagent_decide", drop), /read-only: the lease belongs to/);
-
-		installer.fail();
-		await rejected;
-		assert.equal(await tick(5_000), false);
-		assert.equal(attempts, 1);
-		assert.ok(fs.existsSync(scratch));
-		assert.ok(fs.existsSync(instance.dir));
-		await assert.rejects(next.call("subagent_decide", drop), /read-only: the lease belongs to/);
-
-		assert.equal(await tick(5_000), true);
-		assert.equal(attempts, 2);
-		assert.ok(!fs.existsSync(scratch));
-		await next.call("subagent_decide", { ...drop, runRef: await queryRunRef(next, drop.instance) });
-		assert.ok(!fs.existsSync(instance.dir));
-	} finally { installer.fail(); }
+		await runner.switchSession();
+		assert.ok(signal.aborted);
+	} finally { startup.finish(); }
+	await rejected;
+	assert.equal(original.meta.dispatchId, undefined);
+	assert.equal(startup.prompt.mock.callCount(), 0);
+	assert.equal(publish.mock.callCount(), 0);
+	assert.deepEqual((await runner.call("subagent_list", {})).details.instances, []);
+	assert.equal(await retired.reapInBackground(), true);
 });
 
 /** Exercise the real tool and lease with a resident whose only I/O is mocked. */
@@ -223,7 +162,7 @@ async function residentFixture(t: TestContext) {
 	const pool = recover.mock.calls[0]!.this as InstancePool;
 	const sessionId = randomUUID();
 	const instance: Instance = {
-		meta: { id: drop.instance, agent: "plain", task: "original", cwd: root, sessionId,
+		meta: { id: drop.instance, agent: "worker", task: "original", cwd: root, sessionId,
 			dispatchId: randomUUID(), status: "running", runStartedAt: 2, createdAt: 1, updatedAt: 2 },
 		dir: pool.directoryFor(drop.instance), displayItems: [], usage: emptyUsage(), finalOutput: "",
 	};
@@ -250,7 +189,7 @@ test("a warm probe cannot authorize a replacement cwd or consume the keep receip
 	assert.ok(startupDirectory);
 	const sessionId = randomUUID();
 	const instance: Instance = {
-		meta: { id: drop.instance, agent: "plain", cwd, startupDirectory, sessionId, dispatchId: randomUUID(),
+		meta: { id: drop.instance, agent: "worker", cwd, startupDirectory, sessionId, dispatchId: randomUUID(),
 			task: "previous", status: "kept", unread: false, createdAt: 1, updatedAt: 2 },
 		dir: pool.directoryFor(drop.instance), displayItems: [], usage: emptyUsage(), finalOutput: "previous result",
 	};
@@ -371,7 +310,7 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 	await runner.start();
 	const pool = recover.mock.calls[0]!.this as InstancePool;
 	const instance: Instance = {
-		meta: { id: drop.instance, agent: "plain", task: "prior task", cwd: root, sessionId: randomUUID(),
+		meta: { id: drop.instance, agent: "worker", task: "prior task", cwd: root, sessionId: randomUUID(),
 			status: "recovered", createdAt: 1, updatedAt: 1 },
 		dir: pool.directoryFor(drop.instance), displayItems: [], usage: emptyUsage(), finalOutput: "",
 	};
@@ -411,9 +350,10 @@ test("transient warm probe keeps the writer; a proven mismatch forces a confirme
 
 	mismatch = true;
 	continuation.runRef = await queryRunRef(runner, drop.instance);
-	await assert.rejects(runner.call("subagent", continuation), (error: AggregateError) => {
-		assert.ok(error.errors[0] instanceof RpcSessionMismatchError);
-		return /stop unconfirmed/.test(error.message);
+	await assert.rejects(runner.call("subagent", continuation), (error: Error) => {
+		assert.ok(error.cause instanceof AggregateError);
+		assert.ok(error.cause.errors[0] instanceof RpcSessionMismatchError);
+		return /stop unconfirmed/.test(JSON.parse(error.message).error.message);
 	});
 	assert.equal(start.mock.callCount(), 0);
 	assert.equal(prompt.mock.callCount(), 0);
@@ -436,7 +376,7 @@ test("recovery reminders survive omitted length attempts and recheck each mailbo
 	const { root, runner } = reloadSandbox(t);
 	const mailbox = (id: string): Instance => ({
 		meta: {
-			id, agent: "plain", sessionId: randomUUID(), dispatchId: randomUUID(), task: "fixture",
+			id, agent: "worker", sessionId: randomUUID(), dispatchId: randomUUID(), task: "fixture",
 			status: "recovered", unread: true, createdAt: 1, updatedAt: 2,
 		},
 		dir: root, displayItems: [], finalOutput: "", usage: emptyUsage(),
@@ -509,7 +449,7 @@ test("reload keeps the same queue, in-flight reaper and projection until the rel
 	await original.emit("session_start");
 	const session = mainSessionKey(undefined, root, original.id);
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const meta = { id: "instance", agent: "plain", task: "", sessionId: randomUUID(),
+	const meta = { id: "instance", agent: "worker", task: "", sessionId: randomUUID(),
 		status: "recovered" as const, createdAt: 1, updatedAt: 1 };
 	const slot = Symbol.for("mpep.subagent.retirement-queue.v2");
 	const host = globalThis as typeof globalThis & { [slot]?: object };

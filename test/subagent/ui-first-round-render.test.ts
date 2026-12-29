@@ -10,8 +10,9 @@ import {
 	type Component, type OverlayOptions, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
+import { toolContent, withToolErrors } from "../../mpep/subagent/tools/protocol.ts";
 import {
-	aggregateUsage, extractFinalText, renderSubagentResult, terminalStopError, terminalStopReason,
+	aggregateUsage, extractFinalText, renderControlResult, renderSubagentResult, terminalStopError, terminalStopReason,
 	type SubagentRenderDetails,
 } from "../../mpep/subagent/ui/render.ts";
 
@@ -57,6 +58,42 @@ test("foreign expanded results keep the exact notice and all original text block
 	assert.match(expanded, /foreign, read-only/);
 	assert.ok(expanded.includes(`${raw}\nAdditional original block.`));
 	assert.equal(expanded.split(output).length, 2); // No duplicate finalOutput.
+});
+
+test("a protocol check renders the report once, without exposing its outer JSON", () => {
+	const report = "Last streamed paragraph.";
+	const result = {
+		details: { ...details, displayItems: [text(report)], finalOutput: report },
+		content: toolContent("subagent_check", {
+			instance: "child", runRef: "run_1", agent: "worker", status: "awaiting_decision", preview: false,
+			timing: "Started: fixture", report: { origin: "subagent", text: report },
+			lastError: "Diagnostic", guidance: "Continue directly.",
+		}),
+	};
+	for (const expanded of [false, true]) {
+		const view = renderSubagentResult(result, { expanded }, theme).render(180).join("\n");
+		assert.doesNotMatch(view, /subagent\/v1|tool_result|subagent-extension/);
+		assert.equal(view.split(report).length, 2);
+		if (expanded) {
+			assert.match(view, /Started: fixture/);
+			assert.match(view, /runRef=run_1/);
+			assert.match(view, /Diagnostic/);
+			assert.match(view, /Continue directly/);
+		}
+	}
+});
+
+test("control receipts and Pi executor errors render without raw envelopes", async () => {
+	const content = toolContent("subagent_send", { instance: "worker-live", receipt: "queued" });
+	const view = renderControlResult({ content }, { expanded: false }).render(180).join("\n");
+	assert.match(view, /worker-live: supplement queued/);
+	assert.doesNotMatch(view, /tool_result/);
+	await assert.rejects(withToolErrors("subagent", () => { throw new Error("Fixture failed."); }), (error: Error) => {
+		const result = { details: {}, content: [text(error.message)] };
+		const lines = renderSubagentResult(result, { expanded: true }, theme).render(180);
+		assert.equal(lines.join("\n").trim(), "Fixture failed.");
+		return true;
+	});
 });
 
 test("final text belongs to the terminal assistant, never a pre-tool progress message", () => {
