@@ -506,6 +506,11 @@ export class ChristinaWorkerManager {
 		client.onRadiusPayg = () => {
 			if (this.client === client && !this.disposed) this.hooks.onRadiusPayg?.();
 		};
+		client.onWorkerSupplement = (sessionId, message) => {
+			if (this.generation !== expectedGen || !this.backgroundRpcAllowed(client) || client.hasExited() ||
+				sessionId !== this.meta.sessionId || !this.dirLock.verifyCurrentOwnership().ok) return false;
+			return this.hooks.onSupplement?.(message) === true;
+		};
 		this.relays.bind(client, this.workerId);
 		this.startingClient = client;
 

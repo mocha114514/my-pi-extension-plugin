@@ -187,7 +187,9 @@ test("only the taken object owns a child; R1 can retire before late delivery wit
 	assert.equal(h.dispatch.matchOrigin({ ...origin, taskId: randomUUID() }), undefined);
 	assert.equal(h.dispatch.matchOrigin({ ...origin, instanceId: randomUUID() }), undefined);
 	assert.equal(h.dispatch.matchOrigin({ ...origin, firstReportId: randomUUID() }), undefined);
+	assert.equal(h.port.canAutoReport?.(assignment), true);
 	assert.equal(h.port.verdict(assignment.identity, "settled", "completed"), "terminal");
+	assert.equal(h.port.canAutoReport?.(assignment), false, "a pending seal is not a new take");
 	assert.equal(h.port.current(assignment.identity), true, "final synchronous seal");
 	assert.equal(h.port.current(assignment.identity), false);
 	assert.equal(h.capture(), undefined);
@@ -330,7 +332,7 @@ test("detach is reversible; branch changes on either side and an old binding are
 for (const lost of ["instance", "header", "runner", "archive", "transport", "lease", "epoch", "release", "file"]) {
 	test("origin cannot survive a different " + lost, async t => {
 		const h = await pair(t);
-		h.prepare().take();
+		const assignment = h.prepare().take();
 		const item = h.child();
 		item.complete();
 		const { origin } = item.read()!;
@@ -350,6 +352,7 @@ for (const lost of ["instance", "header", "runner", "archive", "transport", "lea
 			case "release": h.state.releasePending = true; break;
 			case "file": h.meta.sessionFile = "other.jsonl"; break;
 		}
+		if (lost === "instance" || lost === "archive") assert.equal(h.port.canAutoReport?.(assignment), false);
 		if (["instance", "header", "runner", "archive", "transport"].includes(lost)) assert.equal(item.read(), undefined);
 		if (!["instance", "header", "runner"].includes(lost)) {
 			assert.equal(h.dispatch.matchOrigin(origin), undefined);

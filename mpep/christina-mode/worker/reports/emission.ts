@@ -21,6 +21,9 @@ export interface ReportEmissionPort {
 	/** Every non-steering user delivery needs its own witness, including a
 	 * continuation resuming a parked Ask. Absence never implies continuation. */
 	take(message: object): ReportAssignment | undefined;
+	/** Read-only proof for a normal final. Never fall back to current() or
+	 * verdict(): they can consume the last seal check or retire the writer. */
+	canAutoReport?(assignment: ReportAssignment): boolean;
 	current(identity: ReportIdentity): boolean;
 	/** Positive authorization is required even after Pi settles: Ask, approval
 	 * and reserved compaction continuations can still own the same task. */
@@ -145,9 +148,13 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 		return again;
 	});
 
-	function valid(task: Task): boolean {
+	function bound(task: Task): boolean {
 		return !closed && !task.failed && task === active && session.sessionManager === manager &&
-			manager.getSessionId() === sessionId && task.identity.sessionId === sessionId && port.current(task.identity);
+			manager.getSessionId() === sessionId && task.identity.sessionId === sessionId;
+	}
+
+	function valid(task: Task): boolean {
+		return bound(task) && port.current(task.identity);
 	}
 
 	function continueTask() {
@@ -357,6 +364,14 @@ export function bindReportEmission({ session, agent, transport }: Target, port: 
 
 	return {
 		continueTask,
+		// A normal final need not exist yet. Both user deliveries and claimed
+		// custom continuations install their actual writer in active.
+		canAutoReport(live: Target): boolean {
+			const task = active;
+			return live.session === session && live.agent === agent && live.transport === transport &&
+				running && !!task && !task.waiting && !task.stop && bound(task) &&
+				!Reflect.get(session, "_agentRunAbortRequested") && port.canAutoReport?.(task) === true;
+		},
 		// Only the actual truncated turn at Pi's no-retry boundary can park a
 		// supplement. Capture its handle, not the response or a later attempt.
 		reserveNative(assistant: object) {

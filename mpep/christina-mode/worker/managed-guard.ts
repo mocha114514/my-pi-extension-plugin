@@ -6,6 +6,7 @@ import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
 import { radiusPublisher } from "../../subagent/radius.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV } from "./guard-channel.ts";
 import { inspectPiRuntime, reviewedReportRuntime } from "./launch/pi-runtime.ts";
+import { beginSupplementChannel } from "./report-channel.ts";
 import { managedReportLaunch } from "./reports/managed.ts";
 import { REPORT_ENV } from "./reports/protocol.ts";
 import { installWorkerTaskQueue } from "./task-queue/runtime.ts";
@@ -30,6 +31,9 @@ export default function workerGuard(pi: ExtensionAPI): void {
 	installManagedRuntime(pi, api => installManagedDeleteGuard(api, import.meta.url), {
 		entry,
 		worker: true,
+		begin(session, generation) {
+			if (token) beginSupplementChannel(session, token, generation);
+		},
 		attach(session, notify) {
 			radius(session, notify);
 			reports?.(session);

@@ -18,6 +18,7 @@ import { RadiusReceiver } from "../subagent/radius.ts";
 import { askChildEnv, readAskChannel } from "../shared/ask.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { GUARD_NOTICE, GUARD_TOKEN_ENV, WorkerGuardChannel } from "./worker/guard-channel.ts";
+import { SUPPLEMENT_ACCEPTED, SUPPLEMENT_PREFIX } from "./worker/report-channel.ts";
 import { ReportDispatch, type DeliveryCheck, type ReportDispatchOwner } from "./worker/reports/dispatch.ts";
 import { HANDOFF_COMMAND, reportLaunchKey, REPORT_ENV, REPORT_NOTICE, REPORT_PROMPT, type ReportAnswer } from "./worker/reports/protocol.ts";
 import { AbortQueueChannel } from "./worker/task-queue/withdrawal.ts";
@@ -145,6 +146,7 @@ export class ChristinaRpcClient {
 	askAvailable: boolean;
 	private listeners = new Set<(event: RpcEvent) => void>();
 	onRadiusPayg?: () => void;
+	onWorkerSupplement?: (sessionId: string, message: string) => boolean;
 	onWorkerRebind?: () => void;
 	private radius?: RadiusReceiver;
 	private guardChannel?: WorkerGuardChannel;
@@ -652,7 +654,14 @@ export class ChristinaRpcClient {
 				});
 			};
 			try {
-				if (this.uiRequestHandler?.(message, respond)) return;
+				// Consume the private RPC dialog before any Ask or approval handler.
+				if (message.method === "select" && typeof message.title === "string" && message.title.startsWith(SUPPLEMENT_PREFIX)) {
+					const frame = this.guardChannel?.readSupplement(message.title);
+					if (frame && this.onWorkerSupplement?.(frame.sessionId, frame.message)) {
+						void respond({ value: SUPPLEMENT_ACCEPTED }).catch(() => undefined);
+						return;
+					}
+				} else if (this.uiRequestHandler?.(message, respond)) return;
 			} catch {
 				// Never leave an unclaimed dialog hanging.
 			}

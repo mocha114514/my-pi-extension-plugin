@@ -60,6 +60,11 @@ export function workerText(
  */
 export type ChristinaWorkerEventPayload =
 	| {
+		eventType: "worker_supplement";
+		summary: string;
+		workerMessage: ChristinaWorkerText;
+	}
+	| {
 		eventType: "worker_finished";
 		elapsedSeconds: number;
 		hasTextOutput: boolean;
@@ -175,6 +180,7 @@ export type ChristinaWorkerEventPayload =
 export type ChristinaWorkerEventType = ChristinaWorkerEventPayload["eventType"];
 
 const WORKER_EVENT_TYPES: ReadonlySet<string> = new Set<ChristinaWorkerEventType>([
+	"worker_supplement",
 	"worker_finished",
 	"worker_stopped_with_error",
 	"worker_aborted",

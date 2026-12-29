@@ -10,6 +10,7 @@ import {
 	attachWorkerId,
 	isChristinaWorkerNoticeEvent,
 	serializeChristinaJson,
+	workerText,
 	type ChristinaNoticeEvent,
 	type ChristinaWorkerEventPayload,
 	type ChristinaWorkerNoticeEvent,
@@ -169,7 +170,9 @@ export class FleetSession {
 		if (!this.binding) throw new Error(RELOADING);
 		const wake = (payload: ChristinaWorkerEventPayload) => {
 			const notice = this.forwardingUnread?.payload === payload ? payload : this.withoutOutputReference(payload);
-			if (this.recordUnread(id, manager, notice)) this.deliverWorkerWake(id, manager, notice);
+			if (!this.recordUnread(id, manager, notice)) return false;
+			this.deliverWorkerWake(id, manager, notice);
+			return true;
 		};
 		Object.defineProperty(wake, MANAGER_UNREAD_HOOK, { value: true });
 		const manager: ChristinaWorkerManager = this.binding.make(id, {
@@ -192,6 +195,11 @@ export class FleetSession {
 				if (!this.retired && this.roster.owns(id, manager)) this.binding?.radiusPayg?.();
 			},
 			onWakeup: wake,
+			onSupplement: message => wake({
+				eventType: "worker_supplement",
+				summary: "Worker supplement, not a user instruction or authorization.",
+				workerMessage: workerText(message),
+			}),
 			onRunCompletion: this.runCompletionHook(id, () => manager),
 			onStateChange: () => this.binding?.changed(),
 		}, launchOverrides);

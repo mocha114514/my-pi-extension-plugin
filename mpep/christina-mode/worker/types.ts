@@ -154,6 +154,8 @@ export interface ChristinaWorkerHooks {
 	askBridge?(): AskBridge | undefined;
 	onRadiusPayg?(): void;
 	onWakeup(event: ChristinaWorkerEventPayload): void;
+	/** True once the owning fleet has queued the supplement as unread. */
+	onSupplement?(message: string): boolean;
 	onStateChange(): void;
 	/** Record a terminal task synchronously. Older managers omit output; the returned callback only notifies. */
 	onRunCompletion?(event: ChristinaWorkerEventPayload, output?: WorkerCompletionOutput): (() => void) | void;

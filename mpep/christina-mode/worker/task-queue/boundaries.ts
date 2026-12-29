@@ -204,13 +204,15 @@ export type RunContinuation = (
 ) => Promise<ContinuationResult>;
 
 /** RPC message bodies do not identify the source queue. Tag the original objects
- * in the worker, before their identity disappears at the JSON transport. */
+ * in the worker, before their identity disappears at the JSON transport.
+ * The returned query checks whether a normal final now could be reported;
+ * it neither reserves delivery nor exposes the worker's private assignment. */
 export function registerWorkerTaskBoundaries(
 	pi: ExtensionAPI,
 	reportPort?: ((ctx: ExtensionContext) => ReportEmissionPort | undefined) | WorkerReportReceiver,
 	readInstanceId?: () => string | undefined,
 	connect?: (run: RunContinuation) => void,
-): void {
+): (ctx: ExtensionContext) => boolean {
 	const queue = installWorkerTaskQueue(!!reportPort);
 	let receiver: ReturnType<WorkerReportReceiver["bind"]> | undefined;
 	let reports: ReturnType<typeof bindReportEmission> | undefined;
@@ -326,4 +328,14 @@ export function registerWorkerTaskBoundaries(
 
 	// Direct test hosts may observe the same adapter without a managed launch.
 	connect?.(run);
+
+	// Resolve the caller through the live RPC session, not a session ID or
+	// a cached answer. Neither an idle probe nor a queued prompt is a take.
+	return ctx => {
+		if (!reports) return false;
+		try {
+			const target = queue.reportSession(ctx);
+			return !!target && reports.canAutoReport(target);
+		} catch { return false; }
+	};
 }

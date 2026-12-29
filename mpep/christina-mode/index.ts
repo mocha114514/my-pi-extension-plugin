@@ -79,6 +79,7 @@ import { recordEphemeralRosterCleanupOnExit, recoverEphemeralRosterCleanup } fro
 import { registerWorkerAskAvailability } from "./worker/control/ask-availability.ts";
 import { registerWorkerNavigation } from "./worker/navigation/commands.ts";
 import { registerWorkerReleaseGuard } from "./worker/release/guard.ts";
+import { registerWorkerReport } from "./worker/report-tool.ts";
 import { registerWorkerTaskBoundaries } from "./worker/task-queue/boundaries.ts";
 
 export { resolveInitialChristinaEnabled } from "./foreground/session-state.ts";
@@ -249,7 +250,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		registerWorkerAskAvailability(pi);
 		const readInstanceId = registerWorkerNavigation(pi);
 		registerWorkerReleaseGuard(pi);
-		registerWorkerTaskBoundaries(pi, undefined, readInstanceId);
+		const canReport = registerWorkerTaskBoundaries(pi, undefined, readInstanceId);
+		registerWorkerReport(pi, canReport);
 		const trustedCwd = process.env[CHRISTINA_TRUSTED_CWD_ENV];
 		if (trustedCwd && trustedCwd.length > 0) {
 			// Scope inherited foreground project trust strictly to the exact
@@ -411,7 +413,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	// single JSON wakeup_batch envelope without replacing earlier messages.
 	const isNormalNotice = (notice: ChristinaNoticeEvent) => notice.eventType === "worker_finished" ||
 		(notice.eventType === "worker_late_navigation_receipt" && (notice.outcome === "navigated" || notice.outcome === "noop")) ||
-		notice.eventType === "worker_transcript_recovery";
+		notice.eventType === "worker_transcript_recovery" || notice.eventType === "worker_supplement";
 	const dispatchWakeup = (
 		current: FleetSession | undefined, ctx: ExtensionContext, live: ChristinaNoticeEvent[], passive: boolean,
 	) => {

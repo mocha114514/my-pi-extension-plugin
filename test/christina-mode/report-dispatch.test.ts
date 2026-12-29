@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import test, { after, before, mock, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { compileFunction } from "node:vm";
-import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { observeRpcInput, rpcPreflight } from "../../mpep/christina-mode/worker/reports/rpc-input.ts";
 import type { ChristinaRosterStore } from "../../mpep/christina-mode/roster/store.ts";
 import type { ReportGrant } from "../../mpep/christina-mode/storage/report-mailbox.ts";
@@ -214,13 +214,18 @@ async function pair(t: TestContext, options: {
 	t.after(() => { delete process.env.MPEP_ASK_CHANNEL; });
 	const inputs: string[] = [];
 	const users: object[] = [];
+	const eligibility: boolean[] = [];
+	let canAutoReport!: ReturnType<typeof registerWorkerTaskBoundaries>;
 	const f = await memory(t, pi => {
 		const launch = reportLaunchKey(options.wrongLaunch ? crypto.randomUUID() : guard.token);
-		registerWorkerTaskBoundaries(pi, options.legacy ? undefined : workerReportReceiver(input, launch, {
+		canAutoReport = registerWorkerTaskBoundaries(pi, options.legacy ? undefined : workerReportReceiver(input, launch, {
 			slot, instanceId: () => instanceId,
 		}));
 		pi.on("input", event => { inputs.push(JSON.stringify(event)); });
-		pi.on("message_start", event => { if (event.message.role === "user") users.push(event.message); });
+		pi.on("message_start", (event, ctx) => {
+			if (event.message.role === "user") users.push(event.message);
+			if (event.message.role === "assistant") eligibility.push(canAutoReport(ctx));
+		});
 		if (options.ask) installAsk(pi, () => assert.fail("Unexpected widget in RPC"), env);
 		options.install?.(pi);
 	});
@@ -290,7 +295,7 @@ async function pair(t: TestContext, options: {
 	};
 	return {
 		...f, client, input, inbox, negotiate, grants, slot, issue, sent, received, inputs, users, publicEvents,
-		settled, notify, guard, current: () => instanceId,
+		settled, notify, guard, canAutoReport, eligibility, current: () => instanceId,
 		rotate() { instanceId = crypto.randomUUID(); },
 		loseLease() { live = false; },
 		down(sink: typeof send) { send = sink; },
@@ -354,6 +359,30 @@ function finished(f: Pair, index: number, answer: number, boundary = "settled") 
 function queue(f: Pair, mode: "followUpQueue" | "steeringQueue" = "followUpQueue"): object[] {
 	return Reflect.get(f.session.agent, mode).messages;
 }
+
+test("auto-report eligibility follows the taken writer across steer, not a matching session ID", async t => {
+	let ctx!: ExtensionContext;
+	const f = await pair(t, { install(pi) {
+		pi.on("session_start", (_event, current) => { ctx = current; });
+	} });
+	assert.ok(await f.negotiate());
+	assert.equal(f.canAutoReport(ctx), false);
+	const gate = pauseModel(f);
+	const done = f.settled();
+	try {
+		await f.issue();
+		await gate.entered;
+		assert.equal(f.canAutoReport(ctx), true);
+		assert.equal(f.canAutoReport({ ...ctx, isIdle: () => false }), false);
+		await f.issue("steer");
+		assert.equal(f.canAutoReport(ctx), true);
+		assert.equal(f.terminal(0), undefined);
+	} finally { gate.open(); }
+	await done;
+	assert.deepEqual(f.eligibility, [true, true]);
+	assert.equal(f.canAutoReport(ctx), false);
+	finished(f, 0, 2);
+});
 
 test("identical prompts: reverse async preflights, one busy steer, real FIFO objects and independent reports", async t => {
 	const entered = Promise.withResolvers<void>();
@@ -485,6 +514,7 @@ test("old reader ignores the probe and old foreground never arms a new worker", 
 		await f.issue();
 		await done;
 		assert.equal(JSON.parse(f.sent.at(-1)!).type, "prompt");
+		assert.deepEqual(f.eligibility, [false]);
 		assert.equal(f.grants.length, 0);
 		assert.ok(f.received.some(line => JSON.parse(line).type === "message_start" && line.includes("answer-1")));
 		assert.ok(!f.received.join("").includes("mpep:christina-report"));
@@ -547,6 +577,7 @@ test("a parked direct-parent answer resumes its original grant; identical ordina
 	const done = f.settled();
 	assert.equal(await reply.deliver(answer), "started");
 	await done;
+	assert.deepEqual(f.eligibility, [true, false, true]);
 	assert.equal(f.grants.length, 1);
 	finished(f, 0, 2);
 	const another = f.settled();
@@ -862,6 +893,8 @@ for (const scenario of ["resume", "failed", "aborted", "failed after steer"] as 
 		await done;
 		if (candidate) assert.deepEqual(fs.readFileSync(file).subarray(0, candidate.length), candidate);
 		assert.deepEqual(phases, ["accepted", outcome]);
+		if (steer) assert.deepEqual(f.eligibility, [true, false]);
+		if (outcome === "resume") assert.deepEqual(f.eligibility, [true, true]);
 		const { reportId } = f.grants[0].identity;
 		assert.deepEqual(hints, outcome === "resume" ? [] : [{ reportId, state: "published", onDisk: outcome }]);
 		assert.deepEqual(f.inbox.registeredIds(), [reportId]);
@@ -1018,6 +1051,7 @@ test("only delivery of the private card reply resolves Ask; a matching ordinary 
 		} finally { gate.open(); }
 		await done;
 		assert.equal(f.users.length, 2);
+		assert.deepEqual(f.eligibility, [true, false, authenticated]);
 		if (authenticated) finished(f, 0, 2);
 		else {
 			assert.equal(f.inbox.candidate(f.grants[0].identity)?.text, "answer-2");

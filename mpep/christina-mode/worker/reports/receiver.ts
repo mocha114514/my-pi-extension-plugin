@@ -78,6 +78,14 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 		const matches = (identity: ReportIdentity) => identity.sessionId === sessionId && identity.instanceId === instanceId &&
 			identity.workerId === binding?.hello.workerId && identity.storageKey === binding.hello.storageKey &&
 			identity.mainSessionId === binding.hello.mainSessionId;
+		const boundToWorker = (identity: ReportIdentity) => valid() && matches(identity);
+
+		// Match WorkerActivity: an abort ends a reservation, and an error
+		// also ends Ask. Preview and settlement must agree on a normal final.
+		function waitsForContinuation(outcome: Parameters<ReportEmissionPort["verdict"]>[2]): boolean {
+			return (holds.compaction() && outcome !== "aborted") ||
+				(outcome === "completed" && !!holds.answers?.unanswered);
+		}
 
 		// The empty token is minted by the actual subagent tool before its
 		// first await. Never infer its parent from the task at completion.
@@ -210,10 +218,16 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 			let protectedOutput = false;
 			const target = activate({
 				slot: owner.slot, take,
+				canAutoReport({ identity, grant }) {
+					// A final seal is not a live assignment. The emitter normalizes
+					// the identity on delivery but retains the exact grant object.
+					return active?.grant === grant && identity.reportId === currentId && !parked && !sealing &&
+						boundToWorker(identity) && !waitsForContinuation("completed");
+				},
 				// A detached pipe must not prevent a previously admitted worker
 				// from making a durable result. Transport is required on admission.
 				current(id) {
-					if (!valid() || !matches(id)) return false;
+					if (!boundToWorker(id)) return false;
 					// finish() checks this same object once more immediately before
 					// sealing. The retired report ID is not a reusable write cursor.
 					if (sealing === id) {
@@ -223,12 +237,8 @@ export function workerReportReceiver(stream: Readable, launch: Buffer, owner: Wo
 					return id.reportId === currentId;
 				},
 				verdict(id, boundary, outcome) {
-					// Same precedence as WorkerActivity.recordSettlement and
-					// handleTaskBoundary: never turn unanswered text into output.
-					// A confirmed abort stops a reservation; an error also ends Ask.
-					const waiting = (holds.compaction() && outcome !== "aborted") ||
-						(outcome === "completed" && holds.answers?.unanswered);
-					parked = !!waiting && boundary === "settled";
+					const waiting = waitsForContinuation(outcome);
+					parked = waiting && boundary === "settled";
 					if (!parked) {
 						if (sources && id.reportId === currentId) {
 							currentId = undefined;

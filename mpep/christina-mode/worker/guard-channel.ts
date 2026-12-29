@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isPluginEnabled } from "../../manager/preferences.ts";
+import { openSupplement } from "./report-channel.ts";
 
 export const GUARD_TOKEN_ENV = "MPEP_CHRISTINA_GUARD_TOKEN";
 export const GUARD_NOTICE = "mpep:christina-guard:v1:";
@@ -28,6 +29,7 @@ export class WorkerGuardChannel {
 	private required = false;
 	private restartRequired = false;
 	private reports = false;
+	private lastSupplement = 0;
 
 	constructor(private readonly enabled = () => isPluginEnabled("delete-guard")) {
 		this.initial = enabled();
@@ -50,6 +52,14 @@ export class WorkerGuardChannel {
 		return this.ready && this.guard ? this.guard : "loading";
 	}
 
+	readSupplement(title: string) {
+		if (!this.ready) return;
+		const frame = openSupplement(this.token, this.generation, title);
+		if (!frame || frame.sequence <= this.lastSupplement) return;
+		this.lastSupplement = frame.sequence;
+		return frame;
+	}
+
 	receive(message: string): boolean {
 		if (!message.startsWith(GUARD_NOTICE)) return false;
 		const prefix = GUARD_NOTICE + this.token + ":";
@@ -58,6 +68,7 @@ export class WorkerGuardChannel {
 			const { phase, generation, guard, reports } = JSON.parse(message.slice(prefix.length));
 			if (phase === "loading" && generation === this.generation + 1 && this.phase !== "loading") {
 				this.generation = generation;
+				this.lastSupplement = 0;
 				this.phase = "loading";
 				return true;
 			}

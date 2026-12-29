@@ -192,6 +192,7 @@ async function worker(t: TestContext, bundle: boolean) {
 	const guards: Array<{ guard: object; read(): void }> = [];
 	const starts: object[] = [];
 	const prepared: object[] = [];
+	const eligibility: boolean[] = [];
 	const cuts: string[] = [];
 	let run!: RunContinuation;
 	const register = (pi: ExtensionAPI) => {
@@ -214,17 +215,19 @@ async function worker(t: TestContext, bundle: boolean) {
 		const record = registerSubagentSources(tool);
 		pi.registerTool(tool);
 		installAsk(pi, () => assert.fail("no widget in RPC"), ask);
-		registerWorkerTaskBoundaries(pi, receiver, undefined, submit => { run = submit; });
-		pi.on("before_agent_start", async event => {
+		const canAutoReport = registerWorkerTaskBoundaries(pi, receiver, undefined, submit => { run = submit; });
+		pi.on("before_agent_start", async (event, ctx) => {
 			if (event.messageType !== "custom") return;
+			eligibility.push(canAutoReport(ctx));
 			prepared.push(event.message);
 			await state.preparing?.();
 		});
 		pi.on("agent_start", () => { state.starting?.(); });
-		pi.on("message_start", event => {
+		pi.on("message_start", (event, ctx) => {
 			if (event.message.role !== "custom") return;
 			starts.push(event.message);
 			state.consume?.();
+			eligibility.push(canAutoReport(ctx));
 		});
 		pi.on("session_before_compact", ({ preparation }) => {
 			const { firstKeptEntryId, tokensBefore } = preparation;
@@ -420,7 +423,7 @@ async function worker(t: TestContext, bundle: boolean) {
 		return run([guard], notice(), signal);
 	}
 	return {
-		session, input, client, state, starts, prepared, grants, snapshots, guards, controls, cancelled, delayed, cuts,
+		session, input, client, state, starts, prepared, eligibility, grants, snapshots, guards, controls, cancelled, delayed, cuts,
 		history: () => manager.getBranch().filter(item => item.type === "custom_message").length,
 		terminal, seals, outputs, unread, replies, calls, cards, submit, begin, send, receive, idle, wrapMethod,
 		async close() {
@@ -444,6 +447,7 @@ for (const bundle of [true, false]) {
 				f.state.consume = undefined;
 				assert.equal(f.starts.length, before + 1);
 				assert.equal(f.starts.at(-1), f.prepared.at(-1));
+				assert.deepEqual(f.eligibility.slice(-2), [false, true], "only the confirmed take owns a writer");
 				assert.deepEqual(f.controls, ["verify", "grant", "confirmation"]);
 				assert.equal(f.state.reads, 3, "one request, one verification, one real take");
 				assert.equal(f.calls.length, a.calls + 1);
@@ -534,6 +538,7 @@ for (const bundle of [true, false]) {
 				await f.session.sendCustomMessage(notice(), { triggerTurn: true, deliverAs: "steer" });
 				assert.equal(f.calls.length, a.calls + 1);
 				assert.equal(f.calls.at(-1)?.report, null);
+				assert.deepEqual(f.eligibility.slice(-2), [false, false], "an ordinary wake has no writer");
 				assert.equal(f.grants().length, a.at + 1);
 				assert.equal(f.seals(), a.seals);
 				assert.equal(f.unread.size, a.notices);
