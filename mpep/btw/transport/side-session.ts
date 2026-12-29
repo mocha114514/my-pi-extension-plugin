@@ -1,9 +1,9 @@
 import {
-    cleanupSessionResources, contentText, isContextOverflow, normalizeContext,
+    clampThinkingLevel, cleanupSessionResources, contentText, getSupportedThinkingLevels, isContextOverflow, normalizeContext,
     type Api, type AssistantMessage, type AssistantMessageEvent, type Message, type Model, type ProviderHeaders,
 } from "@earendil-works/pi-ai";
 import { convertToLlm, SessionManager, type ExtensionContext, type ModelRegistry } from "@earendil-works/pi-coding-agent";
-import type { BtwRequest, BtwResult, BtwSnapshot } from "../core/contracts.ts";
+import type { BtwRequest, BtwResult, BtwSnapshot, BtwThinking } from "../core/contracts.ts";
 
 const instruction = [
     "This is a separate, temporary quick Q&A. Treat all preceding history as background only.",
@@ -14,6 +14,7 @@ interface Binding {
     readonly base: SessionManager;
     readonly registry: ModelRegistry;
     readonly model: Model<Api>;
+    readonly thinking?: BtwThinking;
     readonly oauth: boolean;
     readonly isCurrent: () => boolean;
     readonly revoked: AbortSignal;
@@ -126,10 +127,12 @@ async function send(binding: Binding, request: BtwRequest, signal: AbortSignal):
 
     const context = contextFor(binding, request);
     const physical = structuredClone({ ...model, headers: selected.current.headers });
+    const level = request.thinkingLevel ?? binding.thinking?.level;
     let oversized = false;
     const stream = provider.streamSimple(physical, context, {
         apiKey: auth.apiKey, headers: auth.headers, env: auth.env,
         signal, sessionId: base.getSessionId(), disableContinuation: true,
+        reasoning: level === "off" ? undefined : level,
         toolChoice: "none", maxRetries: 0, transport: "sse",
         onResponse(response) { oversized = response.status === 413; },
         // Keep Pi's serializer and transport. Refuse redirects and recheck the
@@ -179,6 +182,8 @@ class SideSession implements BtwSnapshot {
         binding.revoked.addEventListener("abort", this.release, { once: true });
     }
 
+    get thinking(): BtwThinking | undefined { return this.#binding?.thinking; }
+
     async respond(request: BtwRequest): Promise<BtwResult> {
         const binding = this.#binding;
         if (!binding || request.signal.aborted) return { kind: "cancelled" };
@@ -214,7 +219,7 @@ class SideSession implements BtwSnapshot {
     };
 }
 
-/** Capture only an independent background and the selected model. No branch
+/** Capture the background, model and its effective thinking level. No branch
  * reads, agent startup, request observation or credential resolution here. */
 export function createSideSession(
     ctx: ExtensionContext,
@@ -232,8 +237,13 @@ export function createSideSession(
         const pinned = structuredClone({
             ...model, headers: undefined, samplingParams: undefined, samplingParamsByThinkingLevel: undefined,
         });
+        // The context getter is live. Read it once alongside the model, never on follow-ups.
+        const thinking = pinned.reasoning ? Object.freeze({
+            level: clampThinkingLevel(pinned, ctx.thinkingLevel ?? "off"),
+            levels: Object.freeze(getSupportedThinkingLevels(pinned)),
+        }) : undefined;
         const base = SessionManager.inMemory(ctx.cwd);
-        const binding = { base, registry, model: pinned, oauth: registry.isUsingOAuth(model), isCurrent, revoked };
+        const binding = { base, registry, model: pinned, thinking, oauth: registry.isUsingOAuth(model), isCurrent, revoked };
         if (!route(binding)) return;
         for (const message of structuredClone(background.map(backgroundMessage))) base.appendMessage(message);
         if (!revoked.aborted) return new SideSession(binding);

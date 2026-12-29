@@ -76,6 +76,11 @@ export async function localConversation(h, scenario) {
 	assert.equal(wire.calls.length, 2);
 	if (reload) {
 		await side("Side question", "Side answer", /First question.*First answer.*Side question/);
+		assert.equal(wire.calls.at(-1).body.reasoning.effort, "high");
+		// This model has no extended levels. Cycling past high wraps to off locally.
+		h.click("[ high ]");
+		await h.shown("[ off ]");
+		assert.equal(session.thinkingLevel, "high");
 		h.click("× ╮");
 		// A newer main turn must not replace an already open side conversation.
 		await main("Later main question", "Later main answer");
@@ -85,6 +90,7 @@ export async function localConversation(h, scenario) {
 			"Follow up: keep  both spaces?", "Final answer",
 			/First question.*First answer.*Side question.*Side answer.*Follow up/,
 		);
+		assert.equal(wire.calls.at(-1).body.reasoning.effort, "none");
 	} else {
 		// A draft makes a successful refresh observable even with unchanged history.
 		h.input("Discarded draft");

@@ -7,6 +7,42 @@ const esc = "\x1b";
 const backTab = "\x1b[Z";
 
 for (const mode of ["regular", "fullscreen"] as const) {
+	test(`BTW keyboard: ${mode} thinking changes apply to the next question only`, async t => {
+		const h = screen(t, undefined, "en", mode);
+		const host = new BtwHost();
+		let main: "high" | "minimal" = "high";
+		const api = transport(() => ({ level: main, levels: ["minimal", "high", "xhigh"] }));
+		t.after(() => host.dispose());
+		host.bind(h.ctx, api.services);
+		h.input(f1);
+		assert.match(await h.settle(), /\[ high \]─\[ Refresh \]/);
+		h.input("a", "\r", "\t", "\r");
+		assert.match(h.frame(), /\[ xhigh \]/);
+		assert.equal(api.calls[0].request.thinkingLevel, "high");
+		assert.equal(api.calls[0].request.signal.aborted, false);
+		api.calls[0].reply.resolve({ kind: "done", text: "first answer" });
+		await h.settle();
+
+		h.input(f1);
+		main = "minimal";
+		h.input(f1);
+		assert.match(await h.settle(), /\[ xhigh \]/);
+		h.input("b", "\r");
+		assert.equal(api.calls[1].request.thinkingLevel, "xhigh");
+		assert.deepEqual(api.calls[1].request.history, [{ question: "a", answer: "first answer" }]);
+		api.calls[1].reply.resolve({ kind: "done", text: "second answer" });
+		await h.settle();
+
+		h.input("\t", "\t", "\r");
+		assert.match(await h.settle(), /Refresh context/);
+		h.input("\t", "\r");
+		assert.match(await h.settle(), /\[ minimal \]/);
+		assert.equal(host.state.turns.length, 0);
+		assert.match(await h.resize(32, 24), /\[minimal\]─\[Refresh\]/);
+		h.input("\t", " ");
+		assert.equal(host.state.thinking?.level, "high");
+	});
+
 	test(`BTW keyboard: ${mode} live hints, independent editing, controls and teardown`, async t => {
 		const previous = getShortcutHintMode();
 		setShortcutHintMode("auto");

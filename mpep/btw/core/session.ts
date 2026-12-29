@@ -1,4 +1,4 @@
-import type { BtwCapture, BtwExchange, BtwRequest, BtwResult, BtwSnapshot } from "./contracts.ts";
+import type { BtwCapture, BtwExchange, BtwRequest, BtwResult, BtwSnapshot, BtwThinking } from "./contracts.ts";
 
 export interface BtwTurn extends BtwExchange {
 	readonly outcome: BtwResult["kind"];
@@ -8,6 +8,7 @@ export interface BtwTurn extends BtwExchange {
 export interface BtwState {
 	readonly open: boolean;
 	readonly background: "empty" | "loading" | "ready" | "unavailable";
+	readonly thinking?: BtwThinking;
 	readonly draft: string;
 	readonly turns: readonly BtwTurn[];
 	readonly generating?: BtwExchange;
@@ -76,7 +77,12 @@ export class BtwSession {
 		const answer = this.#answer;
 		this.#answer = undefined;
 		this.#snapshot = snapshot;
-		this.#state = snapshot ? Object.freeze({ ...empty, open: this.#state.open, background: "ready" }) : empty;
+		this.#state = snapshot ? Object.freeze({
+			...empty,
+			open: this.#state.open,
+			background: "ready",
+			thinking: snapshot.thinking,
+		}) : empty;
 		this.#discardSampling();
 		answer?.abort();
 		previous?.release();
@@ -129,6 +135,7 @@ export class BtwSession {
 			const lease = await capture(signal);
 			// Pin the operations, not an adapter's potentially reusable wrapper.
 			if (lease) candidate = Object.freeze({
+				thinking: lease.thinking,
 				respond: lease.respond.bind(lease),
 				release: lease.release.bind(lease),
 			});
@@ -167,6 +174,15 @@ export class BtwSession {
 		return "updated";
 	}
 
+	/** Replace only the next request's selection, even while a reply is streaming. */
+	cycleThinking(): void {
+		const { open, thinking } = this.#state;
+		if (!open || !thinking || thinking.levels.length < 2) return;
+		const { level, levels } = thinking;
+		const next = levels[(levels.indexOf(level) + 1) % levels.length];
+		this.#update({ thinking: Object.freeze({ level: next, levels }) });
+	}
+
 	setDraft(draft: string): void {
 		if (this.#state.open && this.#snapshot && draft !== this.#state.draft) this.#update({ draft });
 	}
@@ -188,7 +204,7 @@ export class BtwSession {
 
 	/** Explicit send only. A second press while busy does not enqueue a turn. */
 	send(): boolean {
-		const { open, draft, turns } = this.#state;
+		const { open, draft, turns, thinking } = this.#state;
 		const snapshot = this.#snapshot;
 		if (!open || !snapshot || this.#answer || !draft.trim()) return false;
 
@@ -199,6 +215,7 @@ export class BtwSession {
 		const request: BtwRequest = Object.freeze({
 			history: history(turns),
 			question: draft,
+			...(thinking && { thinkingLevel: thinking.level }),
 			signal: answer.signal,
 			onDelta: (text: string) => {
 				const current = this.#state.generating;

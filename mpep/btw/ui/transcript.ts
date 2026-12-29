@@ -1,5 +1,6 @@
 import { getMarkdownTheme, type MarkdownTransformer, type Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown, type MarkdownTheme, stripTerminalSequences, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { panelFrame } from "../../shared/panel-frame.ts";
 import type { BtwState, BtwTurn } from "../core/session.ts";
 
 /** The integration supplies localized strings. There is no panel-local dictionary. */
@@ -118,7 +119,7 @@ export class Transcript {
 		this.settled.push(this.heading("answer"));
 		for (const line of new Block(this.display, "assistant").render(turn.answer, this.width)) this.settled.push(line);
 		if (turn.outcome !== "done") this.settled.push(theme.fg("warning", label(turn.outcome)));
-		this.settled.push("");
+		this.settled.push(theme.fg("muted", panelFrame.line(this.width)));
 	}
 
 	render(state: BtwState, width: number): readonly string[] {

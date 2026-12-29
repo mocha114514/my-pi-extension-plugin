@@ -8,5 +8,5 @@ for (const scenario of [
 	"headless", "worker", "guard-child", "http", "ws", "bundle-http", "bundle-ws",
 	"bundle-local-grep", "bundle-local-reload", "bundle-local-grep-hosted",
 ]) {
-	test(`BTW4: installed Pi, 28 factories, ${scenario}`, t => runInstalled(t, scenario));
+	test(`BTW4: installed Pi, 29 factories, ${scenario}`, t => runInstalled(t, scenario));
 }

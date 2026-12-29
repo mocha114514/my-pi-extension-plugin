@@ -9,7 +9,7 @@ import {
 	Container, stripTerminalSequences, TuiAltScreen, TuiMainScreen, visibleWidth,
 	type Component, type TUI, type TuiInputListener,
 } from "@earendil-works/pi-tui";
-import type { BtwRequest, BtwResult } from "../../../mpep/btw/core/contracts.ts";
+import type { BtwRequest, BtwResult, BtwThinking } from "../../../mpep/btw/core/contracts.ts";
 import type { BtwServices } from "../../../mpep/btw/host/host.ts";
 import type { AskCard } from "../../../mpep/shared/ask.ts";
 import { editorTheme, MemoryTerminal } from "../../path-links/terminal.ts";
@@ -34,7 +34,7 @@ export const f2 = "\x1bOQ";
 export const session = () => SessionManager.inMemory(root, { id: "fixture" });
 export const card = (id: string): AskCard => ({ questionId: id, question: `Question ${id}`, options: [] });
 
-export function transport() {
+export function transport(getThinking?: () => BtwThinking) {
 	const calls: { request: BtwRequest; reply: PromiseWithResolvers<BtwResult> }[] = [];
 	const released: number[] = [];
 	const copies: string[] = [];
@@ -43,6 +43,7 @@ export function transport() {
 		capture: () => {
 			const id = ++count;
 			return {
+				thinking: getThinking?.(),
 				respond: request => {
 					const reply = Promise.withResolvers<BtwResult>();
 					calls.push({ request, reply });

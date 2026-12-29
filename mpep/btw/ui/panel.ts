@@ -32,7 +32,7 @@ export interface BtwPanelOptions extends BtwDisplay {
 	readonly changed?: () => void;
 }
 
-type Button = "refresh" | "send" | "copy" | "confirm" | "cancel" | "rewind";
+type Button = "thinking" | "refresh" | "send" | "copy" | "confirm" | "cancel" | "rewind";
 type Action = Button | "close";
 interface Hit { action: Action; row: number; left: number; right: number }
 interface Decision { accept: boolean; finish: (approve: boolean) => void }
@@ -241,6 +241,7 @@ export class BtwPanel implements Component, Focusable {
 			if (action === "confirm" || action === "cancel") this.decision.finish(action === "confirm");
 			return;
 		}
+		if (action === "thinking") this.chat.cycleThinking();
 		if (action === "refresh") void this.refresh();
 		if (action === "copy") void this.copy();
 		if (action === "send" && this.chat.send()) {
@@ -319,7 +320,7 @@ export class BtwPanel implements Component, Focusable {
 		if (keys.matches(data, "tui.input.copy")) return void this.copy();
 		if (this.viewport.navigate(data)) return;
 		if (tab || reverse) {
-			const controls: (Action | undefined)[] = [undefined, "refresh", "close", "copy", "send"];
+			const controls: (Action | undefined)[] = [undefined, ...this.headerButtons(), "close", "copy", "send"];
 			const index = controls.indexOf(this.tab);
 			this.tab = controls[(index + (reverse ? -1 : 1) + controls.length) % controls.length];
 			return;
@@ -389,14 +390,26 @@ export class BtwPanel implements Component, Focusable {
 		return handled;
 	}
 
+	/** Mouse targets and Tab order must agree, including on fixed-effort models. */
+	private headerButtons(): Button[] {
+		return (this.state.thinking?.levels.length ?? 0) > 1 ? ["thinking", "refresh"] : ["refresh"];
+	}
+
 	/** Lay buttons out from the right so changing status text cannot move a hit target. */
 	private buttons(row: number, right: number, actions: Button[]): string {
 		const { theme, label } = this.options;
 		const active = this.decision ? (this.decision.accept ? "confirm" : "cancel") : this.tab;
 		const limit = Math.floor((right - 1) / actions.length) - 1;
+		const captions = actions.map(action => ({
+			action,
+			caption: action === "thinking" ? this.state.thinking!.level : label(action),
+		}));
+		// Drop padding before truncating the title or a level such as "minimal".
+		const compact = row === 0 && captions.reduce((width, { caption }) =>
+			width + visibleWidth(caption) + 5, visibleWidth(label("title")) + 2) > right;
 		const buttons: string[] = [];
-		for (const action of actions.toReversed()) {
-			const text = `[ ${truncateToWidth(label(action), limit - 4)} ]`;
+		for (const { action, caption } of captions.toReversed()) {
+			const text = compact ? `[${truncateToWidth(caption, limit - 2)}]` : `[ ${truncateToWidth(caption, limit - 4)} ]`;
 			const left = right - visibleWidth(text);
 			this.hits.push({ action, row, left, right });
 			const button = theme.fg(box.labelColor, text);
@@ -431,7 +444,7 @@ export class BtwPanel implements Component, Focusable {
 				popupBorder(theme, width, "bottom", ` ${this.picker.position} `, { controls }),
 			];
 		}
-		const refresh = this.decision ? "" : this.buttons(0, close - 1, ["refresh"]) + frame(box.horizontal);
+		const header = this.decision ? "" : this.buttons(0, close - 1, this.headerButtons()) + frame(box.horizontal);
 		const actions = this.buttons(height - 1, width - 1, this.decision ? ["cancel", "confirm"] : ["copy", "send"]);
 
 		// Keep the title and both sets of buttons fixed. If a notice cannot fit
@@ -446,10 +459,11 @@ export class BtwPanel implements Component, Focusable {
 			notices.push(popupBorder(theme, width, "divider", caption, { color }));
 			return "";
 		};
-		const title = ` ${label("title")} `;
+		const name = label("title");
+		const title = visibleWidth(name) + 2 <= close - 1 - visibleWidth(header) ? ` ${name} ` : name;
 		const warning = feedback(
 			this.warning,
-			close - 1 - visibleWidth(title) - visibleWidth(refresh),
+			close - 1 - visibleWidth(title) - visibleWidth(header),
 		);
 		const copied = feedback(this.copying?.result, width - 2 - visibleWidth(actions));
 
@@ -475,7 +489,7 @@ export class BtwPanel implements Component, Focusable {
 		const footer = caption && visibleWidth(caption) + 2 <= room ? ` ${caption} ` : caption ?? "";
 		return [
 			popupBorder(theme, width, "top", title, {
-				controls: warning + refresh,
+				controls: warning + header,
 				focusClose: this.tab === "close" ? text => theme.bold(text) : undefined,
 			}),
 			...body.map(line),

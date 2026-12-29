@@ -125,6 +125,7 @@ test("BTW: isolated Pi history, one fresh authentication and one question-only n
         assert.ok(f.host.catalog.samplingParams);
         assert.equal(options.toolChoice, "none");
         assert.equal(options.disableContinuation, true);
+        assert.equal(options.transport, "sse");
         assert.equal(options.maxRetries, 0);
         assert.equal(options.apiKey, "synthetic");
         assert.equal(options.headers?.["api-key"], "test");

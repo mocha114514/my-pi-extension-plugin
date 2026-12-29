@@ -31,7 +31,7 @@ export async function management(h) {
 		assert.notEqual(session.extensionRunner, old);
 	};
 	const listing = await command("list");
-	assert.equal(listing.split("\n").filter(line => line.startsWith("[")).length, 25);
+	assert.equal(listing.split("\n").filter(line => line.startsWith("[")).length, 26);
 	assert.match(listing, /\[✓ enabled\] btw + - Side chat \(BTW\)/);
 	h.button("btw");
 	await h.shown("Fresh reply");

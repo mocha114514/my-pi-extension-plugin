@@ -42,11 +42,13 @@ test("BTW3: Pi main Markdown parity at two widths, live and settled, with inert 
 					transform: createMarkdownTransform("assistant", () => live, transforms),
 				}).render(width);
 				const exchange = { question: "synthetic", answer };
-				const actual = new Transcript(display).render({
+				const rows = new Transcript(display).render({
 					open: true, background: "ready", draft: "",
 					generating: live ? exchange : undefined,
 					turns: live ? [] : [{ ...exchange, outcome: "done" }],
-				}, width).slice(3, live ? undefined : -1);
+				}, width);
+				if (!live) assert.equal(rows.at(-1), theme.fg("muted", "─".repeat(width)));
+				const actual = rows.slice(3, live ? undefined : -1);
 				const visible = actual.map(stripTerminalSequences);
 				assert.deepEqual(visible, expected.map(stripTerminalSequences), `sample ${i}, width ${width}, live=${live}`);
 				assert.doesNotMatch(actual.join(""), /\x1b\]|mpep-path:/);

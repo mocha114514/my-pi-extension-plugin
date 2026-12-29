@@ -9,7 +9,7 @@ export function manifest(root: string) {
 	const packages = entries(root).map(path => resolve(root, path));
 	assert.deepEqual(packages, [join(root, "mpep")]);
 	const files = entries(packages[0]);
-	assert.equal(files.length, 28);
+	assert.equal(files.length, 29);
 	assert.equal(new Set(files).size, files.length);
 	assert.ok(files.includes("./btw/index.ts"));
 	return { packages, files };
@@ -19,6 +19,6 @@ export function manifest(root: string) {
  * those tests use this subset. Installed integration always loads the package. */
 export function peers(root: string): string[] {
 	const files = manifest(root).files.filter(path => path !== "./btw/index.ts");
-	assert.equal(files.length, 27);
+	assert.equal(files.length, 28);
 	return files;
 }

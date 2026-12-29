@@ -1,3 +1,5 @@
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+
 /** Only explicit side-chat text crosses this boundary. Never pass Pi events,
  * tool calls, credentials or a live session to the conversation controller. */
 export interface BtwExchange {
@@ -5,10 +7,18 @@ export interface BtwExchange {
 	readonly answer: string;
 }
 
+/** Only the choice and the pinned model's supported levels belong in the UI. */
+export interface BtwThinking {
+	readonly level: ModelThinkingLevel;
+	readonly levels: readonly ModelThinkingLevel[];
+}
+
 export interface BtwRequest {
 	/** Previous exchanges in order, excluding this question and unsent drafts. */
 	readonly history: readonly BtwExchange[];
 	readonly question: string;
+	/** Fixed at Send. Omission uses the captured level, not the live main chat. */
+	readonly thinkingLevel?: ModelThinkingLevel;
 	readonly signal: AbortSignal;
 	/** Append only new, displayable answer text. No reasoning or protocol data. */
 	readonly onDelta: (text: string) => void;
@@ -25,6 +35,7 @@ export type BtwResult =
  * the live branch/model again in respond. No tools, trimming or retries.
  * Release must drop retained references even after abort, without throwing. */
 export interface BtwSnapshot {
+	readonly thinking?: BtwThinking;
 	readonly respond: (request: BtwRequest) => Promise<BtwResult>;
 	readonly release: () => void;
 }
